@@ -1,0 +1,450 @@
+/// Parity and performance runner for `bench.mseries`: builds the workload binary with each
+/// configured Blood backend (`llvm-release` always, `llvm-dev` with `--compare-dev`, plus any
+/// `--candidate-label` / `--candidate-flag` pair such as `--backend=mseries`), checks the
+/// Mach-O `__TEXT,__text` size through `binfmt`, verifies that every variant prints identical
+/// `--all` output (BLAKE3 digest) and traps on both negative fixtures, then benchmarks all
+/// eight kernels through `--measure`. Any parity mismatch exits `1`. Run from the repo root:
+///
+///     blood build --release bench.mseries.runner.main -o /tmp/mseries-runner
+///     /tmp/mseries-runner --compare-dev --scale 16
+///     /tmp/mseries-runner --candidate-label mseries --candidate-flag --backend=mseries --json bench/mseries/out/report.json
+namespace bench.mseries.runner
+
+/// One parsed `--measure` TSV row from the workload binary.
+pub struct MeasureRow {
+    pub name: str
+    pub checksum: u64
+    pub median_ns: u64
+    pub iqr_ns: u64
+    pub min_ns: u64
+    pub max_ns: u64
+    pub insts: u64
+}
+
+/// Everything measured for one built backend variant.
+pub struct TargetResult {
+    pub label: str
+    pub build_ns: u64
+    pub file_bytes: u64
+    pub text_bytes: u64
+    pub all_hash: str
+    pub traps_ok: bool
+    pub rows: Vec<MeasureRow>
+}
+
+priv struct TargetSpec {
+    priv label: str
+    priv flag: str
+}
+
+/// Total `__TEXT,__text` section bytes in a Mach-O 64 image (`0` when unparsable or absent).
+pub fn macho_text_size(bytes: [u8]) -> u64 {
+    let file: binfmt.Mach64File = match binfmt.parse_macho64(bytes) {
+        .Some(f) => f,
+        .None => return 0,
+    }
+    let total: u64 = 0
+    for sec in file.sections {
+        if binfmt.macho_name(sec.sectname) == "__text" && binfmt.macho_name(sec.segname) == "__TEXT" {
+            total += sec.size
+        }
+    }
+    total
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.hash.blake3(bytes)
+    let hex_chars: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = ""
+    for i in 0..32 {
+        let b: u64 = digest[i].to_u64()
+        out.push(hex_chars[b / 16])
+        out.push(hex_chars[b % 16])
+    }
+    out
+}
+
+/// TSV field `index` (0-based) of `line`, or `.None` when the line has fewer fields.
+pub fn tsv_field(line: str, index: u64) -> Option<str> {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < index {
+        let next: u64 = try { std.text.find_from(line, "\t", at)? } catch { std.NotFound { .. } => return .None }
+        at = next + 1
+        i += 1
+    }
+    let end: u64 = try { std.text.find_from(line, "\t", at)? } catch { std.NotFound { .. } => line.len }
+    .Some(line[at..end].clone())
+}
+
+priv fn field_u64(line: str, index: u64) -> u64 {
+    std.text.parse_u64(tsv_field(line, index) ?? "") ?? 0
+}
+
+/// Parses one workload `--measure` TSV line; `.None` when the name field is missing.
+pub fn parse_measure_line(line: str) -> Option<MeasureRow> {
+    let name: str = tsv_field(line, 0) ?? (return .None)
+    if name == "" { return .None }
+    .Some(MeasureRow {
+        name: name,
+        checksum: field_u64(line, 1),
+        median_ns: field_u64(line, 2),
+        iqr_ns: field_u64(line, 3),
+        min_ns: field_u64(line, 4),
+        max_ns: field_u64(line, 5),
+        insts: field_u64(line, 6),
+    })
+}
+
+/// `num / den` with three fractional digits, computed without a widening multiply.
+pub fn ratio_str(num: u64, den: u64) -> str {
+    if den == 0 { return "n/a" }
+    let whole: u64 = num / den
+    let frac: u64 = ((num % den) * 1000) / den
+    let s: str = ""
+    s.push_u64(whole)
+    s.push(".")
+    if frac < 100 { s.push("0") }
+    if frac < 10 { s.push("0") }
+    s.push_u64(frac)
+    s
+}
+
+/// Milliseconds with three fractional digits (`12345` ns -> `0.012`).
+pub fn ms_str(ns: u64) -> str {
+    let s: str = ""
+    s.push_u64(ns / 1_000_000)
+    s.push(".")
+    let frac: u64 = (ns / 1000) % 1000
+    if frac < 100 { s.push("0") }
+    if frac < 10 { s.push("0") }
+    s.push_u64(frac)
+    s
+}
+
+pub fn u64_str(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 900 + number.to_u64(),
+        std.sys.Exit.Unknown => 998,
+    }
+}
+
+/// Runs `program args...` capturing stdout; `(998+, "")` when the spawn itself fails.
+priv fn run_capture(program: str, args: [str]) -> (u64, str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return (997, "") }
+    (exit_code_of(out.status), out.stdout.clone())
+}
+
+priv fn iters_for(spec: bench.mseries.KernelSpec, scale: u64) -> u64 {
+    let s: u64 = if scale == 0 { 1 } else { scale }
+    let v: u64 = spec.default_iters / s
+    if v == 0 { 1 } else { v }
+}
+
+priv fn median_of(rows: Vec<MeasureRow>, name: str) -> u64 {
+    for r in rows {
+        if r.name == name { return r.median_ns }
+    }
+    0
+}
+
+priv fn checksum_of(rows: Vec<MeasureRow>, name: str) -> u64 {
+    for r in rows {
+        if r.name == name { return r.checksum }
+    }
+    0
+}
+
+pub fn json_str(s: str) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(s.len() + 2)
+    bytes.push(34u8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            bytes.push(92u8)
+            bytes.push(34u8)
+        } else if b == 92u8 {
+            bytes.push(92u8)
+            bytes.push(92u8)
+        } else {
+            bytes.push(b)
+        }
+        i += 1
+    }
+    bytes.push(34u8)
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn summary_markdown(results: Vec<TargetResult>) -> str {
+    let base_rows: Vec<MeasureRow> = match results.get_cloned(0) {
+        .Some(t0) => t0.rows,
+        .None => [],
+    }
+    let out: str = ""
+    out.push("# mseries parity + perf\n\n")
+    out.push("| target | build ms | file B | __text B | traps | all-hash |\n")
+    out.push("|---|---|---|---|---|---|\n")
+    for t in results {
+        out.push("| ")
+        out.push(t.label)
+        out.push(" | ")
+        out.push(ms_str(t.build_ns))
+        out.push(" | ")
+        out.push_u64(t.file_bytes)
+        out.push(" | ")
+        out.push_u64(t.text_bytes)
+        out.push(" | ")
+        out.push(if t.traps_ok { "ok" } else { "FAIL" })
+        out.push(" | ")
+        out.push(t.all_hash)
+        out.push(" |\n")
+    }
+    out.push("\n| kernel | target | median ms | checksum | ratio vs baseline |\n")
+    out.push("|---|---|---|---|---|\n")
+    for t in results {
+        for r in t.rows {
+            out.push("| ")
+            out.push(r.name)
+            out.push(" | ")
+            out.push(t.label)
+            out.push(" | ")
+            out.push(ms_str(r.median_ns))
+            out.push(" | ")
+            out.push_u64(r.checksum)
+            out.push(" | ")
+            out.push(ratio_str(r.median_ns, median_of(base_rows, r.name)))
+            out.push(" |\n")
+        }
+    }
+    out
+}
+
+pub fn report_json(results: Vec<TargetResult>) -> str {
+    let out: str = ""
+    out.push("{\"schema_version\":1,\"targets\":[")
+    let ti: u64 = 0
+    while ti < results.len() {
+        if ti > 0 { out.push(",") }
+        let t: TargetResult = results[ti].clone()
+        out.push("{\"label\":")
+        out.push(json_str(t.label))
+        out.push(",\"build_ns\":")
+        out.push_u64(t.build_ns)
+        out.push(",\"file_bytes\":")
+        out.push_u64(t.file_bytes)
+        out.push(",\"text_bytes\":")
+        out.push_u64(t.text_bytes)
+        out.push(",\"all_hash\":")
+        out.push(json_str(t.all_hash))
+        out.push(",\"traps_ok\":")
+        out.push(if t.traps_ok { "true" } else { "false" })
+        out.push(",\"rows\":[")
+        let ri: u64 = 0
+        while ri < t.rows.len() {
+            if ri > 0 { out.push(",") }
+            let r: MeasureRow = t.rows[ri].clone()
+            out.push("{\"name\":")
+            out.push(json_str(r.name))
+            out.push(",\"checksum\":")
+            out.push_u64(r.checksum)
+            out.push(",\"median_ns\":")
+            out.push_u64(r.median_ns)
+            out.push(",\"iqr_ns\":")
+            out.push_u64(r.iqr_ns)
+            out.push(",\"min_ns\":")
+            out.push_u64(r.min_ns)
+            out.push(",\"max_ns\":")
+            out.push_u64(r.max_ns)
+            out.push(",\"insts\":")
+            out.push_u64(r.insts)
+            out.push("}")
+            ri += 1
+        }
+        out.push("]}")
+        ti += 1
+    }
+    out.push("]}")
+    out
+}
+
+priv fn first_line(s: str) -> str {
+    let end: u64 = try { std.text.find_from(s, "\n", 0)? } catch { std.NotFound { .. } => s.len }
+    s[0..end].clone()
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Builds and benchmarks every configured variant, then gates on strict parity.
+/// Candidate flags are single argv tokens (for example `--backend=mseries`); labels and
+/// flags zip by position, and a label without a flag uses `--backend=mseries`.
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let blood: str = "blood"
+        let out_dir: str = "bench/mseries/out"
+        let json_path: str = ""
+        let warmup: u64 = 3
+        let samples: u64 = 7
+        let scale: u64 = 1
+        let compare_dev: bool = false
+        let cand_labels: Vec<str> = Vec.new()
+        let cand_flags: Vec<str> = Vec.new()
+        let i: u64 = 0
+        let scanning: bool = true
+        while scanning {
+            match std.sys.Env.arg(i) {
+                .Some(value) => {
+                    if value == "--blood" {
+                        blood = std.sys.Env.arg(i + 1) ?? blood
+                        i += 1
+                    } else if value == "--out-dir" {
+                        out_dir = std.sys.Env.arg(i + 1) ?? out_dir
+                        i += 1
+                    } else if value == "--json" {
+                        json_path = std.sys.Env.arg(i + 1) ?? json_path
+                        i += 1
+                    } else if value == "--warmup" {
+                        warmup = std.text.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? warmup
+                        i += 1
+                    } else if value == "--samples" {
+                        samples = std.text.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? samples
+                        i += 1
+                    } else if value == "--scale" {
+                        scale = std.text.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? scale
+                        i += 1
+                    } else if value == "--compare-dev" {
+                        compare_dev = true
+                    } else if value == "--candidate-label" {
+                        cand_labels.push(std.sys.Env.arg(i + 1) ?? "")
+                        i += 1
+                    } else if value == "--candidate-flag" {
+                        cand_flags.push(std.sys.Env.arg(i + 1) ?? "")
+                        i += 1
+                    }
+                },
+                .None => scanning = false,
+            }
+            i += 1
+        }
+        if samples == 0 {
+            std.sys.Stdio.eprintln("mseries-runner: --samples must be >= 1")
+            return 2u8
+        }
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => { let _ = e; return 1u8 } }
+        let specs: Vec<TargetSpec> = Vec.with_capacity<TargetSpec>(2 + cand_labels.len())
+        specs.push(TargetSpec { label: "llvm-release", flag: "--release" })
+        if compare_dev {
+            specs.push(TargetSpec { label: "llvm-dev", flag: "--dev" })
+        }
+        let ci: u64 = 0
+        while ci < cand_labels.len() {
+            let flag: str = cand_flags.get_cloned(ci) ?? "--backend=mseries"
+            specs.push(TargetSpec { label: cand_labels[ci].clone(), flag: flag })
+            ci += 1
+        }
+        let kernels: Vec<bench.mseries.KernelSpec> = bench.mseries.kernel_specs()
+        let results: Vec<TargetResult> = Vec.with_capacity<TargetResult>(specs.len())
+        for spec in specs {
+            let bin_path: str = std.path.join(out_dir, spec.label)
+            let build_args: Vec<str> = Vec.with_capacity<str>(5)
+            build_args.push("build")
+            if spec.flag.len() > 0 { build_args.push(spec.flag.clone()) }
+            build_args.push("bench.mseries.workload.main")
+            build_args.push("-o")
+            build_args.push(bin_path.clone())
+            let t0: u64 = std.perf.now_ns()
+            let (build_code, build_out): (u64, str) = run_capture(blood, build_args.view_of())
+            let build_ns: u64 = std.perf.now_ns() - t0
+            if build_code != 0 {
+                std.sys.Stdio.eprintln("mseries-runner: build failed for ${spec.label} (exit $build_code): $build_out")
+                return 1u8
+            }
+            let bytes: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { std.sys.IoError { .. } => return 1u8 }
+            let file_bytes: u64 = bytes.len()
+            let text_bytes: u64 = macho_text_size(bytes.view_of())
+            let (all_code, all_out): (u64, str) = run_capture(bin_path, ["--all"])
+            if all_code != 0 {
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --all exited $all_code")
+                return 1u8
+            }
+            let all_hash: str = blake3_hex(std.bytes.of_str(all_out).view_of())
+            let (bounds_code, _) = run_capture(bin_path, ["--trap", "trap_bounds"])
+            let (overflow_code, _) = run_capture(bin_path, ["--trap", "trap_overflow"])
+            let traps_ok: bool = bounds_code != 0 && overflow_code != 0
+            if !traps_ok {
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} trap fixtures did not trap (bounds $bounds_code, overflow $overflow_code)")
+                return 1u8
+            }
+            let rows: Vec<MeasureRow> = Vec.with_capacity<MeasureRow>(kernels.len())
+            for kspec in kernels {
+                let margs: Vec<str> = Vec.with_capacity<str>(6)
+                margs.push("--measure")
+                margs.push(kspec.name.clone())
+                margs.push(u64_str(iters_for(kspec, scale)))
+                margs.push(u64_str(warmup))
+                margs.push(u64_str(samples))
+                let (mcode, mout): (u64, str) = run_capture(bin_path, margs.view_of())
+                if mcode != 0 {
+                    std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} exited $mcode: $mout")
+                    return 1u8
+                }
+                match parse_measure_line(first_line(mout)) {
+                    .Some(row) => rows.push(row),
+                    .None => {
+                        std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} produced unparsable output: $mout")
+                        return 1u8
+                    },
+                }
+            }
+            results.push(TargetResult {
+                label: spec.label.clone(),
+                build_ns: build_ns,
+                file_bytes: file_bytes,
+                text_bytes: text_bytes,
+                all_hash: all_hash,
+                traps_ok: traps_ok,
+                rows: rows,
+            })
+        }
+        let parity_ok: bool = true
+        if results.len() > 0 {
+            let base_hash: str = results[0].all_hash.clone()
+            for t in results {
+                if t.all_hash != base_hash || !t.traps_ok {
+                    parity_ok = false
+                }
+            }
+            let base_rows: Vec<MeasureRow> = match results.get_cloned(0) {
+                .Some(t0) => t0.rows,
+                .None => [],
+            }
+            for t in results {
+                for brow in base_rows {
+                    if checksum_of(t.rows, brow.name) != brow.checksum {
+                        parity_ok = false
+                    }
+                }
+            }
+        }
+        let md: str = summary_markdown(results)
+        if json_path.len() > 0 {
+            let js: str = report_json(results)
+            try { std.sys.Fs.write(json_path, std.bytes.of_str(js))? } catch { e => { let _ = e; return 1u8 } }
+        }
+        if !write_stdout(md) { return 1u8 }
+        if parity_ok { 0u8 } else { 1u8 }
+    }
+}

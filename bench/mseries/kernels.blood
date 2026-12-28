@@ -1,0 +1,297 @@
+/// Deterministic parity kernels for `bench.mseries`: each kernel is a pure reduction whose
+/// `u64` checksum must be bit-identical across backends (LLVM `--release`, LLVM `--dev`, and
+/// the M-series zero-LLVM backend). Modular hashing arithmetic lives in `@overflow(wrap)`
+/// helpers so a valid kernel never traps on integer overflow; the only deliberate traps are
+/// the `trap_bounds` / `trap_overflow` fixtures behind [[run_trap_fixture]].
+namespace bench.mseries
+
+/// One kernel's identity plus the iteration count the runner uses at `--scale 1`.
+pub struct KernelSpec {
+    pub name: str
+    pub default_iters: u64
+    pub axis: str
+}
+
+/// Cold-path failure for the `enum_fails` kernel: raised on roughly one iteration in 1024 and
+/// caught by that kernel's own loop, so the `fails` machinery stays on the hot path.
+@derive(Copy)
+pub struct KernelErr {
+    pub cold: bool
+}
+
+/// The eight parity kernels, in stable report order.
+pub fn kernel_specs() -> Vec<KernelSpec> {
+    let out: Vec<KernelSpec> = Vec.with_capacity<KernelSpec>(8)
+    out.push(KernelSpec { name: "bounds_sum", default_iters: 200000, axis: "bounds+vec" })
+    out.push(KernelSpec { name: "struct_sroa", default_iters: 400000, axis: "sroa+abi" })
+    out.push(KernelSpec { name: "str_sso_scan", default_iters: 100000, axis: "str-sso+bytes" })
+    out.push(KernelSpec { name: "enum_fails", default_iters: 400000, axis: "niche+fails" })
+    out.push(KernelSpec { name: "arena_scratch", default_iters: 20000, axis: "arena" })
+    out.push(KernelSpec { name: "vec_sort_hash", default_iters: 200, axis: "vec+map+sort" })
+    out.push(KernelSpec { name: "fp_simd_dot", default_iters: 100000, axis: "fp+neon" })
+    out.push(KernelSpec { name: "closure_effects", default_iters: 300000, axis: "closure+effects" })
+    out
+}
+
+@overflow(wrap)
+priv fn mix_step(acc: u64, v: u64) -> u64 {
+    let h: u64 = acc ^ (v * 0x9e37_79b9_7f4a_7c15)
+    h = h.rotate_left(27)
+    h * 0xbf58_476d_1ce4_e5b9 + 0x94d0_49bb_1331_11eb
+}
+
+@overflow(wrap)
+priv fn fnv_step(h: u64, b: u8) -> u64 {
+    (h ^ b.to_u64()) * 0x0000_0100_0000_01b3
+}
+
+/// Deterministic pseudo-random source (splitmix64) so every backend builds identical inputs.
+@overflow(wrap)
+priv fn splitmix(state: u64) -> u64 {
+    let seeded: u64 = state + 0x9e37_79b9_7f4a_7c15
+    let z1: u64 = (seeded ^ (seeded >> 30)) * 0xbf58_476d_1ce4_e5b9
+    let z2: u64 = (z1 ^ (z1 >> 27)) * 0x94d0_49bb_1331_11eb
+    z2 ^ (z2 >> 31)
+}
+
+@overflow(wrap)
+priv fn bounds_sum(iters: u64) -> u64 {
+    let xs: Vec<u64> = Vec.with_capacity<u64>(256)
+    let i: u64 = 0
+    while i < 256 {
+        xs.push(splitmix(0x1234_5678_9abc_def0 + i))
+        i += 1
+    }
+    let view: [u64] = xs.view_of()
+    let acc: u64 = 0
+    let it: u64 = 0
+    while it < iters {
+        let inner: u64 = 0
+        for j in 0..view.len() {
+            inner += view[j] ^ (j + it)
+        }
+        acc = mix_step(acc, inner)
+        it += 1
+    }
+    acc
+}
+
+@derive(Copy)
+priv struct Quad {
+    priv a: u64
+    priv b: u64
+    priv c: u64
+    priv d: u64
+}
+
+@overflow(wrap)
+priv fn quad_step(q: Quad, k: u64) -> Quad {
+    let t: u64 = q.a ^ q.b.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    Quad {
+        a: t + k,
+        b: q.b.rotate_left(13) ^ t,
+        c: q.c.wrapping_add(q.d) ^ (k * 31),
+        d: q.d.rotate_left(7) + t,
+    }
+}
+
+priv fn struct_sroa(iters: u64) -> u64 {
+    let q0: Quad = Quad { a: 1, b: 2, c: 3, d: 4 }
+    let q1: Quad = Quad { a: 0x1111_2222_3333_4444, b: 0x5555_6666_7777_8888, c: 9, d: 10 }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < iters {
+        let (x, y): (u64, u64) = (q0.a + i, q1.d ^ i)
+        let r0: Quad = quad_step(q0, x)
+        let r1: Quad = quad_step(r0, y)
+        let out: Quad = quad_step(r1, r1.c ^ r0.b)
+        acc = mix_step(acc, out.a ^ out.b.rotate_left(17) ^ out.c ^ out.d.rotate_left(41))
+        i += 1
+    }
+    acc
+}
+
+priv fn str_sso_scan(iters: u64) -> u64 {
+    let acc: u64 = 0xcbf2_9ce4_8422_2325
+    let i: u64 = 0
+    while i < iters {
+        let short_s: str = "k"
+        short_s.push_u64(i % 10007)
+        let long_s: str = "parity-kernel-str-sso-scan-"
+        long_s.push_u64(i)
+        long_s.push("-0123456789abcdef-0123456789abcdef")
+        let h1: u64 = acc
+        for j in 0..short_s.len() {
+            h1 = fnv_step(h1, short_s.byte(j))
+        }
+        let lb: Vec<u8> = std.bytes.of_str(long_s)
+        let lv: [u8] = lb.view_of()
+        let h2: u64 = h1
+        for j in 0..lv.len() {
+            h2 = fnv_step(h2, lv[j])
+        }
+        acc = mix_step(h2, short_s.len() * 131 + long_s.len())
+        i += 1
+    }
+    acc
+}
+
+priv fn cold_step(x: u64, i: u64) -> u64 fails { KernelErr } {
+    if i % 1024 == 1023 {
+        fail KernelErr { cold: true }
+    } else {
+        x
+    }
+}
+
+priv fn enum_fails(iters: u64) -> u64 {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < iters {
+        let stepped: u64 = try { cold_step(acc, i)? } catch { KernelErr { .. } => acc.wrapping_add(0x9e37) }
+        let niche: Option<u64> = if i % 7 == 0 { .None } else { .Some(stepped ^ i) }
+        let folded: u64 = match niche {
+            .Some(v) => v,
+            .None => stepped.wrapping_add(17),
+        }
+        acc = mix_step(acc, folded)
+        i += 1
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn arena_scratch(iters: u64) -> u64 {
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < iters {
+        provide { std.mem.Arena } {
+            let tmp: [u64] = std.slice.new<u64>(64, 0)
+            let j: u64 = 0
+            while j < tmp.len() {
+                tmp[j] = splitmix(i * 64 + j)
+                j += 1
+            }
+            let inner: u64 = 0
+            for j in 0..tmp.len() {
+                inner += tmp[j] ^ (j * 3 + i)
+            }
+            acc = mix_step(acc, inner)
+        }
+        i += 1
+    }
+    acc
+}
+
+priv fn vec_sort_hash(iters: u64) -> u64 {
+    let acc: u64 = 0
+    let round: u64 = 0
+    while round < iters {
+        let xs: Vec<u64> = Vec.with_capacity<u64>(512)
+        let i: u64 = 0
+        while i < 512 {
+            xs.push(splitmix(0xfeed_face_cafe_beef + round * 512 + i) % 1000003)
+            i += 1
+        }
+        xs.sort()
+        let m: Map<u64, u64> = Map.new()
+        let sorted_acc: u64 = 0
+        for j in 0..xs.len() {
+            let v: u64 = xs[j]
+            m.insert(v, j)
+            sorted_acc = mix_step(sorted_acc, v + j)
+        }
+        let lookups: u64 = 0
+        for j in 0..xs.len() {
+            lookups += m.lookup(xs[j]) ?? 0
+        }
+        acc = mix_step(acc, sorted_acc ^ lookups.rotate_left(23))
+        round += 1
+    }
+    acc
+}
+
+priv fn fp_simd_dot(iters: u64) -> u64 {
+    let a64: Vec<f64> = Vec.with_capacity<f64>(64)
+    let b64: Vec<f64> = Vec.with_capacity<f64>(64)
+    let a32: Vec<f32> = Vec.with_capacity<f32>(64)
+    let i0: u64 = 0
+    while i0 < 64 {
+        a64.push(i0.to_f64() * 0.015625 + 0.5)
+        b64.push(1.0 - i0.to_f64() * 0.0078125)
+        a32.push(i0.to_f32() * 0.03125 + 0.25)
+        i0 += 1
+    }
+    let av: [f64] = a64.view_of()
+    let bv: [f64] = b64.view_of()
+    let a3v: [f32] = a32.view_of()
+    let acc: u64 = 0
+    let it: u64 = 0
+    while it < iters {
+        let dot: f64 = 0.0
+        let acc32: f32 = 0.0f32
+        for j in 0..av.len() {
+            dot += av[j] * bv[j]
+            acc32 += a3v[j] * a3v[j]
+        }
+        let adj: f64 = std.f64.abs(dot - acc32.to_f64() * 0.001) + std.f64.floor(dot * 0.5)
+        let rounded: f64 = std.f64.round(adj * 1000.0)
+        acc = mix_step(acc, rounded.to_u64() ^ rounded.to_bits().rotate_left(11))
+        it += 1
+    }
+    acc
+}
+
+priv fn apply_op(op: (u64, u64) -> u64, a: u64, b: u64) -> u64 {
+    op(a, b)
+}
+
+priv fn closure_effects(iters: u64) -> u64 {
+    let xs: [u64; 8] = [3, 5, 7, 11, 13, 17, 19, 23]
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < iters {
+        let x: u64 = xs[i % 8]
+        let next: u64 = match i % 3 {
+            0 => apply_op({ a, b => a.wrapping_add(b.wrapping_mul(31)) }, acc, x),
+            1 => apply_op({ a, b => a.wrapping_mul(131).wrapping_add(b.rotate_left(9)) }, acc, x),
+            _ => apply_op({ a, b => (a ^ b.rotate_left(17)).wrapping_add(0x9e37) }, acc, x),
+        }
+        acc = next
+        i += 1
+    }
+    acc
+}
+
+/// Runs one named kernel for `iters` iterations and returns its checksum, or fails
+/// `NotFound` for an unknown kernel name.
+pub fn run_kernel(name: str, iters: u64) -> u64 fails { std.NotFound } {
+    match name {
+        "bounds_sum" => bounds_sum(iters),
+        "struct_sroa" => struct_sroa(iters),
+        "str_sso_scan" => str_sso_scan(iters),
+        "enum_fails" => enum_fails(iters),
+        "arena_scratch" => arena_scratch(iters),
+        "vec_sort_hash" => vec_sort_hash(iters),
+        "fp_simd_dot" => fp_simd_dot(iters),
+        "closure_effects" => closure_effects(iters),
+        _ => fail std.NotFound {},
+    }
+}
+
+/// Deliberate trap fixtures: `trap_bounds` indexes past a vector's end and `trap_overflow`
+/// adds two `black_box`ed values whose sum exceeds `u64.MAX`. Both trap at runtime (never at
+/// compile time); an unknown name fails `NotFound` instead.
+pub fn run_trap_fixture(name: str) -> u64 fails { std.NotFound } {
+    if name == "trap_bounds" {
+        let v: Vec<u64> = [10, 20, 30]
+        let idx: u64 = std.u64.black_box(999)
+        return v[idx]
+    }
+    if name == "trap_overflow" {
+        let a: u64 = std.u64.black_box(std.u64.MAX)
+        let b: u64 = std.u64.black_box(1)
+        return a + b
+    }
+    fail std.NotFound {}
+}
