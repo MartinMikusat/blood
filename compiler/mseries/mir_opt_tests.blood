@@ -1,0 +1,176 @@
+/// Tests for the MIR peephole and layout optimization passes.
+namespace blood.mseries
+
+priv fn mir_opt_t_func(name: str) -> MirFunc {
+    MirFunc {
+        name: name.clone(), exported: false, blocks: [], slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 0, saved_gprs: [], has_calls: false,
+    }
+}
+
+priv fn mir_opt_t_block(id: u32, insts: Vec<MInst>, term: MTerm) -> MBlock {
+    MBlock { id: id, insts: insts.clone(), term: term.clone() }
+}
+
+test "mir_opt pre-ra folds single-use immediates into AluRI and CmpRI" {
+    let f = mir_opt_t_func("imm_fold")
+    f.next_vreg = 4
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 42 },
+        MInst.MovImm { dst: MReg.Virt { id: 1 }, imm: 7 },
+        MInst.AluRR { op: MAluOp.Add, dst: MReg.Virt { id: 2 }, lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Virt { id: 3 }, imm: 9 },
+        MInst.CmpRR { lhs: MReg.Virt { id: 2 }, rhs: MReg.Virt { id: 3 } },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded >= 2
+    assert stats.imm_folded == 2
+    assert f.blocks[0].insts.len() == 4
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra removes zero-identity AluRI" {
+    let f = mir_opt_t_func("add_zero")
+    f.next_vreg = 2
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 },
+        MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.add_zero_removed == 1
+    match f.blocks[0].insts[1] {
+        MInst.Mov { .. } => ()
+        _ => fail MirVerifyError { func: "add_zero", msg: "zero AluRI was not rewritten to Mov" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds CmpRI 0 and BrCond Eq into Cbz" {
+    let f = mir_opt_t_func("cbz_fold")
+    f.next_vreg = 1
+    let entry: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 },
+        MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, entry, MTerm.BrCond { cond: MCond.Eq, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 1
+    assert f.blocks[0].insts.len() == 1
+    match f.blocks[0].term.clone() {
+        MTerm.Cbz { then_bb, else_bb, .. } => {
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "cbz_fold", msg: "BrCond Eq did not fold to Cbz" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds CmpRI 0 and BrCond Ne into Cbnz" {
+    let f = mir_opt_t_func("cbnz_fold")
+    f.next_vreg = 1
+    let entry: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 },
+        MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, entry, MTerm.BrCond { cond: MCond.Ne, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 1
+    match f.blocks[0].term.clone() {
+        MTerm.Cbnz { then_bb, else_bb, .. } => {
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "cbnz_fold", msg: "BrCond Ne did not fold to Cbnz" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra drops self-moves" {
+    let f = mir_opt_t_func("self_mov")
+    let insts: Vec<MInst> = [
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Phys { id: 0 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 3 },
+        MInst.Mov { dst: MReg.Phys { id: 2 }, src: MReg.Phys { id: 1 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.self_movs_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra forwards adjacent store-to-load through slots" {
+    let f = mir_opt_t_func("store_load")
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 2 }, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 2
+    assert f.blocks[0].insts.len() == 3
+    let want_dst = MReg.Phys { id: 2 }
+    let want_src = MReg.Phys { id: 1 }
+    match f.blocks[0].insts[1] {
+        MInst.Mov { dst, src } => {
+            assert dst == want_dst
+            assert src == want_src
+        }
+        _ => fail MirVerifyError { func: "store_load", msg: "forwarded load was not rewritten to Mov" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra sinks cold trap blocks and remaps targets" {
+    let f = mir_opt_t_func("trap_sink")
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Trap { kind: 1, site: 4 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Br { target: 3 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.cold_traps_sunk == 1
+    assert f.blocks.len() == 4
+    for i in 0..f.blocks.len() {
+        assert f.blocks[i].id == i.to_u32()
+    }
+    match f.blocks[0].term.clone() {
+        MTerm.Br { target } => assert target == 3
+        _ => fail MirVerifyError { func: "trap_sink", msg: "entry terminator was not remapped" },
+    }
+    match f.blocks[1].term.clone() {
+        MTerm.Br { target } => assert target == 2
+        _ => fail MirVerifyError { func: "trap_sink", msg: "non-trap terminator was not remapped" },
+    }
+    match f.blocks[3].term.clone() {
+        MTerm.Trap { .. } => ()
+        _ => fail MirVerifyError { func: "trap_sink", msg: "trap block was not sunk to the end" },
+    }
+    verify_mir(f, true)?
+}

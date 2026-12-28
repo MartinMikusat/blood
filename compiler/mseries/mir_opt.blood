@@ -1,0 +1,321 @@
+/// Peephole and layout optimizations for the Apple Silicon M-series Machine IR.
+namespace blood.mseries
+
+/// Counters for each optimization performed by the MIR peephole passes.
+@derive(Copy, Eq, Show)
+pub struct MirOptStats {
+    pub self_movs_removed: u64 = 0,
+    pub add_zero_removed: u64 = 0,
+    pub cbz_folded: u64 = 0,
+    pub imm_folded: u64 = 0,
+    pub store_load_forwarded: u64 = 0,
+    pub cold_traps_sunk: u64 = 0,
+}
+
+priv fn mir_opt_w(mut writes: Vec<u64>, r: MReg) {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < writes.len() { writes[k] += 1 }
+    }
+}
+
+priv fn mir_opt_u(mut uses: Vec<u64>, r: MReg) {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < uses.len() { uses[k] += 1 }
+    }
+}
+
+/// Whether `imm` fits the ARM64 immediate form of `op`.
+priv fn mir_opt_imm_fits(op: MAluOp, imm: u64) -> bool {
+    match op {
+        MAluOp.Add => imm < 4096,
+        MAluOp.Sub => imm < 4096,
+        MAluOp.Lsl => imm < 64,
+        MAluOp.Lsr => imm < 64,
+        MAluOp.Asr => imm < 64,
+        _ => false,
+    }
+}
+
+/// Whether `op` with a zero immediate is the identity on its left operand.
+priv fn mir_opt_zero_op(op: MAluOp) -> bool {
+    match op {
+        MAluOp.Add => true,
+        MAluOp.Sub => true,
+        MAluOp.Lsl => true,
+        MAluOp.Lsr => true,
+        MAluOp.Asr => true,
+        _ => false,
+    }
+}
+
+priv fn mir_opt_remap_term(t: MTerm, map: Vec<u32>) -> MTerm {
+    match t {
+        MTerm.Br { target } => MTerm.Br { target: map[target.to_u64()] },
+        MTerm.BrCond { cond, then_bb, else_bb } => MTerm.BrCond {
+            cond: cond, then_bb: map[then_bb.to_u64()], else_bb: map[else_bb.to_u64()],
+        },
+        MTerm.Cbz { reg, then_bb, else_bb } => MTerm.Cbz {
+            reg: reg, then_bb: map[then_bb.to_u64()], else_bb: map[else_bb.to_u64()],
+        },
+        MTerm.Cbnz { reg, then_bb, else_bb } => MTerm.Cbnz {
+            reg: reg, then_bb: map[then_bb.to_u64()], else_bb: map[else_bb.to_u64()],
+        },
+        MTerm.Ret => MTerm.Ret,
+        MTerm.Trap { kind, site } => MTerm.Trap { kind: kind, site: site },
+    }
+}
+
+/// Pre-allocation peepholes: single-use immediate folding into `AluRI`/`CmpRI`, algebraic
+/// identity cleanup, and `CmpRI 0` + `BrCond` fusion into `Cbz`/`Cbnz`.
+pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
+    let nb = f.blocks.len()
+    let nv = f.next_vreg.to_u64()
+    for b in 0..nb {
+        let n = f.blocks[b].insts.len()
+        let is_imm = Vec.filled(nv, false)
+        let immv = Vec.filled(nv, 0u64)
+        let def_at = Vec.filled(nv, std.u32.MAX)
+        let writes = Vec.filled(nv, 0u64)
+        let uses = Vec.filled(nv, 0u64)
+        for i in 0..n {
+            match f.blocks[b].insts[i].clone() {
+                MInst.MovImm { dst, imm } => {
+                    if dst is MReg.Virt { id } {
+                        let k = id.to_u64()
+                        if k < nv {
+                            is_imm[k] = true
+                            immv[k] = imm
+                            def_at[k] = i.to_u32()
+                        }
+                    }
+                    mir_opt_w(mut writes, dst)
+                }
+                MInst.Mov { dst, src } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, src)
+                }
+                MInst.AluRR { dst, lhs, rhs, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, lhs)
+                    mir_opt_u(mut uses, rhs)
+                }
+                MInst.AluRI { dst, lhs, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, lhs)
+                }
+                MInst.Unary { dst, src, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, src)
+                }
+                MInst.CmpRR { lhs, rhs } => {
+                    mir_opt_u(mut uses, lhs)
+                    mir_opt_u(mut uses, rhs)
+                }
+                MInst.CmpRI { lhs, .. } => mir_opt_u(mut uses, lhs),
+                MInst.CSet { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.CSel { dst, lhs, rhs, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, lhs)
+                    mir_opt_u(mut uses, rhs)
+                }
+                MInst.Load { dst, base, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, base)
+                }
+                MInst.Store { src, base, .. } => {
+                    mir_opt_u(mut uses, src)
+                    mir_opt_u(mut uses, base)
+                }
+                MInst.LoadSlot { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.StoreSlot { src, .. } => mir_opt_u(mut uses, src),
+                MInst.AddrSlot { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.AddrSym { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.TlvAddr { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.CallIndirect { target, .. } => mir_opt_u(mut uses, target),
+                MInst.FMovFromGpr { src, .. } => mir_opt_u(mut uses, src),
+                MInst.FMovToGpr { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.SCvtF { src, .. } => mir_opt_u(mut uses, src),
+                MInst.FCvtToInt { dst, .. } => mir_opt_w(mut writes, dst),
+                MInst.FLoad { base, .. } => mir_opt_u(mut uses, base),
+                MInst.FStore { base, .. } => mir_opt_u(mut uses, base),
+                _ => (),
+            }
+        }
+        match f.blocks[b].term.clone() {
+            MTerm.Cbz { reg, .. } => mir_opt_u(mut uses, reg),
+            MTerm.Cbnz { reg, .. } => mir_opt_u(mut uses, reg),
+            _ => (),
+        }
+
+        let remove = Vec.filled(n, false)
+        let out: Vec<MInst> = []
+        for i in 0..n {
+            match f.blocks[b].insts[i].clone() {
+                MInst.AluRR { op, dst, lhs, rhs } => {
+                    let folded = false
+                    if rhs is MReg.Virt { id } {
+                        let k = id.to_u64()
+                        if k < nv && is_imm[k] && writes[k] == 1 && uses[k] == 1
+                            && def_at[k] < i.to_u32() && mir_opt_imm_fits(op, immv[k]) {
+                            remove[def_at[k].to_u64()] = true
+                            out.push(MInst.AluRI { op: op, dst: dst, lhs: lhs, imm: immv[k] })
+                            stats.imm_folded += 1
+                            folded = true
+                        }
+                    }
+                    if !folded { out.push(f.blocks[b].insts[i].clone()) }
+                }
+                MInst.CmpRR { lhs, rhs } => {
+                    let folded = false
+                    if rhs is MReg.Virt { id } {
+                        let k = id.to_u64()
+                        if k < nv && is_imm[k] && writes[k] == 1 && uses[k] == 1
+                            && def_at[k] < i.to_u32() && immv[k] < 4096 {
+                            remove[def_at[k].to_u64()] = true
+                            out.push(MInst.CmpRI { lhs: lhs, imm: immv[k] })
+                            stats.imm_folded += 1
+                            folded = true
+                        }
+                    }
+                    if !folded { out.push(f.blocks[b].insts[i].clone()) }
+                }
+                _ => out.push(f.blocks[b].insts[i].clone()),
+            }
+        }
+        let kept: Vec<MInst> = []
+        for i in 0..n {
+            if !remove[i] { kept.push(out[i].clone()) }
+        }
+
+        let cleaned: Vec<MInst> = []
+        for i in 0..kept.len() {
+            match kept[i].clone() {
+                MInst.AluRI { op, dst, lhs, imm } => {
+                    if imm == 0 && mir_opt_zero_op(op) {
+                        cleaned.push(MInst.Mov { dst: dst, src: lhs })
+                        stats.add_zero_removed += 1
+                    } else {
+                        cleaned.push(kept[i].clone())
+                    }
+                }
+                _ => cleaned.push(kept[i].clone()),
+            }
+        }
+
+        let m = cleaned.len()
+        if m > 0 {
+            match cleaned[m - 1].clone() {
+                MInst.CmpRI { lhs, imm } => {
+                    if imm == 0 {
+                        match f.blocks[b].term.clone() {
+                            MTerm.BrCond { cond, then_bb, else_bb } => {
+                                match cond {
+                                    MCond.Eq => {
+                                        cleaned.truncate(m - 1)
+                                        f.blocks[b].term = MTerm.Cbz { reg: lhs, then_bb: then_bb, else_bb: else_bb }
+                                        stats.cbz_folded += 1
+                                    }
+                                    MCond.Ne => {
+                                        cleaned.truncate(m - 1)
+                                        f.blocks[b].term = MTerm.Cbnz { reg: lhs, then_bb: then_bb, else_bb: else_bb }
+                                        stats.cbz_folded += 1
+                                    }
+                                    _ => (),
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+        f.blocks[b].insts = cleaned
+    }
+}
+
+/// Post-allocation peepholes: self-move elimination, adjacent store-to-load forwarding, and
+/// sinking blocks that end in a trap past the non-trap blocks.
+pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
+    let nb = f.blocks.len()
+    for b in 0..nb {
+        let n = f.blocks[b].insts.len()
+        let nomove: Vec<MInst> = []
+        for i in 0..n {
+            match f.blocks[b].insts[i].clone() {
+                MInst.Mov { dst, src } => {
+                    if dst == src {
+                        stats.self_movs_removed += 1
+                    } else {
+                        nomove.push(f.blocks[b].insts[i].clone())
+                    }
+                }
+                _ => nomove.push(f.blocks[b].insts[i].clone()),
+            }
+        }
+        let out: Vec<MInst> = []
+        let m = nomove.len()
+        let i = 0
+        while i < m {
+            let forwarded = false
+            if i + 1 < m {
+                match nomove[i].clone() {
+                    MInst.StoreSlot { width: w1, src, slot: s1, offset: o1 } => {
+                        match nomove[i + 1].clone() {
+                            MInst.LoadSlot { width: w2, dst, slot: s2, offset: o2 } => {
+                                if w1 == w2 && s1 == s2 && o1 == o2 {
+                                    out.push(nomove[i].clone())
+                                    if dst != src { out.push(MInst.Mov { dst: dst, src: src }) }
+                                    stats.store_load_forwarded += 1
+                                    forwarded = true
+                                }
+                            }
+                            _ => (),
+                        }
+                    }
+                    _ => (),
+                }
+            }
+            if forwarded {
+                i += 2
+            } else {
+                out.push(nomove[i].clone())
+                i += 1
+            }
+        }
+        f.blocks[b].insts = out
+    }
+
+    let n = f.blocks.len()
+    if n > 1 {
+        let order: Vec<u64> = []
+        order.push(0)
+        for i in 1..n {
+            let trap = match f.blocks[i].term.clone() { MTerm.Trap { .. } => true, _ => false }
+            if !trap { order.push(i) }
+        }
+        for i in 1..n {
+            let trap = match f.blocks[i].term.clone() { MTerm.Trap { .. } => true, _ => false }
+            if trap { order.push(i) }
+        }
+        let moved = false
+        for i in 0..order.len() {
+            if order[i] != i { moved = true }
+        }
+        if moved {
+            let remap = Vec.filled(n, 0u32)
+            for ni in 0..order.len() { remap[order[ni]] = ni.to_u32() }
+            let out: Vec<MBlock> = []
+            for ni in 0..order.len() {
+                let old = order[ni]
+                let trap = match f.blocks[old].term.clone() { MTerm.Trap { .. } => true, _ => false }
+                let term = mir_opt_remap_term(f.blocks[old].term.clone(), remap)
+                out.push(MBlock { id: ni.to_u32(), insts: f.blocks[old].insts.clone(), term: term })
+                if trap && old != ni { stats.cold_traps_sunk += 1 }
+            }
+            f.blocks = out
+        }
+    }
+}
