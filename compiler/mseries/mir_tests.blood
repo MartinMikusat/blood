@@ -1,0 +1,184 @@
+namespace blood.mseries
+
+priv fn fixture(name: str) -> MirFunc {
+    MirFunc {
+        name: name.clone(), exported: false, blocks: [], slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 0, saved_gprs: [], has_calls: false,
+    }
+}
+
+priv fn mk_block(id: u32, insts: Vec<MInst>, term: MTerm) -> MBlock {
+    MBlock { id: id, insts: insts.clone(), term: term.clone() }
+}
+
+/// The destination of `inst`, or `X18` when the arm does not match (which the verifier rejects).
+priv fn dest_gpr(f: MirFunc, b: u64, i: u64) -> MReg {
+    match f.blocks[b].insts[i] {
+        MInst.MovImm { dst, .. } => dst,
+        MInst.Mov { dst, .. } => dst,
+        MInst.AluRI { dst, .. } => dst,
+        MInst.AluRR { dst, .. } => dst,
+        _ => MReg.Phys { id: 18 },
+    }
+}
+
+priv fn gpr_id(r: MReg) -> u32 {
+    match r {
+        MReg.Phys { id } => id,
+        MReg.Virt { id } => id,
+    }
+}
+
+priv fn count_slot_access(f: MirFunc, b: u64) -> u32 {
+    let n: u32 = 0
+    for i in 0..f.blocks[b].insts.len() {
+        match f.blocks[b].insts[i] {
+            MInst.LoadSlot { .. } => n += 1
+            MInst.StoreSlot { .. } => n += 1
+            _ => ()
+        }
+    }
+    n
+}
+
+test "an interval crossing a call takes a callee-saved register" {
+    let f = fixture("crosses_call")
+    f.next_vreg = 2
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 7 },
+        MInst.CallDirect { sym: "puts", arg_count: 0, has_ret: false },
+        MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 1 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+    ]
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    assert f.saved_gprs.is_empty()
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.has_calls
+    assert f.slots.is_empty()
+    let carried = gpr_id(dest_gpr(f, 0, 0))
+    assert carried >= 19 && carried <= 28
+    assert f.saved_gprs.len() == 1 && f.saved_gprs[0] == carried
+    let local = gpr_id(dest_gpr(f, 0, 2))
+    assert local >= 9 && local <= 15
+    assert f.frame_size == 32
+}
+
+test "high register pressure spills the tail and reloads through scratch registers" {
+    let f = fixture("pressure")
+    f.next_vreg = 21
+    let insts: Vec<MInst> = []
+    for v in 0..20 {
+        insts.push(MInst.MovImm { dst: MReg.Virt { id: v.to_u32() }, imm: v })
+    }
+    insts.push(MInst.MovImm { dst: MReg.Virt { id: 20 }, imm: 0 })
+    for v in 0..20 {
+        insts.push(MInst.AluRR {
+            op: MAluOp.Add, dst: MReg.Virt { id: 20 }, lhs: MReg.Virt { id: 20 }, rhs: MReg.Virt { id: v.to_u32() },
+        })
+    }
+    insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 20 } })
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert !f.has_calls
+    assert f.slots.len() >= 3 && f.slots.len() < 21
+    let touched = count_slot_access(f, 0)
+    assert touched >= 6
+    for i in 0..f.slots.len() {
+        assert f.slots[i].offset < 0
+    }
+    assert f.frame_size % 16 == 0
+    assert f.frame_size >= 16 + f.slots.len() * 8
+}
+
+test "a back edge extends a loop-carried interval across the whole body" {
+    let f = fixture("loop_carried")
+    f.next_vreg = 2
+    let pre: Vec<MInst> = [MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 }]
+    f.blocks.push(mk_block(0, pre, MTerm.Br { target: 1 }))
+    let body: Vec<MInst> = [MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 1 }]
+    f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: MReg.Virt { id: 1 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    let scan = scan_func(f)
+    let ivs = gpr_intervals(mut scan, f.next_vreg.to_u64())
+    let v0_start: u32 = 0
+    let v0_end: u32 = 0
+    let v1_end: u32 = 0
+    for i in 0..ivs.len() {
+        if ivs[i].vreg == 0 {
+            v0_start = ivs[i].start
+            v0_end = ivs[i].end
+        }
+        if ivs[i].vreg == 1 { v1_end = ivs[i].end }
+    }
+    assert v0_start == 0
+    assert v0_end == 6
+    assert v1_end == 6
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.is_empty()
+    assert f.saved_gprs.is_empty()
+    assert f.frame_size == 16
+}
+
+test "allocation leaves no virtual register and no x18 behind" {
+    let f = fixture("allocated")
+    f.next_vreg = 4
+    f.next_vfreg = 2
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 3 },
+        MInst.FMovFromGpr { dst: MFReg.Virt { id: 0 }, src: MReg.Virt { id: 0 }, is_f32: false },
+        MInst.FAlu { op: MFAluOp.FAdd, dst: MFReg.Virt { id: 1 }, lhs: MFReg.Virt { id: 0 }, rhs: MFReg.Virt { id: 0 }, is_f32: false },
+        MInst.FCvtToInt { dst: MReg.Virt { id: 1 }, src: MFReg.Virt { id: 0 }, is_signed: true, round_away: false },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Virt { id: 2 }, slot: 0, offset: 0 },
+        MInst.AddrSym { dst: MReg.Virt { id: 3 }, sym: "symbol" },
+        MInst.CmpRR { lhs: MReg.Virt { id: 2 }, rhs: MReg.Virt { id: 3 } },
+        MInst.CSet { dst: MReg.Phys { id: 0 }, cond: MCond.Eq },
+    ]
+    f.blocks.push(mk_block(0, insts, MTerm.Cbz { reg: MReg.Virt { id: 2 }, then_bb: 1, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() == 1
+    assert f.slots[0].offset == -24
+    assert f.frame_size == 32
+    assert count_slot_access(f, 0) >= 2
+    assert count_slot_access(f, 1) == 0
+}
+
+test "the verifier names the rule a broken function breaks" {
+    let empty = fixture("empty")
+    assert try { let _ = verify_mir(empty, false)?; false } catch { e => e.msg.len() > 0 }
+    let bad_x18 = fixture("bad_x18")
+    bad_x18.blocks.push(mk_block(0, [MInst.Mov { dst: MReg.Phys { id: 18 }, src: MReg.Phys { id: 0 } }], MTerm.Ret))
+    assert try { let _ = verify_mir(bad_x18, false)?; false } catch { e => e.msg.len() > 0 }
+    let bad_target = fixture("bad_target")
+    bad_target.blocks.push(mk_block(0, [], MTerm.Br { target: 7 }))
+    assert try { let _ = verify_mir(bad_target, false)?; false } catch { e => e.msg.len() > 0 }
+    let bad_slot = fixture("bad_slot")
+    bad_slot.blocks.push(mk_block(0, [MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 2, offset: 0 }], MTerm.Ret))
+    assert try { let _ = verify_mir(bad_slot, false)?; false } catch { e => e.msg.len() > 0 }
+    let pre_ra = fixture("pre_ra")
+    pre_ra.next_vreg = 1
+    pre_ra.blocks.push(mk_block(0, [MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } }], MTerm.Ret))
+    assert try { let _ = verify_mir(pre_ra, false)?; true } catch { e => false }
+    assert try { let _ = verify_mir(pre_ra, true)?; false } catch { e => e.msg.len() > 0 }
+}
+
+test "frame layout keeps every slot aligned and the frame a multiple of 16" {
+    let f = fixture("frame")
+    f.saved_gprs.push(19)
+    f.saved_gprs.push(20)
+    f.slots.push(MSlot { id: 0, size: 4, align: 4, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 16, align: 16, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 1, align: 1, offset: 0 })
+    mir_layout_frame(mut f)
+    assert f.saved_gprs.len() == 2
+    assert f.slots[0].offset == -36
+    assert f.slots[1].offset == -64
+    assert f.slots[2].offset == -65
+    assert f.frame_size == 80
+}

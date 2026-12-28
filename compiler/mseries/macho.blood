@@ -1,0 +1,786 @@
+/// Standalone zero-LLVM macOS ARM64 `MH_EXECUTE` linker: 16 KiB pages,
+/// chained-fixup binds, an exports trie, and an embedded ad-hoc signature
+/// written through `binfmt`, so the output runs with no `codesign` pass.
+namespace blood.mseries;
+
+/// How a Mach-O relocation patches one instruction word.
+@derive(Copy, Eq, Show)
+pub enum MachoRelocKind { Branch26, AdrpPage21, AddPageOff12, LdrPageOff12, TlvPage21, TlvPageOff12 }
+
+/// One relocation against a named symbol at a byte offset in a function.
+pub struct MachoReloc { pub offset: u64, pub kind: MachoRelocKind, pub symbol: str, pub addend: i64 }
+
+/// One code object placed in `__TEXT,__text`, 16B aligned.
+pub struct MachoFunc { pub name: str, pub code: Vec<u8>, pub relocs: Vec<MachoReloc>, pub exported: bool }
+
+/// One initialized data object; writable objects land in `__DATA,__data`
+/// and read-only objects in `__TEXT,__const`. `align` is a byte alignment.
+pub struct MachoData { pub name: str, pub bytes: Vec<u8>, pub align: u64, pub writable: bool }
+
+/// One zero-fill object in `__DATA,__bss`. `align` is a byte alignment.
+pub struct MachoBss { pub name: str, pub size: u64, pub align: u64 }
+
+/// One thread-local object: a 24B descriptor in `__DATA,__thread_vars`
+/// plus zero-fill storage in `__DATA,__thread_bss`.
+pub struct MachoTlv { pub name: str, pub size: u64, pub align: u64 }
+
+/// One imported symbol. `dylib_index` is the 1-based load-command ordinal;
+/// ordinal 1 is `/usr/lib/libSystem.B.dylib`.
+pub struct MachoImport { pub dylib_index: u32, pub name: str }
+
+/// The whole link input: entry symbol, extra dylibs, imports, code and data.
+pub struct MachoLinkInput { pub entry_sym: str, pub dylibs: Vec<str>, pub imports: Vec<MachoImport>, pub funcs: Vec<MachoFunc>, pub data: Vec<MachoData>, pub bss: Vec<MachoBss>, pub tlvs: Vec<MachoTlv>, pub min_macos_major: u16, pub min_macos_minor: u16 }
+
+/// Why a link was refused.
+@derive(Eq, Show)
+pub struct MachoError { pub msg: str }
+
+/// The linked, ad-hoc signed executable and its `__text` size and entry.
+pub struct MachoLinked { pub bytes: Vec<u8>, pub text_bytes: u64, pub entry_vm: u64 }
+
+priv const PAGE: u64 = 0x4000
+priv const BASE_VM: u64 = 0x100000000
+priv const SYSTEM_DYLIB: str = "/usr/lib/libSystem.B.dylib"
+priv const DYLINKER: str = "/usr/lib/dyld"
+priv const SIGN_IDENT: str = "blood.mseries"
+priv const HEADER_NAME: str = "__mh_execute_header"
+
+priv struct Export {
+    priv label: str
+    priv addr: u64
+}
+
+priv struct Sym {
+    priv name: str
+    priv word: u32
+    priv value: u64
+}
+
+priv fn bad(msg: str) -> MachoError { MachoError { msg: msg.clone() } }
+
+priv fn round_up(n: u64, a: u64) -> u64 {
+    if a == 0 { return n }
+    (n + (a - 1)) & ~(a - 1)
+}
+
+priv fn pow2_log2(a_in: u64) -> u64 {
+    let a: u64 = a_in
+    let n: u64 = 0
+    while a > 1 { a >>= 1; n += 1 }
+    n
+}
+
+priv fn is_pow2(a: u64) -> bool { a != 0 && (a & (a - 1)) == 0 }
+
+/// The C spelling of a symbol: exactly one leading underscore.
+priv fn c_name(name: str) -> str {
+    if name.starts_with("_") { name.clone() } else { "_${name}" }
+}
+
+/// Whether two spellings name the same symbol, with or without `_`.
+priv fn eq_name(a: str, b: str) -> bool { a == b || c_name(a) == c_name(b) }
+
+/// The label under the trie root's shared `_` edge for one symbol.
+priv fn label_of(name: str) -> str {
+    let c = c_name(name)
+    let bytes: [u8] = c
+    if bytes.len > 1 { std.text.from_utf8_lossy(bytes[1..bytes.len]) } else { c }
+}
+
+priv fn uleb_len(x_in: u64) -> u64 {
+    let x: u64 = x_in
+    let n: u64 = 1
+    while x >= 128 { x >>= 7; n += 1 }
+    n
+}
+
+priv fn push_uleb128(mut v: Vec<u8>, x_in: u64) {
+    let x: u64 = x_in
+    loop {
+        let byte: u64 = x & 127
+        x >>= 7
+        if x == 0 { v.push(byte.to_u8()); return }
+        v.push((byte | 128).to_u8())
+    }
+}
+
+@overflow(wrap)
+priv fn shl(v: u64, n: u64) -> u64 { v << n }
+
+priv fn put_fixed16(mut b: std.bytes.Bytes, at: u64, name: str) {
+    let bytes: [u8] = name
+    let n: u64 = if bytes.len > 16 { 16 } else { bytes.len }
+    let i: u64 = 0
+    while i < n { b.set(at + i, bytes[i]); i += 1 }
+}
+
+priv fn put_segment(mut b: std.bytes.Bytes, at: u64, name: str, vmaddr: u64, vmsize: u64, fileoff: u64, filesize: u64, prot: u32, nsects: u32, flags: u32) {
+    b.put_u32_le(at, binfmt.LC_SEGMENT_64)
+    b.put_u32_le(at + 4, (72 + 80 * nsects.to_u64()).to_u32())
+    put_fixed16(mut b, at + 8, name)
+    b.put_u64_le(at + 24, vmaddr)
+    b.put_u64_le(at + 32, vmsize)
+    b.put_u64_le(at + 40, fileoff)
+    b.put_u64_le(at + 48, filesize)
+    b.put_u32_le(at + 56, prot)
+    b.put_u32_le(at + 60, prot)
+    b.put_u32_le(at + 64, nsects)
+    b.put_u32_le(at + 68, flags)
+}
+
+priv fn put_section(mut b: std.bytes.Bytes, at: u64, sect: str, seg: str, addr: u64, size: u64, offset: u64, align_log2: u64, flags: u32, reserved1: u32, reserved2: u32) {
+    put_fixed16(mut b, at, sect)
+    put_fixed16(mut b, at + 16, seg)
+    b.put_u64_le(at + 32, addr)
+    b.put_u64_le(at + 40, size)
+    b.put_u32_le(at + 48, offset.to_u32())
+    b.put_u32_le(at + 52, align_log2.to_u32())
+    b.put_u32_le(at + 56, 0)
+    b.put_u32_le(at + 60, 0)
+    b.put_u32_le(at + 64, flags)
+    b.put_u32_le(at + 68, 0)
+    b.put_u32_le(at + 72, reserved1)
+    b.put_u32_le(at + 76, reserved2)
+}
+
+priv fn put_linkedit_data(mut b: std.bytes.Bytes, at: u64, cmd: u32, dataoff: u64, datasize: u64) {
+    b.put_u32_le(at, cmd)
+    b.put_u32_le(at + 4, 16)
+    b.put_u32_le(at + 8, dataoff.to_u32())
+    b.put_u32_le(at + 12, datasize.to_u32())
+}
+
+priv fn dylib_cmd_size(path: str) -> u64 { round_up(24 + path.len() + 1, 8) }
+
+/// The exports trie: a root with one shared `_` edge, then one terminal
+/// child per exported label (`flags = 0`, address = file offset from the
+/// image base), each child offset a ULEB128 from the trie start.
+priv fn build_exports_trie(exports: Vec<Export>) -> Vec<u8> {
+    let count: u64 = exports.len()
+    let off_len: u64 = 1
+    let root_child: u64 = 0
+    let child_offs: Vec<u64> = Vec.with_capacity(count)
+    let iter: u64 = 0
+    while iter < 6 {
+        root_child = 1 + 1 + 2 + off_len
+        let prefix_size: u64 = 1 + uleb_len(count)
+        for e in exports { prefix_size += e.label.len() + 1 + off_len }
+        let at: u64 = root_child + prefix_size
+        child_offs.clear()
+        let need: u64 = uleb_len(root_child)
+        for e in exports {
+            child_offs.push(at)
+            if uleb_len(at) > need { need = uleb_len(at) }
+            at += uleb_len(1 + uleb_len(e.addr)) + 1 + uleb_len(e.addr)
+        }
+        if need == off_len { break }
+        off_len = need
+        iter += 1
+    }
+    let out: Vec<u8> = Vec.with_capacity(root_child + 64)
+    out.push(0)
+    out.push(1)
+    out.push(95)
+    out.push(0)
+    push_uleb128(mut out, root_child)
+    out.push(0)
+    push_uleb128(mut out, count)
+    let j: u64 = 0
+    while j < count {
+        let label_bytes: [u8] = exports[j].label
+        let i: u64 = 0
+        while i < label_bytes.len { out.push(label_bytes[i]); i += 1 }
+        out.push(0)
+        push_uleb128(mut out, child_offs[j])
+        j += 1
+    }
+    for e in exports {
+        push_uleb128(mut out, 1 + uleb_len(e.addr))
+        out.push(0)
+        push_uleb128(mut out, e.addr)
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn patch_branch26(word: u32, pc: u64, target: u64) -> Option<u32> {
+    let diff: i64 = target.to_i64() - pc.to_i64()
+    if diff % 4 != 0 { return .None }
+    let imm: i64 = diff / 4
+    if imm < -33554432 || imm > 33554431 { return .None }
+    .Some((word & 0xFC00_0000u32) | (imm & 0x03FF_FFFF).to_u64().to_u32())
+}
+
+@overflow(wrap)
+priv fn patch_adrp(word: u32, pc: u64, target: u64) -> Option<u32> {
+    let diff: i64 = (target >> 12).to_i64() - (pc >> 12).to_i64()
+    if diff < -1048576 || diff > 1048575 { return .None }
+    let imm21: u64 = (diff & 0x1F_FFFF).to_u64()
+    let immlo: u64 = imm21 & 3
+    let immhi: u64 = (imm21 >> 2) & 0x7_FFFF
+    .Some((word & 0x9FE0_001Fu32) | shl(immlo, 29).to_u32() | shl(immhi, 5).to_u32())
+}
+
+@overflow(wrap)
+priv fn patch_imm12(word: u32, imm12: u64) -> u32 {
+    (word & 0xFFFC_03FFu32) | shl(imm12 & 0xFFF, 10).to_u32()
+}
+
+@overflow(wrap)
+priv fn adrp_word(rd: u64, pc: u64, target: u64) -> u32 {
+    let diff: i64 = (target >> 12).to_i64() - (pc >> 12).to_i64()
+    let imm21: u64 = (diff & 0x1F_FFFF).to_u64()
+    0x9000_0000u32 | shl(imm21 & 3, 29).to_u32() | shl((imm21 >> 2) & 0x7_FFFF, 5).to_u32() | rd.to_u32()
+}
+
+/// The VM address a relocation names: a defined symbol, a stub target for
+/// a branch to an import, a GOT slot for a page reference to an import,
+/// or a TLV descriptor for a TLV page reference.
+priv fn resolve_target(funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, imports: Vec<MachoImport>, stub_off: u64, got_off: u64, symbol: str, kind: MachoRelocKind) -> Option<u64> {
+    let i: u64 = 0
+    while i < funcs.len() {
+        if eq_name(funcs[i].name, symbol) { return .Some(BASE_VM + func_offs[i]) }
+        i += 1
+    }
+    i = 0
+    while i < imports.len() {
+        if eq_name(imports[i].name, symbol) {
+            if kind == .Branch26 { return .Some(BASE_VM + stub_off + 12 * i) }
+            return .Some(BASE_VM + got_off + 8 * i)
+        }
+        i += 1
+    }
+    i = 0
+    while i < data.len() {
+        if eq_name(data[i].name, symbol) { return .Some(BASE_VM + data_offs[i]) }
+        i += 1
+    }
+    i = 0
+    while i < bss.len() {
+        if eq_name(bss[i].name, symbol) { return .Some(BASE_VM + bss_offs[i]) }
+        i += 1
+    }
+    i = 0
+    while i < tlvs.len() {
+        if eq_name(tlvs[i].name, symbol) { return .Some(BASE_VM + tlv_offs[i]) }
+        i += 1
+    }
+    if eq_name(symbol, HEADER_NAME) { return .Some(BASE_VM) }
+    .None
+}
+
+/// Links a standalone ARM64 `MH_EXECUTE`. Names are sorted before any
+/// placement, so the output bytes never depend on caller map order.
+pub fn link_macho64_exe(inp: MachoLinkInput) -> MachoLinked fails { MachoError } {
+    if inp.entry_sym.is_empty() || inp.entry_sym.contains("\0") { fail bad("invalid entry symbol") }
+    if inp.funcs.is_empty() { fail bad("no functions to link") }
+    let funcs: Vec<MachoFunc> = inp.funcs.clone()
+    funcs.sort_by(|a: MachoFunc, b: MachoFunc| -> Ordering { std.Ord.cmp(a.name, b.name) })
+    let data: Vec<MachoData> = inp.data.clone()
+    data.sort_by(|a: MachoData, b: MachoData| -> Ordering { std.Ord.cmp(a.name, b.name) })
+    let bss: Vec<MachoBss> = inp.bss.clone()
+    bss.sort_by(|a: MachoBss, b: MachoBss| -> Ordering { std.Ord.cmp(a.name, b.name) })
+    let tlvs: Vec<MachoTlv> = inp.tlvs.clone()
+    tlvs.sort_by(|a: MachoTlv, b: MachoTlv| -> Ordering { std.Ord.cmp(a.name, b.name) })
+    let imports: Vec<MachoImport> = inp.imports.clone()
+    if tlvs.len() > 0 {
+        let have: bool = false
+        let hi: u64 = 0
+        while hi < imports.len() {
+            if eq_name(imports[hi].name, "_tlv_bootstrap") { have = true; break }
+            hi += 1
+        }
+        if !have { imports.push(MachoImport { dylib_index: 1, name: "_tlv_bootstrap" }) }
+    }
+    imports.sort_by(|a: MachoImport, b: MachoImport| -> Ordering {
+        if a.dylib_index != b.dylib_index { return std.Ord.cmp(a.dylib_index, b.dylib_index) }
+        std.Ord.cmp(c_name(a.name), c_name(b.name))
+    })
+    let eff_imports: Vec<MachoImport> = []
+    for imp in imports {
+        if imp.name.is_empty() || imp.name.contains("\0") { fail bad("invalid import name") }
+        if eff_imports.len() > 0 {
+            let prev: MachoImport = eff_imports[eff_imports.len() - 1]
+            if prev.dylib_index == imp.dylib_index && eq_name(prev.name, imp.name) { continue }
+        }
+        eff_imports.push(imp.clone())
+    }
+    let dylibs: Vec<str> = [SYSTEM_DYLIB]
+    for p in inp.dylibs {
+        if p.is_empty() || p.contains("\0") { fail bad("invalid dylib path") }
+        if !dylibs.contains(p) { dylibs.push(p.clone()) }
+    }
+    let nimp: u64 = eff_imports.len()
+    for imp in eff_imports {
+        if imp.dylib_index < 1 || imp.dylib_index.to_u64() > dylibs.len() { fail bad("import dylib ordinal out of range") }
+    }
+    let chk: u64 = 0
+    while chk < funcs.len() {
+        let f: MachoFunc = funcs[chk]
+        if f.name.is_empty() || f.name.contains("\0") { fail bad("invalid function name") }
+        if f.code.len() % 4 != 0 { fail bad("function code is not word aligned") }
+        if chk > 0 && eq_name(funcs[chk - 1].name, f.name) { fail bad("duplicate function name") }
+        chk += 1
+    }
+    chk = 0
+    while chk < data.len() {
+        let d: MachoData = data[chk]
+        if d.name.is_empty() || d.name.contains("\0") || !is_pow2(d.align) || d.align > 4096 { fail bad("invalid data object") }
+        if chk > 0 && eq_name(data[chk - 1].name, d.name) { fail bad("duplicate data name") }
+        chk += 1
+    }
+    chk = 0
+    while chk < bss.len() {
+        let d: MachoBss = bss[chk]
+        if d.name.is_empty() || d.name.contains("\0") || !is_pow2(d.align) || d.align > 65536 { fail bad("invalid bss object") }
+        if chk > 0 && eq_name(bss[chk - 1].name, d.name) { fail bad("duplicate bss name") }
+        chk += 1
+    }
+    chk = 0
+    while chk < tlvs.len() {
+        let d: MachoTlv = tlvs[chk]
+        if d.name.is_empty() || d.name.contains("\0") || !is_pow2(d.align) || d.align > 65536 { fail bad("invalid tlv object") }
+        if chk > 0 && eq_name(tlvs[chk - 1].name, d.name) { fail bad("duplicate tlv name") }
+        chk += 1
+    }
+    let has_tlv: bool = tlvs.len() > 0
+    let ndata_sect: u64 = if has_tlv { 4 } else { 2 }
+    let cmds_size: u64 = 72 + (72 + 3 * 80) + (72 + 80) + (72 + ndata_sect * 80) + 72
+    cmds_size += 16 + 16 + 24 + 80 + 24 + round_up(12 + DYLINKER.len() + 1, 8) + 24 + 16
+    for p in dylibs { cmds_size += dylib_cmd_size(p) }
+    let stub_off: u64 = round_up(32 + cmds_size, 16)
+    let func_offs: Vec<u64> = Vec.with_capacity(funcs.len())
+    let cur: u64 = round_up(stub_off + 12 * nimp, 16)
+    let text_off: u64 = cur
+    for f in funcs {
+        cur = round_up(cur, 16)
+        func_offs.push(cur)
+        cur += f.code.len()
+        if cur > 0xFFFF_FFFF { fail bad("text exceeds Mach-O offsets") }
+    }
+    let text_size: u64 = cur - text_off
+    let entry_idx: u64 = funcs.len()
+    let i: u64 = 0
+    while i < funcs.len() {
+        if eq_name(funcs[i].name, inp.entry_sym) { entry_idx = i; break }
+        i += 1
+    }
+    if entry_idx >= funcs.len() { fail bad("entry symbol not found") }
+    let data_offs: Vec<u64> = Vec.filled<u64>(data.len(), 0u64)
+    let const_off: u64 = round_up(cur, 16)
+    let ccur: u64 = const_off
+    i = 0
+    while i < data.len() {
+        if !data[i].writable {
+            ccur = round_up(ccur, data[i].align)
+            data_offs[i] = ccur
+            ccur += data[i].bytes.len()
+        }
+        i += 1
+    }
+    if ccur > 0xFFFF_FFFF { fail bad("const exceeds Mach-O offsets") }
+    let const_size: u64 = ccur - const_off
+    let text_seg_filesize: u64 = ccur
+    let text_seg_vmsize: u64 = round_up(if text_seg_filesize > 0 { text_seg_filesize } else { 1 }, PAGE)
+    let got_off: u64 = text_seg_vmsize
+    let got_size: u64 = 8 * nimp
+    let dc_vmsize: u64 = round_up(if got_size > 0 { got_size } else { 1 }, PAGE)
+    let data_seg_off: u64 = got_off + dc_vmsize
+    let dcur: u64 = data_seg_off
+    i = 0
+    while i < data.len() {
+        if data[i].writable {
+            dcur = round_up(dcur, data[i].align)
+            data_offs[i] = dcur
+            dcur += data[i].bytes.len()
+        }
+        i += 1
+    }
+    let data_size: u64 = dcur - data_seg_off
+    let writable_end: u64 = dcur
+    let tlv_offs: Vec<u64> = Vec.filled<u64>(tlvs.len(), 0u64)
+    let tlv_bss_offs: Vec<u64> = Vec.filled<u64>(tlvs.len(), 0u64)
+    let thread_vars_off: u64 = if has_tlv { round_up(dcur, 8) } else { dcur }
+    let tlv_align: u64 = 8
+    if has_tlv {
+        dcur = thread_vars_off
+        i = 0
+        while i < tlvs.len() {
+            tlv_offs[i] = dcur
+            dcur += 24
+            if tlvs[i].align > tlv_align { tlv_align = tlvs[i].align }
+            i += 1
+        }
+    }
+    let thread_vars_size: u64 = if has_tlv { dcur - thread_vars_off } else { 0 }
+    let thread_bss_off: u64 = if has_tlv { round_up(dcur, tlv_align) } else { dcur }
+    let bcur: u64 = thread_bss_off
+    if has_tlv {
+        i = 0
+        while i < tlvs.len() {
+            bcur = round_up(bcur, tlvs[i].align)
+            tlv_bss_offs[i] = bcur
+            bcur += tlvs[i].size
+            i += 1
+        }
+    }
+    let thread_bss_size: u64 = bcur - thread_bss_off
+    let bss_offs: Vec<u64> = Vec.filled<u64>(bss.len(), 0u64)
+    let bss_sect_off: u64 = bcur
+    i = 0
+    while i < bss.len() {
+        bcur = round_up(bcur, bss[i].align)
+        bss_offs[i] = bcur
+        bcur += bss[i].size
+        i += 1
+    }
+    let bss_size: u64 = bcur - bss_sect_off
+    let data_seg_filesize: u64 = (if has_tlv { dcur } else { writable_end }) - data_seg_off
+    let data_seg_vm_end: u64 = bcur
+    let data_seg_vmsize: u64 = round_up(if data_seg_vm_end > data_seg_off { data_seg_vm_end - data_seg_off } else { 1 }, PAGE)
+    if data_seg_off + data_seg_vmsize > 0xFFFF_FFFF { fail bad("data exceeds Mach-O offsets") }
+    let linkedit_off: u64 = data_seg_off + data_seg_vmsize
+    link_macho64_finish(inp.entry_sym, dylibs, eff_imports, funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_idx, inp.min_macos_major, inp.min_macos_minor, cmds_size)?
+}
+
+priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_idx: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
+    let entry_off: u64 = func_offs[entry_idx]
+    let nimp: u64 = eff_imports.len()
+    let text_seg_filesize: u64 = const_off + const_size
+    let text_seg_vmsize: u64 = round_up(if text_seg_filesize > 0 { text_seg_filesize } else { 1 }, PAGE)
+    let main_idx: u64 = entry_idx
+    let var_scan_main: u64 = 0
+    while var_scan_main < funcs.len() {
+        if eq_name(funcs[var_scan_main].name, "_main") { main_idx = var_scan_main; break }
+        var_scan_main += 1
+    }
+    let exports: Vec<Export> = []
+    exports.push(Export { label: "mh_execute_header", addr: 0 })
+    exports.push(Export { label: "main", addr: func_offs[main_idx] })
+    var_scan_main = 0
+    while var_scan_main < funcs.len() {
+        if funcs[var_scan_main].exported {
+            let label: str = label_of(funcs[var_scan_main].name)
+            if label != "main" && label != "mh_execute_header" {
+                exports.push(Export { label: label, addr: func_offs[var_scan_main] })
+            }
+        }
+        var_scan_main += 1
+    }
+    exports.sort_by(|a: Export, b: Export| -> Ordering { std.Ord.cmp(a.label, b.label) })
+    let trie: Vec<u8> = build_exports_trie(exports)
+    let trie_size: u64 = trie.len()
+    let dc_pages: u64 = dc_vmsize / PAGE
+    let data_pages: u64 = data_seg_vmsize / PAGE
+    let dc_info_size: u64 = 22 + 2 * dc_pages
+    let data_info_rel: u64 = 24 + dc_info_size
+    let data_info_size: u64 = 22 + 2 * data_pages
+    let imports_off: u64 = round_up(32 + data_info_rel + data_info_size, 8)
+    let symbols_off: u64 = imports_off + 4 * nimp
+    let pool_bytes: u64 = 0
+    for imp in eff_imports { pool_bytes += c_name(imp.name).len() + 1 }
+    let chained_size: u64 = round_up(symbols_off + pool_bytes, 8)
+    let chained_off: u64 = linkedit_off
+    let trie_off: u64 = round_up(chained_off + chained_size, 8)
+    let bss_ord: u32 = if has_tlv { 8 } else { 6 }
+    let syms: Vec<Sym> = []
+    let scan: u64 = 0
+    while scan < funcs.len() {
+        let f: MachoFunc = funcs[scan]
+        let ext: bool = f.exported || eq_name(f.name, entry_sym) || eq_name(f.name, "_main")
+        if !ext { syms.push(Sym { name: c_name(f.name), word: (2u32 << 8) | binfmt.N_SECT.to_u32(), value: BASE_VM + func_offs[scan] }) }
+        scan += 1
+    }
+    scan = 0
+    while scan < data.len() {
+        let sect: u32 = if data[scan].writable { 5 } else { 3 }
+        syms.push(Sym { name: c_name(data[scan].name), word: (sect << 8) | binfmt.N_SECT.to_u32(), value: BASE_VM + data_offs[scan] })
+        scan += 1
+    }
+    scan = 0
+    while scan < bss.len() {
+        syms.push(Sym { name: c_name(bss[scan].name), word: (bss_ord << 8) | binfmt.N_SECT.to_u32(), value: BASE_VM + bss_offs[scan] })
+        scan += 1
+    }
+    scan = 0
+    while scan < tlvs.len() {
+        syms.push(Sym { name: c_name(tlvs[scan].name), word: (6u32 << 8) | binfmt.N_SECT.to_u32(), value: BASE_VM + tlv_offs[scan] })
+        scan += 1
+    }
+    let ext_start: u64 = syms.len()
+    scan = 0
+    while scan < funcs.len() {
+        let f: MachoFunc = funcs[scan]
+        let ext: bool = f.exported || eq_name(f.name, entry_sym) || eq_name(f.name, "_main")
+        if ext { syms.push(Sym { name: c_name(f.name), word: (2u32 << 8) | (binfmt.N_SECT | binfmt.N_EXT).to_u32(), value: BASE_VM + func_offs[scan] }) }
+        scan += 1
+    }
+    let has_header_func: bool = false
+    scan = 0
+    while scan < funcs.len() {
+        if eq_name(funcs[scan].name, HEADER_NAME) { has_header_func = true; break }
+        scan += 1
+    }
+    if !has_header_func { syms.push(Sym { name: HEADER_NAME, word: (2u32 << 8) | (binfmt.N_SECT | binfmt.N_EXT).to_u32(), value: BASE_VM }) }
+    let undef_start: u64 = syms.len()
+    for imp in eff_imports {
+        syms.push(Sym { name: c_name(imp.name), word: shl(imp.dylib_index.to_u64(), 24).to_u32() | binfmt.N_EXT.to_u32(), value: 0 })
+    }
+    let nsyms: u64 = syms.len()
+    let str_offs: Vec<u64> = Vec.with_capacity(nsyms)
+    let soff: u64 = 1
+    for s in syms { str_offs.push(soff); soff += c_name(s.name).len() + 1 }
+    let strings_size: u64 = soff
+    let symtab_off: u64 = round_up(trie_off + trie_size, 8)
+    let indirect_off: u64 = symtab_off + 16 * nsyms
+    let strings_off: u64 = indirect_off + 4 * nimp
+    let sig_off: u64 = round_up(strings_off + strings_size, 16)
+    let sig_size: u64 = 20 + 88 + (SIGN_IDENT.len() + 1) + binfmt.code_page_count(sig_off) * 32
+    let final_size: u64 = sig_off + sig_size
+    if final_size > 0xFFFF_FFFF { fail bad("image exceeds Mach-O offsets") }
+    let linkedit_filesize: u64 = final_size - linkedit_off
+    let linkedit_vmsize: u64 = round_up(linkedit_filesize, PAGE)
+    emit_macho_image(dylibs, eff_imports, funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_off, text_seg_filesize, text_seg_vmsize, chained_off, chained_size, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, trie, trie_off, trie_size, syms, str_offs, ext_start, undef_start, symtab_off, indirect_off, strings_off, strings_size, sig_off, sig_size, final_size, linkedit_filesize, linkedit_vmsize, min_major, min_minor, cmds_size)?
+}
+
+priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_off: u64, text_seg_filesize: u64, text_seg_vmsize: u64, chained_off: u64, chained_size: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, trie: Vec<u8>, trie_off: u64, trie_size: u64, syms: Vec<Sym>, str_offs: Vec<u64>, ext_start: u64, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, strings_size: u64, sig_off: u64, sig_size: u64, final_size: u64, linkedit_filesize: u64, linkedit_vmsize: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
+    let nimp: u64 = eff_imports.len()
+    let ndata_sect: u32 = if has_tlv { 4 } else { 2 }
+    let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(final_size)
+    b.put_u32_le(0, binfmt.MH_MAGIC_64)
+    b.put_u32_le(4, binfmt.CPU_TYPE_ARM64)
+    b.put_u32_le(8, 0)
+    b.put_u32_le(12, binfmt.MH_EXECUTE)
+    b.put_u32_le(16, (13 + dylibs.len()).to_u32())
+    b.put_u32_le(20, cmds_size.to_u32())
+    b.put_u32_le(24, 0x200085)
+    b.put_u32_le(28, 0)
+    let seg0: u64 = 32
+    let seg1: u64 = seg0 + 72
+    let seg2: u64 = seg1 + 72 + 3 * 80
+    let seg3: u64 = seg2 + 72 + 80
+    let seg4: u64 = seg3 + 72 + ndata_sect.to_u64() * 80
+    put_segment(mut b, seg0, "__PAGEZERO", 0, BASE_VM, 0, 0, 0, 0, 0)
+    put_segment(mut b, seg1, "__TEXT", BASE_VM, text_seg_vmsize, 0, text_seg_filesize, 5, 3, 0)
+    put_segment(mut b, seg2, "__DATA_CONST", BASE_VM + got_off, dc_vmsize, got_off, got_size, 3, 1, 0x10)
+    put_segment(mut b, seg3, "__DATA", BASE_VM + data_seg_off, data_seg_vmsize, data_seg_off, data_seg_filesize, 3, ndata_sect, 0)
+    put_segment(mut b, seg4, "__LINKEDIT", BASE_VM + linkedit_off, linkedit_vmsize, linkedit_off, linkedit_filesize, 1, 0, 0)
+    put_section(mut b, seg1 + 72, "__stubs", "__TEXT", BASE_VM + stub_off, 12 * nimp, stub_off, 4, 0x80000400, 0, 12)
+    put_section(mut b, seg1 + 152, "__text", "__TEXT", BASE_VM + text_off, text_size, text_off, 4, 0x80000400, 0, 0)
+    let const_log2: u64 = 3
+    let data_log2: u64 = 3
+    for d in data {
+        if d.writable {
+            if pow2_log2(d.align) > data_log2 { data_log2 = pow2_log2(d.align) }
+        } else if pow2_log2(d.align) > const_log2 { const_log2 = pow2_log2(d.align) }
+    }
+    put_section(mut b, seg1 + 232, "__const", "__TEXT", BASE_VM + const_off, const_size, const_off, const_log2, 0, 0, 0)
+    put_section(mut b, seg2 + 72, "__got", "__DATA_CONST", BASE_VM + got_off, got_size, got_off, 3, 6, 0, 0)
+    put_section(mut b, seg3 + 72, "__data", "__DATA", BASE_VM + data_seg_off, data_size, data_seg_off, data_log2, 0, 0, 0)
+    let sect_at: u64 = seg3 + 152
+    if has_tlv {
+        let tlv_log2: u64 = 3
+        for t in tlvs { if pow2_log2(t.align) > tlv_log2 { tlv_log2 = pow2_log2(t.align) } }
+        put_section(mut b, sect_at, "__thread_vars", "__DATA", BASE_VM + thread_vars_off, thread_vars_size, thread_vars_off, 3, 0x14, 0, 0)
+        put_section(mut b, sect_at + 80, "__thread_bss", "__DATA", BASE_VM + thread_bss_off, thread_bss_size, thread_bss_off, tlv_log2, 0x12, 0, 0)
+        sect_at += 160
+    }
+    let bss_log2: u64 = 3
+    for d in bss { if pow2_log2(d.align) > bss_log2 { bss_log2 = pow2_log2(d.align) } }
+    put_section(mut b, sect_at, "__bss", "__DATA", BASE_VM + bss_sect_off, bss_size, bss_sect_off, bss_log2, 1, 0, 0)
+    let lc: u64 = seg4 + 72
+    put_linkedit_data(mut b, lc, binfmt.LC_DYLD_CHAINED_FIXUPS, chained_off, chained_size)
+    lc += 16
+    put_linkedit_data(mut b, lc, binfmt.LC_DYLD_EXPORTS_TRIE, trie_off, trie_size)
+    lc += 16
+    b.put_u32_le(lc, binfmt.LC_SYMTAB)
+    b.put_u32_le(lc + 4, 24)
+    b.put_u32_le(lc + 8, symtab_off.to_u32())
+    b.put_u32_le(lc + 12, syms.len().to_u32())
+    b.put_u32_le(lc + 16, strings_off.to_u32())
+    b.put_u32_le(lc + 20, strings_size.to_u32())
+    lc += 24
+    b.put_u32_le(lc, binfmt.LC_DYSYMTAB)
+    b.put_u32_le(lc + 4, 80)
+    b.put_u32_le(lc + 8, 0)
+    b.put_u32_le(lc + 12, ext_start.to_u32())
+    b.put_u32_le(lc + 16, ext_start.to_u32())
+    b.put_u32_le(lc + 20, (undef_start - ext_start).to_u32())
+    b.put_u32_le(lc + 24, undef_start.to_u32())
+    b.put_u32_le(lc + 28, nimp.to_u32())
+    b.put_u32_le(lc + 32, 0)
+    b.put_u32_le(lc + 36, 0)
+    b.put_u32_le(lc + 40, 0)
+    b.put_u32_le(lc + 44, 0)
+    b.put_u32_le(lc + 48, 0)
+    b.put_u32_le(lc + 52, 0)
+    b.put_u32_le(lc + 56, indirect_off.to_u32())
+    b.put_u32_le(lc + 60, nimp.to_u32())
+    b.put_u32_le(lc + 64, 0)
+    b.put_u32_le(lc + 68, 0)
+    b.put_u32_le(lc + 72, 0)
+    b.put_u32_le(lc + 76, 0)
+    lc += 80
+    b.put_u32_le(lc, binfmt.LC_BUILD_VERSION)
+    b.put_u32_le(lc + 4, 24)
+    b.put_u32_le(lc + 8, binfmt.PLATFORM_MACOS)
+    let version_word: u32 = (min_major.to_u32() << 16) | (min_minor.to_u32() << 8)
+    b.put_u32_le(lc + 12, version_word)
+    b.put_u32_le(lc + 16, version_word)
+    b.put_u32_le(lc + 20, 0)
+    lc += 24
+    let dylinker_size: u64 = round_up(12 + DYLINKER.len() + 1, 8)
+    b.put_u32_le(lc, 14)
+    b.put_u32_le(lc + 4, dylinker_size.to_u32())
+    b.put_u32_le(lc + 8, 12)
+    let dbytes: [u8] = DYLINKER
+    let di: u64 = 0
+    while di < dbytes.len { b.set(lc + 12 + di, dbytes[di]); di += 1 }
+    lc += dylinker_size
+    for p in dylibs {
+        let size: u64 = dylib_cmd_size(p)
+        b.put_u32_le(lc, binfmt.LC_LOAD_DYLIB)
+        b.put_u32_le(lc + 4, size.to_u32())
+        b.put_u32_le(lc + 8, 24)
+        b.put_u32_le(lc + 12, 2)
+        b.put_u32_le(lc + 16, 0x10000)
+        b.put_u32_le(lc + 20, 0x10000)
+        let pbytes: [u8] = p
+        let pi: u64 = 0
+        while pi < pbytes.len { b.set(lc + 24 + pi, pbytes[pi]); pi += 1 }
+        lc += size
+    }
+    b.put_u32_le(lc, binfmt.LC_MAIN)
+    b.put_u32_le(lc + 4, 24)
+    b.put_u64_le(lc + 8, entry_off)
+    b.put_u64_le(lc + 16, 0)
+    lc += 24
+    put_linkedit_data(mut b, lc, binfmt.LC_CODE_SIGNATURE, sig_off, sig_size)
+    lc += 16
+    if lc != 32 + cmds_size { fail bad("internal load command layout mismatch") }
+    emit_macho_body(move b, eff_imports, funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, got_off, thread_bss_off, chained_off, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, data_seg_off, trie, trie_off, syms, str_offs, undef_start, symtab_off, indirect_off, strings_off, entry_off, text_size)?
+}
+
+priv fn put_starts_segment(mut b: std.bytes.Bytes, at: u64, size: u64, segment_offset: u64, page_count: u64) {
+    b.put_u32_le(at, size.to_u32())
+    b.put_u16_le(at + 4, PAGE.to_u16())
+    b.put_u16_le(at + 6, 6)
+    b.put_u64_le(at + 8, segment_offset)
+    b.put_u32_le(at + 16, 0)
+    b.put_u16_le(at + 20, page_count.to_u16())
+}
+
+priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, got_off: u64, thread_bss_off: u64, chained_off: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, data_seg_off: u64, trie: Vec<u8>, trie_off: u64, syms: Vec<Sym>, str_offs: Vec<u64>, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, entry_off: u64, text_size: u64) -> MachoLinked fails { MachoError } {
+    let nimp: u64 = eff_imports.len()
+    let i: u64 = 0
+    while i < funcs.len() {
+        b.copy_from_slice(func_offs[i], funcs[i].code.view_of(), 0, funcs[i].code.len())
+        i += 1
+    }
+    i = 0
+    while i < data.len() {
+        if data[i].bytes.len() > 0 { b.copy_from_slice(data_offs[i], data[i].bytes.view_of(), 0, data[i].bytes.len()) }
+        i += 1
+    }
+    b.put_u32_le(chained_off, 1)
+    b.put_u32_le(chained_off + 4, 32)
+    b.put_u32_le(chained_off + 8, imports_off.to_u32())
+    b.put_u32_le(chained_off + 12, symbols_off.to_u32())
+    b.put_u32_le(chained_off + 16, nimp.to_u32())
+    b.put_u32_le(chained_off + 20, 1)
+    b.put_u32_le(chained_off + 24, 1)
+    b.put_u32_le(chained_off + 32, 5)
+    b.put_u32_le(chained_off + 36, 0)
+    b.put_u32_le(chained_off + 40, 0)
+    b.put_u32_le(chained_off + 44, 24)
+    b.put_u32_le(chained_off + 48, data_info_rel.to_u32())
+    b.put_u32_le(chained_off + 52, 0)
+    put_starts_segment(mut b, chained_off + 32 + 24, dc_info_size, got_off, dc_pages)
+    put_starts_segment(mut b, chained_off + 32 + data_info_rel, data_info_size, data_seg_off, data_pages)
+    let name_off: u64 = 1
+    i = 0
+    while i < nimp {
+        let imp: MachoImport = eff_imports[i]
+        b.put_u32_le(chained_off + imports_off + 4 * i, imp.dylib_index | (name_off.to_u32() << 9))
+        let cname: str = c_name(imp.name)
+        b.copy_from_str(chained_off + symbols_off + name_off, cname, 0, cname.len())
+        name_off += cname.len() + 1
+        let got_at: u64 = got_off + 8 * i
+        let next: u64 = if i + 1 < nimp && (got_at + 8) / PAGE == got_at / PAGE { 2 } else { 0 }
+        let bind_word: u64 = 0x8000_0000_0000_0000u64 | shl(next, 51) | i
+        b.put_u64_le(got_at, bind_word)
+        let stub_at: u64 = stub_off + 12 * i
+        let got_vm: u64 = BASE_VM + got_at
+        b.put_u32_le(stub_at, adrp_word(16, BASE_VM + stub_at, got_vm))
+        let ldr_word: u32 = 0xF940_0000u32 | (((got_vm & 0xFFF) >> 3) << 10).to_u32() | (16u32 << 5) | 16u32
+        b.put_u32_le(stub_at + 4, ldr_word)
+        b.put_u32_le(stub_at + 8, 0xD61F_0000u32 | (16u32 << 5))
+        i += 1
+    }
+    if has_tlv {
+        let boot_idx: u64 = nimp
+        i = 0
+        while i < nimp {
+            if eq_name(eff_imports[i].name, "_tlv_bootstrap") { boot_idx = i; break }
+            i += 1
+        }
+        if boot_idx >= nimp { fail bad("tlv bootstrap import missing") }
+        i = 0
+        while i < tlvs.len() {
+            let at: u64 = tlv_offs[i]
+            let next: u64 = if i + 1 < tlvs.len() && tlv_offs[i + 1] / PAGE == at / PAGE { 2 } else { 0 }
+            let bind_word: u64 = 0x8000_0000_0000_0000u64 | shl(next, 51) | boot_idx
+            b.put_u64_le(at, bind_word)
+            b.put_u64_le(at + 8, 0)
+            b.put_u64_le(at + 16, tlv_bss_offs[i] - thread_bss_off)
+            i += 1
+        }
+    }
+    b.copy_from_slice(trie_off, trie.view_of(), 0, trie.len())
+    i = 0
+    while i < syms.len() {
+        let at: u64 = symtab_off + 16 * i
+        b.put_u32_le(at, str_offs[i].to_u32())
+        b.put_u32_le(at + 4, syms[i].word)
+        b.put_u64_le(at + 8, syms[i].value)
+        let sname: str = c_name(syms[i].name)
+        b.copy_from_str(strings_off + str_offs[i], sname, 0, sname.len())
+        i += 1
+    }
+    i = 0
+    while i < nimp {
+        b.put_u32_le(indirect_off + 4 * i, (undef_start + i).to_u32())
+        i += 1
+    }
+    i = 0
+    while i < funcs.len() {
+        let reloc_scan: u64 = 0
+        while reloc_scan < funcs[i].relocs.len() {
+            let r: MachoReloc = funcs[i].relocs[reloc_scan]
+            if r.offset % 4 != 0 || r.offset + 4 > funcs[i].code.len() { fail bad("relocation outside function code") }
+            let at_off: u64 = func_offs[i] + r.offset
+            let base_target: u64 = resolve_target(funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, eff_imports, stub_off, got_off, r.symbol, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
+            let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
+            let pc_vm: u64 = BASE_VM + at_off
+            let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)
+            let patched: u32 = match r.kind {
+                .Branch26 => patch_branch26(word, pc_vm, target) ?? (fail bad("branch relocation out of range")),
+                .AdrpPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("adrp relocation out of range")),
+                .TlvPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("tlv adrp relocation out of range")),
+                .AddPageOff12 => patch_imm12(word, target & 0xFFF),
+                .TlvPageOff12 => patch_imm12(word, target & 0xFFF),
+                .LdrPageOff12 => {
+                    if (target & 7) != 0 { fail bad("ldr page offset is not 8B aligned") }
+                    patch_imm12(word, (target & 0xFFF) >> 3)
+                },
+            }
+            b.put_u32_le(at_off, patched)
+            reloc_scan += 1
+        }
+        i += 1
+    }
+    let image: Vec<u8> = b.into_vec()
+    let signed = try { binfmt.sign_adhoc(move image, SIGN_IDENT)? } catch { _ => fail bad("ad-hoc code signing failed") }
+    MachoLinked { bytes: signed.image, text_bytes: text_size, entry_vm: BASE_VM + entry_off }
+}
+

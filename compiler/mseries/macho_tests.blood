@@ -1,0 +1,141 @@
+namespace blood.mseries;
+
+/// Why a test fixture could not be built.
+@derive(Eq, Show, Copy)
+pub enum MachoTestFail { Bad }
+
+/// Packs instruction words little-endian into a code byte string.
+priv fn words_bytes(words: Vec<u32>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for w in words { b.push_u32_le(w) }
+    b.into_vec()
+}
+
+/// Reads the little-endian instruction word at a file offset.
+priv fn word_at(bytes: Vec<u8>, at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes.view_of(), at)
+}
+
+/// One named section, when the image carries it.
+priv fn section_offset(file: binfmt.Mach64File, seg: str, sect: str) -> Option<binfmt.Section64> {
+    let i: u64 = 0
+    while i < file.sections.len() {
+        let s: binfmt.Section64 = file.sections[i]
+        if binfmt.Section64.name(s) == sect && binfmt.Section64.segment_name(s) == seg { return .Some(s) }
+        i += 1
+    }
+    .None
+}
+
+/// The 26-bit signed branch immediate a `BL`/`B` word carries.
+priv fn branch_imm26(word: u32) -> i64 {
+    let imm: u64 = (word & 0x03FF_FFFFu32).to_u64()
+    if imm >= 0x200_0000 { (imm.to_i64() - 0x400_0000) } else { imm.to_i64() }
+}
+
+/// The 21-bit signed page immediate an `ADRP` word carries.
+priv fn adrp_imm21(word: u32) -> i64 {
+    let immlo: u64 = ((word >> 29) & 3).to_u64()
+    let immhi: u64 = ((word >> 5) & 0x7_FFFFu32).to_u64()
+    let imm: u64 = (immhi << 2) | immlo
+    if imm >= 0x10_0000 { (imm.to_i64() - 0x20_0000) } else { imm.to_i64() }
+}
+
+/// A tiny `_main` (`movz x0, #42; ret`) links, parses, and verifies ad-hoc.
+test "macho tiny main parses signs and keeps its text" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0xD280_0540u32, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        }]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(inp) ?? (fail MachoTestFail.Bad)
+    assert linked.entry_vm >= 0x100000000u64
+    assert linked.text_bytes == 8
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert file.header.filetype == binfmt.MH_EXECUTE
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    assert text.size == linked.text_bytes
+    assert text.addr == linked.entry_vm
+    assert file.entryoff == .Some(linked.entry_vm - 0x100000000u64)
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+    assert linked.bytes.len() == verified.dataoff + verified.datasize
+    assert word_at(linked.bytes.clone(), text.offset.to_u64()) == 0xD280_0540u32
+    assert word_at(linked.bytes.clone(), text.offset.to_u64() + 4) == 0xD65F_03C0u32
+}
+
+/// A stub branch, a helper branch, and an `ADRP`+`ADD` rodata reference
+/// all patch to the addresses the parsed sections name.
+test "macho import stub helper branch and rodata adrp patch cleanly" {
+    let rodata: Vec<u8> = words_bytes([0x6F68_6568u32, 0x2D6F_6361u32, 0x006F_6863u32])
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_exit" }]
+        funcs: [
+            MachoFunc {
+                name: "_helper"
+                code: words_bytes([0xD280_00E0u32, 0xD65F_03C0u32])
+                relocs: []
+                exported: false
+            },
+            MachoFunc {
+                name: "_main"
+                code: words_bytes([0x9400_0000u32, 0x9000_0001u32, 0x9100_0021u32, 0x9400_0000u32, 0xD65F_03C0u32])
+                relocs: [
+                    MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_helper", addend: 0i64 },
+                    MachoReloc { offset: 4u64, kind: .AdrpPage21, symbol: "_rodata", addend: 0i64 },
+                    MachoReloc { offset: 8u64, kind: .AddPageOff12, symbol: "_rodata", addend: 0i64 },
+                    MachoReloc { offset: 12u64, kind: .Branch26, symbol: "_exit", addend: 0i64 },
+                ]
+                exported: true
+            },
+        ]
+        data: [MachoData { name: "_rodata", bytes: rodata, align: 8u64, writable: false }]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+    assert file.chained_fixups is .Some(_)
+    assert file.export_trie is .Some(_)
+    let stubs: binfmt.Section64 = section_offset(file, "__TEXT", "__stubs") ?? (fail MachoTestFail.Bad)
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    let ro: binfmt.Section64 = section_offset(file, "__TEXT", "__const") ?? (fail MachoTestFail.Bad)
+    let got: binfmt.Section64 = section_offset(file, "__DATA_CONST", "__got") ?? (fail MachoTestFail.Bad)
+    assert stubs.size == 12
+    assert got.size == 8
+    assert linked.text_bytes == text.size
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    let helper_vm: u64 = text.addr
+    let bl_helper: u32 = word_at(linked.bytes.clone(), main_off)
+    assert branch_imm26(bl_helper) == ((helper_vm.to_i64() - main_vm.to_i64()) / 4)
+    let adrp_pc: u64 = main_vm + 4
+    let adrp_word: u32 = word_at(linked.bytes.clone(), main_off + 4)
+    assert adrp_imm21(adrp_word) == ((ro.addr >> 12).to_i64() - (adrp_pc >> 12).to_i64())
+    let add_word: u32 = word_at(linked.bytes.clone(), main_off + 8)
+    assert ((add_word >> 10) & 0xFFFu32).to_u64() == (ro.addr & 0xFFF)
+    let bl_exit_pc: u64 = main_vm + 12
+    let bl_exit: u32 = word_at(linked.bytes.clone(), main_off + 12)
+    assert branch_imm26(bl_exit) == (((0x100000000u64 + stubs.offset.to_u64()).to_i64() - bl_exit_pc.to_i64()) / 4)
+    let stub_adrp: u32 = word_at(linked.bytes.clone(), stubs.offset.to_u64())
+    assert adrp_imm21(stub_adrp) == ((got.addr >> 12).to_i64() - ((0x100000000u64 + stubs.offset.to_u64()) >> 12).to_i64())
+    let got_word: u64 = std.bytes.load_u64_le(linked.bytes.view_of(), got.offset.to_u64())
+    assert got_word == 0x8000_0000_0000_0000u64
+}
