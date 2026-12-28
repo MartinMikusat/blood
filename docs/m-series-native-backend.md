@@ -134,3 +134,54 @@ To measure every stage honestly against the LLVM oracle from Day 1, `bench/mseri
 - **Workloads (`bench/mseries/kernels.blood`):** 8 deterministic kernels exercising every Blood optimization axis (`bounds_sum`, `struct_sroa`, `str_sso_scan`, `enum_fails`, `arena_scratch`, `vec_sort_hash`, `fp_simd_dot`, `closure_effects`) plus negative trap fixtures (`trap_bounds`, `trap_overflow`).
 - **Runner (`bench/mseries/runner.blood`):** Builds the workload binary under baseline (`llvm-release`, `llvm-dev`) and candidate backends, records build wall time, Mach-O total & `__TEXT,__text` sizes via `pkg/binfmt/macho64.blood`, gates on exact exit-code + BLAKE3 stdout parity (including trap exit parity), measures warmup + median/IQR timings and retired instructions (`std.perf.InstCounter` where supported), and writes schema-1 JSON baselines (`bench/mseries/out/`).
 - **Macro & Holdout Expansion (Stages 1–3):** Pairs `bench/mseries/` with `apps/bbench` over `bench/compress`, workspace CLI apps (`apps/bgrep`, `apps/bjq`, `apps/bsort`), and real application holdouts (such as the `2026-12-28-blood-vs-odin` 3D slicer).
+
+---
+
+## 7. Measured Baseline & Runtime Optimization TODOs
+
+### 7.1 Measured Runtime Performance Baseline (`1919e3db0`)
+
+Measured on macOS ARM64 with the Stage 2 zero-LLVM compiler output (`/tmp/final-stage2-wl`, `/tmp/final-stage2-slice`) against upstream LLVM (`/tmp/final-llvm-wl`, `/tmp/blood-slicer-probe/slice_llvm`). All hashes match LLVM bit-for-bit.
+
+`bench.mseries.workload.main` (median of 5 samples, 200 iterations):
+
+| Kernel | LLVM | `mseries` | Ratio (`mseries / LLVM`) |
+|---|---:|---:|---:|
+| `struct_sroa` | 0.50 µs | 0.50 µs | 1.00× |
+| `enum_fails` | 0.96 µs | 1.04 µs | 1.09× |
+| `closure_effects` | 0.38 µs | 0.46 µs | 1.22× |
+| `arena_scratch` | 10.42 µs | 26.17 µs | 2.51× |
+| `str_sso_scan` | 27.08 µs | 69.50 µs | 2.57× |
+| `fp_simd_dot` | 7.17 µs | 19.46 µs | 2.71× |
+| `bounds_sum` | 7.67 µs | 27.21 µs | 3.55× |
+| `vec_sort_hash` | 3.26 ms | 26.66 ms | 8.17× |
+
+`blood_slice --synthetic --threads 4` (median of 5 runs, exact LLVM hash parity):
+
+| Phase | LLVM | `mseries` | Ratio (`mseries / LLVM`) |
+|---|---:|---:|---:|
+| Spans | 0.63 µs | 2.88 µs | 4.6× |
+| Intersect | 1.71 µs | 14.04 µs | 8.2× |
+| Snap | 2.29 µs | 12.58 µs | 5.5× |
+| Total | 4.63 µs | 29.75 µs | 6.4× |
+
+### 7.2 Ranked Runtime Optimization TODOs
+
+1. **[ ] Cross-function inlining of hot small helpers**
+   - Inline hot small helpers (vector accessors, string and buffer helpers, tiny math helpers) in Semantic SSA.
+   - **Acceptance check:** `vec_sort_hash` drops from 8.17× to `<= 2.0×` LLVM; `blood_slice` total drops from 6.4× to `<= 2.0×` LLVM; all 8 kernel hashes and all 3 `blood_slice` hashes keep exact LLVM parity; Stage 2 self-host builds and runs cleanly with zero LLVM.
+2. **[ ] Native Apple Silicon NEON vector emission for `Simd` ops**
+   - Replace scalar lane-by-lane lowering for `Simd` binary, unary, and lane ops with native ARM64 NEON vector instructions.
+   - **Acceptance check:** `fp_simd_dot` drops from 2.71× to `<= 1.2×` LLVM with exact hash parity and native vector instructions visible in disassembly.
+3. **[ ] Loop-level register promotion, LICM, and bounds-check hoisting**
+   - Promote hot loop-carried values to registers, hoist loop-invariant computations, and hoist proven bounds checks out of loops.
+   - **Acceptance check:** `bounds_sum` drops from 3.55× to `<= 1.3×` LLVM; `str_sso_scan` drops from 2.57× to `<= 1.3×` LLVM; trap parity (`trap_bounds`, `trap_overflow`) stays intact.
+4. **[ ] Expand external test and benchmark coverage**
+   - Add representative apps, benchmarks, and differential parity corpora once scouting completes (`@suite-scout` findings pending).
+   - **Acceptance check:** Build and run each selected target with Stage 2 zero-LLVM `--backend mseries` and verify exact exit-code and output parity against LLVM.
+
+### 7.3 Non-Blocking Correctness Follow-Up
+
+- **[ ] Zero non-view owning `BirOp.CellLoad` slots**
+  - Match `compiler/llvm/llvm_rt_glue.blood`, which calls `zero_value` after loading a non-view `BirOp.CellLoad` whose type satisfies `owns_buf`.
+  - **Acceptance check:** Add a minimal regression test in `compiler/mseries/` verifying that a non-view owning `BirOp.CellLoad` zeroes the source cell slot, and pass `compiler/mseries/` tests and check.
