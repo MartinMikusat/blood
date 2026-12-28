@@ -183,6 +183,38 @@ priv fn sroa_expand_copy(
     }
 }
 
+/// Whether canonicalization would rewrite `inst`.
+priv fn sroa_canon_rewrites(
+    inst: SsaInst,
+    addrs: Vec<Option<SroaAddr>>,
+    consts: Vec<Option<u64>>,
+    slots: Vec<Option<SsaSlot>>,
+    types: Vec<SsaTy>,
+) -> bool {
+    match inst.op {
+        SsaOp.Load { ptr, offset } => {
+            if sroa_access(addrs, slots, ptr, offset, inst.ty) is Option.Some(_) { return true }
+        }
+        SsaOp.Store { ptr, offset, val } => {
+            let sty = sroa_store_ty(types, inst.ty, val)
+            if sroa_access(addrs, slots, ptr, offset, sty) is Option.Some(_) { return true }
+        }
+        SsaOp.Memcpy { dst, src, len } => {
+            if inst.dst is Option.None {
+                if optp_const_of(consts, len) is Option.Some(n) {
+                    if n == 16 || n == 24 || n == 32 {
+                        let dst_side = sroa_copy_side(addrs, slots, dst, n)
+                        let src_side = sroa_copy_side(addrs, slots, src, n)
+                        if sroa_at_base(dst_side) || sroa_at_base(src_side) { return true }
+                    }
+                }
+            }
+        }
+        _ => ()
+    }
+    false
+}
+
 /// Rewrites pointer accesses to known slots as slot accesses and expands small
 /// constant-size copies that touch a slot.
 priv fn sroa_canonicalize(
@@ -195,6 +227,17 @@ priv fn sroa_canonicalize(
     let nv: u32 = f.next_val
     let bi: u64 = 0
     while bi < f.blocks.len() {
+        let rewrites = false
+        for inst in f.blocks[bi].insts {
+            if sroa_canon_rewrites(inst, addrs, consts, slots, types) {
+                rewrites = true
+                break
+            }
+        }
+        if !rewrites {
+            bi += 1
+            continue
+        }
         let out: Vec<SsaInst> = Vec.with_capacity(f.blocks[bi].insts.len())
         for inst in f.blocks[bi].insts {
             let done = false
@@ -380,6 +423,31 @@ priv fn sroa_widen_store(
     ssa_bin(mut out, mut next_val, SsaTy.U64, SsaBinOp.Or, high, wide)
 }
 
+/// Whether lane rewriting would change `inst`.
+priv fn sroa_rewrite_changes(
+    inst: SsaInst,
+    addrs: Vec<Option<SroaAddr>>,
+    escaped: Vec<bool>,
+    lane_slots: Vec<Option<SsaSlotId>>,
+) -> bool {
+    if inst.dst is Option.Some(d) {
+        if sroa_addr_of(addrs, d) is Option.Some(a) {
+            let k = a.slot.id.to_u64()
+            if k < escaped.len() && !escaped[k] { return true }
+        }
+    }
+    match inst.op {
+        SsaOp.SlotLoad { slot, offset } => {
+            if sroa_lane_slot(lane_slots, slot, offset) is Option.Some(_) { return true }
+        }
+        SsaOp.SlotStore { slot, offset, .. } => {
+            if sroa_lane_slot(lane_slots, slot, offset) is Option.Some(_) { return true }
+        }
+        _ => ()
+    }
+    false
+}
+
 /// Retargets accesses of split slots to their lanes and drops dead slot addresses.
 /// Returns the number of address instructions removed.
 priv fn sroa_rewrite(
@@ -394,6 +462,17 @@ priv fn sroa_rewrite(
     let removed: u64 = 0
     let bi: u64 = 0
     while bi < f.blocks.len() {
+        let changes = false
+        for inst in f.blocks[bi].insts {
+            if sroa_rewrite_changes(inst, addrs, escaped, lane_slots) {
+                changes = true
+                break
+            }
+        }
+        if !changes {
+            bi += 1
+            continue
+        }
         let out: Vec<SsaInst> = Vec.with_capacity(f.blocks[bi].insts.len())
         for inst in f.blocks[bi].insts {
             let done = false
@@ -468,6 +547,14 @@ priv fn sroa_lane_slot(lane_slots: Vec<Option<SsaSlotId>>, slot: SsaSlotId, offs
 /// so chained copies split together, and splitting never creates new addresses.
 pub fn ssa_sroa(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 || f.slots.len() == 0 { return 0 }
+    let eligible = false
+    for s in f.slots {
+        if sroa_splittable(s) {
+            eligible = true
+            break
+        }
+    }
+    if !eligible { return 0 }
     ssa_refresh_next_val(mut f)
     let slots = sroa_slot_table(f)
     let n_slots = slots.len()
@@ -480,7 +567,12 @@ pub fn ssa_sroa(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     // Copy expansion added values, so the type table is rebuilt.
     types = sroa_type_table(f)
     let escaped = sroa_escaped_slots(f, addrs, n_slots)
-    let blocked = escaped.clone()
+    let blocked: Vec<bool> = Vec.filled(n_slots, false)
+    let ei: u64 = 0
+    while ei < n_slots {
+        if escaped[ei] { blocked[ei] = true }
+        ei += 1
+    }
     let lanes: Vec<SroaLane> = Vec.filled(n_slots * 4, SroaLane {})
     sroa_collect_lanes(f, slots, types, mut lanes, mut blocked)
 

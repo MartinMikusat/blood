@@ -22,36 +22,31 @@ priv fn cfg_table_size(f: SsaFunc) -> u64 {
     size
 }
 
-/// Index of the block with `id`, or `blocks.len()` when absent.
-priv fn cfg_block_index(f: SsaFunc, id: SsaBlockId) -> u64 {
-    let i: u64 = 0
-    while i < f.blocks.len() {
-        if f.blocks[i].id == id { return i }
-        i += 1
-    }
-    f.blocks.len()
+/// Shares the optimizer's dense id table. Holes and unknown ids map to n.
+priv fn cfg_block_indices(f: SsaFunc) -> Vec<u64> {
+    optp_block_indices(f)
 }
 
 /// Successor block indices of `term` (`len` entries dropped: unknown targets ignored).
-priv fn cfg_term_succs(f: SsaFunc, term: SsaTerm) -> Vec<u64> {
+priv fn cfg_term_succs(indices: Vec<u64>, n: u64, term: SsaTerm) -> Vec<u64> {
     let out: Vec<u64> = []
     match term {
         SsaTerm.Jump { target, .. } => {
-            let ti = cfg_block_index(f, target)
-            if ti < f.blocks.len() { out.push(ti) }
+            let ti = optp_block_index(indices, target, n)
+            if ti < n { out.push(ti) }
         }
         SsaTerm.Branch { then_bb, else_bb, .. } => {
-            let ti = cfg_block_index(f, then_bb)
-            if ti < f.blocks.len() { out.push(ti) }
-            let ei = cfg_block_index(f, else_bb)
-            if ei < f.blocks.len() { out.push(ei) }
+            let ti = optp_block_index(indices, then_bb, n)
+            if ti < n { out.push(ti) }
+            let ei = optp_block_index(indices, else_bb, n)
+            if ei < n { out.push(ei) }
         }
         SsaTerm.Switch { cases, default_bb, .. } => {
-            let di = cfg_block_index(f, default_bb)
-            if di < f.blocks.len() { out.push(di) }
+            let di = optp_block_index(indices, default_bb, n)
+            if di < n { out.push(di) }
             for case in cases {
-                let ti = cfg_block_index(f, case.1)
-                if ti < f.blocks.len() { out.push(ti) }
+                let ti = optp_block_index(indices, case.1, n)
+                if ti < n { out.push(ti) }
             }
         }
         SsaTerm.Return { .. } => ()
@@ -60,92 +55,71 @@ priv fn cfg_term_succs(f: SsaFunc, term: SsaTerm) -> Vec<u64> {
     out
 }
 
-/// Dominator matrix (same iterative algorithm as the verifier's).
-priv fn cfg_dom(f: SsaFunc) -> Vec<Vec<bool>> {
+/// Keep edge multiplicity for loop order, but visit each predecessor only once
+/// when editing arguments. A single branch can have two edges to the same block.
+priv struct CfgDomTree {
+    priv tree: OptpDomTree
+    priv succs: Vec<Vec<u64>>
+    priv preds: Vec<Vec<u64>>
+}
+
+priv fn cfg_dom(f: SsaFunc) -> CfgDomTree {
     let n = f.blocks.len()
-    let succs: Vec<Vec<u64>> = []
-    let preds: Vec<Vec<u64>> = []
-    let i: u64 = 0
-    while i < n {
-        succs.push(cfg_term_succs(f, f.blocks[i].term.clone()))
-        preds.push([])
-        i += 1
-    }
-    let b: u64 = 0
-    while b < n {
-        for s in succs[b] { preds[s].push(b) }
-        b += 1
-    }
-    let reachable: Vec<bool> = Vec.filled(n, false)
-    if n > 0 {
-        let work: Vec<u64> = [0]
-        reachable[0] = true
-        let at: u64 = 0
-        while at < work.len() {
-            let cur = work[at]
-            at += 1
-            for s in succs[cur] {
-                if !reachable[s] {
-                    reachable[s] = true
-                    work.push(s)
-                }
-            }
+    let indices = cfg_block_indices(f)
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let preds: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0..n { preds.push([]) }
+    for bi in 0..n {
+        succs.push(cfg_term_succs(indices, n, f.blocks[bi].term))
+        for ti in succs[bi] {
+            let count = preds[ti].len()
+            if count == 0 || preds[ti][count - 1] != bi { preds[ti].push(bi) }
         }
     }
-    let dom: Vec<Vec<bool>> = []
-    let i: u64 = 0
-    while i < n {
-        let row: Vec<bool> = Vec.filled(n, false)
-        if i == 0 {
-            row[0] = true
-        } else if reachable[i] {
-            let j: u64 = 0
-            while j < n {
-                row[j] = true
-                j += 1
-            }
-        } else {
-            row[i] = true
-        }
-        dom.push(row)
-        i += 1
+    // Shared Cooper-Harvey-Kennedy tree with Euler entry/exit times.
+    let tree = optp_dom(n, succs, preds)
+    CfgDomTree { tree: tree, succs: succs, preds: preds }
+}
+
+priv fn cfg_dominates(dom: CfgDomTree, d: u64, b: u64) -> bool {
+    // The old CFG relation also included self-dominance of unreachable blocks.
+    d == b || optp_dominates(dom.tree, d, b)
+}
+
+priv fn cfg_op_uses(op: SsaOp, from: SsaVal) -> bool {
+    match op {
+        .ConstInt | .ConstFloat | .ConstSymAddr | .SlotAddr | .SlotLoad | .TlvAddr | .ArenaSave => false
+        .Copy { src } => src == from
+        .Un { src, .. } => src == from
+        .Cast { src, .. } => src == from
+        .BlackBox { src } => src == from
+        .Bin { lhs, rhs, .. } => lhs == from || rhs == from
+        .CheckedAdd { lhs, rhs, .. } => lhs == from || rhs == from
+        .CheckedSub { lhs, rhs, .. } => lhs == from || rhs == from
+        .CheckedMul { lhs, rhs, .. } => lhs == from || rhs == from
+        .Select { cond, then_v, else_v } => cond == from || then_v == from || else_v == from
+        .SlotStore { val, .. } => val == from
+        .Load { ptr, .. } => ptr == from
+        .Store { ptr, val, .. } => ptr == from || val == from
+        .Call { args, .. } => args.contains(from)
+        .CallIndirect { callee, args, .. } => callee == from || args.contains(from)
+        .Memcpy { dst, src, len } => dst == from || src == from || len == from
+        .BoundsCheck { idx, len, .. } => idx == from || len == from
+        .SliceLen { slice_ptr } => slice_ptr == from
+        .SliceData { slice_ptr } => slice_ptr == from
+        .StrLen { str_ptr } => str_ptr == from
+        .ArenaRestore { mark } => mark == from
     }
-    let changed = true
-    while changed {
-        changed = false
-        let b: u64 = 1
-        while b < n {
-            if reachable[b] {
-                let new_row: Vec<bool> = Vec.filled(n, true)
-                let first = true
-                for p in preds[b] {
-                    if reachable[p] {
-                        let j: u64 = 0
-                        while j < n {
-                            if first {
-                                new_row[j] = dom[p][j]
-                            } else {
-                                new_row[j] = new_row[j] && dom[p][j]
-                            }
-                            j += 1
-                        }
-                        first = false
-                    }
-                }
-                new_row[b] = true
-                let j: u64 = 0
-                while j < n {
-                    if dom[b][j] != new_row[j] {
-                        dom[b][j] = new_row[j]
-                        changed = true
-                    }
-                    j += 1
-                }
-            }
-            b += 1
-        }
+}
+
+priv fn cfg_term_uses(term: SsaTerm, from: SsaVal) -> bool {
+    match term {
+        .Jump { args, .. } => args.contains(from)
+        .Branch { cond, then_args, else_args, .. } => cond == from || then_args.contains(from) || else_args.contains(from)
+        .Switch { discr, .. } => discr == from
+        .Return { val } => if val is .Some(v) { v == from } else { false }
+        .Trap => false
     }
-    dom
 }
 
 /// Single-value replacement (identity when `v` is not `from`).
@@ -154,7 +128,7 @@ priv fn cfg_repl(v: SsaVal, from: SsaVal, to: SsaVal) -> SsaVal {
 }
 
 priv fn cfg_subst_args(args: Vec<SsaVal>, from: SsaVal, to: SsaVal) -> Vec<SsaVal> {
-    let out: Vec<SsaVal> = []
+    let out: Vec<SsaVal> = Vec.with_capacity(args.len())
     for a in args { out.push(cfg_repl(a, from, to)) }
     out
 }
@@ -267,152 +241,89 @@ priv fn cfg_subst_term(term: SsaTerm, from: SsaVal, to: SsaVal) -> SsaTerm {
     }
 }
 
-/// Replaces every use of `from` throughout `f` with `to` (definitions untouched).
+/// Rebuild only the operands that actually use the removed parameter.
 priv fn cfg_subst_all(mut f: SsaFunc, from: SsaVal, to: SsaVal) {
-    let bi: u64 = 0
-    while bi < f.blocks.len() {
-        let ii: u64 = 0
-        while ii < f.blocks[bi].insts.len() {
-            let inst = f.blocks[bi].insts[ii].clone()
-            let new_op = cfg_subst_op(inst.op.clone(), from, to)
-            f.blocks[bi].insts[ii] = SsaInst { dst: inst.dst, ty: inst.ty, op: new_op, facts: inst.facts }
-            ii += 1
+    for b in mut f.blocks {
+        for inst in mut b.insts {
+            if cfg_op_uses(inst.op, from) {
+                let op = cfg_subst_op(inst.op, from, to)
+                inst.op = op
+            }
         }
-        let new_term = cfg_subst_term(f.blocks[bi].term.clone(), from, to)
-        f.blocks[bi].term = new_term
-        bi += 1
+        if cfg_term_uses(b.term, from) {
+            let term = cfg_subst_term(b.term, from, to)
+            b.term = term
+        }
     }
 }
 
-/// `args` without index `k` (unchanged when `k` is out of range).
-priv fn cfg_drop_arg(args: Vec<SsaVal>, k: u64) -> Vec<SsaVal> {
-    let out: Vec<SsaVal> = []
-    let i: u64 = 0
-    while i < args.len() {
-        if i != k { out.push(args[i]) }
-        i += 1
+priv fn cfg_filter_args(args: Vec<SsaVal>, keep: Vec<bool>) -> Vec<SsaVal> {
+    let out: Vec<SsaVal> = Vec.with_capacity(args.len())
+    for i in 0..args.len() {
+        if i < keep.len() && keep[i] { out.push(args[i]) }
     }
     out
 }
 
-/// Removes param `k` of block `bi` and index `k` from every edge targeting it.
-priv fn cfg_remove_param(mut f: SsaFunc, bi: u64, k: u64) {
-    let target_id = f.blocks[bi].id
-    let kept: Vec<SsaBlockParam> = []
-    let i: u64 = 0
-    while i < f.blocks[bi].params.len() {
-        if i != k { kept.push(f.blocks[bi].params[i]) }
-        i += 1
-    }
-    f.blocks[bi].params = kept
-    let bx: u64 = 0
-    while bx < f.blocks.len() {
-        let new_term = match f.blocks[bx].term.clone() {
-            SsaTerm.Jump { target, args } => {
-                if target == target_id {
-                    SsaTerm.Jump { target: target, args: cfg_drop_arg(args, k) }
-                } else {
-                    SsaTerm.Jump { target: target, args: args.clone() }
-                }
+priv fn cfg_filter_edges(mut f: SsaFunc, preds: Vec<u64>, target_id: SsaBlockId, keep: Vec<bool>) {
+    for bx in preds {
+        let term = match f.blocks[bx].term {
+            .Jump { target, args } => {
+                if target != target_id { continue }
+                SsaTerm.Jump { target: target, args: cfg_filter_args(args, keep) }
             }
-            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
-                let new_then = if then_bb == target_id { cfg_drop_arg(then_args.clone(), k) } else { then_args.clone() }
-                let new_else = if else_bb == target_id { cfg_drop_arg(else_args.clone(), k) } else { else_args.clone() }
+            .Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                if then_bb != target_id && else_bb != target_id { continue }
                 SsaTerm.Branch {
                     cond: cond,
                     then_bb: then_bb,
-                    then_args: new_then,
+                    then_args: if then_bb == target_id { cfg_filter_args(then_args, keep) } else { then_args.clone() },
                     else_bb: else_bb,
-                    else_args: new_else,
+                    else_args: if else_bb == target_id { cfg_filter_args(else_args, keep) } else { else_args.clone() },
                     cold_else: cold_else
                 }
             }
-            other => other
+            .Switch | .Return | .Trap => continue
         }
-        f.blocks[bx].term = new_term
-        bx += 1
+        f.blocks[bx].term = term
     }
 }
 
-/// Marks `v` live when it is inside the table.
-priv fn cfg_mark(v: SsaVal, mut live: Vec<bool>) {
-    if v.id.to_u64() < live.len() { live[v.id.to_u64()] = true }
+priv fn cfg_remove_param(mut f: SsaFunc, bi: u64, k: u64, preds: Vec<u64>) {
+    let target_id = f.blocks[bi].id
+    let keep: Vec<bool> = Vec.filled(f.blocks[bi].params.len(), true)
+    keep[k] = false
+    let _ = f.blocks[bi].params.remove(k) ?? return
+    cfg_filter_edges(mut f, preds, target_id, keep)
 }
 
 /// Marks every value `op` reads as live.
-priv fn cfg_collect_op(op: SsaOp, mut live: Vec<bool>) {
-    match op {
-        SsaOp.Copy { src } => cfg_mark(src, mut live)
-        SsaOp.Bin { lhs, rhs, .. } => {
-            cfg_mark(lhs, mut live)
-            cfg_mark(rhs, mut live)
-        }
-        SsaOp.Un { src, .. } => cfg_mark(src, mut live)
-        SsaOp.Cast { src, .. } => cfg_mark(src, mut live)
-        SsaOp.Select { cond, then_v, else_v } => {
-            cfg_mark(cond, mut live)
-            cfg_mark(then_v, mut live)
-            cfg_mark(else_v, mut live)
-        }
-        SsaOp.SlotStore { val, .. } => cfg_mark(val, mut live)
-        SsaOp.Load { ptr, .. } => cfg_mark(ptr, mut live)
-        SsaOp.Store { ptr, val, .. } => {
-            cfg_mark(ptr, mut live)
-            cfg_mark(val, mut live)
-        }
-        SsaOp.Call { args, .. } => {
-            for a in args { cfg_mark(a, mut live) }
-        }
-        SsaOp.CallIndirect { callee, args, .. } => {
-            cfg_mark(callee, mut live)
-            for a in args { cfg_mark(a, mut live) }
-        }
-        SsaOp.Memcpy { dst, src, len } => {
-            cfg_mark(dst, mut live)
-            cfg_mark(src, mut live)
-            cfg_mark(len, mut live)
-        }
-        SsaOp.BlackBox { src } => cfg_mark(src, mut live)
-        SsaOp.BoundsCheck { idx, len, .. } => {
-            cfg_mark(idx, mut live)
-            cfg_mark(len, mut live)
-        }
-        SsaOp.CheckedAdd { lhs, rhs, .. } => {
-            cfg_mark(lhs, mut live)
-            cfg_mark(rhs, mut live)
-        }
-        SsaOp.CheckedSub { lhs, rhs, .. } => {
-            cfg_mark(lhs, mut live)
-            cfg_mark(rhs, mut live)
-        }
-        SsaOp.CheckedMul { lhs, rhs, .. } => {
-            cfg_mark(lhs, mut live)
-            cfg_mark(rhs, mut live)
-        }
-        SsaOp.SliceLen { slice_ptr } => cfg_mark(slice_ptr, mut live)
-        SsaOp.SliceData { slice_ptr } => cfg_mark(slice_ptr, mut live)
-        SsaOp.StrLen { str_ptr } => cfg_mark(str_ptr, mut live)
-        SsaOp.ArenaRestore { mark } => cfg_mark(mark, mut live)
-        _ => ()
-    }
+priv fn cfg_mark_new(v: SsaVal, mut live: Vec<bool>) -> bool {
+    let i = v.id.to_u64()
+    if i >= live.len() || live[i] { return false }
+    live[i] = true
+    true
 }
 
-/// Marks the args at index `k` of every edge in `term` targeting `target_id` live.
-priv fn cfg_mark_edge_arg(term: SsaTerm, target_id: SsaBlockId, k: u64, mut live: Vec<bool>) {
+priv fn cfg_mark_edge_arg(term: SsaTerm, target_id: SsaBlockId, k: u64, mut live: Vec<bool>) -> bool {
+    let changed = false
     match term {
-        SsaTerm.Jump { target, args } => {
-            if target == target_id && k < args.len() { cfg_mark(args[k], mut live) }
+        .Jump { target, args } => {
+            if target == target_id && k < args.len() { changed = cfg_mark_new(args[k], mut live) }
         }
-        SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
-            if then_bb == target_id && k < then_args.len() { cfg_mark(then_args[k], mut live) }
-            if else_bb == target_id && k < else_args.len() { cfg_mark(else_args[k], mut live) }
+        .Branch { then_bb, then_args, else_bb, else_args, .. } => {
+            if then_bb == target_id && k < then_args.len() { changed = cfg_mark_new(then_args[k], mut live) }
+            if else_bb == target_id && k < else_args.len() {
+                if cfg_mark_new(else_args[k], mut live) { changed = true }
+            }
         }
         _ => ()
     }
+    changed
 }
 
 /// Removes every dead param of block `bi` (by `live`) plus its edge-arg index.
-priv fn cfg_remove_dead_params(mut f: SsaFunc, bi: u64, live: Vec<bool>) -> u64 {
+priv fn cfg_remove_dead_params(mut f: SsaFunc, bi: u64, live: Vec<bool>, preds: Vec<u64>) -> u64 {
     let target_id = f.blocks[bi].id
     let kept: Vec<SsaBlockParam> = []
     let keep: Vec<bool> = []
@@ -431,57 +342,7 @@ priv fn cfg_remove_dead_params(mut f: SsaFunc, bi: u64, live: Vec<bool>) -> u64 
     }
     if removed == 0 { return 0 }
     f.blocks[bi].params = kept
-    let bx: u64 = 0
-    while bx < f.blocks.len() {
-        let new_term = match f.blocks[bx].term.clone() {
-            SsaTerm.Jump { target, args } => {
-                if target == target_id {
-                    let new_args: Vec<SsaVal> = []
-                    let j: u64 = 0
-                    while j < args.len() && j < keep.len() {
-                        if keep[j] { new_args.push(args[j]) }
-                        j += 1
-                    }
-                    SsaTerm.Jump { target: target, args: new_args }
-                } else {
-                    SsaTerm.Jump { target: target, args: args.clone() }
-                }
-            }
-            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
-                let new_then = then_args.clone()
-                if then_bb == target_id {
-                    let filtered: Vec<SsaVal> = []
-                    let j: u64 = 0
-                    while j < then_args.len() && j < keep.len() {
-                        if keep[j] { filtered.push(then_args[j]) }
-                        j += 1
-                    }
-                    new_then = filtered
-                }
-                let new_else = else_args.clone()
-                if else_bb == target_id {
-                    let filtered: Vec<SsaVal> = []
-                    let j: u64 = 0
-                    while j < else_args.len() && j < keep.len() {
-                        if keep[j] { filtered.push(else_args[j]) }
-                        j += 1
-                    }
-                    new_else = filtered
-                }
-                SsaTerm.Branch {
-                    cond: cond,
-                    then_bb: then_bb,
-                    then_args: new_then,
-                    else_bb: else_bb,
-                    else_args: new_else,
-                    cold_else: cold_else
-                }
-            }
-            other => other
-        }
-        f.blocks[bx].term = new_term
-        bx += 1
-    }
+    cfg_filter_edges(mut f, preds, target_id, keep)
     removed
 }
 
@@ -490,28 +351,37 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let changed: u64 = 0
     // Step A: trivial block params (all non-self incoming args are one value `v`
     // whose definition is a function param or dominates the block from elsewhere).
+    let has_params = false
+    for b in f.blocks {
+        if !b.params.is_empty() {
+            has_params = true
+            break
+        }
+    }
+    if !has_params { return 0 }
+    // Substitutions change uses only. Surviving definitions and edges stay put.
+    let size = cfg_table_size(f)
+    let func_param: Vec<bool> = Vec.filled(size, false)
+    for p in f.params {
+        if p.val.id.to_u64() < size { func_param[p.val.id.to_u64()] = true }
+    }
+    let def_block: Vec<Option<u64>> = Vec.filled(size, Option.None)
+    let dbi: u64 = 0
+    while dbi < f.blocks.len() {
+        for p in f.blocks[dbi].params {
+            if p.val.id.to_u64() < size { def_block[p.val.id.to_u64()] = Option.Some(dbi) }
+        }
+        for inst in f.blocks[dbi].insts {
+            if inst.dst is Option.Some(dst) {
+                if dst.id.to_u64() < size { def_block[dst.id.to_u64()] = Option.Some(dbi) }
+            }
+        }
+        dbi += 1
+    }
+    let dom = cfg_dom(f)
     let looping = true
     while looping {
         looping = false
-        let size = cfg_table_size(f)
-        let func_param: Vec<bool> = Vec.filled(size, false)
-        for p in f.params {
-            if p.val.id.to_u64() < size { func_param[p.val.id.to_u64()] = true }
-        }
-        let def_block: Vec<Option<u64>> = Vec.filled(size, Option.None)
-        let dbi: u64 = 0
-        while dbi < f.blocks.len() {
-            for p in f.blocks[dbi].params.clone() {
-                if p.val.id.to_u64() < size { def_block[p.val.id.to_u64()] = Option.Some(dbi) }
-            }
-            for inst in f.blocks[dbi].insts.clone() {
-                if inst.dst is Option.Some(dst) {
-                    if dst.id.to_u64() < size { def_block[dst.id.to_u64()] = Option.Some(dbi) }
-                }
-            }
-            dbi += 1
-        }
-        let dom = cfg_dom(f)
         let bi: u64 = 1
         let applied = false
         while bi < f.blocks.len() && !applied {
@@ -521,9 +391,8 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                 let target_id = f.blocks[bi].id
                 let cand: Option<SsaVal> = Option.None
                 let bad = false
-                let bx: u64 = 0
-                while bx < f.blocks.len() {
-                    match f.blocks[bx].term.clone() {
+                for bx in dom.preds[bi] {
+                    match f.blocks[bx].term {
                         SsaTerm.Jump { target, args } => {
                             if target == target_id && k < args.len() {
                                 let a = args[k]
@@ -563,7 +432,7 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         }
                         _ => ()
                     }
-                    bx += 1
+                    if bad { break }
                 }
                 if !bad {
                     if cand is Option.Some(v) {
@@ -571,7 +440,7 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                             true
                         } else if v.id.to_u64() < size {
                             match def_block[v.id.to_u64()] {
-                                Option.Some(db) => db != bi && dom[bi][db]
+                                Option.Some(db) => db != bi && cfg_dominates(dom, db, bi)
                                 Option.None => false
                             }
                         } else {
@@ -579,7 +448,7 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         }
                         if ok {
                             cfg_subst_all(mut f, p, v)
-                            cfg_remove_param(mut f, bi, k)
+                            cfg_remove_param(mut f, bi, k, dom.preds[bi])
                             stats.dce_removed += 1
                             changed += 1
                             applied = true
@@ -594,14 +463,14 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     }
     // Step B: exact backward liveness. Jump/branch args do not seed liveness;
     // they become live only when the target param they feed is live.
-    let live: Vec<bool> = Vec.filled(cfg_table_size(f), false)
+    let live: Vec<bool> = Vec.filled(size, false)
     for b in f.blocks {
-        for inst in b.insts.clone() { cfg_collect_op(inst.op.clone(), mut live) }
-        match b.term.clone() {
-            SsaTerm.Branch { cond, .. } => cfg_mark(cond, mut live)
-            SsaTerm.Switch { discr, .. } => cfg_mark(discr, mut live)
+        for inst in b.insts { opt_collect_op(inst.op, mut live) }
+        match b.term {
+            SsaTerm.Branch { cond, .. } => opt_mark_used(cond, mut live)
+            SsaTerm.Switch { discr, .. } => opt_mark_used(discr, mut live)
             SsaTerm.Return { val } => {
-                if val is Option.Some(v) { cfg_mark(v, mut live) }
+                if val is Option.Some(v) { opt_mark_used(v, mut live) }
             }
             _ => ()
         }
@@ -616,67 +485,22 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             while k < f.blocks[ti].params.len() {
                 let pv = f.blocks[ti].params[k].val
                 if pv.id.to_u64() < live.len() && live[pv.id.to_u64()] {
-                    let bx: u64 = 0
-                    while bx < f.blocks.len() {
-                        cfg_mark_edge_arg(f.blocks[bx].term.clone(), target_id, k, mut live)
-                        bx += 1
+                    for bx in dom.preds[ti] {
+                        if cfg_mark_edge_arg(f.blocks[bx].term, target_id, k, mut live) { propagating = true }
                     }
                 }
                 k += 1
             }
             ti += 1
         }
-        // Fixed point check: re-derive whether any live param feeds a dead arg.
-        let ti2: u64 = 0
-        while ti2 < f.blocks.len() && !propagating {
-            let target_id2 = f.blocks[ti2].id
-            let k2: u64 = 0
-            while k2 < f.blocks[ti2].params.len() && !propagating {
-                let pv2 = f.blocks[ti2].params[k2].val
-                if pv2.id.to_u64() < live.len() && live[pv2.id.to_u64()] {
-                    let bx2: u64 = 0
-                    while bx2 < f.blocks.len() && !propagating {
-                        match f.blocks[bx2].term.clone() {
-                            SsaTerm.Jump { target, args } => {
-                                if target == target_id2 && k2 < args.len() {
-                                    let a = args[k2]
-                                    if a.id.to_u64() >= live.len() || !live[a.id.to_u64()] {
-                                        propagating = true
-                                    }
-                                }
-                            }
-                            SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
-                                if then_bb == target_id2 && k2 < then_args.len() {
-                                    let a = then_args[k2]
-                                    if a.id.to_u64() >= live.len() || !live[a.id.to_u64()] {
-                                        propagating = true
-                                    }
-                                }
-                                if else_bb == target_id2 && k2 < else_args.len() {
-                                    let a = else_args[k2]
-                                    if a.id.to_u64() >= live.len() || !live[a.id.to_u64()] {
-                                        propagating = true
-                                    }
-                                }
-                            }
-                            _ => ()
-                        }
-                        bx2 += 1
-                    }
-                }
-                k2 += 1
-            }
-            ti2 += 1
-        }
     }
-    let bi: u64 = 0
-    while bi < f.blocks.len() {
-        let removed = cfg_remove_dead_params(mut f, bi, live)
+    for bi in 0..f.blocks.len() {
+        if f.blocks[bi].params.is_empty() { continue }
+        let removed = cfg_remove_dead_params(mut f, bi, live, dom.preds[bi])
         if removed > 0 {
             stats.dce_removed += removed
             changed += removed
         }
-        bi += 1
     }
     changed
 }
@@ -697,15 +521,14 @@ pub fn ssa_prune_block_params(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
 }
 
 /// Follows empty jump-only blocks from `start_id` to the first non-trivial target.
-priv fn cfg_resolve_jump(f: SsaFunc, start_id: SsaBlockId) -> SsaBlockId {
+priv fn cfg_resolve_jump(f: SsaFunc, indices: Vec<u64>, start_id: SsaBlockId) -> SsaBlockId {
     let cur = start_id
     let steps: u64 = 0
     while steps <= f.blocks.len() {
-        let idx = cfg_block_index(f, cur)
+        let idx = optp_block_index(indices, cur, f.blocks.len())
         if idx >= f.blocks.len() { return cur }
-        let blk = f.blocks[idx].clone()
-        if !blk.params.is_empty() || !blk.insts.is_empty() { return cur }
-        match blk.term.clone() {
+        if !f.blocks[idx].params.is_empty() || !f.blocks[idx].insts.is_empty() { return cur }
+        match f.blocks[idx].term {
             SsaTerm.Jump { target, args } => {
                 if !args.is_empty() || target == cur { return cur }
                 cur = target
@@ -718,25 +541,26 @@ priv fn cfg_resolve_jump(f: SsaFunc, start_id: SsaBlockId) -> SsaBlockId {
 }
 
 /// One jump-threading sweep; returns rewrites performed.
-priv fn cfg_thread_round(mut f: SsaFunc) -> u64 {
+priv fn cfg_thread_round(mut f: SsaFunc, indices: Vec<u64>) -> u64 {
     let changed: u64 = 0
-    let bi: u64 = 0
-    while bi < f.blocks.len() {
-        let new_term = match f.blocks[bi].term.clone() {
+    for bi in 0..f.blocks.len() {
+        let before = changed
+        let new_term = match f.blocks[bi].term {
             SsaTerm.Jump { target, args } => {
-                let resolved = cfg_resolve_jump(f, target)
+                let resolved = cfg_resolve_jump(f, indices, target)
                 if resolved != target {
                     changed += 1
                     SsaTerm.Jump { target: resolved, args: args.clone() }
                 } else {
-                    SsaTerm.Jump { target: target, args: args.clone() }
+                    continue
                 }
             }
             SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
-                let resolved_then = cfg_resolve_jump(f, then_bb)
+                let resolved_then = cfg_resolve_jump(f, indices, then_bb)
                 if resolved_then != then_bb { changed += 1 }
-                let resolved_else = cfg_resolve_jump(f, else_bb)
+                let resolved_else = cfg_resolve_jump(f, indices, else_bb)
                 if resolved_else != else_bb { changed += 1 }
+                if changed == before { continue }
                 SsaTerm.Branch {
                     cond: cond,
                     then_bb: resolved_then,
@@ -748,29 +572,35 @@ priv fn cfg_thread_round(mut f: SsaFunc) -> u64 {
             }
             SsaTerm.Switch { discr, cases, default_bb } => {
                 let new_cases: Vec<(u64, SsaBlockId)> = []
-                for case in cases.clone() {
-                    let resolved = cfg_resolve_jump(f, case.1)
-                    if resolved != case.1 { changed += 1 }
-                    new_cases.push((case.0, resolved))
+                for i in 0..cases.len() {
+                    let resolved = cfg_resolve_jump(f, indices, cases[i].1)
+                    if resolved != cases[i].1 {
+                        if changed == before { new_cases = cases.clone() }
+                        changed += 1
+                        new_cases[i] = (cases[i].0, resolved)
+                    }
                 }
-                let resolved_default = cfg_resolve_jump(f, default_bb)
-                if resolved_default != default_bb { changed += 1 }
+                let resolved_default = cfg_resolve_jump(f, indices, default_bb)
+                if resolved_default != default_bb {
+                    if changed == before { new_cases = cases.clone() }
+                    changed += 1
+                }
+                if changed == before { continue }
                 SsaTerm.Switch { discr: discr, cases: new_cases, default_bb: resolved_default }
             }
-            other => other
+            .Return | .Trap => continue
         }
         f.blocks[bi].term = new_term
-        bi += 1
     }
     changed
 }
 
 /// Edge counts into every block (each jump/branch/switch edge counts once).
-priv fn cfg_pred_edge_counts(f: SsaFunc) -> Vec<u64> {
+priv fn cfg_pred_edge_counts(f: SsaFunc, indices: Vec<u64>) -> Vec<u64> {
     let counts: Vec<u64> = Vec.filled(f.blocks.len(), 0)
     let bi: u64 = 0
     while bi < f.blocks.len() {
-        for s in cfg_term_succs(f, f.blocks[bi].term.clone()) {
+        for s in cfg_term_succs(indices, f.blocks.len(), f.blocks[bi].term) {
             counts[s] += 1
         }
         bi += 1
@@ -779,57 +609,44 @@ priv fn cfg_pred_edge_counts(f: SsaFunc) -> Vec<u64> {
 }
 
 /// Merges one single-predecessor block into its jumping predecessor, if any.
-priv fn cfg_merge_one(mut f: SsaFunc) -> bool {
-    let counts = cfg_pred_edge_counts(f)
-    let ai: u64 = 0
-    while ai < f.blocks.len() {
-        let b_idx = match f.blocks[ai].term.clone() {
-            SsaTerm.Jump { target, args } => {
-                let ti = cfg_block_index(f, target)
-                if ti == f.blocks.len() || ti == 0 || ti == ai { f.blocks.len() } else { ti }
-            }
-            _ => f.blocks.len()
+priv fn cfg_merge_one(mut f: SsaFunc, indices: Vec<u64>) -> bool {
+    let n = f.blocks.len()
+    let counts = cfg_pred_edge_counts(f, indices)
+    for ai in 0..n {
+        let bi = match f.blocks[ai].term {
+            .Jump { target, .. } => optp_block_index(indices, target, n)
+            _ => continue
         }
-        if b_idx < f.blocks.len() {
-            let args = match f.blocks[ai].term.clone() {
-                SsaTerm.Jump { args: jump_args, .. } => jump_args.clone()
-                _ => []
-            }
-            if counts[b_idx] == 1 && f.blocks[b_idx].params.len() == args.len() {
+        if bi >= n || bi == 0 || bi == ai || counts[bi] != 1 { continue }
+        // Snapshot only the selected jump's arguments before substitution.
+        let args = match f.blocks[ai].term {
+            .Jump { args: incoming, .. } => {
+                if incoming.len() != f.blocks[bi].params.len() { continue }
                 let self_arg = false
-                let k: u64 = 0
-                while k < args.len() {
-                    if args[k] == f.blocks[b_idx].params[k].val { self_arg = true }
-                    k += 1
+                for k in 0..incoming.len() {
+                    if incoming[k] == f.blocks[bi].params[k].val { self_arg = true }
                 }
-                if !self_arg {
-                    let k: u64 = 0
-                    while k < args.len() {
-                        let from = f.blocks[b_idx].params[k].val
-                        cfg_subst_all(mut f, from, args[k])
-                        k += 1
-                    }
-                    let b_blk = f.blocks[b_idx].clone()
-                    for inst in b_blk.insts { f.blocks[ai].insts.push(inst.clone()) }
-                    f.blocks[ai].term = b_blk.term.clone()
-                    let kept: Vec<SsaBlock> = []
-                    let i: u64 = 0
-                    while i < f.blocks.len() {
-                        if i != b_idx { kept.push(f.blocks[i].clone()) }
-                        i += 1
-                    }
-                    f.blocks = kept
-                    return true
-                }
+                if self_arg { continue }
+                incoming.clone()
             }
+            _ => continue
         }
-        ai += 1
+        for k in 0..args.len() {
+            let from = f.blocks[bi].params[k].val
+            cfg_subst_all(mut f, from, args[k])
+        }
+        let block = f.blocks.remove(bi) ?? return false
+        let SsaBlock { insts, term, .. } = move block
+        let dest = if bi < ai { ai - 1 } else { ai }
+        f.blocks[dest].insts.append_move(move insts)
+        f.blocks[dest].term = term
+        return true
     }
     false
 }
 
 /// Drops blocks unreachable from block 0; returns blocks dropped.
-priv fn cfg_drop_unreachable(mut f: SsaFunc) -> u64 {
+priv fn cfg_drop_unreachable(mut f: SsaFunc, indices: Vec<u64>) -> u64 {
     if f.blocks.is_empty() { return 0 }
     let reachable: Vec<bool> = Vec.filled(f.blocks.len(), false)
     let work: Vec<u64> = [0]
@@ -838,47 +655,41 @@ priv fn cfg_drop_unreachable(mut f: SsaFunc) -> u64 {
     while at < work.len() {
         let cur = work[at]
         at += 1
-        for s in cfg_term_succs(f, f.blocks[cur].term.clone()) {
+        for s in cfg_term_succs(indices, f.blocks.len(), f.blocks[cur].term) {
             if !reachable[s] {
                 reachable[s] = true
                 work.push(s)
             }
         }
     }
-    let kept: Vec<SsaBlock> = []
-    let dropped: u64 = 0
-    let i: u64 = 0
-    while i < f.blocks.len() {
+    let dropped = f.blocks.len() - work.len()
+    if dropped == 0 { return 0 }
+    let write: u64 = 0
+    for i in 0..reachable.len() {
         if reachable[i] {
-            kept.push(f.blocks[i].clone())
-        } else {
-            dropped += 1
+            if i != write { f.blocks.swap(write, i) }
+            write += 1
         }
-        i += 1
     }
-    f.blocks = kept
+    f.blocks.truncate(write)
     dropped
 }
 
 /// One simplification round (thread, merge to a fixpoint, drop unreachable).
 priv fn cfg_simplify_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let changed: u64 = 0
-    let threading = true
-    while threading {
-        let n = cfg_thread_round(mut f)
+    let indices = cfg_block_indices(f)
+    loop {
+        let n = cfg_thread_round(mut f, indices)
         if n == 0 { break }
         changed += n
     }
-    let merging = true
-    while merging {
-        if cfg_merge_one(mut f) {
-            changed += 1
-            stats.copy_propagated += 1
-        } else {
-            break
-        }
+    while cfg_merge_one(mut f, indices) {
+        changed += 1
+        stats.copy_propagated += 1
+        indices = cfg_block_indices(f)
     }
-    changed += cfg_drop_unreachable(mut f)
+    changed += cfg_drop_unreachable(mut f, indices)
     changed
 }
 
@@ -905,26 +716,11 @@ pub fn ssa_order_blocks_for_loops(mut f: SsaFunc) {
     let n = f.blocks.len()
     if n <= 2 { return }
     let dom = cfg_dom(f)
-    let preds: Vec<Vec<u64>> = []
-    let i: u64 = 0
-    while i < n {
-        preds.push([])
-        i += 1
-    }
-    let b: u64 = 0
-    while b < n {
-        let ss = cfg_term_succs(f, f.blocks[b].term.clone())
-        for s in ss {
-            if s < n { preds[s].push(b) }
-        }
-        b += 1
-    }
     let depth: Vec<u64> = Vec.filled(n, 0u64)
     let tail: u64 = 0
     while tail < n {
-        let ss = cfg_term_succs(f, f.blocks[tail].term.clone())
-        for hdr in ss {
-            if hdr < n && dom[tail][hdr] {
+        for hdr in dom.succs[tail] {
+            if cfg_dominates(dom, hdr, tail) {
                 let in_loop: Vec<bool> = Vec.filled(n, false)
                 in_loop[hdr] = true
                 let work: Vec<u64> = []
@@ -936,7 +732,7 @@ pub fn ssa_order_blocks_for_loops(mut f: SsaFunc) {
                 while wi < work.len() {
                     let cur = work[wi]
                     wi += 1
-                    for p in preds[cur] {
+                    for p in dom.preds[cur] {
                         if !in_loop[p] {
                             in_loop[p] = true
                             work.push(p)
@@ -960,10 +756,9 @@ pub fn ssa_order_blocks_for_loops(mut f: SsaFunc) {
         if visited[cur] { continue }
         visited[cur] = true
         order.push(cur)
-        let ss = cfg_term_succs(f, f.blocks[cur].term.clone())
         // Push lowest-priority successors first so highest-priority (deepest loop, non-trap) pop first.
         let scored: Vec<(u64, i64)> = []
-        for s in ss {
+        for s in dom.succs[cur] {
             if s < n && !visited[s] {
                 let is_trap = f.blocks[s].term is SsaTerm.Trap
                 let sc: i64 = if is_trap { -1000 } else { (depth[s] * 100).to_i64() }
@@ -993,7 +788,14 @@ pub fn ssa_order_blocks_for_loops(mut f: SsaFunc) {
         if !visited[k] { order.push(k) }
         k += 1
     }
-    let reordered: Vec<SsaBlock> = Vec.with_capacity(n)
-    for idx in order { reordered.push(f.blocks[idx].clone()) }
-    f.blocks = reordered
+    // Permute in place. Each swap puts one original block at its final index.
+    let destination: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..n { destination[order[i]] = i }
+    for i in 0..n {
+        while destination[i] != i {
+            let j = destination[i]
+            f.blocks.swap(i, j)
+            destination.swap(i, j)
+        }
+    }
 }

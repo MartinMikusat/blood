@@ -101,23 +101,25 @@ priv fn opt_const_of(consts: Vec<Option<u64>>, v: SsaVal) -> Option<u64> {
 /// One constant-folding sweep over every block; reports whether anything folded.
 priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
     let consts: Vec<Option<u64>> = Vec.filled(opt_table_size(f), Option.None)
+    let const_count: u64 = 0
     for b in f.blocks {
         for inst in b.insts {
             if inst.dst is Option.Some(dst) {
                 if inst.op is SsaOp.ConstInt { val } {
                     if dst.id.to_u64() < consts.len() { consts[dst.id.to_u64()] = Option.Some(val) }
+                    const_count += 1
                 }
             }
         }
     }
+    if const_count == 0 { return false }
     let folded = false
     let bi: u64 = 0
     while bi < f.blocks.len() {
         let ii: u64 = 0
         while ii < f.blocks[bi].insts.len() {
-            let inst = f.blocks[bi].insts[ii].clone()
             let replacement: Option<SsaOp> = Option.None
-            match inst.op.clone() {
+            match f.blocks[bi].insts[ii].op {
                 SsaOp.Bin { op, lhs, rhs } => {
                     let lv = opt_const_of(consts, lhs)
                     let rv = opt_const_of(consts, rhs)
@@ -148,24 +150,23 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
                 _ => ()
             }
             if replacement is Option.Some(op) {
-                if inst.dst is Option.Some(_) {
-                    f.blocks[bi].insts[ii] = SsaInst { dst: inst.dst, ty: inst.ty, op: op, facts: inst.facts }
+                if f.blocks[bi].insts[ii].dst is Option.Some(_) {
+                    f.blocks[bi].insts[ii].op = op
                     stats.const_folded += 1
                     folded = true
                 }
             }
             ii += 1
         }
-        match f.blocks[bi].term.clone() {
+        let new_term: Option<SsaTerm> = Option.None
+        match f.blocks[bi].term {
             SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, .. } => {
                 if opt_const_of(consts, cond) is Option.Some(c) {
                     if c != 0 {
-                        f.blocks[bi].term = SsaTerm.Jump { target: then_bb, args: then_args }
+                        new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })
                     } else {
-                        f.blocks[bi].term = SsaTerm.Jump { target: else_bb, args: else_args }
+                        new_term = Option.Some(SsaTerm.Jump { target: else_bb, args: else_args.clone() })
                     }
-                    stats.const_folded += 1
-                    folded = true
                 }
             }
             SsaTerm.Switch { discr, cases, default_bb } => {
@@ -174,12 +175,15 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
                     for item in cases {
                         if item.0 == c { chosen = item.1; break }
                     }
-                    f.blocks[bi].term = SsaTerm.Jump { target: chosen, args: [] }
-                    stats.const_folded += 1
-                    folded = true
+                    new_term = Option.Some(SsaTerm.Jump { target: chosen, args: [] })
                 }
             }
             _ => ()
+        }
+        if new_term is Option.Some(t) {
+            f.blocks[bi].term = t
+            stats.const_folded += 1
+            folded = true
         }
         bi += 1
     }
@@ -206,22 +210,86 @@ priv fn opt_copy_src_of(copies: Vec<Option<SsaVal>>, v: SsaVal) -> Option<SsaVal
     }
 }
 
-/// Resolves `v` through the copy map; sets `changed` when the result names a different value.
+/// Resolves `v` through the pre-resolved copy map; sets `changed` when the result names a different value.
 priv fn opt_subst_val(v: SsaVal, copies: Vec<Option<SsaVal>>, mut changed: bool) -> SsaVal {
     let cur = v
-    let steps: u64 = 0
-    while steps <= copies.len() {
-        match opt_copy_src_of(copies, cur) {
-            Option.Some(next) => {
-                if next == cur { break }
-                cur = next
-            }
-            Option.None => break
+    match opt_copy_src_of(copies, v) {
+        Option.Some(next) => {
+            if next != v { cur = next }
         }
-        steps += 1
+        Option.None => ()
     }
     if cur != v { changed = true }
     cur
+}
+
+priv fn opt_val_uses_copy(v: SsaVal, copies: Vec<Option<SsaVal>>) -> bool {
+    match opt_copy_src_of(copies, v) {
+        Option.Some(next) => next != v
+        Option.None => false
+    }
+}
+
+priv fn opt_args_use_copy(args: Vec<SsaVal>, copies: Vec<Option<SsaVal>>) -> bool {
+    for a in args {
+        if opt_val_uses_copy(a, copies) { return true }
+    }
+    false
+}
+
+/// Zero-allocation check: whether any operand of `op` is rewritten by `copies`.
+priv fn opt_op_uses_copy(op: SsaOp, copies: Vec<Option<SsaVal>>) -> bool {
+    match op {
+        SsaOp.ConstInt { .. } => false
+        SsaOp.ConstFloat { .. } => false
+        SsaOp.ConstSymAddr { .. } => false
+        SsaOp.Copy { src } => opt_val_uses_copy(src, copies)
+        SsaOp.Bin { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.Un { src, .. } => opt_val_uses_copy(src, copies)
+        SsaOp.Cast { src, .. } => opt_val_uses_copy(src, copies)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_val_uses_copy(cond, copies) || opt_val_uses_copy(then_v, copies) || opt_val_uses_copy(else_v, copies)
+        }
+        SsaOp.SlotAddr { .. } => false
+        SsaOp.SlotLoad { .. } => false
+        SsaOp.SlotStore { val, .. } => opt_val_uses_copy(val, copies)
+        SsaOp.Load { ptr, .. } => opt_val_uses_copy(ptr, copies)
+        SsaOp.Store { ptr, val, .. } => opt_val_uses_copy(ptr, copies) || opt_val_uses_copy(val, copies)
+        SsaOp.Call { args, .. } => opt_args_use_copy(args, copies)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_val_uses_copy(callee, copies) || opt_args_use_copy(args, copies)
+        }
+        SsaOp.TlvAddr { .. } => false
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_val_uses_copy(dst, copies) || opt_val_uses_copy(src, copies) || opt_val_uses_copy(len, copies)
+        }
+        SsaOp.BlackBox { src } => opt_val_uses_copy(src, copies)
+        SsaOp.BoundsCheck { idx, len, .. } => opt_val_uses_copy(idx, copies) || opt_val_uses_copy(len, copies)
+        SsaOp.CheckedAdd { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.CheckedSub { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.CheckedMul { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.SliceLen { slice_ptr } => opt_val_uses_copy(slice_ptr, copies)
+        SsaOp.SliceData { slice_ptr } => opt_val_uses_copy(slice_ptr, copies)
+        SsaOp.StrLen { str_ptr } => opt_val_uses_copy(str_ptr, copies)
+        SsaOp.ArenaSave => false
+        SsaOp.ArenaRestore { mark } => opt_val_uses_copy(mark, copies)
+    }
+}
+
+/// Zero-allocation check: whether any operand of `term` is rewritten by `copies`.
+priv fn opt_term_uses_copy(term: SsaTerm, copies: Vec<Option<SsaVal>>) -> bool {
+    match term {
+        SsaTerm.Jump { args, .. } => opt_args_use_copy(args, copies)
+        SsaTerm.Branch { cond, then_args, else_args, .. } => {
+            opt_val_uses_copy(cond, copies) || opt_args_use_copy(then_args, copies) || opt_args_use_copy(else_args, copies)
+        }
+        SsaTerm.Switch { discr, .. } => opt_val_uses_copy(discr, copies)
+        SsaTerm.Return { val } => match val {
+            Option.Some(v) => opt_val_uses_copy(v, copies)
+            Option.None => false
+        }
+        SsaTerm.Trap { .. } => false
+    }
 }
 
 priv fn opt_subst_args(mut args: Vec<SsaVal>, copies: Vec<Option<SsaVal>>, mut changed: bool) {
@@ -355,33 +423,59 @@ priv fn opt_subst_term(term: SsaTerm, copies: Vec<Option<SsaVal>>, mut changed: 
 /// Block parameters and definitions are never rewritten, so dominance is preserved.
 priv fn opt_copy_propagate(mut f: SsaFunc, mut stats: SsaOptStats) {
     let copies: Vec<Option<SsaVal>> = Vec.filled(opt_table_size(f), Option.None)
+    let copy_count: u64 = 0
     for b in f.blocks {
         for inst in b.insts {
             if inst.dst is Option.Some(dst) {
                 if inst.op is SsaOp.Copy { src } {
                     if dst.id.to_u64() < copies.len() { copies[dst.id.to_u64()] = Option.Some(src) }
+                    copy_count += 1
                 }
             }
         }
+    }
+    if copy_count == 0 { return }
+    // Flatten each entry to its root so operand lookups are O(1).
+    let ci: u64 = 0
+    while ci < copies.len() {
+        if copies[ci] is Option.Some(src) {
+            let cur = src
+            let steps: u64 = 0
+            while steps <= copies.len() {
+                match opt_copy_src_of(copies, cur) {
+                    Option.Some(next) => {
+                        if next == cur { break }
+                        cur = next
+                    }
+                    Option.None => break
+                }
+                steps += 1
+            }
+            copies[ci] = Option.Some(cur)
+        }
+        ci += 1
     }
     let bi: u64 = 0
     while bi < f.blocks.len() {
         let ii: u64 = 0
         while ii < f.blocks[bi].insts.len() {
-            let inst = f.blocks[bi].insts[ii].clone()
-            let changed = false
-            let new_op = opt_subst_op(inst.op.clone(), copies, mut changed)
-            if changed {
-                f.blocks[bi].insts[ii] = SsaInst { dst: inst.dst, ty: inst.ty, op: new_op, facts: inst.facts }
-                stats.copy_propagated += 1
+            if opt_op_uses_copy(f.blocks[bi].insts[ii].op, copies) {
+                let changed = false
+                let new_op = opt_subst_op(f.blocks[bi].insts[ii].op, copies, mut changed)
+                if changed {
+                    f.blocks[bi].insts[ii].op = new_op
+                    stats.copy_propagated += 1
+                }
             }
             ii += 1
         }
-        let changed = false
-        let new_term = opt_subst_term(f.blocks[bi].term.clone(), copies, mut changed)
-        if changed {
-            f.blocks[bi].term = new_term
-            stats.copy_propagated += 1
+        if opt_term_uses_copy(f.blocks[bi].term, copies) {
+            let changed = false
+            let new_term = opt_subst_term(f.blocks[bi].term, copies, mut changed)
+            if changed {
+                f.blocks[bi].term = new_term
+                stats.copy_propagated += 1
+            }
         }
         bi += 1
     }
@@ -502,33 +596,46 @@ priv fn opt_dce(mut f: SsaFunc, mut stats: SsaOptStats) {
     while !done {
         let used: Vec<bool> = Vec.filled(opt_table_size(f), false)
         for b in f.blocks {
-            for inst in b.insts { opt_collect_op(inst.op.clone(), mut used) }
-            opt_collect_term(b.term.clone(), mut used)
+            for inst in b.insts { opt_collect_op(inst.op, mut used) }
+            opt_collect_term(b.term, mut used)
         }
         let removed: u64 = 0
         let bi: u64 = 0
         while bi < f.blocks.len() {
-            let blk = f.blocks[bi].clone()
-            let kept: Vec<SsaInst> = []
-            let ii: u64 = 0
-            while ii < blk.insts.len() {
-                let inst = blk.insts[ii].clone()
-                let drop_it = false
-                if opt_is_pure(inst.op.clone()) {
-                    if inst.dst is Option.Some(dst) {
+            let any_dead = false
+            let scan: u64 = 0
+            while scan < f.blocks[bi].insts.len() {
+                if opt_is_pure(f.blocks[bi].insts[scan].op) {
+                    if f.blocks[bi].insts[scan].dst is Option.Some(dst) {
                         if dst.id.to_u64() >= used.len() || !used[dst.id.to_u64()] {
-                            drop_it = true
+                            any_dead = true
+                            break
                         }
                     }
                 }
-                if drop_it {
-                    removed += 1
-                } else {
-                    kept.push(inst)
-                }
-                ii += 1
+                scan += 1
             }
-            f.blocks[bi].insts = kept
+            if any_dead {
+                let kept: Vec<SsaInst> = []
+                let ii: u64 = 0
+                while ii < f.blocks[bi].insts.len() {
+                    let drop_it = false
+                    if opt_is_pure(f.blocks[bi].insts[ii].op) {
+                        if f.blocks[bi].insts[ii].dst is Option.Some(dst) {
+                            if dst.id.to_u64() >= used.len() || !used[dst.id.to_u64()] {
+                                drop_it = true
+                            }
+                        }
+                    }
+                    if drop_it {
+                        removed += 1
+                    } else {
+                        kept.push(f.blocks[bi].insts[ii].clone())
+                    }
+                    ii += 1
+                }
+                f.blocks[bi].insts = kept
+            }
             bi += 1
         }
         stats.dce_removed += removed
