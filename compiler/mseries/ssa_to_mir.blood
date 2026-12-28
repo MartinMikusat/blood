@@ -29,6 +29,8 @@ priv struct LmirState {
     priv next_fpr: u32
     priv next_tramp: u32
     priv has_calls: bool
+    priv outgoing_arg_bytes: u64 = 0
+    priv has_stack_params: bool = false
 }
 
 priv fn lmir_ty_of(st: LmirState, v: SsaVal) -> SsaTy {
@@ -236,26 +238,51 @@ priv fn lmir_edge_pairs(st: LmirState, params: Vec<SsaBlockParam>, args: Vec<Ssa
     pairs
 }
 
-/// Moves call arguments into `X0..X7`/`V0..V7` (separate int and float counters).
-priv fn lmir_setup_call_args(mut insts: Vec<MInst>, mut st: LmirState, args: Vec<SsaVal>) {
-    let int_idx: u32 = 0
-    let fp_idx: u32 = 0
-    let i: u64 = 0
-    while i < args.len() {
-        let a = args[i]
-        if ssa_ty_is_float(lmir_ty_of(st, a)) {
-            if fp_idx < 8 {
-                lmir_emit_copy(mut insts, mut st, LmirReg.FP { id: fp_idx }, lmir_reg_of(st, a))
-            }
-            fp_idx += 1
-        } else {
-            if int_idx < 8 {
-                lmir_emit_copy(mut insts, mut st, LmirReg.GP { id: int_idx }, lmir_reg_of(st, a))
-            }
-            int_idx += 1
+/// Integer and FP arguments have independent register banks but share stack slots.
+priv struct ArgumentLayout {
+    priv int_idx: u32 = 0
+    priv fp_idx: u32 = 0
+    priv stack_idx: u64 = 0
+}
+
+priv fn argument_register(mut layout: ArgumentLayout, ty: SsaTy) -> Option<LmirReg> {
+    if ssa_ty_is_float(ty) {
+        if layout.fp_idx < 8 {
+            let id = layout.fp_idx
+            layout.fp_idx += 1
+            return .Some(LmirReg.FP { id })
         }
-        i += 1
+    } else if layout.int_idx < 8 {
+        let id = layout.int_idx
+        layout.int_idx += 1
+        return .Some(LmirReg.GP { id })
     }
+    .None
+}
+
+priv fn next_stack_offset(mut layout: ArgumentLayout) -> i64 {
+    let offset = layout.stack_idx * 8
+    layout.stack_idx += 1
+    offset.to_i64()
+}
+
+priv fn lmir_setup_call_args(mut insts: Vec<MInst>, mut st: LmirState, args: Vec<SsaVal>) {
+    let layout = ArgumentLayout {}
+    let sp = MReg.Phys { id: 31 }
+    for a in args {
+        let ty = lmir_ty_of(st, a)
+        if argument_register(mut layout, ty) is .Some(reg) {
+            lmir_emit_copy(mut insts, mut st, reg, lmir_reg_of(st, a))
+        } else {
+            let off = next_stack_offset(mut layout)
+            if ssa_ty_is_float(ty) {
+                insts.push(MInst.FStore { src: MFReg.Virt { id: a.id }, base: sp, offset: off, is_f32: ty == SsaTy.F32 })
+            } else {
+                insts.push(MInst.Store { width: MWidth.B8, src: MReg.Virt { id: a.id }, base: sp, offset: off })
+            }
+        }
+    }
+    st.outgoing_arg_bytes = std.num.max(st.outgoing_arg_bytes, align_up(layout.stack_idx * 8, 16))
 }
 
 /// Whether a float copy between `dst` and `src` is single precision.
@@ -576,10 +603,10 @@ priv fn lmir_lower_cast(mut insts: Vec<MInst>, mut st: LmirState, op: SsaCastOp,
                 _ => insts.push(MInst.Mov { dst: dg, src: sg })
             }
         }
-        SsaCastOp.Sitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: true })
-        SsaCastOp.Uitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: false })
-        SsaCastOp.FptosiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: true, round_away: false })
-        SsaCastOp.FptouiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: false, round_away: false })
+        SsaCastOp.Sitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: true, is_f32: ty == SsaTy.F32 })
+        SsaCastOp.Uitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: false, is_f32: ty == SsaTy.F32 })
+        SsaCastOp.FptosiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: true, round_away: false, is_f32: src_ty == SsaTy.F32 })
+        SsaCastOp.FptouiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: false, round_away: false, is_f32: src_ty == SsaTy.F32 })
         SsaCastOp.Fext => lmir_lower_float_width(mut insts, mut st, src, dst)
         SsaCastOp.Ftrunc => lmir_lower_float_width(mut insts, mut st, src, dst)
         SsaCastOp.Bitcast => {
@@ -722,33 +749,23 @@ priv fn lmir_lower_switch(mut insts: Vec<MInst>, mut st: LmirState, mut tramps: 
     term
 }
 
-/// Entry-block prologue: incoming `X0..X7`/`V0..V7` into the parameter virtual registers;
-/// parameters beyond the eighth of their kind load from the caller's stack argument area.
+/// The frame record occupies 16 bytes between X29 and the caller's SP.
 priv fn lmir_entry_prologue(mut insts: Vec<MInst>, mut st: LmirState, f: SsaFunc) {
-    let int_idx: u32 = 0
-    let fp_idx: u32 = 0
-    let i: u64 = 0
-    while i < f.params.len() {
-        let p = f.params[i]
-        if ssa_ty_is_float(p.ty) {
-            if fp_idx < 8 {
-                lmir_emit_copy(mut insts, mut st, LmirReg.F { id: p.val.id }, LmirReg.FP { id: fp_idx })
-            } else {
-                let off = ((fp_idx - 8) * 8).to_i64()
-                insts.push(MInst.FLoad { dst: MFReg.Virt { id: p.val.id }, base: MReg.Phys { id: 31 }, offset: off, is_f32: p.ty == SsaTy.F32 })
-            }
-            fp_idx += 1
+    let layout = ArgumentLayout {}
+    let fp = MReg.Phys { id: 29 }
+    for p in f.params {
+        if argument_register(mut layout, p.ty) is .Some(reg) {
+            lmir_emit_copy(mut insts, mut st, lmir_reg_of(st, p.val), reg)
         } else {
-            if int_idx < 8 {
-                lmir_emit_copy(mut insts, mut st, LmirReg.G { id: p.val.id }, LmirReg.GP { id: int_idx })
+            let off = 16 + next_stack_offset(mut layout)
+            if ssa_ty_is_float(p.ty) {
+                insts.push(MInst.FLoad { dst: MFReg.Virt { id: p.val.id }, base: fp, offset: off, is_f32: p.ty == SsaTy.F32 })
             } else {
-                let off = ((int_idx - 8) * 8).to_i64()
-                insts.push(MInst.Load { width: lmir_width(p.ty), dst: MReg.Virt { id: p.val.id }, base: MReg.Phys { id: 31 }, offset: off })
+                insts.push(MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: p.val.id }, base: fp, offset: off })
             }
-            int_idx += 1
         }
-        i += 1
     }
+    st.has_stack_params = layout.stack_idx > 0
 }
 
 /// Verifies `f` as semantic-free SSA, then lowers it to MIR with dense block ids
@@ -819,7 +836,9 @@ pub fn ssa_lower_to_mir(f: SsaFunc) -> MirFunc fails { SsaVerifyError } {
         next_vfreg: next_vfreg,
         frame_size: 0,
         saved_gprs: [],
-        has_calls: has_calls
+        has_calls: has_calls,
+        outgoing_arg_bytes: st.outgoing_arg_bytes,
+        has_stack_params: st.has_stack_params
     }
 }
 
