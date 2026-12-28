@@ -167,21 +167,113 @@ Measured on macOS ARM64 with the Stage 2 zero-LLVM compiler output (`/tmp/final-
 
 ### 7.2 Ranked Runtime Optimization TODOs
 
-1. **[ ] Cross-function inlining of hot small helpers**
-   - Inline hot small helpers (vector accessors, string and buffer helpers, tiny math helpers) in Semantic SSA.
-   - **Acceptance check:** `vec_sort_hash` drops from 8.17× to `<= 2.0×` LLVM; `blood_slice` total drops from 6.4× to `<= 2.0×` LLVM; all 8 kernel hashes and all 3 `blood_slice` hashes keep exact LLVM parity; Stage 2 self-host builds and runs cleanly with zero LLVM.
+**Verified baseline in `compiler/mseries/` today:** already implements `LC_DYLD_CHAINED_FIXUPS`, `X18` platform reservation, `stp`/`ldp` for `saved_gprs`, `fcvtas`, `crc32*`/`sha256*`, and safe `ldar`/`stlr` (no `ldapr`).
+
+#### Tier 1 — High ROI (Close Core Gaps vs LLVM)
+
+1. **[ ] Weighted hot-call-site inlining, cold-path outlining, and `str`/`Arena` SSA passes**
+   - *Target:* `compiler/mseries/ssa_inline.blood`, `compiler/mseries/ssa_opt.blood`, `compiler/mseries/ssa_opt_passes.blood`.
+   - Inline hot small helpers (vector accessors, string and buffer helpers, tiny math helpers) weighted by loop depth and call frequency. Outline cold `fails`/trap blocks and eliminate redundant `str` SSO checks and `Arena` TLS traffic in Semantic SSA.
+   - **Acceptance check:** `vec_sort_hash` drops from 8.17× to `<= 2.0×` LLVM; `blood_slice` total drops from 6.4× to `<= 2.0×` LLVM; `arena_scratch` drops from 2.51× to `<= 1.3×` LLVM; all 8 kernel hashes and 3 `blood_slice` hashes keep exact LLVM parity; pass fire counts `> 0`; Stage 2 self-host builds and runs cleanly with zero LLVM.
 2. **[ ] Native Apple Silicon NEON vector emission for `Simd` ops**
-   - Replace scalar lane-by-lane lowering for `Simd` binary, unary, and lane ops with native ARM64 NEON vector instructions.
-   - **Acceptance check:** `fp_simd_dot` drops from 2.71× to `<= 1.2×` LLVM with exact hash parity and native vector instructions visible in disassembly.
+   - *Target:* `compiler/mseries/a64_simd.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/mir_emit.blood`.
+   - Replace scalar lane-by-lane lowering for `Simd` binary, unary, and lane ops with native NEON vector instructions. Emit full-width `mov v.16b`, `tbl.16b`, `shrn`, `udot`/`sdot`, and paired `stp`/`ldp d` saves for `saved_doubles`.
+   - **Acceptance check:** `fp_simd_dot` drops from 2.71× to `<= 1.2×` LLVM with exact hash parity and native vector instructions (plus paired `stp`/`ldp d` where live) visible in `otool -tV`.
 3. **[ ] Loop-level register promotion, LICM, and bounds-check hoisting**
+   - *Target:* `compiler/mseries/ssa_cfg_opt.blood`, `compiler/mseries/ssa_opt_passes.blood`, `compiler/mseries/mir_opt.blood`.
    - Promote hot loop-carried values to registers, hoist loop-invariant computations, and hoist proven bounds checks out of loops.
    - **Acceptance check:** `bounds_sum` drops from 3.55× to `<= 1.3×` LLVM; `str_sso_scan` drops from 2.57× to `<= 1.3×` LLVM; trap parity (`trap_bounds`, `trap_overflow`) stays intact.
-4. **[ ] Expand external test and benchmark coverage**
-   - Add representative apps, benchmarks, and differential parity corpora once scouting completes (`@suite-scout` findings pending).
-   - **Acceptance check:** Build and run each selected target with Stage 2 zero-LLVM `--backend mseries` and verify exact exit-code and output parity against LLVM.
 
-### 7.3 Non-Blocking Correctness Follow-Up
+#### Tier 2 — Register Allocation, Frame Layout, and M-Series Scheduling
 
-- **[ ] Zero non-view owning `BirOp.CellLoad` slots**
-  - Match `compiler/llvm/llvm_rt_glue.blood`, which calls `zero_value` after loading a non-view `BirOp.CellLoad` whose type satisfies `owns_buf`.
-  - **Acceptance check:** Add a minimal regression test in `compiler/mseries/` verifying that a non-view owning `BirOp.CellLoad` zeroes the source cell slot, and pass `compiler/mseries/` tests and check.
+4. **[ ] Hot-spill packing `< 0x1f8`, Darwin 128 B red-zone leaf frames, and CFG shrink-wrapping**
+   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/mir_emit.blood`.
+   - Sort spill slots by dynamic loop weight so hot spills pack inside `[sp/x29, #0..0x1f8]` (504 B `stp`/`ldp` direct range) instead of size/index order. Fold `sub sp` into `stp x29, x30, [sp, #-N]!` when `bytes <= 504`, use the Darwin 128 B red zone for call-free leaf frames needing small slots, and shrink-wrap call-free fast switch arms to skip `stp`/`ldp x19..x28`.
+   - **Acceptance check:** Zero frame-offset regressions; `sp` load/store and static prologue instruction counts drop in `otool -tV` on `vec_sort_hash` and `blood_slice`; `trap_bounds`, `trap_overflow`, and native `std`/`compiler` tests pass.
+5. **[ ] Live-range splitting, macro-op fusion scheduling, and integer division fast paths**
+   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/mir_opt.blood`, `compiler/mseries/mir_emit.blood`.
+   - Split live intervals around loops and calls with copy coalescing. Keep `adds`/`subs`/`ands`/`cmp`/`tst` + `b.cc` and ALU + `cbz`/`cbnz` adjacent for macro-op fusion, avoid GPR↔FPR bounces inside loops (`>= 7 c` Firestorm roundtrip), pair adjacent loads/stores with `ldp`/`stp`, and emit Lemire `fastmod`/`fastrange` plus guarded 64-bit `udiv`/`sdiv` fast paths.
+   - **Acceptance check:** Interleaved ABBA 1T retired instructions and uncontended cycles improve with zero spill growth on hot procs (target `>= 3.8 IPC` on P-cores); `otool -tV` confirms fused pairs and no `___udivti3` on hot paths.
+
+#### Tier 3 — Zero-LLVM Crypto Coverage and Launch Layout
+
+6. **[ ] Native Apple Silicon crypto stubs (`AES`, `SHA-1`, `SHA-512`, `GHASH`, `PMULL`)**
+   - *Target:* `compiler/mseries/a64_simd.blood`, `compiler/mseries/rt_extra.blood`, `compiler/mseries/bir_to_ssa.blood`.
+   - Extend native emission beyond `crc32*` and `sha256*` to cover `aese`/`aesmc` (keeping `aese+aesmc` and `aese+eor` adjacent), `aesd`/`aesimc`, `pmull` (+ `pmull+eor`), `sha1*`, and `sha512*` to retire the remaining LLVM fallback ops in §2.2 and §2.3.
+   - **Acceptance check:** Differential bit-exact test vectors match the LLVM oracle for SHA-1, SHA-512, AES-CTR, GHASH, and PMULL with `BLOOD_CC=/nonexistent`.
+7. **[ ] Deterministic hot-first Mach-O function ordering**
+   - *Target:* `compiler/mseries/macho.blood`.
+   - Replace pure alphabetical function sorting with deterministic entry/hot-first, cold-last bucketed placement while keeping symbol-name tie-breaking for reproducible bootstrap hashes.
+   - **Acceptance check:** Minor page faults (`/usr/bin/time -l` or `xctrace`) and cold-start wall time drop on the self-hosted `blood` CLI; `sha256(stage2) == sha256(stage3)` stays identical.
+
+#### Tier 4 — Conditional / Deferred (Do Not Prioritize Yet)
+
+- **SME `FMOPA`:** Add `smstart`/`smstop`, `ZA0..ZA3`, and `d_model >= 64` streaming kernels only when Blood targets dense GEMM/tensor workloads.
+- **`LDAPR` (RCpc):** Gate behind a store-load ordering audit and tests proving no lock-free queue or Chase-Lev deque relies on `LDAR` RCsc semantics (keep `LDAR` on ambiguous edges; measure gain first).
+- **Late peepholes (`ccmp`, `TABLE_DELTA16`, `DC ZVA`):** Pre-screen for `> 0` live fires on real workloads; delete zero-fire hooks.
+
+### 7.3 Correctness & Regression Follow-Ups
+
+1. **[ ] Fix `bsqlite` write/page-encode miscompilation (`mseries`)**
+   - Any `CREATE TABLE` + `INSERT` writes a corrupt 8192 B database while returning `rc=0`. `bsqlitecli` built with `mseries` reads LLVM's database cleanly (`1\tabc`), but LLVM's `bsqlitecli` rejects the `mseries`-written database with `bsqlite: corrupt page, cell, or record`.
+   - *Minimal repro:* `CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT); INSERT INTO t VALUES (1, 'abc');`
+   - **Acceptance check:** Databases created by `mseries`-built `bsqlitecli` open and query identically under LLVM-built `bsqlitecli` (and reverse), with a minimal regression test in `compiler/mseries/`.
+2. **[ ] Fix `gzip.encode.text` and `gzip.encode.binary` miscompilation (`mseries`)**
+   - Both workloads produce wrong compressed bytes and CRCs (ratios drop `3.67:1 → 1.69:1` and `2.56:1 → 1.74:1`) while still decoding back to the exact plaintext CRC, pointing to a bug in the LZ77 match, hash, or bit-packing path.
+   - *Minimal repro:* Run `bench.compress.run.main` built with `--backend mseries` and compare compressed CRCs against LLVM (`2779996378` vs `1709273547` on `gzip.encode.text`; `3324122971` vs `4025399385` on `gzip.encode.binary`).
+   - **Acceptance check:** Compressed CRCs and ratios match LLVM bit-for-bit on all `bench.compress.run` rows, with a minimal regression test in `compiler/mseries/`.
+3. **[ ] Investigate `bench.compress.run` 8× peak RSS and 87× `brotli.decode.text` slowdown**
+   - Peak RSS jumps from `27 MiB` (LLVM) to `218 MiB` (`mseries`). `brotli.decode.text` drops from `960 MB/s` (LLVM) to `11 MB/s` (`mseries`, 87.3× slower).
+   - **Acceptance check:** Profile both regressions before patching; cut peak RSS back toward `<= 1.5×` LLVM and close `brotli.decode.text` below `<= 3.0×` LLVM (with CRC parity intact).
+4. **[ ] Zero non-view owning `BirOp.CellLoad` slots**
+   - Match `compiler/llvm/llvm_rt_glue.blood`, which calls `zero_value` after loading a non-view `BirOp.CellLoad` whose type satisfies `owns_buf`.
+   - **Acceptance check:** Add a minimal regression test in `compiler/mseries/` verifying that a non-view owning `BirOp.CellLoad` zeroes the source cell slot, and pass `compiler/mseries/` tests and check.
+
+### 7.4 Expanded Test Suites & Parity Gates
+
+#### Live Stage 2 Zero-LLVM Smoke Tests (`s2 mseries` vs `s1 llvm`, `BLOOD_JOBS=4`, default 8 MB stack)
+
+All 5 targets built cleanly on both compilers and passed `codesign --verify --strict`:
+
+| Target | Domain | Build `s1` LLVM / `s2` `mseries` | Size LLVM / `mseries` | Parity | Notes |
+|---|---|---:|---:|---|---|
+| `apps/bhash` (`bhash.main`) | Crypto (SHA-256, BLAKE3) | 22s total (both) | 942 K / 2.3 M | **PASS** | Bit-exact on 12 KB and 512 KB inputs (`0.005–0.013s`) |
+| `apps/bjq` (`bjq.main`) | JSON filter/eval, regex, FFI | 13.39s / 44.77s | 3.2 M / 9.4 M | **PASS** | `filter`, `recurse`, and 500-item `big` bit-exact (`0.005–0.009s` warm) |
+| `apps/bawk2` (`bawk2.main`) | Bytecode VM, regex ERE | 14.95s / 35.16s | 2.3 M / 5.9 M | **PASS** | 5,000-line `agg+regex` and `gsub` bit-exact (`0.008–0.009s` warm) |
+| `apps/bsqlite` (`bsqlitecli.main`) | SQLite 3 storage/WAL | 36.50s / 107.75s | 4.3 M / 12 M | **FAIL** | `SELECT 1+2, 'hi'` passes; `CREATE TABLE`+`INSERT` writes corrupt 8192 B DB (`rc=0`) |
+| `bench/compress` (`bench.compress.run.main`) | Codecs (zstd, gzip, brotli) | 7.92s / 19.70s | 1.0 M / 2.4 M | **FAIL** | `gzip.encode.text`/`binary` CRC mismatch; peak RSS `27 MiB → 218 MiB` |
+
+`bench.compress.run` throughput and CRC snapshot:
+
+| Row | LLVM MB/s (CRC) | `mseries` MB/s (CRC) | Ratio (LLVM / `mseries`) | CRC Match |
+|---|---:|---:|---:|---|
+| `zstd.decode.bvr` | 2056 (`3151500025`) | 185 (`3151500025`) | 11.1× | Yes |
+| `zstd.encode.bvr` | 338 (`2801514483`) | 103 (`2801514483`) | 3.3× | Yes |
+| `gzip.decode.text` | 2493 (`4020066200`) | 129 (`4020066200`) | 19.3× | Yes (coded `33654 → 73104`) |
+| `gzip.encode.text` | 212 (`2779996378`) | 28 (`1709273547`) | 7.6× | **NO** |
+| `gzip.encode.binary` | 170 (`3324122971`) | 27 (`4025399385`) | 6.3× | **NO** |
+| `gzip.encode.random` | 6083 (`962138585`) | 898 (`962138585`) | 6.8× | Yes |
+| `brotli.decode.text` | 960 (`2957665705`) | 11 (`2957665705`) | **87.3×** | Yes |
+
+#### Ranked Verification Suites to Adopt
+
+| Rank | Verification Gate | What It Catches | Acceptance Check |
+|---:|---|---|---|
+| 1 | Wire `--backend mseries` into `tools/diff-fuzz` (with `ddmin` reducer) | Regalloc/spill bugs (`> 24` live locals), nested aggregates, multi-return, closures, SIMD, cross-package ABI | `tools/diff-fuzz` runs `mseries` vs LLVM with zero unreduced mismatches |
+| 2 | Standalone `runtime_soundness_matrix` | IEEE-754 edge cases, `i128`/`u128`, packed/aligned structs, unions, `defer`/CFG, SIMD, aliasing/DSE, varargs | `<subtest>=<fnv64>` output matches LLVM byte-for-byte across `--opt 0/1/2/3` |
+| 3 | Bidirectional LLVM ↔ `mseries` `cdylib` ABI fuzz + C variadics | ARM64 HFA/HVA, odd-size structs, tuple returns, `i128`, and C `va_list` mismatches both directions | Both cross-link directions and C variadic oracle match LLVM exactly |
+| 4 | Real-app parity matrix (`apps/*`, `bench/*`, `blood_slice`, `blood_slicer_ui`) | End-to-end compile, output, peak RSS, and `__text` size regressions across real apps | Standing parity gate covering `bhash`, `bjq`, `bawk2`, `bsqlitecli`, `bench/compress`, and slicer targets |
+| 5 | Batched stdlib and codec sweeps (`blood-test-batched` + `bench/`) | Broad stdlib defects and MB/s gaps across codecs, JSON, crypto, hash, math, regex, and strings | Zero test failures and tracked throughput ratios vs LLVM |
+| 6 | `mir_torture` stack/spill stress tests in `compiler/mseries/` | Large frames, guard-page probing, deep recursion, loop back-edge spills, 16 B SP alignment | All torture tests pass under default 8 MB stack |
+| 7 | Silent-drop and refusal audit (`BirOp` flags + negative trap/refusal matrix) | Ignored lowering flags and false-accepts | Differential trap/refusal parity matches LLVM |
+| 8 | Codegen determinism check (`BLOOD_JOBS=1` vs `4`) | Non-deterministic parallel emission or map-order drift | Byte-identical output binaries/hashes across job counts |
+| 9 | Fail-closed refusal census | Hidden fallback/reject regressions masked by green runs | Census reports zero unexpected LLVM fallbacks in `--backend mseries` |
+
+#### High-Value Blood Target Groups
+
+- **Text, regex, VMs:** `apps/bawk2`, `apps/bgrep`, `apps/bsed`, `apps/bdiff`, `apps/bbat`, `apps/bwc`, `apps/bsort`, `pkg/regex`, `pkg/diff`, `pkg/lua`, `pkg/tree_sitter`.
+- **Data and codecs:** `apps/bjq`, `apps/bcsv`, `apps/btoml`, `bench/jsonbench`, `pkg/arrow`, `pkg/parquet`, `pkg/cbor`, `pkg/msgpack`, `pkg/yaml`, `pkg/toml`.
+- **Compression and archives:** `bench/compress`, `pkg/brotli`, `pkg/lz4`, `pkg/snappy`, `pkg/xz`, `pkg/tar`, `pkg/zip`.
+- **Storage and databases:** `apps/bsqlite`, `bench/bsqlite/native`, `pkg/bsqlite`, `pkg/sql`, `pkg/kv`, `pkg/pg`, `pkg/redis`.
+- **Crypto, networking, concurrency:** `apps/bhash`, `pkg/tls`, `pkg/crypto`, `tools/wycheproof`, `tools/tls-bogo`, `pkg/http`, `pkg/grpc`, `pkg/quic`, `bench/1brc`, `bench/tasks`.
+- **Numerics, UI, FFI, systems:** `blood_slice`, `blood_slicer_ui`, `pkg/audio`, `pkg/image`, `pkg/math`, `pkg/blas`, `pkg/ui` (batched only), `pkg/terminal`, `pkg/binfmt`, `pkg/abi`, `pkg/objc`, `examples/c-host`, `examples/c-library`.
