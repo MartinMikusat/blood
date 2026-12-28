@@ -1,0 +1,915 @@
+/// Role: bounded per-thread flight recorder and little-endian BTR1 snapshot writer.
+/// Wiring: runtime TLS, manual instrumentation, compiler hooks and process teardown.
+namespace std.rt;
+
+pub const TRACE_REC_AUTO_SPAN: u8 = 1u8;
+pub const TRACE_REC_MANUAL_SPAN: u8 = 2u8;
+pub const TRACE_REC_INSTANT: u8 = 3u8;
+pub const TRACE_REC_FLOW_START: u8 = 4u8;
+pub const TRACE_REC_FLOW_STEP: u8 = 5u8;
+pub const TRACE_REC_FLOW_END: u8 = 6u8;
+pub const TRACE_REC_ASYNC_INTERVAL: u8 = 7u8;
+pub const TRACE_REC_COUNTER: u8 = 8u8;
+pub const TRACE_FLAG_NONE: u8 = 0u8;
+pub const TRACE_FLAG_DEADLINE: u8 = 1u8;
+pub const TRACE_FLAG_HITCH: u8 = 2u8;
+pub const TRACE_FLAG_UNWOUND: u8 = 4u8;
+pub const TRACE_FLAG_GPU: u8 = 8u8;
+pub const TRACE_CLOCK_UNKNOWN: u32 = 0u32;
+pub const TRACE_CLOCK_UPTIME_RAW: u32 = 1u32;
+pub const TRACE_CLOCK_MONOTONIC: u32 = 2u32;
+pub const TRACE_CLOCK_QPC: u32 = 3u32;
+
+// TraceGlobal. TG_SNAPSHOT and TG_IDS belong exclusively to the snapshot writer.
+priv const TG_MONO: u64 = 0
+priv const TG_WALL: u64 = 8
+priv const TG_PID: u64 = 16
+priv const TG_BASE: u64 = 24
+priv const TG_MIN: u64 = 32
+priv const TG_FLOW: u64 = 40
+priv const TG_DROPPED: u64 = 48
+priv const TG_BUSY: u64 = 56
+priv const TG_KEY: u64 = 64
+priv const TG_COUNT: u64 = 72
+priv const TG_CLOCK: u64 = 80
+priv const TG_IMAGE: u64 = 88
+priv const TG_FREQ: u64 = 104
+priv const TG_THREADS: u64 = 128
+priv const TG_RETIRED_OVERWRITTEN: u64 = 2176
+priv const TG_RETIRED_SUPPRESSED: u64 = 2184
+priv const TG_RETIRED_OVERFLOW: u64 = 2192
+priv const TG_DROPPED_THREADS: u64 = 2200
+priv const TG_REGISTRY: u64 = 2208
+priv const TG_LOSS: u64 = 2216
+priv const TG_PATH: u64 = 4096
+priv const TG_SITES: u64 = 8192
+priv const MAX_MANUAL_SITES: u64 = 1024
+priv const TG_SNAPSHOT: u64 = TG_SITES + MAX_MANUAL_SITES * 128
+priv const TG_IDS: u64 = TG_SNAPSHOT + 256 * 8
+priv const TG_INDEX: u64 = TG_IDS + MAX_MANUAL_SITES * 8
+priv const TG_SPARES: u64 = TG_INDEX + MAX_MANUAL_SITES * 8
+priv const TG_BYTES: u64 = TG_SPARES + 256 * 8
+
+// TraceThread. The writer owns the two cursors. The flusher alone touches
+// the compact snapshot, so section sizes and loss counts describe the same read.
+priv const TT_OWNER: u64 = 0
+priv const TT_TID: u64 = 8
+priv const TT_ALIVE: u64 = 16
+priv const TT_SUPPRESSED: u64 = 24
+priv const TT_OVERFLOW: u64 = 32
+priv const TT_MANUAL_HW: u64 = 40
+priv const TT_AUTO_HW: u64 = 48
+priv const TT_MANUAL_NEXT: u64 = 56
+priv const TT_AUTO_NEXT: u64 = 64
+priv const TT_OVERFLOW_ADDR: u64 = 72
+priv const TT_STATS: u64 = 128
+priv const TT_STACK: u64 = 4096
+priv const TT_MANUAL: u64 = 8192
+priv const TT_AUTO: u64 = TT_MANUAL + 262144
+priv const TT_COPY: u64 = TT_AUTO + 262144
+priv const TT_BYTES: u64 = TT_COPY + 524288
+
+@inline(always)
+priv fn trace_load(p: u64) -> u64 { std.rt.atomic_load_at<u64>(p, .SeqCst) }
+
+@inline(always)
+priv fn trace_store(p: u64, v: u64) { std.rt.atomic_store_at<u64>(p, v, .SeqCst) }
+
+priv fn trace_claim(p: u64, old: u64, next: u64) -> bool {
+    std.rt.atomic_cas_at<u64>(p, old, next, .SeqCst, .SeqCst).1
+}
+
+@overflow(wrap)
+priv fn trace_inc(p: u64) -> u64 {
+    std.rt.atomic_fetch_add_at<u64>(p, 1, .SeqCst) + 1
+}
+
+priv fn trace_map(bytes: u64) -> u64 {
+    if std.os.target_os() >= 2 { return 0 }
+    let p = provide { RtSys } {
+        RtSys.mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+    }
+    if p == MAP_FAILED { 0 } else { p }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service TraceSys {
+    fn env(key: u64) -> u64 = "getenv"
+    fn open_path(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
+    fn rename_path(src: u64, dst: u64) -> i32 = "rename"
+    fn unlink_path(path: u64) -> i32 = "unlink"
+    fn close(fd: i32) -> i32 = "close"
+    @c_symbol("blood_rt_trace_exit") fn exit_cb() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_trace_tls_dtor") fn destructor() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_trace_atfork_child") fn child() -> std.ffi.CFn<u64>
+}
+
+priv fn trace_hooks(g: u64) -> bool {
+    if false {
+        blood_rt_trace_exit()
+        trace_tls_dtor(0)
+        trace_atfork_child()
+    }
+    let cb = provide { TraceSys } { TraceSys.exit_cb() }
+    let child = provide { TraceSys } { TraceSys.child() }
+    let dtor = provide { TraceSys } { TraceSys.destructor() }
+    if provide { LockdepAtforkSys } { LockdepAtforkSys.atfork(.None, .None, .Some(child)) } != 0 { return false }
+    if provide { RtProfAtExit } { RtProfAtExit.atexit(cb) } != 0 { return false }
+    if std.os.linux() {
+        let key = 0u32
+        if provide { LockdepPthreadLinux } { LockdepPthreadLinux.key_create(mut key, dtor) } != 0 { return false }
+        rt_store_u64(g, TG_KEY, key.to_u64() + 1)
+    } else {
+        let key = 0u64
+        if provide { LockdepPthreadMac } { LockdepPthreadMac.key_create(mut key, dtor) } != 0 { return false }
+        rt_store_u64(g, TG_KEY, key + 1)
+    }
+    let handle = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT }
+    let fp = rt_dlsym_optional(handle, "dladdr")
+    if fp != 0 {
+        let info = ProfDlInfo { words: [0u64; 4] }
+        if provide { RtProfBacktrace } { RtProfBacktrace.call_dladdr(fp, cb, mut info) } != 0 {
+            rt_store_u64(g, TG_BASE, info.words[1])
+        }
+    }
+    true
+}
+
+priv fn trace_bind(g: u64, t: u64) -> bool {
+    let k = rt_load_u64(g, TG_KEY)
+    if k == 0 { return false }
+    let value: std.Option<ThreadPtr> = if t == 0 { .None } else { .Some(thread_ptr(t)) }
+    if std.os.linux() {
+        provide { LockdepPthreadLinux } { LockdepPthreadLinux.setspecific((k - 1).to_u32(), value) } == 0
+    } else {
+        provide { LockdepPthreadMac } { LockdepPthreadMac.setspecific(k - 1, value) } == 0
+    }
+}
+
+// === Section: Lifetime (trace_global) ===
+
+priv const TG_OFF: u64 = 112
+
+priv fn trace_guard() -> bool {
+    if trace_load(root_at(ROOT_TRACE_STATE)) == 1 {
+        let _ = rt_trace_thread_ptr()
+    }
+    let flags = tls_get(TLS_FLAGS)
+    if (flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return false }
+    tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+    true
+}
+
+priv fn trace_leave() {
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_TRACE_ACTIVE ^ 0xffff_ffff_ffff_ffffu64))
+}
+
+priv fn trace_clock() -> u32 {
+    if std.os.linux() { TRACE_CLOCK_MONOTONIC }
+    else if std.os.target_os() == 1 { TRACE_CLOCK_UPTIME_RAW }
+    else if std.os.target_os() == 2 { TRACE_CLOCK_QPC }
+    else { TRACE_CLOCK_UNKNOWN }
+}
+
+priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64) -> u64 {
+    if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
+    let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
+    if g == 0 { return 1 }
+    if g != prev && !trace_hooks(g) {
+        let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) }
+        return 1
+    }
+    rt_memcpy(g, TG_PATH, path, 0, n)
+    rt_store_u8(g, TG_PATH + n, 0)
+    let raw_pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+    let pid = raw_pid.to_u64()
+    let mono = monotonic_ns()
+    rt_store_u64(g, TG_PID, pid)
+    // Fixed BTR1 fallback until the linker supplies a build ID.
+    rt_store_u64(g, TG_IMAGE, 0x31525442)
+    rt_store_u64(g, TG_IMAGE + 8, 0)
+    rt_store_u64(g, TG_MONO, mono)
+    rt_store_u64(g, TG_WALL, wall_ns().to_u64())
+    rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())
+    rt_store_u64(g, TG_FREQ, 1_000_000_000)
+    rt_store_u64(g, TG_MIN, threshold)
+    trace_store(g + TG_OFF, 0)
+    g
+}
+
+priv fn trace_from_env() -> u64 {
+    if std.os.target_os() >= 2 { return 1 }
+    let path = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_OUT\0")) }
+    if path == 0 { return 1 }
+    let n = 0u64
+    while n < 4096 && rt_load_u8(path, n) != 0 { n = n + 1 }
+    trace_configure(0, path, n, 100_000)
+}
+
+// Mapped globals are page aligned. Publish the PID and busy tag in one CAS.
+priv fn trace_init_tag() -> u64 {
+    if std.os.target_os() >= 2 { return 2 }
+    let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+    (pid.to_u64() << 2) | 2
+}
+
+priv fn trace_ready(g: u64) -> bool { g >= 4096 && (g & 3) == 0 }
+
+priv fn trace_global() -> u64 {
+    let at = root_at(ROOT_TRACE_STATE)
+    loop {
+        let g = trace_load(at)
+        if trace_ready(g) { return if trace_load(g + TG_OFF) == 0 { g } else { 0u64 } }
+        if g == 1 { return 0 }
+        let tag = trace_init_tag()
+        if g == 0 {
+            if !trace_claim(at, 0, tag) { continue }
+            let ready = trace_from_env()
+            if trace_init_tag() != tag || !trace_claim(at, tag, ready) {
+                trace_store(at, 1)
+                return 0
+            }
+            return if ready == 1 { 0u64 } else { ready }
+        }
+        if g != tag {
+            let _ = trace_claim(at, g, 1)
+            return 0
+        }
+        spin_loop_hint()
+    }
+}
+
+/// Install a linked build ID before recording begins.
+pub fn rt_trace_set_image_id(lo: u64, hi: u64) {
+    if !trace_guard() { return () }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return () }
+    while !trace_claim(g + TG_BUSY, 0, 1) { spin_loop_hint() }
+    rt_store_u64(g, TG_IMAGE, lo)
+    rt_store_u64(g, TG_IMAGE + 8, hi)
+    trace_store(g + TG_BUSY, 0)
+}
+
+// The root pointer is the process epoch. A child invalidates it without TLS.
+priv fn rt_trace_thread_ptr() -> u64 {
+    let t = tls_get(TLS_TRACE_STATE)
+    if t == 0 { return 0 }
+    let epoch = trace_load(root_at(ROOT_TRACE_STATE))
+    if epoch == 1 || (t >= 4096 && rt_load_u64(t, TT_OWNER) != epoch) {
+        trace_clear_tls()
+        trace_leave()
+        return 0
+    }
+    t
+}
+
+priv fn trace_register(g: u64) -> u64 {
+    while !trace_claim(g + TG_REGISTRY, 0, 1) { spin_loop_hint() }
+    defer trace_store(g + TG_REGISTRY, 0)
+    let count = trace_load(g + TG_COUNT)
+    let idx = count
+    if count == 256 {
+        idx = 0
+        while idx < count {
+            let old = trace_load(g + TG_THREADS + idx * 8)
+            if trace_load(old + TT_ALIVE) == 0 { break }
+            idx = idx + 1
+        }
+        if idx == count { return 0 }
+    }
+    let slot = g + TG_THREADS + idx * 8
+    let spare = g + TG_SPARES + idx * 8
+    let old = if idx < count { trace_load(slot) } else { rt_load_u64(spare, 0) }
+    let t = if old == 0 { trace_map(TT_BYTES) } else { old }
+    if t == 0 { return 0 }
+    if !trace_bind(g, t) {
+        if idx == count { rt_store_u64(spare, 0, t) }
+        return 0
+    }
+    if idx < count {
+        // Both retained and previously overwritten records disappear with this slot.
+        let lost = trace_load(t + TT_MANUAL_HW) + trace_load(t + TT_AUTO_HW)
+        let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_OVERWRITTEN, lost, .SeqCst)
+        let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_SUPPRESSED, trace_load(t + TT_SUPPRESSED), .SeqCst)
+        let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_OVERFLOW, trace_load(t + TT_OVERFLOW), .SeqCst)
+        zero_bytes(t, TT_STATS)
+    }
+    rt_store_u64(t, TT_OWNER, g)
+    rt_store_u64(t, TT_TID, pool_tid())
+    trace_store(t + TT_ALIVE, 1)
+    trace_store(slot, t)
+    if idx == count { trace_store(g + TG_COUNT, count + 1) }
+    t
+}
+
+priv fn trace_thread(g: u64) -> u64 {
+    let cached = rt_trace_thread_ptr()
+    if cached == 1 { return 0 }
+    if cached >= 4096 { return cached }
+    let t = trace_register(g)
+    if t == 0 {
+        let _ = trace_inc(g + TG_DROPPED_THREADS)
+        tls_set(TLS_TRACE_STATE, 1)
+        return 0
+    }
+    tls_set(TLS_TRACE_DEPTH, 0)
+    tls_set(TLS_TRACE_STACK, t + TT_STACK)
+    tls_set(TLS_TRACE_STATE, t)
+    t
+}
+
+priv fn trace_clear_tls() {
+    tls_set(TLS_TRACE_STATE, 0)
+    tls_set(TLS_TRACE_STACK, 0)
+    tls_set(TLS_TRACE_DEPTH, 0)
+}
+
+pub fn rt_trace_thread_exit() {
+    let t = rt_trace_thread_ptr()
+    // On unbind failure leave retirement to the OS destructor.
+    if t >= 4096 && trace_bind(rt_load_u64(t, TT_OWNER), 0) {
+        trace_store(t + TT_ALIVE, 0)
+    }
+    trace_clear_tls()
+}
+
+@c_fn("blood_rt_trace_tls_dtor")
+priv fn trace_tls_dtor(val: u64) {
+    // OS teardown may already have retired runtime TLS.
+    if val >= 4096 { trace_store(val + TT_ALIVE, 0) }
+}
+
+pub fn rt_trace_atfork_child() {
+    // The inherited path and all descriptors belong to the parent.
+    trace_store(root_at(ROOT_TRACE_STATE), 1)
+}
+
+@c_fn("blood_rt_trace_atfork_child")
+priv fn trace_atfork_child() { rt_trace_atfork_child() }
+
+/// Test sessions own a quiescent runtime. Retain mappings and OS registrations
+/// across sessions. Zero high water makes every old payload unreachable.
+pub fn rt_trace_test_disable() {
+    rt_trace_thread_exit()
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) {
+        trace_store(root_at(ROOT_TRACE_STATE), 1)
+        return ()
+    }
+    trace_store(g + TG_OFF, 1)
+    let i = 0u64
+    while i < 256 {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        if t != 0 {
+            trace_store(g + TG_THREADS + i * 8, 0)
+            zero_bytes(t, TT_STATS)
+            rt_store_u64(g, TG_SPARES + i * 8, t)
+        }
+        i = i + 1
+    }
+    zero_bytes(g + TG_SITES, MAX_MANUAL_SITES * 128)
+    zero_bytes(g + TG_INDEX, MAX_MANUAL_SITES * 8)
+    trace_store(g + TG_RETIRED_OVERWRITTEN, 0)
+    trace_store(g + TG_RETIRED_SUPPRESSED, 0)
+    trace_store(g + TG_RETIRED_OVERFLOW, 0)
+    trace_store(g + TG_DROPPED_THREADS, 0)
+    trace_store(g + TG_COUNT, 0)
+    trace_store(g + TG_FLOW, 0)
+    trace_store(g + TG_DROPPED, 0)
+}
+
+pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
+    let (p, n, _) = rt_str_parts(path)
+    if n == 0 || n >= 4096 || !trace_guard() { return false }
+    defer trace_leave()
+    let i = 0u64
+    while i < n {
+        if rt_load_u8(p, i) == 0 { return false }
+        i = i + 1
+    }
+    rt_trace_test_disable()
+    let at = root_at(ROOT_TRACE_STATE)
+    let prev = trace_load(at)
+    let tag = trace_init_tag()
+    trace_store(at, tag)
+    let g = trace_configure(prev, p, n, min_auto_dur_ns)
+    if tag != trace_init_tag() {
+        trace_store(at, 1)
+        return false
+    }
+    trace_claim(at, tag, g) && trace_ready(g)
+}
+
+pub fn rt_trace_is_active() -> bool {
+    if !trace_guard() { return false }
+    defer trace_leave()
+    trace_global() != 0
+}
+
+pub fn rt_trace_next_flow_id() -> u64 {
+    if !trace_guard() { return 0 }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { 0u64 } else { trace_inc(g + TG_FLOW) }
+}
+
+// === Section: Manual sites (trace_intern) ===
+
+@overflow(wrap)
+priv fn trace_hash(h: u64, p: u64, n: u64) -> u64 {
+    let v = h ^ n
+    let i = 0u64
+    while i < n {
+        v = (v ^ rt_load_u8(p, i).to_u64()) * 1099511628211u64
+        i = i + 1
+    }
+    v
+}
+
+// Reserve private storage first. Publishing a fully initialized pointer with
+// one CAS lets contenders compare bytes without waiting for another writer.
+@overflow(wrap)
+priv fn trace_candidate(g: u64, hash: u64) -> u64 {
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let p = g + TG_SITES + ((hash + i) & 1023) * 128
+        if trace_claim(p, 0, 1) { return p }
+        i = i + 1
+    }
+    0
+}
+
+@overflow(wrap)
+priv fn trace_intern(np: u64, nn: u64, cp: u64, cn: u64) -> u32 {
+    if !trace_guard() { return 0 }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return 0 }
+    if nn > 64 || cn > 32 || (np == 0 && nn != 0) || (cp == 0 && cn != 0)
+        || !str_utf8_valid(np, nn) || !str_utf8_valid(cp, cn) {
+        let _ = trace_inc(g + TG_DROPPED)
+        return 0
+    }
+    let hash = trace_hash(trace_hash(14695981039346656037u64, np, nn), cp, cn)
+    let lengths = nn | (cn << 16)
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let idx = (hash + i) & 1023
+        let slot = g + TG_INDEX + idx * 8
+        let p = trace_load(slot)
+        if p == 0 {
+            let fresh = trace_candidate(g, hash)
+            if fresh == 0 { break }
+            rt_store_u64(fresh, 8, hash)
+            rt_store_u64(fresh, 16, lengths)
+            if nn != 0 { rt_memcpy(fresh, 24, np, 0, nn) }
+            if cn != 0 { rt_memcpy(fresh, 88, cp, 0, cn) }
+            if trace_claim(slot, 0, fresh) { return (idx + 1).to_u32() }
+            trace_store(fresh, 0)
+            p = trace_load(slot)
+        }
+        if rt_load_u64(p, 8) == hash && rt_load_u64(p, 16) == lengths
+            && (nn == 0 || rt_memcmp(p + 24, np, nn) == 0)
+            && (cn == 0 || rt_memcmp(p + 88, cp, cn) == 0) {
+            return (idx + 1).to_u32()
+        }
+        i = i + 1
+    }
+    let _ = trace_inc(g + TG_DROPPED)
+    0
+}
+
+pub fn rt_trace_intern_site(name: str, cat: str) -> u32 {
+    let (np, nn, _) = rt_str_parts(name)
+    let (cp, cn, _) = rt_str_parts(cat)
+    trace_intern(np, nn, cp, cn)
+}
+
+// === Section: Recording (trace_publish) ===
+
+@overflow(wrap)
+priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8,
+    depth: u64, flow: u64, a: u64, b: u64, meta: u64) {
+    let automatic = kind == TRACE_REC_AUTO_SPAN
+    let cursor = if automatic { TT_AUTO_NEXT } else { TT_MANUAL_NEXT }
+    let seq = rt_load_u64(t, cursor) + 1
+    rt_store_u64(t, cursor, seq)
+    let slot = if automatic {
+        t + TT_AUTO + ((seq - 1) & 8191) * 32
+    } else {
+        t + TT_MANUAL + ((seq - 1) & 4095) * 64
+    }
+    trace_store(slot, 0)
+    trace_store(slot + 8, start)
+    trace_store(slot + 16, dur)
+    trace_store(slot + 24, id.to_u64() | (flags.to_u64() << 32) | (kind.to_u64() << 40) | (depth << 48))
+    if !automatic {
+        trace_store(slot + 32, flow)
+        trace_store(slot + 40, a)
+        trace_store(slot + 48, b)
+        trace_store(slot + 56, meta)
+    }
+    trace_store(slot, seq)
+    trace_store(t + (if automatic { TT_AUTO_HW } else { TT_MANUAL_HW }), seq)
+}
+
+pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    if site_id == 0 || !trace_guard() { return 0 }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 || trace_thread(g) == 0 { return 0 }
+    monotonic_ns()
+}
+
+priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
+    if site == 0 || kind == TRACE_REC_AUTO_SPAN || !trace_guard() { return () }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return () }
+    let t = trace_thread(g)
+    if t == 0 { return () }
+    let ts = start
+    let elapsed = dur
+    if kind == TRACE_REC_MANUAL_SPAN {
+        let now = monotonic_ns()
+        if now >= start { elapsed = now - start }
+    } else if kind != TRACE_REC_ASYNC_INTERVAL {
+        ts = monotonic_ns()
+    }
+    trace_publish(t, ts, elapsed, site, kind, flags, tls_get(TLS_TRACE_DEPTH), flow, a, b, meta)
+}
+
+pub fn rt_trace_manual_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if start_ns != 0 {
+        trace_manual(site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+    }
+}
+
+pub fn rt_trace_manual_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    trace_manual(site_id, kind, 0, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+pub fn rt_trace_manual_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    trace_manual(site_id, TRACE_REC_ASYNC_INTERVAL, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+pub fn rt_trace_auto_enter(fn_addr: u64) {
+    if !trace_guard() { return () }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return () }
+    let t = trace_thread(g)
+    if t == 0 { return () }
+    let depth = tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64
+    if depth >= 256 {
+        // Preserve ordinary recursion when stored and unstored frames share an address.
+        if depth == 256 {
+            rt_store_u64(t, TT_OVERFLOW_ADDR, fn_addr)
+        } else if rt_load_u64(t, TT_OVERFLOW_ADDR) != fn_addr {
+            rt_store_u64(t, TT_OVERFLOW_ADDR, 0)
+        }
+        let _ = trace_inc(t + TT_OVERFLOW)
+        if depth < 0xffff_ffffu64 { trace_depth(depth + 1) }
+        return ()
+    }
+    let frame = tls_get(TLS_TRACE_STACK) + depth * 16
+    rt_store_u64(frame, 0, fn_addr)
+    rt_store_u64(frame, 8, monotonic_ns())
+    tls_set(TLS_TRACE_DEPTH, depth + 1)
+}
+
+priv fn trace_depth(logical_depth: u64) {
+    let overflow_count = if logical_depth > 256 { logical_depth - 256 } else { 0u64 }
+    tls_set(TLS_TRACE_DEPTH, logical_depth | (overflow_count << 32))
+}
+
+/// Discard frames above the saved logical depth after a non-local unwind.
+pub fn rt_trace_shadow_reset(depth: u32) {
+    if rt_trace_thread_ptr() < 4096 { return () }
+    if depth.to_u64() <= (tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64) {
+        trace_depth(depth.to_u64())
+    }
+}
+
+@overflow(wrap)
+pub fn rt_trace_auto_exit(fn_addr: u64) {
+    let t = rt_trace_thread_ptr()
+    let packed = tls_get(TLS_TRACE_DEPTH)
+    if t < 4096 || packed == 0 || !trace_guard() { return () }
+    defer trace_leave()
+    let logical_depth = packed & 0xffff_ffffu64
+    let overflow_count = packed >> 32
+    if overflow_count != 0 && rt_load_u64(t, TT_OVERFLOW_ADDR) == fn_addr {
+        trace_depth(logical_depth - 1)
+        return ()
+    }
+    let stack = tls_get(TLS_TRACE_STACK)
+    let now = monotonic_ns()
+    let depth = logical_depth - overflow_count
+    while depth != 0 {
+        depth = depth - 1
+        let frame = stack + depth * 16
+        if rt_load_u64(frame, 0) == fn_addr {
+            tls_set(TLS_TRACE_DEPTH, depth)
+            let start = rt_load_u64(frame, 8)
+            let dur = if now >= start { now - start } else { 0u64 }
+            let g = rt_load_u64(t, TT_OWNER)
+            if dur < rt_load_u64(g, TG_MIN) {
+                let _ = trace_inc(t + TT_SUPPRESSED)
+                return ()
+            }
+            let flags = if depth + 1 == logical_depth { TRACE_FLAG_NONE } else { TRACE_FLAG_UNWOUND }
+            let rel = (fn_addr - rt_load_u64(g, TG_BASE)) & 0xffff_ffffu64
+            trace_publish(t, start, dur, rel.to_u32(), TRACE_REC_AUTO_SPAN, flags, depth, 0, 0, 0, 0)
+            return ()
+        }
+    }
+    // An unknown exit consumes one unstored frame. A stored match above
+    // instead unwinds directly through the entire overflow region.
+    trace_depth(if overflow_count == 0 { 0u64 } else { logical_depth - 1 })
+}
+
+// === Section: Snapshot (trace_snapshot) ===
+
+@overflow(wrap)
+priv fn trace_snapshot_ring(t: u64, hw: u64, src: u64, dst: u64, cap: u64, width: u64) -> u64 {
+    let lo = if hw > cap { hw - cap + 1 } else { 1u64 }
+    let lost = lo - 1
+    let torn = 0u64
+    let count = 0u64
+    let expected = lo
+    while expected != 0 && expected <= hw {
+        let slot = src + ((expected - 1) & (cap - 1)) * width
+        let target = dst + count * width
+        let first = trace_load(slot)
+        let off = 8u64
+        while off < width {
+            rt_store_u64(target, off, trace_load(slot + off))
+            off = off + 8
+        }
+        let last = trace_load(slot)
+        if first == expected && last == expected {
+            rt_store_u64(target, 0, expected)
+            count = count + 1
+        } else if first > expected || last > expected {
+            lost = lost + 1
+        } else {
+            torn = torn + 1
+        }
+        expected = expected + 1
+    }
+    let stats = t + TT_STATS
+    rt_store_u64(stats, 40, rt_load_u64(stats, 40) + lost)
+    rt_store_u64(stats, 48, rt_load_u64(stats, 48) + torn)
+    count
+}
+
+priv fn trace_snapshot(g: u64) -> u64 {
+    let limit = trace_load(g + TG_COUNT)
+    let i = 0u64
+    let count = 0u64
+    while i < limit && i < 256 {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        i = i + 1
+        if t == 0 { continue }
+        rt_store_u64(g, TG_SNAPSHOT + count * 8, t)
+        count = count + 1
+        let stats = t + TT_STATS
+        rt_store_u64(stats, 0, rt_load_u64(t, TT_TID))
+        rt_store_u64(stats, 8, trace_load(t + TT_ALIVE))
+        rt_store_u64(stats, 40, 0)
+        rt_store_u64(stats, 48, 0)
+        let manual = trace_snapshot_ring(t, trace_load(t + TT_MANUAL_HW), t + TT_MANUAL, t + TT_COPY, 4096, 64)
+        let auto_count = trace_snapshot_ring(t, trace_load(t + TT_AUTO_HW), t + TT_AUTO, t + TT_COPY + 262144, 8192, 32)
+        rt_store_u64(stats, 16, manual)
+        rt_store_u64(stats, 24, auto_count)
+        rt_store_u64(stats, 32, trace_load(t + TT_SUPPRESSED))
+        rt_store_u64(stats, 56, trace_load(t + TT_OVERFLOW))
+    }
+    count
+}
+
+priv fn trace_drain(mut w: ProfWriter) {
+    let off = 0u64
+    while w.ok && off < w.pos {
+        let n = rt_write_fd(w.fd, w.base + off, w.pos - off)
+        if n > 0 {
+            off = off + n.to_u64()
+        } else if n == 0 || rt_posix_errno(0) != std.os.EINTR {
+            w.ok = false
+        }
+    }
+    w.pos = 0
+}
+
+priv fn trace_word(mut w: ProfWriter, value: u64) {
+    if w.pos + 8 > w.cap { trace_drain(mut w) }
+    if !w.ok { return () }
+    rt_store_u64(w.base, w.pos, value)
+    w.pos = w.pos + 8
+}
+
+priv fn trace_bytes(mut w: ProfWriter, src: u64, len: u64) {
+    let off = 0u64
+    while off < len && w.ok {
+        if w.pos == w.cap { trace_drain(mut w) }
+        let room = w.cap - w.pos
+        let n = if len - off < room { len - off } else { room }
+        rt_memcpy(w.base, w.pos, src, off, n)
+        w.pos = w.pos + n
+        off = off + n
+    }
+}
+
+priv fn trace_section(mut w: ProfWriter, kind: u64, bytes: u64) {
+    trace_word(mut w, kind)
+    trace_word(mut w, bytes)
+}
+
+priv fn trace_sites(mut w: ProfWriter, g: u64) {
+    let bytes = 8u64
+    let count = 0u64
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let p = trace_load(g + TG_INDEX + i * 8)
+        if p != 0 {
+            rt_store_u64(g, TG_IDS + count * 8, i)
+            count = count + 1
+            let lengths = rt_load_u64(p, 16)
+            bytes = bytes + 8 + (lengths & 65535) + (lengths >> 16)
+        }
+        i = i + 1
+    }
+    trace_section(mut w, 1, bytes)
+    trace_word(mut w, count)
+    i = 0
+    while i < count {
+        let idx = rt_load_u64(g, TG_IDS + i * 8)
+        let p = trace_load(g + TG_INDEX + idx * 8)
+        let lengths = rt_load_u64(p, 16)
+        trace_word(mut w, (idx + 1) | (lengths << 32))
+        trace_bytes(mut w, p + 24, lengths & 65535)
+        trace_bytes(mut w, p + 88, lengths >> 16)
+        i = i + 1
+    }
+}
+
+priv fn trace_emit(mut w: ProfWriter, g: u64, flags: u64, count: u64) {
+    let suppressed = rt_load_u64(g, TG_LOSS)
+    let overwritten = rt_load_u64(g, TG_LOSS + 8)
+    let incomplete = rt_load_u64(g, TG_LOSS + 16)
+    let overflows = rt_load_u64(g, TG_LOSS + 24)
+    trace_word(mut w, 0x31525442)
+    trace_word(mut w, 1 | (flags << 32))
+    trace_word(mut w, rt_load_u64(g, TG_CLOCK))
+    trace_word(mut w, rt_load_u64(g, TG_FREQ))
+    trace_word(mut w, rt_load_u64(g, TG_MONO))
+    trace_word(mut w, rt_load_u64(g, TG_WALL))
+    trace_word(mut w, rt_load_u64(g, TG_PID))
+    trace_bytes(mut w, g + TG_IMAGE, 16)
+    trace_word(mut w, rt_load_u64(g, TG_BASE))
+    trace_word(mut w, (3 + count * 2) | (96u64 << 32))
+    trace_word(mut w, 0)
+    trace_sites(mut w, g)
+    trace_section(mut w, 3, 8 + count * 64)
+    trace_word(mut w, count)
+    let i = 0u64
+    while i < count {
+        let stats = rt_load_u64(g, TG_SNAPSHOT + i * 8) + TT_STATS
+        trace_bytes(mut w, stats, 64)
+        suppressed = suppressed + rt_load_u64(stats, 32)
+        overwritten = overwritten + rt_load_u64(stats, 40)
+        incomplete = incomplete + rt_load_u64(stats, 48)
+        overflows = overflows + rt_load_u64(stats, 56)
+        i = i + 1
+    }
+    i = 0
+    while i < count && w.ok {
+        let t = rt_load_u64(g, TG_SNAPSHOT + i * 8)
+        let stats = t + TT_STATS
+        let tid = rt_load_u64(stats, 0)
+        let manual = rt_load_u64(stats, 16)
+        let spans = rt_load_u64(stats, 24)
+        trace_section(mut w, 4, 16 + manual * 64)
+        trace_word(mut w, tid)
+        trace_word(mut w, manual)
+        trace_bytes(mut w, t + TT_COPY, manual * 64)
+        trace_section(mut w, 5, 16 + spans * 32)
+        trace_word(mut w, tid)
+        trace_word(mut w, spans)
+        trace_bytes(mut w, t + TT_COPY + 262144, spans * 32)
+        i = i + 1
+    }
+    trace_section(mut w, 6, 40)
+    trace_word(mut w, suppressed)
+    trace_word(mut w, overwritten)
+    trace_word(mut w, incomplete)
+    trace_word(mut w, overflows)
+    trace_word(mut w, trace_load(g + TG_DROPPED))
+    trace_drain(mut w)
+}
+
+priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
+    // Only the copy needs the registry. Reuse preserves TT_STATS and TT_COPY.
+    let count = trace_snapshot(g)
+    rt_store_u64(g, TG_LOSS, trace_load(g + TG_RETIRED_SUPPRESSED))
+    rt_store_u64(g, TG_LOSS + 8, trace_load(g + TG_RETIRED_OVERWRITTEN))
+    rt_store_u64(g, TG_LOSS + 16, trace_load(g + TG_DROPPED_THREADS))
+    rt_store_u64(g, TG_LOSS + 24, trace_load(g + TG_RETIRED_OVERFLOW))
+    trace_store(g + TG_REGISTRY, 0)
+    let mode = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
+    // Do not truncate a pre-existing link to the last good snapshot.
+    if !crash { mode = mode | std.os.O_EXCL }
+    let fd: i32 = -1
+    while fd < 0 {
+        fd = provide { TraceSys } { TraceSys.open_path(path, mode, 420u32) }
+        if fd < 0 && rt_posix_errno(0) != std.os.EINTR {
+            return false
+        }
+    }
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    let w = ProfWriter { fd, base, cap: 4096, pos: 0, total: 0, ok: true }
+    trace_emit(mut w, g, flags, count)
+    let rc = provide { TraceSys } { TraceSys.close(fd) }
+    if crash { return w.ok && rc == 0 }
+    if w.ok && rc == 0 {
+        if provide { TraceSys } { TraceSys.rename_path(path, g + TG_PATH) } == 0 { return true }
+    }
+    let _ = provide { TraceSys } { TraceSys.unlink_path(path) }
+    false
+}
+
+priv fn trace_flush(flags: u64, init: bool) -> bool {
+    if !trace_guard() { return false }
+    defer trace_leave()
+    let g = if init { trace_global() } else { trace_load(root_at(ROOT_TRACE_STATE)) }
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 || !trace_claim(g + TG_BUSY, 0, 1) { return false }
+    defer trace_store(g + TG_BUSY, 0)
+    let tmp = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(tmp)
+    let n = prof_cstr_len_bounded(g + TG_PATH, 4096)
+    if n >= 4096 { return false }
+    rt_memcpy(base, 0, g + TG_PATH, 0, n)
+    let path = ProfWriter { fd: -1, base, cap: 4096, pos: n, total: n, ok: true }
+    prof_w_str(mut path, ".tmp.")
+    prof_w_u64(mut path, rt_load_u64(g, TG_PID))
+    prof_w_byte(mut path, 0)
+    if !path.ok || !trace_claim(g + TG_REGISTRY, 0, 1) { return false }
+    trace_write(g, base, flags, false)
+}
+
+pub fn rt_trace_flush_now() -> bool { trace_flush(0, true) }
+
+pub fn rt_trace_flush_exit() { let _ = trace_flush(1, false) }
+
+@c_fn("blood_rt_trace_exit")
+pub fn blood_rt_trace_exit() { let _ = trace_flush(0, false) }
+
+/// Never initialize, consult runtime TLS or wait for an interrupted writer.
+pub fn rt_trace_flush_crash() {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 || !trace_claim(g + TG_BUSY, 0, 1) { return () }
+    defer trace_store(g + TG_BUSY, 0)
+    if !trace_claim(g + TG_REGISTRY, 0, 1) { return () }
+    let _ = trace_write(g, g + TG_PATH, 1, true)
+}
+
+@c_fn("blood_rt_trace_crash_flush")
+pub fn blood_rt_trace_crash_flush() { rt_trace_flush_crash() }
+
+// === Section: Linked instrumentation (blood_trace) ===
+
+@c_fn("blood_trace_intern")
+pub fn blood_trace_intern(name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u64) -> u32 {
+    trace_intern(name_ptr, name_len, cat_ptr, cat_len)
+}
+
+@c_fn("blood_trace_next_flow_id")
+pub fn blood_trace_next_flow_id() -> u64 { rt_trace_next_flow_id() }
+
+@c_fn("blood_trace_begin")
+pub fn blood_trace_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    rt_trace_manual_begin(site_id, flow_id, arg0, arg1, flags)
+}
+
+@c_fn("blood_trace_end")
+pub fn blood_trace_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_end(site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_event")
+pub fn blood_trace_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_interval")
+pub fn blood_trace_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_flush")
+pub fn blood_trace_flush() -> u32 {
+    if rt_trace_flush_now() { 1u32 } else { 0u32 }
+}

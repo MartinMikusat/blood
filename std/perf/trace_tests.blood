@@ -1,0 +1,120 @@
+/// Manual tracing contracts and allocation budgets.
+namespace std.perf.trace;
+
+@budget(max_heap_allocs: 0)
+priv fn record_span(site: Site) {
+    let span = Span.begin_site(site)
+    Span.end(move span)
+}
+
+/// Find the test site's record across thread sections without assuming section order.
+priv fn record_offset(data: [u8], name: str, kind: u8) -> u64 needs { std.r#test.Asserts } {
+    let id = Site.intern(name, "frame").raw()
+    let section: u64 = 96
+    while section < data.len() {
+        let payload = section + 16
+        let limit = payload + std.bytes.load_u64_le(data, section + 8)
+        assert limit <= data.len()
+        if std.bytes.load_u32_le(data, section) == 4 {
+            let at = payload + 16
+            while at + 64 <= limit {
+                if data[at + 29] == kind && std.bytes.load_u32_le(data, at + 24) == id {
+                    return at
+                }
+                at += 64
+            }
+        }
+        section = limit
+    }
+    assert false
+    0
+}
+
+test "interned spans allocate nothing with capture off and on and manual records retain their payloads" {
+    // Keep both budget checks in one test because capture state is process-wide.
+    std.rt.rt_trace_test_disable()
+    assert !is_active()
+    record_span(Site.intern("idle", "frame"))
+    let idle = Span.begin("idle", "frame")
+    assert idle.start_ns == 0
+    Span.end(move idle)
+
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-manual-trace")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "capture.btr")
+        let enabled = std.rt.rt_trace_test_enable(path, 0)
+        defer std.rt.rt_trace_test_disable()
+        assert enabled
+        assert is_active()
+        let site = Site.intern("draw", "frame")
+        assert site.raw() == Site.intern("draw", "frame").raw()
+        assert site.raw() != Site.intern("draw", "other").raw()
+        record_span(site)
+
+        let flow = next_flow_id()
+        assert flow != next_flow_id()
+        let start = std.perf.now_ns()
+        let deadline = start + 16_000_000
+        let frame = Span.begin_deadline("present", "frame", deadline)
+        let setup = Span.begin("setup", "frame")
+        Span.end(move setup)
+        flow_start("queue", "frame", flow)
+        let work = Span.begin_flow("work", "frame", flow)
+        flow_step("submit", "frame", flow)
+        event("ready", "frame")
+        event_with(site, flow, 11, 12)
+        Span.end(move work)
+        let batch = Span.begin_with(Site.intern("batch", "frame"), flow, 13, 14, std.rt.TRACE_FLAG_NONE, 15)
+        Span.end(move batch)
+        interval("gpu", "frame", start, 700, flow, 16, 17, true)
+        interval("cpu", "frame", start, 800, flow, 0, 0, false)
+        flow_end("done", "frame", flow)
+        counter("depth", "frame", 23)
+        Span.end_with(move frame, 21, 22)
+        let flushed = flush()
+        assert flushed
+
+        let bytes = std.sys.Fs.read(path)?
+        let data = bytes.view_of()
+        assert data.len() >= 96
+        assert std.bytes.load_u32_le(data, 0) == 0x31525442u32
+        let span = std.rt.TRACE_REC_MANUAL_SPAN
+        assert record_offset(data, "draw", span) > 0
+        assert record_offset(data, "setup", span) > 0
+        let present = record_offset(data, "present", span)
+        assert data[present + 28] & std.rt.TRACE_FLAG_DEADLINE != 0
+        assert std.bytes.load_u64_le(data, present + 40) == 21
+        assert std.bytes.load_u64_le(data, present + 48) == 22
+        assert std.bytes.load_u64_le(data, present + 56) == deadline
+        let saved = record_offset(data, "batch", span)
+        assert std.bytes.load_u64_le(data, saved + 32) == flow
+        assert std.bytes.load_u64_le(data, saved + 40) == 13
+        assert std.bytes.load_u64_le(data, saved + 48) == 14
+        assert std.bytes.load_u64_le(data, saved + 56) == 15
+        let queue = record_offset(data, "queue", std.rt.TRACE_REC_FLOW_START)
+        let submit = record_offset(data, "submit", std.rt.TRACE_REC_FLOW_STEP)
+        let done = record_offset(data, "done", std.rt.TRACE_REC_FLOW_END)
+        let linked = record_offset(data, "work", span)
+        assert std.bytes.load_u64_le(data, queue + 32) == flow
+        assert std.bytes.load_u64_le(data, submit + 32) == flow
+        assert std.bytes.load_u64_le(data, done + 32) == flow
+        assert std.bytes.load_u64_le(data, linked + 32) == flow
+        assert record_offset(data, "ready", std.rt.TRACE_REC_INSTANT) > 0
+        let draw = record_offset(data, "draw", std.rt.TRACE_REC_INSTANT)
+        assert std.bytes.load_u64_le(data, draw + 32) == flow
+        assert std.bytes.load_u64_le(data, draw + 40) == 11
+        assert std.bytes.load_u64_le(data, draw + 48) == 12
+        let gpu = record_offset(data, "gpu", std.rt.TRACE_REC_ASYNC_INTERVAL)
+        let cpu = record_offset(data, "cpu", std.rt.TRACE_REC_ASYNC_INTERVAL)
+        assert data[gpu + 28] == std.rt.TRACE_FLAG_GPU
+        assert data[cpu + 28] == std.rt.TRACE_FLAG_NONE
+        assert std.bytes.load_u64_le(data, gpu + 8) == start
+        assert std.bytes.load_u64_le(data, gpu + 16) == 700
+        assert std.bytes.load_u64_le(data, gpu + 32) == flow
+        assert std.bytes.load_u64_le(data, gpu + 40) == 16
+        assert std.bytes.load_u64_le(data, gpu + 48) == 17
+        let depth = record_offset(data, "depth", std.rt.TRACE_REC_COUNTER)
+        assert std.bytes.load_u64_le(data, depth + 40) == 23
+    }
+}
