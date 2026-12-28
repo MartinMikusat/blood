@@ -1397,6 +1397,78 @@ priv fn qv2_collect_unit_sources(
 /// unreleased `cs` (sole caller: `qv2_run` in `session/execute.blood`), so `cs.reader.members` is
 /// already populated; each hit still verifies `cs.complete_selection()` (checking `live_fence`)
 /// and falls back to `cs.selected_link` on miss, duplicate, or fence drift.
+priv fn qv2_mseries_basename(path: str) -> str {
+    let last: u64 = 0
+    for i in 0..path.len {
+        if path.byte(i) == '/' { last = i + 1 }
+    }
+    path[last..path.len].clone()
+}
+
+priv fn qv2_mseries_build_ffi_dylib(
+    spec: blood.emit.NativeLinkSpec,
+    out_path: str,
+) -> (str, Vec<str>) fails { HostRefusal } {
+    let dylib_path = "${out_path}.ffi.dylib"
+    let install_name = "@loader_path/${qv2_mseries_basename(dylib_path)}"
+    let argv: Vec<str> = [
+        "clang", "-dynamiclib", "-arch", "arm64", "-O2",
+        "-undefined", "dynamic_lookup",
+        "-install_name", install_name.clone(),
+        "-o", dylib_path.clone(),
+    ]
+    for f in spec.c_flags { argv.push(f.clone()) }
+    for dir in spec.include_dirs { argv.push("-I${dir}") }
+    for src in spec.c_sources { argv.push(src.clone()) }
+    for dir in spec.inputs.lib_dirs { argv.push("-L${dir}") }
+    for lib in spec.inputs.libs {
+        if !lib.starts_with("optional=") { argv.push("-l${lib}") }
+    }
+    for fw in spec.inputs.frameworks {
+        argv.push("-framework")
+        argv.push(fw.clone())
+    }
+    for fl in spec.inputs.ld_flags { argv.push(fl.clone()) }
+    let ok = try {
+        provide { std.sys.SystemProcess } {
+            let ran = std.sys.Process.run_status(std.sys.argv_command(argv))?
+            ran.status.eq(std.sys.Exit.Code { code: 0 })
+        }
+    } catch {
+        _ => fail HostRefusal { text: "mseries backend: failed to run clang for FFI dylib" }
+    }
+    if !ok {
+        fail HostRefusal { text: "mseries backend: clang failed while building FFI dylib $dylib_path" }
+    }
+    let nm_out = try {
+        provide { std.sys.SystemProcess } {
+            let nm_cmd = std.sys.command("nm")
+            std.sys.arg(mut nm_cmd, "-gU")
+            std.sys.arg(mut nm_cmd, "-j")
+            std.sys.arg(mut nm_cmd, dylib_path.clone())
+            let ran = std.sys.Process.run(nm_cmd)?
+            ran.stdout.clone()
+        }
+    } catch {
+        std.sys.Nonzero { .. } => fail HostRefusal { text: "mseries backend: nm failed on FFI dylib $dylib_path" }
+        _ => fail HostRefusal { text: "mseries backend: failed to inspect FFI dylib symbols" }
+    }
+    let syms: Vec<str> = []
+    let pos: u64 = 0
+    while pos < nm_out.len {
+        let end = pos
+        while end < nm_out.len && nm_out.byte(end) != '\n' { end += 1 }
+        let line = nm_out[pos..end]
+        let clean = if line.len > 0 && line.byte(0) == '_' { line[1..line.len] } else { line }
+        if clean.len > 0 { syms.push(clean.clone()) }
+        pos = end + 1
+    }
+    if syms.len() == 0 {
+        fail HostRefusal { text: "mseries backend: nm returned 0 exported symbols for $dylib_path (stdout_bytes=${nm_out.len})" }
+    }
+    (install_name, syms)
+}
+
 fn qv2_artifacts(
     mut cs: blood.query.QuerySession,
     env: Qv2ArtifactsEnv,
@@ -1447,9 +1519,15 @@ fn qv2_artifacts(
             blood.drive_core.advance_span(mut prof, mut phase, .ReleaseForEmit)
             release_session_for_emit(mut cs, mut link)
             blood.drive_core.advance_span(mut prof, mut phase, .Emit)
+            let has_ffi = root.native.c_sources.len() > 0 || root.native.inputs.frameworks.len() > 0 || root.native.inputs.libs.len() > 0
+            let (ffi_dylib, ffi_syms) = if has_ffi {
+                qv2_mseries_build_ffi_dylib(root.native, out)?
+            } else {
+                ("", Vec.new<str>())
+            }
             let _ = try {
                 provide { std.sys.SystemFs } {
-                    blood.mseries.build_closed_bundle_mseries(prog, !dev, out)?
+                    blood.mseries.build_closed_bundle_mseries_with_ffi(prog, !dev, out, ffi_dylib, ffi_syms)?
                 }
             } catch {
                 blood.mseries.MSeriesBuildError { msg } => fail HostRefusal { text: "mseries backend: $msg" }
