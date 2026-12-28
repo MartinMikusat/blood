@@ -512,3 +512,135 @@ test "mseries opt promotes slot written by Switch arms at merge block" {
     assert !ssao_sw_has_tramp_to(f, 2)
     verify_ssa_func(f, true)?
 }
+
+/// Entry branches on `op(i, len)`; the then block checks `i` against `len`.
+priv fn ssao_t_branch_guard(bop: SsaBinOp) -> SsaFunc {
+    let iv = SsaVal { id: 0 }
+    let lenv = SsaVal { id: 1 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            ssao_t_inst(2, SsaTy.Bool, SsaOp.Bin { op: bop, lhs: iv, rhs: lenv })
+        ],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 2 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let then_blk = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            ssao_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: iv, len: lenv, site: 1 }),
+            ssao_t_inst(3, SsaTy.U64, SsaOp.ConstInt { val: 7 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    let else_blk = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            ssao_t_inst(4, SsaTy.U64, SsaOp.ConstInt { val: 0 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 4 }) }
+    }
+    SsaFunc {
+        name: "branch_guard",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [
+            SsaBlockParam { val: iv, ty: SsaTy.U64 },
+            SsaBlockParam { val: lenv, ty: SsaTy.U64 }
+        ],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, then_blk, else_blk],
+        next_val: 5
+    }
+}
+
+priv fn ssao_t_bounds_check_count(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.BoundsCheck { .. } { n += 1 }
+        }
+    }
+    n
+}
+
+test "mseries opt branch guard LtU proves BoundsCheck on then edge" {
+    let f = ssao_t_branch_guard(SsaBinOp.LtU)
+    let stats = SsaOptStats {}
+    opt_prove_branch_bounds(mut f, mut stats)
+    assert f.blocks[1].insts[0].facts.proved_bounds
+    verify_ssa_func(f, true)?
+}
+
+test "mseries opt branch guard LeU does not prove BoundsCheck on then edge" {
+    let f = ssao_t_branch_guard(SsaBinOp.LeU)
+    let stats = SsaOptStats {}
+    opt_prove_branch_bounds(mut f, mut stats)
+    assert !f.blocks[1].insts[0].facts.proved_bounds
+    verify_ssa_func(f, true)?
+}
+
+test "mseries opt ssa_optimize elides LtU-guarded check but keeps LeU-guarded one" {
+    let f = ssao_t_branch_guard(SsaBinOp.LtU)
+    let stats = SsaOptStats {}
+    ssa_optimize(mut f, true, mut stats)
+    assert stats.bounds_proved_elided == 1
+    assert ssao_t_bounds_check_count(f) == 0
+    let g = ssao_t_branch_guard(SsaBinOp.LeU)
+    let stats2 = SsaOptStats {}
+    ssa_optimize(mut g, true, mut stats2)
+    assert stats2.bounds_proved_elided == 0
+    // Lowering rewrote the unproved check into an explicit trap branch.
+    assert g.blocks.len() > 3
+}
+
+/// A dead pure chain `a -> b -> c -> d` over a parameter, plus a live
+/// constant return and an unused (impure, trapping) division.
+priv fn ssao_t_dead_chain() -> SsaFunc {
+    let xv = SsaVal { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            ssao_t_inst(1, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: xv, rhs: xv }),
+            ssao_t_inst(2, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 1 }, rhs: SsaVal { id: 1 } }),
+            ssao_t_inst(3, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 2 }, rhs: SsaVal { id: 2 } }),
+            ssao_t_inst(4, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 3 }, rhs: SsaVal { id: 3 } }),
+            ssao_t_inst(5, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.DivU, lhs: xv, rhs: xv }),
+            ssao_t_inst(6, SsaTy.U64, SsaOp.ConstInt { val: 9 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 6 }) }
+    }
+    SsaFunc {
+        name: "dead_chain",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: xv, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry],
+        next_val: 7
+    }
+}
+
+test "mseries opt linear DCE removes a chained pure dead defs cascade" {
+    let f = ssao_t_dead_chain()
+    let stats = SsaOptStats {}
+    ssa_optimize(mut f, true, mut stats)
+    assert stats.dce_removed == 4
+    // Only the impure DivU and the live constant survive.
+    assert f.blocks[0].insts.len() == 2
+    verify_ssa_func(f, true)?
+}

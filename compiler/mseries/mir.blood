@@ -259,6 +259,8 @@ priv struct SlotOrder {
     priv idx: u64
     priv size: u64
     priv first_bb: u32
+    priv hot: u64 = 0
+    priv align: u64 = 1
 }
 
 priv struct SlotScan {
@@ -1144,7 +1146,6 @@ priv fn analyze_slot_lives(f: MirFunc, has_gm: bool, gm: RegMap, has_fm: bool, f
     let escaped: Vec<bool> = Vec.filled(nslots, false)
     let has_event: Vec<bool> = Vec.filled(nslots, false)
     let nv = f.next_vreg.to_u64()
-    let vorig: Vec<OriginSet> = Vec.filled(nv, origin_empty())
     let has_addr = false
     for b in 0..nb {
         for k in 0..f.blocks[b].insts.len() {
@@ -1155,6 +1156,10 @@ priv fn analyze_slot_lives(f: MirFunc, has_gm: bool, gm: RegMap, has_fm: bool, f
         }
         if has_addr { break }
     }
+    // Zero-AddrSlot fast path: origins can only start at an AddrSlot, so with none the
+    // per-vreg origin table (sized to next_vreg) is never allocated; every read of it
+    // is bounds-checked and yields the empty origin.
+    let vorig: Vec<OriginSet> = if has_addr { Vec.filled(nv, origin_empty()) } else { [] }
     if has_addr {
         let changed = true
         while changed {
@@ -1243,13 +1248,22 @@ priv fn analyze_slot_lives(f: MirFunc, has_gm: bool, gm: RegMap, has_fm: bool, f
     SlotScan { lives, events, has_event, succs, bb_len }
 }
 
-priv fn slot_order_out_of_order(a: SlotOrder, b: SlotOrder) -> bool {
-    if a.size != b.size { a.size < b.size }
-    else if a.first_bb != b.first_bb { a.first_bb > b.first_bb }
-    else { a.idx > b.idx }
+priv fn slot_order_out_of_order(a: SlotOrder, b: SlotOrder, color_mode: bool) -> bool {
+    if color_mode {
+        if a.size != b.size { a.size < b.size }
+        else if a.hot != b.hot { a.hot < b.hot }
+        else if a.first_bb != b.first_bb { a.first_bb > b.first_bb }
+        else { a.idx > b.idx }
+    } else {
+        if a.hot != b.hot { a.hot < b.hot }
+        else if a.size != b.size { a.size > b.size }
+        else if a.align != b.align { a.align < b.align }
+        else if a.first_bb != b.first_bb { a.first_bb > b.first_bb }
+        else { a.idx > b.idx }
+    }
 }
 
-priv fn sort_slot_orders(mut v: Vec<SlotOrder>) {
+priv fn sort_slot_orders(mut v: Vec<SlotOrder>, color_mode: bool) {
     let n = v.len()
     if n < 2 { return }
     let tmp: Vec<SlotOrder> = Vec.filled(n, v[0])
@@ -1263,7 +1277,7 @@ priv fn sort_slot_orders(mut v: Vec<SlotOrder>) {
             let ri = mid
             let oi = base
             while li < mid && ri < end {
-                if slot_order_out_of_order(v[li], v[ri]) {
+                if slot_order_out_of_order(v[li], v[ri], color_mode) {
                     tmp[oi] = v[ri]
                     ri += 1
                 } else {
@@ -1330,6 +1344,56 @@ priv fn insert_pool_spans(mut dst: Vec<BlockSpan>, src: Vec<BlockSpan>) {
     dst = out
 }
 
+/// Loop depth per block from back edges (`target <= block index`), via a difference array.
+priv fn block_loop_depths(f: MirFunc) -> Vec<u64> {
+    let nb = f.blocks.len()
+    let diff: Vec<i64> = Vec.filled(nb + 1, 0i64)
+    for b in 0..nb {
+        match f.blocks[b].term {
+            MTerm.Br { target } => {
+                if target.to_u64() <= b { diff[target.to_u64()] += 1; diff[b + 1] -= 1 }
+            }
+            MTerm.BrCond { then_bb, else_bb, .. } => {
+                if then_bb.to_u64() <= b { diff[then_bb.to_u64()] += 1; diff[b + 1] -= 1 }
+                if else_bb.to_u64() <= b { diff[else_bb.to_u64()] += 1; diff[b + 1] -= 1 }
+            }
+            MTerm.Cbz { then_bb, else_bb, .. } | MTerm.Cbnz { then_bb, else_bb, .. } => {
+                if then_bb.to_u64() <= b { diff[then_bb.to_u64()] += 1; diff[b + 1] -= 1 }
+                if else_bb.to_u64() <= b { diff[else_bb.to_u64()] += 1; diff[b + 1] -= 1 }
+            }
+            MTerm.Ret | MTerm.Trap { .. } => ()
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(nb)
+    let cur: i64 = 0
+    for b in 0..nb {
+        cur += diff[b]
+        out.push(if cur > 0 { cur.to_u64() } else { 0u64 })
+    }
+    out
+}
+
+/// Loop-weighted dynamic accesses per slot (`1 + 8 * depth` each), counting direct slot
+/// accesses in the current blocks, which after allocation include materialized spill
+/// reloads and stores.
+priv fn slot_hot_weights(f: MirFunc) -> Vec<u64> {
+    let weights: Vec<u64> = Vec.filled(f.slots.len(), 0u64)
+    let depths = block_loop_depths(f)
+    for b in 0..f.blocks.len() {
+        let w = 1 + 8 * depths[b]
+        for i in 0..f.blocks[b].insts.len() {
+            match f.blocks[b].insts[i] {
+                MInst.LoadSlot { slot, .. } | MInst.StoreSlot { slot, .. } | MInst.AddrSlot { slot, .. } => {
+                    let si = slot.to_u64()
+                    if si < weights.len() { weights[si] += w }
+                }
+                _ => ()
+            }
+        }
+    }
+    weights
+}
+
 priv fn layout_frame_with_scan(mut f: MirFunc, scan: SlotScan) {
     let cur = 16 + align_up(f.saved_gprs.len() * 8, 16)
     let lives = scan.lives
@@ -1343,7 +1407,9 @@ priv fn layout_frame_with_scan(mut f: MirFunc, scan: SlotScan) {
             preds[ss[si].to_u64()].push(b.to_u32())
         }
     }
+    let weights = slot_hot_weights(f)
     let colorable: Vec<SlotOrder> = []
+    let deferred: Vec<SlotOrder> = []
     for i in 0..nslots {
         let l = lives[i]
         if !l.seen {
@@ -1352,15 +1418,23 @@ priv fn layout_frame_with_scan(mut f: MirFunc, scan: SlotScan) {
         }
         let sz = f.slots[i].size
         let al = f.slots[i].align
+        let order = SlotOrder { idx: i, size: sz, first_bb: 0, hot: weights[i], align: al }
         if !l.escaped && sz > 0 && scan.has_event[i] {
-            colorable.push(SlotOrder { idx: i, size: sz, first_bb: 0 })
+            colorable.push(order)
         } else {
-            let end = align_up(cur + sz, al)
-            f.slots[i].offset = -(end.to_i64())
-            cur = end
+            deferred.push(order)
         }
     }
-    sort_slot_orders(mut colorable)
+    // Hottest slots first, so they pack into the low direct-immediate frame range;
+    // cold large slots follow at higher offsets. Alignment is still applied per slot.
+    sort_slot_orders(mut deferred, false)
+    for k in 0..deferred.len() {
+        let i = deferred[k].idx
+        let end = align_up(cur + f.slots[i].size, f.slots[i].align)
+        f.slots[i].offset = -(end.to_i64())
+        cur = end
+    }
+    sort_slot_orders(mut colorable, true)
     let pool: Vec<SlotPool> = []
     let batch_bit: Vec<u8> = Vec.filled(nslots, 255u8)
     let nc = colorable.len()
@@ -1520,6 +1594,9 @@ priv struct MInterval {
     priv crosses: bool = false
     priv phys: u32 = 0
     priv spill: bool = false
+    priv weight: u64 = 0
+    priv hint_vreg: u32 = NO_SLOT
+    priv hint_ok: bool = false
 }
 
 /// Per-virtual-register first/last position, def/use order, call positions, and block edges.
@@ -1539,6 +1616,10 @@ priv struct RegScan {
     priv calls: Vec<u32> = []
     priv real_calls: u32 = 0
     priv backs: Vec<(u32, u32)> = []
+    priv weight: Vec<u64> = []
+    priv weight_f: Vec<u64> = []
+    priv cur_w: u64 = 1
+    priv movs: Vec<(u32, u32)> = []
 }
 
 /// The virtual-to-physical answer for one register class: `phys[vreg]` when `slot[vreg]` is
@@ -1563,6 +1644,7 @@ priv fn gpr_use(mut s: RegScan, r: MReg, pos: u32) {
     if r is MReg.Virt { id } {
         let i = id.to_u64()
         s.seen[i] = true
+        if i < s.weight.len() { s.weight[i] += s.cur_w }
         if pos < s.first_use[i] { s.first_use[i] = pos }
         if pos < s.lo[i] { s.lo[i] = pos }
         if pos > s.hi[i] { s.hi[i] = pos }
@@ -1572,21 +1654,26 @@ priv fn gpr_use(mut s: RegScan, r: MReg, pos: u32) {
 priv fn fpr_def(mut s: RegScan, r: MFReg, pos: u32) {
     if r is MFReg.Virt { id } {
         let i = id.to_u64()
-        s.seen_f[i] = true
-        s.defs_f[i] += 1
-        if pos < s.first_def_f[i] { s.first_def_f[i] = pos }
-        if pos < s.lo_f[i] { s.lo_f[i] = pos }
-        if pos > s.hi_f[i] { s.hi_f[i] = pos }
+        if i < s.seen_f.len() {
+            s.seen_f[i] = true
+            s.defs_f[i] += 1
+            if pos < s.first_def_f[i] { s.first_def_f[i] = pos }
+            if pos < s.lo_f[i] { s.lo_f[i] = pos }
+            if pos > s.hi_f[i] { s.hi_f[i] = pos }
+        }
     }
 }
 
 priv fn fpr_use(mut s: RegScan, r: MFReg, pos: u32) {
     if r is MFReg.Virt { id } {
         let i = id.to_u64()
-        s.seen_f[i] = true
-        if pos < s.first_use_f[i] { s.first_use_f[i] = pos }
-        if pos < s.lo_f[i] { s.lo_f[i] = pos }
-        if pos > s.hi_f[i] { s.hi_f[i] = pos }
+        if i < s.seen_f.len() {
+            s.seen_f[i] = true
+            if i < s.weight_f.len() { s.weight_f[i] += s.cur_w }
+            if pos < s.first_use_f[i] { s.first_use_f[i] = pos }
+            if pos < s.lo_f[i] { s.lo_f[i] = pos }
+            if pos > s.hi_f[i] { s.hi_f[i] = pos }
+        }
     }
 }
 
@@ -1604,11 +1691,14 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         defs: Vec.filled(nv, 0u32), first_def: Vec.filled(nv, std.u32.MAX), first_use: Vec.filled(nv, std.u32.MAX),
         lo_f: Vec.filled(nf, std.u32.MAX), hi_f: Vec.filled(nf, 0u32), seen_f: Vec.filled(nf, false),
         defs_f: Vec.filled(nf, 0u32), first_def_f: Vec.filled(nf, std.u32.MAX), first_use_f: Vec.filled(nf, std.u32.MAX),
+        weight: Vec.filled(nv, 0u64), weight_f: Vec.filled(nf, 0u64),
     }
+    let depths = block_loop_depths(f)
     let block_starts: Vec<u32> = Vec.with_capacity(f.blocks.len())
     let pos: u32 = 0
     for b in 0..f.blocks.len() {
         block_starts.push(pos)
+        s.cur_w = 1 + 8 * depths[b]
         let n = f.blocks[b].insts.len()
         let at_term = pos + n.to_u32() * 2
         for i in 0..n {
@@ -1618,6 +1708,9 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 MInst.Mov { dst, src } => {
                     gpr_def(mut s, dst, at)
                     gpr_use(mut s, src, at)
+                    if dst is MReg.Virt { id: d } {
+                        if src is MReg.Virt { id: sid } { s.movs.push((d, sid)) }
+                    }
                 }
                 MInst.AluRR { dst, lhs, rhs, .. } => {
                     gpr_def(mut s, dst, at)
@@ -1826,27 +1919,46 @@ priv fn has_call_between(calls: Vec<u32>, lo: u32, hi: u32) -> bool {
     l < n && calls[l] < hi
 }
 
-/// The GPR intervals of `s`, loop-extended, ordered by virtual id.
+/// The GPR intervals of `s`, loop-extended, ordered by virtual id. Each `Mov` dst also
+/// carries a coalescing hint to its src, valid only when src is not used past the copy.
 priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     extend_loops(mut s, false)
     let out: Vec<MInterval> = Vec.with_capacity(count)
     for v in 0..count {
         if s.seen[v] {
             let crosses = has_call_between(s.calls, s.lo[v], s.hi[v])
-            out.push(MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses })
+            let w = if v < s.weight.len() { s.weight[v] } else { 0u64 }
+            out.push(MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses, weight: w })
+        }
+    }
+    for mi in 0..s.movs.len() {
+        let (d, src) = s.movs[mi]
+        let dk = d.to_u64()
+        let sk = src.to_u64()
+        if dk >= s.seen.len() || sk >= s.seen.len() || !s.seen[sk] { continue }
+        let ok = s.hi[sk] <= s.lo[dk]
+        for oi in 0..out.len() {
+            if out[oi].vreg == d {
+                out[oi].hint_vreg = src
+                out[oi].hint_ok = ok
+                break
+            }
         }
     }
     out
 }
 
-/// The FPR intervals of `s`, loop-extended, ordered by virtual id.
+/// The FPR intervals of `s`, loop-extended, ordered by virtual id. Only called when the
+/// function has FPRs at all; the dense FPR namespace is sized by `next_vfreg`, never
+/// by the GPR count.
 priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     extend_loops(mut s, true)
     let out: Vec<MInterval> = Vec.with_capacity(count)
     for v in 0..count {
         if s.seen_f[v] {
             let crosses = has_call_between(s.calls, s.lo_f[v], s.hi_f[v])
-            out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses })
+            let w = if v < s.weight_f.len() { s.weight_f[v] } else { 0u64 }
+            out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w })
         }
     }
     out
@@ -1923,14 +2035,26 @@ priv fn pick_free(free: Vec<bool>, caller: [u32], callee: [u32], crosses: bool) 
     got
 }
 
-/// Linear scan: expire finished intervals, take a free register from the pool the interval prefers,
-/// and otherwise spill whichever of the active intervals (or this one) ends last.
+/// Linear scan: expire finished intervals, coalesce a copy destination onto its source's
+/// register when the source dies at the copy, take a free register from the pool the interval
+/// prefers, and otherwise spill the coldest (loop-weighted) of the active intervals or this one,
+/// breaking ties toward the latest end.
 priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], mut used: Vec<bool>) -> Vec<MInterval> {
     if ivs.is_empty() { return ivs }
     sort_intervals(mut ivs)
     let free: Vec<bool> = Vec.filled(used.len(), true)
     let pool_size = caller.len() + callee.len()
     let active: Vec<u64> = Vec.with_capacity(if ivs.len() < pool_size { ivs.len() } else { pool_size })
+    let any_hint = false
+    let max_vreg: u64 = 0
+    for i in 0..ivs.len() {
+        if ivs[i].hint_vreg != NO_SLOT { any_hint = true }
+        if ivs[i].vreg.to_u64() > max_vreg { max_vreg = ivs[i].vreg.to_u64() }
+    }
+    let by_vreg: Vec<u64> = Vec.filled(if any_hint { max_vreg + 1 } else { 0u64 }, 0u64)
+    if any_hint {
+        for i in 0..ivs.len() { by_vreg[ivs[i].vreg.to_u64()] = i + 1 }
+    }
     for i in 0..ivs.len() {
         let start = ivs[i].start
         let w: u64 = 0
@@ -1944,6 +2068,36 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             }
         }
         active.truncate(w)
+        let coalesced = false
+        if any_hint && ivs[i].hint_ok && ivs[i].hint_vreg != NO_SLOT && ivs[i].hint_vreg != ivs[i].vreg {
+            let hv = ivs[i].hint_vreg.to_u64()
+            if hv < by_vreg.len() && by_vreg[hv] > 0 {
+                let j = by_vreg[hv] - 1
+                if j != i && !ivs[j].spill && ivs[j].end <= ivs[i].start {
+                    let hp = ivs[j].phys
+                    let src_active = false
+                    for k in 0..active.len() {
+                        if active[k] == j { src_active = true }
+                    }
+                    if used[hp.to_u64()] && (src_active || free[hp.to_u64()]) && (!ivs[i].crosses || reg_in_pool(hp, callee)) {
+                        let w3: u64 = 0
+                        for k in 0..active.len() {
+                            if active[k] != j {
+                                active[w3] = active[k]
+                                w3 += 1
+                            }
+                        }
+                        active.truncate(w3)
+                        ivs[i].phys = hp
+                        free[hp.to_u64()] = false
+                        used[hp.to_u64()] = true
+                        active.push(i)
+                        coalesced = true
+                    }
+                }
+            }
+        }
+        if coalesced { continue }
         let got: Option<u32> = pick_free(free, caller, callee, ivs[i].crosses)
         if got is Option.Some { value } {
             ivs[i].phys = value
@@ -1952,12 +2106,14 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             active.push(i)
         } else {
             let victim = i
-            let worst = ivs[i].end
+            let worst_end = ivs[i].end
+            let worst_w = ivs[i].weight
             for k in 0..active.len() {
                 let cand = active[k]
                 if ivs[i].crosses && !reg_in_pool(ivs[cand].phys, callee) { continue }
-                if ivs[cand].end > worst {
-                    worst = ivs[cand].end
+                if ivs[cand].weight < worst_w || (ivs[cand].weight == worst_w && ivs[cand].end > worst_end) {
+                    worst_w = ivs[cand].weight
+                    worst_end = ivs[cand].end
                     victim = cand
                 }
             }
@@ -2319,11 +2475,14 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
 pub fn mir_regalloc_linear(mut f: MirFunc) {
     let s = scan_func(f)
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
-    let fivs = fpr_intervals(mut s, f.next_vfreg.to_u64())
+    // Dense independent namespaces: an integer-only function (next_vfreg == 0) skips
+    // FPR interval construction, allocation, and spill mapping entirely.
+    let has_fpr = f.next_vfreg > 0
+    let fivs: Vec<MInterval> = if has_fpr { fpr_intervals(mut s, f.next_vfreg.to_u64()) } else { [] }
     let gused: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
     let fused: Vec<bool> = if fivs.is_empty() { [] } else { Vec.filled(REG_TABLE.to_u64(), false) }
     let gdone = alloc_intervals(move givs, CALLER_GPRS, CALLEE_GPRS, mut gused)
-    let fdone = alloc_intervals(move fivs, CALLER_FPRS, CALLEE_FPRS, mut fused)
+    let fdone: Vec<MInterval> = if has_fpr { alloc_intervals(move fivs, CALLER_FPRS, CALLEE_FPRS, mut fused) } else { [] }
     let saved: Vec<u32> = Vec.with_capacity(CALLEE_GPRS.len())
     for i in 0..CALLEE_GPRS.len() {
         let id = CALLEE_GPRS[i]
@@ -2332,8 +2491,8 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
     f.saved_gprs = saved
     f.has_calls = s.real_calls > 0
     let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots)
-    let fm = build_map(fdone, f.next_vfreg.to_u64(), mut f.slots)
-    let scan = analyze_slot_lives(f, true, gm, true, fm)
+    let fm: RegMap = if has_fpr { build_map(fdone, f.next_vfreg.to_u64(), mut f.slots) } else { RegMap {} }
+    let scan = analyze_slot_lives(f, true, gm, has_fpr, fm)
     for b in 0..f.blocks.len() {
         rewrite_block(mut f, b, gm, fm)
     }

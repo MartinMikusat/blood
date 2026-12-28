@@ -622,3 +622,114 @@ test "CellLoad of owning buf zeroes the source cell" {
     }
     assert memset_calls == 1
 }
+
+@derive(Copy)
+priv enum B2sDropCase { Drop, Take, Replace }
+
+priv fn b2s_drop_case(which: B2sDropCase) -> Vec<SsaInst> fails { compiler.BodyGap, BirLowerError } {
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .BufNew { dst: 0, elem_ty: 1 } },
+        compiler.BirInst {
+            origin: .None, body_start: 0, body_len: 0,
+            op: .StorePlace { place: place.clone(), src: 0 },
+            ownership: .Some(.Fill { access: .Root { at: place.clone() }, src: .Consume { reg: 0 } }),
+        },
+    ]
+    let empty = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }
+    let rows: Vec<compiler.InstOwnership> = [empty.clone(), compiler.InstOwnership {
+        dead_uses: [0], single_use_dead: [0], unused_def: .None,
+        changes: [compiler.SlotChange { slot: 0, state: .Init }],
+    }]
+    if which is .Take {
+        insts.push(compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .TakeSlot { dst: 1, slot: 0 } })
+        let taken = empty.clone()
+        taken.changes = [compiler.SlotChange { slot: 0, state: .Uninit }]
+        rows.push(taken)
+    } else {
+        insts.push(compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .BufNew { dst: 1, elem_ty: 1 } })
+        rows.push(empty.clone())
+    }
+    if which is .Replace {
+        insts.push(compiler.BirInst {
+            origin: .None, body_start: 0, body_len: 0,
+            op: .StorePlace { place: place.clone(), src: 1 },
+            ownership: .Some(.Replace { access: .Root { at: place.clone() }, src: .Acquire { reg: 1 } }),
+        })
+        rows.push(empty.clone())
+    }
+    insts.push(compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .DropSlot { slot: 0 } })
+    let drop_row = empty.clone()
+    drop_row.changes = [compiler.SlotChange { slot: 0, state: .Uninit }]
+    rows.push(drop_row)
+    let flags = compiler.RcFlags { borrowed: false, needs_zero: true }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, params: [], return_type: 2,
+        slots: [compiler.BirSlot { id: 0, name: "local", ty: 2, kind: .Local }],
+        reg_types: [2, 2], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0, label: "entry", insts, term: .Return { value: 1, origin: .None }, loop_origin: .None }],
+        counted: .Some(compiler.FnOwnership {
+            slots: [flags], regs: [flags, flags],
+            blocks: [compiler.BlockOwnership { entry: [.Uninit], dead_on_entry: [], insts: rows }],
+        }),
+    }
+    let input = compiler.UnitInput {
+        target: "aarch64-apple-darwin", self_sym: b2s_test_syms()?, function: f,
+        steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types: [.Unit, .Scalar { scalar: .U8 }, .Buf { elem: 1 }],
+        structs: [], enums: [], callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: [],
+    }
+    let data: Vec<SsaData> = []
+    let func = lower_unit_input_to_ssa(input, "drop_case", false, mut data)?
+    func.blocks[0].insts.clone()
+}
+
+test "DropSlot releases the local buffer and clears the same address" {
+    let insts = b2s_drop_case(.Drop)?
+    let drops = 0u64
+    let cleared = false
+    let addr: Option<u32> = .None
+    for inst in insts {
+        if inst.op is .Call { sym, args, .. } {
+            if sym == "__blood_ms_buf_drop" {
+                drops += 1
+                addr = .Some(args[0].id)
+            } else if sym == "memset" && addr is .Some(id) && args[0].id == id { cleared = true }
+        }
+    }
+    assert drops == 1 && cleared
+}
+
+test "TakeSlot clears the source after copying and skips the uninitialized DropSlot" {
+    let insts = b2s_drop_case(.Take)?
+    let locals: Vec<u32> = []
+    let copied = false
+    let cleared = false
+    for inst in insts {
+        if inst.op is .SlotAddr { slot } && slot.id == 0 && inst.dst is .Some(v) { locals.push(v.id) }
+        if inst.op is .Memcpy { src, .. } && locals.contains(src.id) { copied = true }
+        if inst.op is .Call { sym, args, .. } {
+            assert sym != "__blood_ms_buf_drop"
+            if copied && sym == "memset" && locals.contains(args[0].id) { cleared = true }
+        }
+    }
+    assert copied && cleared
+}
+
+test "Replace stages an acquired buffer before dropping and overwriting the old value" {
+    let insts = b2s_drop_case(.Replace)?
+    let staged = false
+    let old: Option<u32> = .None
+    let stored = false
+    for inst in insts {
+        if inst.op is .Call { sym, args, .. } {
+            if sym == "__blood_ms_ret_drop_case_2" { staged = true }
+            if sym == "__blood_ms_buf_drop" && old is .None {
+                assert staged
+                old = .Some(args[0].id)
+            }
+            if sym == "memmove" && old is .Some(id) && args[0].id == id { stored = true }
+        }
+    }
+    assert stored
+}

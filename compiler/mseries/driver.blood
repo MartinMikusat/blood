@@ -16,6 +16,10 @@ pub struct MSeriesPhaseStats {
     pub decode_ns: u64 = 0
     pub lower_ns: u64 = 0
     pub emit_ns: u64 = 0
+    pub opt_ns: u64 = 0
+    pub inline_ns: u64 = 0
+    pub mir_emit_ns: u64 = 0
+    pub link_ns: u64 = 0
     pub write_ns: u64 = 0
     pub total_ns: u64 = 0
     pub rss_peak_bytes: u64 = 0
@@ -37,7 +41,7 @@ pub struct MSeriesBuildReport {
 /// One `mseries-profile` line for stderr when `BLOOD_MSERIES_PROFILE` is set.
 /// Pure formatting (no `needs`); the caller owns the env check and the write.
 pub fn MSeriesBuildReport.profile_line(r: MSeriesBuildReport) -> str {
-    "mseries-profile decode_ns=${r.phases.decode_ns} lower_ns=${r.phases.lower_ns} emit_ns=${r.phases.emit_ns} write_ns=${r.phases.write_ns} total_ns=${r.phases.total_ns} rss_peak=${r.phases.rss_peak_bytes} fn_in=${r.fn_count_in} fn_live=${r.fn_count_live} fn_out=${r.fn_count} inlined=${r.inlined_count}\n"
+    "mseries-profile decode_ns=${r.phases.decode_ns} lower_ns=${r.phases.lower_ns} emit_ns=${r.phases.emit_ns} opt_ns=${r.phases.opt_ns} inline_ns=${r.phases.inline_ns} mir_emit_ns=${r.phases.mir_emit_ns} link_ns=${r.phases.link_ns} write_ns=${r.phases.write_ns} total_ns=${r.phases.total_ns} rss_peak=${r.phases.rss_peak_bytes} fn_in=${r.fn_count_in} fn_live=${r.fn_count_live} fn_out=${r.fn_count} inlined=${r.inlined_count}\n"
 }
 
 priv fn ms_build_fail(msg: str) -> MSeriesBuildError {
@@ -213,6 +217,7 @@ priv fn ms_optimize_module_funcs(
     optimize: bool,
     mut stats: SsaOptStats,
     mut inlined_count: u64,
+    mut phases: MSeriesPhaseStats,
 ) -> (Vec<SsaFunc>, Vec<bool>) {
     let live0 = ms_live_mask(funcs, entry_sym)
     let stage1 = ms_keep_live(move funcs, live0)
@@ -220,10 +225,13 @@ priv fn ms_optimize_module_funcs(
         let pre_opted = Vec.filled(stage1.len(), false)
         return (move stage1, pre_opted)
     }
+    let opt_mark = std.perf.now_ns()
     let folded = ms_pre_inline_pass(move stage1, true, mut stats)
     let live1 = ms_live_mask(folded, entry_sym)
     let stage2 = ms_keep_live(move folded, live1)
     let prepared = ms_pre_inline_pass(move stage2, false, mut stats)
+    phases.opt_ns = std.perf.now_ns() - opt_mark
+    let inline_mark = std.perf.now_ns()
     let inlined = ssa_inline_module_tracked(mut prepared, mut stats)
     // `tracked` reports which callers changed; count them as the inlined tally
     // (`ssa_inline_module`'s call-site total is not exposed beside the flags).
@@ -231,6 +239,7 @@ priv fn ms_optimize_module_funcs(
         if inlined[ci] { inlined_count += 1 }
     }
     let live2 = ms_live_mask(prepared, entry_sym)
+    phases.inline_ns = std.perf.now_ns() - inline_mark
     let out: Vec<SsaFunc> = Vec.with_capacity(prepared.len())
     let pre_opted: Vec<bool> = Vec.with_capacity(prepared.len())
     let fi: u64 = 0
@@ -409,7 +418,8 @@ pub fn compile_ssa_module_to_exe_with_ffi(
     ffi_dylib: str,
     ffi_syms: Vec<str>,
 ) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
-    let (linked, stats, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(move m, ret_u8, optimize, ffi_dylib, ffi_syms)?
+    let phases = MSeriesPhaseStats {}
+    let (linked, stats, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(move m, ret_u8, optimize, ffi_dylib, ffi_syms, mut phases)?
     (linked, stats)
 }
 
@@ -421,6 +431,7 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
     optimize: bool,
     ffi_dylib: str,
     ffi_syms: Vec<str>,
+    mut phases: MSeriesPhaseStats,
 ) -> (MachoLinked, SsaOptStats, MirOptStats, u64, u64, u64) fails { MSeriesBuildError } {
     let entry_sym = m.entry_sym
     let fn_count_in = m.funcs.len()
@@ -437,10 +448,13 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
     let call_syms: Vec<str> = []
     let stats = SsaOptStats {}
     let inlined_count: u64 = 0
-    let (funcs_opt, pre_opted) = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, mut stats, mut inlined_count)
+    let (funcs_opt, pre_opted) = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, mut stats, mut inlined_count, mut phases)
     let mir_stats = MirOptStats {}
     let fn_count_live: u64 = 0
+    let emit_mark = std.perf.now_ns()
     let macho_funcs = ms_emit_module(move funcs_opt, pre_opted, entry_sym, optimize, defined_names, mut stats, mut call_syms, mut mir_stats, mut fn_count_live)?
+    phases.mir_emit_ns = std.perf.now_ns() - emit_mark
+    let link_mark = std.perf.now_ns()
     let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
     let (h_funcs, h_bss, h_imports) = try { mseries_rt_helper_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
     let (e_funcs, e_imports) = try { mseries_rt_extra_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
@@ -535,7 +549,8 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
         min_macos_major: 15u16,
         min_macos_minor: 0u16,
     }
-    let linked = try { link_macho64_exe(inp)? } catch { MachoError { msg } => fail MSeriesBuildError { msg } }
+    let linked = try { link_macho64_exe(move inp)? } catch { MachoError { msg } => fail MSeriesBuildError { msg } }
+    phases.link_ns = std.perf.now_ns() - link_mark
     (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count)
 }
 
@@ -977,7 +992,7 @@ pub fn build_closed_bundle_mseries_with_ffi(
     }
     let fn_count = funcs.len()
     let module = SsaModule { entry_sym, funcs, data, imports: [] }
-    let (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count) = ms_compile_ssa_module_to_exe_with_ffi(move module, ret_u8, optimize, ffi_dylib, ffi_syms)?
+    let (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count) = ms_compile_ssa_module_to_exe_with_ffi(move module, ret_u8, optimize, ffi_dylib, ffi_syms, mut phases)?
     phases.emit_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()
     let staged = try { std.sys.AtomicFile.create(out_path, 0o755u32)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to create output executable") }

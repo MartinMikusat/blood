@@ -589,63 +589,371 @@ priv fn opt_is_pure(op: SsaOp) -> bool {
     }
 }
 
-/// Dead-code elimination to a fixed point: each round drops pure instructions whose
-/// destination no surviving instruction or terminator reads.
+/// Placeholder used to move instructions out of `Vec` slots without cloning.
+priv fn opt_placeholder_inst() -> SsaInst {
+    SsaInst { dst: Option.None, ty: SsaTy.Unit, op: SsaOp.ArenaSave, facts: SsaFacts {} }
+}
+
+priv fn opt_count_use(v: SsaVal, mut counts: Vec<u32>) {
+    let i = v.id.to_u64()
+    if i < counts.len() { counts[i] += 1 }
+}
+
+priv fn opt_count_args(args: Vec<SsaVal>, mut counts: Vec<u32>) {
+    for a in args { opt_count_use(a, mut counts) }
+}
+
+/// Counts every value `op` reads, mirroring `opt_collect_op` but dense.
+priv fn opt_count_op(op: SsaOp, mut counts: Vec<u32>) {
+    match op {
+        SsaOp.Copy { src } => opt_count_use(src, mut counts)
+        SsaOp.Bin { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.Un { src, .. } => opt_count_use(src, mut counts)
+        SsaOp.Cast { src, .. } => opt_count_use(src, mut counts)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_count_use(cond, mut counts)
+            opt_count_use(then_v, mut counts)
+            opt_count_use(else_v, mut counts)
+        }
+        SsaOp.SlotStore { val, .. } => opt_count_use(val, mut counts)
+        SsaOp.Load { ptr, .. } => opt_count_use(ptr, mut counts)
+        SsaOp.Store { ptr, val, .. } => {
+            opt_count_use(ptr, mut counts)
+            opt_count_use(val, mut counts)
+        }
+        SsaOp.Call { args, .. } => opt_count_args(args, mut counts)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_count_use(callee, mut counts)
+            opt_count_args(args, mut counts)
+        }
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_count_use(dst, mut counts)
+            opt_count_use(src, mut counts)
+            opt_count_use(len, mut counts)
+        }
+        SsaOp.BlackBox { src } => opt_count_use(src, mut counts)
+        SsaOp.BoundsCheck { idx, len, .. } => {
+            opt_count_use(idx, mut counts)
+            opt_count_use(len, mut counts)
+        }
+        SsaOp.CheckedAdd { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.CheckedSub { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.CheckedMul { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.SliceLen { slice_ptr } => opt_count_use(slice_ptr, mut counts)
+        SsaOp.SliceData { slice_ptr } => opt_count_use(slice_ptr, mut counts)
+        SsaOp.StrLen { str_ptr } => opt_count_use(str_ptr, mut counts)
+        SsaOp.ArenaRestore { mark } => opt_count_use(mark, mut counts)
+        _ => ()
+    }
+}
+
+priv fn opt_count_term(term: SsaTerm, mut counts: Vec<u32>) {
+    match term {
+        SsaTerm.Jump { args, .. } => opt_count_args(args, mut counts)
+        SsaTerm.Branch { cond, then_args, else_args, .. } => {
+            opt_count_use(cond, mut counts)
+            opt_count_args(then_args, mut counts)
+            opt_count_args(else_args, mut counts)
+        }
+        SsaTerm.Switch { discr, .. } => opt_count_use(discr, mut counts)
+        SsaTerm.Return { val } => {
+            if val is Option.Some(v) { opt_count_use(v, mut counts) }
+        }
+        SsaTerm.Trap { .. } => ()
+    }
+}
+
+/// Drops one use of `v`; a pure definition whose count reaches zero dies and
+/// is queued so its own operands are decremented in turn.
+priv fn opt_dec_use(
+    v: SsaVal,
+    mut counts: Vec<u32>,
+    def_pure: Vec<bool>,
+    mut dead: Vec<bool>,
+    mut work: Vec<u32>,
+) {
+    let i = v.id.to_u64()
+    if i >= counts.len() || counts[i] == 0 { return }
+    counts[i] -= 1
+    if counts[i] == 0 && def_pure[i] && !dead[i] {
+        dead[i] = true
+        work.push(v.id)
+    }
+}
+
+priv fn opt_dec_args(args: Vec<SsaVal>, mut counts: Vec<u32>, def_pure: Vec<bool>, mut dead: Vec<bool>, mut work: Vec<u32>) {
+    for a in args { opt_dec_use(a, mut counts, def_pure, mut dead, mut work) }
+}
+
+/// Drops one use of every value `op` reads, queueing newly-dead pure defs.
+priv fn opt_dec_op(op: SsaOp, mut counts: Vec<u32>, def_pure: Vec<bool>, mut dead: Vec<bool>, mut work: Vec<u32>) {
+    match op {
+        SsaOp.Copy { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Bin { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.Un { src, .. } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Cast { src, .. } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_dec_use(cond, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(then_v, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(else_v, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.SlotStore { val, .. } => opt_dec_use(val, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Load { ptr, .. } => opt_dec_use(ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Store { ptr, val, .. } => {
+            opt_dec_use(ptr, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(val, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.Call { args, .. } => opt_dec_args(args, mut counts, def_pure, mut dead, mut work)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_dec_use(callee, mut counts, def_pure, mut dead, mut work)
+            opt_dec_args(args, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_dec_use(dst, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(len, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.BlackBox { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.BoundsCheck { idx, len, .. } => {
+            opt_dec_use(idx, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(len, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.CheckedAdd { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.CheckedSub { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.CheckedMul { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.SliceLen { slice_ptr } => opt_dec_use(slice_ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.SliceData { slice_ptr } => opt_dec_use(slice_ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.StrLen { str_ptr } => opt_dec_use(str_ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.ArenaRestore { mark } => opt_dec_use(mark, mut counts, def_pure, mut dead, mut work)
+        _ => ()
+    }
+}
+
+/// Linear dead-code elimination: one dense use-count build indexed by
+/// `SsaVal.id`, a worklist cascading through newly-dead pure defs, then one
+/// in-place move-compaction per block. No repeated rebuilds, no cloning.
 priv fn opt_dce(mut f: SsaFunc, mut stats: SsaOptStats) {
-    let done = false
-    while !done {
-        let used: Vec<bool> = Vec.filled(opt_table_size(f), false)
-        for b in f.blocks {
-            for inst in b.insts { opt_collect_op(inst.op, mut used) }
-            opt_collect_term(b.term, mut used)
-        }
-        let removed: u64 = 0
-        let bi: u64 = 0
-        while bi < f.blocks.len() {
-            let any_dead = false
-            let scan: u64 = 0
-            while scan < f.blocks[bi].insts.len() {
-                if opt_is_pure(f.blocks[bi].insts[scan].op) {
-                    if f.blocks[bi].insts[scan].dst is Option.Some(dst) {
-                        if dst.id.to_u64() >= used.len() || !used[dst.id.to_u64()] {
-                            any_dead = true
-                            break
-                        }
-                    }
+    let size = opt_table_size(f)
+    if size == 0 { return }
+    let counts: Vec<u32> = Vec.filled(size, 0)
+    // `def_loc[id] == (block_index << 32) | inst_index`, or `u64.MAX`.
+    let def_loc: Vec<u64> = Vec.filled(size, u64.MAX)
+    let def_pure: Vec<bool> = Vec.filled(size, false)
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size {
+                    def_loc[di] = (bi << 32) | ii
+                    def_pure[di] = opt_is_pure(f.blocks[bi].insts[ii].op)
                 }
-                scan += 1
             }
-            if any_dead {
-                let kept: Vec<SsaInst> = []
-                let ii: u64 = 0
-                while ii < f.blocks[bi].insts.len() {
-                    let drop_it = false
-                    if opt_is_pure(f.blocks[bi].insts[ii].op) {
-                        if f.blocks[bi].insts[ii].dst is Option.Some(dst) {
-                            if dst.id.to_u64() >= used.len() || !used[dst.id.to_u64()] {
-                                drop_it = true
-                            }
-                        }
-                    }
-                    if drop_it {
-                        removed += 1
+            ii += 1
+        }
+        bi += 1
+    }
+    for b in f.blocks {
+        for inst in b.insts { opt_count_op(inst.op, mut counts) }
+        opt_count_term(b.term, mut counts)
+    }
+    let dead: Vec<bool> = Vec.filled(size, false)
+    let work: Vec<u32> = []
+    let qi: u64 = 0
+    let bi2: u64 = 0
+    while bi2 < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi2].insts.len() {
+            if f.blocks[bi2].insts[ii].dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size && def_pure[di] && counts[di] == 0 && !dead[di] {
+                    dead[di] = true
+                    work.push(dst.id)
+                }
+            }
+            ii += 1
+        }
+        bi2 += 1
+    }
+    while qi < work.len() {
+        let id = work[qi].to_u64()
+        qi += 1
+        if id >= size { continue }
+        let loc = def_loc[id]
+        if loc == u64.MAX { continue }
+        let bld = loc >> 32
+        let iid = loc & 0xffff_ffff
+        if bld < f.blocks.len() && iid < f.blocks[bld].insts.len() {
+            opt_dec_op(f.blocks[bld].insts[iid].op, mut counts, def_pure, mut dead, mut work)
+        }
+    }
+    let removed: u64 = 0
+    let bi3: u64 = 0
+    while bi3 < f.blocks.len() {
+        let w: u64 = 0
+        let r: u64 = 0
+        while r < f.blocks[bi3].insts.len() {
+            let drop_it = false
+            if f.blocks[bi3].insts[r].dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size && dead[di] && opt_is_pure(f.blocks[bi3].insts[r].op) { drop_it = true }
+            }
+            if drop_it {
+                removed += 1
+            } else {
+                if w != r {
+                    f.blocks[bi3].insts[w] = std.mem.replace<SsaInst>(mut f.blocks[bi3].insts[r], opt_placeholder_inst())
+                }
+                w += 1
+            }
+            r += 1
+        }
+        if w < f.blocks[bi3].insts.len() { f.blocks[bi3].insts.truncate(w) }
+        bi3 += 1
+    }
+    stats.dce_removed += removed
+}
+
+/// Comparison codes for the branch-guard bounds proof.
+priv fn opt_cmp_code(op: SsaBinOp) -> u64 {
+    match op {
+        SsaBinOp.LtU => 1
+        SsaBinOp.GtU => 2
+        SsaBinOp.GeU => 3
+        SsaBinOp.LeU => 4
+        _ => 0
+    }
+}
+
+/// Branch-dominated bounds-check elimination, run before semantic lowering
+/// (which drops proved checks and counts them in `stats`). A `Branch` on
+/// `idx <u len` (as `LtU`/`GtU` to the then edge, or `GeU`/`LeU` to the else
+/// edge) proves `idx <u len` at the edge target when that target's sole
+/// predecessor is the branch block. The fact then propagates along
+/// single-predecessor chains: SSA values never change, so once `idx <u len`
+/// holds on the only path into a block it holds in that block too. Entry
+/// (index 0) is never guarded by propagation, as the caller edge bypasses
+/// every predecessor. Anything not strictly guaranteed is left untouched:
+/// `idx <=u len` proves nothing, mismatched index/length pairs prove
+/// nothing, and multi-predecessor merges prove nothing.
+priv fn opt_prove_branch_bounds(mut f: SsaFunc, mut stats: SsaOptStats) {
+    let _ = stats
+    let n = f.blocks.len()
+    if n == 0 { return }
+    let has_check = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.BoundsCheck { .. } {
+                if !inst.facts.proved_bounds { has_check = true }
+            }
+        }
+    }
+    if !has_check { return }
+    let size = opt_table_size(f)
+    let def_code: Vec<u64> = Vec.filled(size, 0)
+    let def_lhs: Vec<SsaVal> = Vec.filled(size, SsaVal { id: 0 })
+    let def_rhs: Vec<SsaVal> = Vec.filled(size, SsaVal { id: 0 })
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size && inst.op is SsaOp.Bin { op: bop, lhs, rhs } {
+                    def_code[di] = opt_cmp_code(bop)
+                    def_lhs[di] = lhs
+                    def_rhs[di] = rhs
+                }
+            }
+        }
+    }
+    let id_to_idx = optp_block_indices(f)
+    let succs = optp_succs(f, id_to_idx)
+    let preds = optp_preds_from(n, succs)
+    let g_idx: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
+    let g_len: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
+    let g_valid: Vec<bool> = Vec.filled(n, false)
+    let queue: Vec<u64> = []
+    let qi: u64 = 0
+    let d: u64 = 0
+    while d < n {
+        if f.blocks[d].term is SsaTerm.Branch { cond, then_bb, else_bb, .. } {
+            let ci = cond.id.to_u64()
+            if then_bb != else_bb && ci < size && def_code[ci] != 0 {
+                let code = def_code[ci]
+                let target_bb = if code == 1 || code == 2 { then_bb } else { else_bb }
+                let target = optp_block_index(id_to_idx, target_bb, n)
+                if target != 0 && target < n && preds[target].len() == 1 && preds[target][0] == d {
+                    if code == 1 || code == 3 {
+                        g_idx[target] = def_lhs[ci]
+                        g_len[target] = def_rhs[ci]
                     } else {
-                        kept.push(f.blocks[bi].insts[ii].clone())
+                        g_idx[target] = def_rhs[ci]
+                        g_len[target] = def_lhs[ci]
                     }
-                    ii += 1
+                    g_valid[target] = true
+                    queue.push(target)
                 }
-                f.blocks[bi].insts = kept
             }
-            bi += 1
         }
-        stats.dce_removed += removed
-        if removed == 0 { done = true }
+        d += 1
+    }
+    while qi < queue.len() {
+        let b = queue[qi]
+        qi += 1
+        for s in succs[b] {
+            if s != 0 && !g_valid[s] && preds[s].len() == 1 && preds[s][0] == b {
+                g_idx[s] = g_idx[b]
+                g_len[s] = g_len[b]
+                g_valid[s] = true
+                queue.push(s)
+            }
+        }
+    }
+    let bi: u64 = 0
+    while bi < n {
+        if g_valid[bi] {
+            let ii: u64 = 0
+            while ii < f.blocks[bi].insts.len() {
+                if f.blocks[bi].insts[ii].op is SsaOp.BoundsCheck { idx, len, .. } {
+                    if idx == g_idx[bi] && len == g_len[bi] && !f.blocks[bi].insts[ii].facts.proved_bounds {
+                        f.blocks[bi].insts[ii].facts.proved_bounds = true
+                    }
+                }
+                ii += 1
+            }
+        }
+        bi += 1
     }
 }
 
 /// Lowers semantic ops, then (when `optimize` is set) folds constants, propagates copies,
 /// and eliminates dead pure instructions, recording each pass in `stats`.
 pub fn ssa_optimize(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
+    opt_prove_branch_bounds(mut f, mut stats)
     ssa_lower_semantic_ops(mut f, mut stats)
     if optimize {
         opt_const_fold(mut f, mut stats)
