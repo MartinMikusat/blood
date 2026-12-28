@@ -508,23 +508,40 @@ priv fn live_in_loop(mut s: RegScan, v: u64, lo_pos: u32, hi_pos: u32, is_fpr: b
 /// Extends every interval that touches a loop head across the whole loop, so a value carried
 /// around a back edge stays live for the entire body instead of only up to its last use.
 priv fn extend_loops(mut s: RegScan, is_fpr: bool) {
+    let backs: Vec<(u32, u32)> = []
+    for ei in 0..s.edges.len() {
+        let (from, to) = s.edges[ei]
+        if to <= from {
+            backs.push((s.base[to.to_u64()], s.term_pos[from.to_u64()]))
+        }
+    }
+    if backs.len() == 0 { return }
     let changed = true
     let rounds: u32 = 0
     while changed && rounds < 8 {
         changed = false
-        for ei in 0..s.edges.len() {
-            let (from, to) = s.edges[ei]
-            if to <= from {
-                let lo_pos = s.base[to.to_u64()]
-                let hi_pos = s.term_pos[from.to_u64()]
-                let count = if is_fpr { s.lo_f.len() } else { s.lo.len() }
-                for v in 0..count {
-                    if live_in_loop(mut s, v, lo_pos, hi_pos, is_fpr) { changed = true }
-                }
+        for bi in 0..backs.len() {
+            let (lo_pos, hi_pos) = backs[bi]
+            let count = if is_fpr { s.lo_f.len() } else { s.lo.len() }
+            for v in 0..count {
+                if live_in_loop(mut s, v, lo_pos, hi_pos, is_fpr) { changed = true }
             }
         }
         rounds += 1
     }
+}
+
+/// Whether a call position lies strictly inside `(lo, hi)`; `calls` is sorted ascending.
+priv fn has_call_between(calls: Vec<u32>, lo: u32, hi: u32) -> bool {
+    let n = calls.len()
+    if n == 0 { return false }
+    let l: u64 = 0
+    let r: u64 = n
+    while l < r {
+        let mid = l + (r - l) / 2
+        if calls[mid] <= lo { l = mid + 1 } else { r = mid }
+    }
+    l < n && calls[l] < hi
 }
 
 /// The GPR intervals of `s`, loop-extended, ordered by virtual id.
@@ -533,10 +550,7 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     let out: Vec<MInterval> = []
     for v in 0..count {
         if s.seen[v] {
-            let crosses = false
-            for c in 0..s.calls.len() {
-                if s.calls[c] > s.lo[v] && s.calls[c] < s.hi[v] { crosses = true }
-            }
+            let crosses = has_call_between(s.calls, s.lo[v], s.hi[v])
             out.push(MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses })
         }
     }
@@ -549,10 +563,7 @@ priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     let out: Vec<MInterval> = []
     for v in 0..count {
         if s.seen_f[v] {
-            let crosses = false
-            for c in 0..s.calls.len() {
-                if s.calls[c] > s.lo_f[v] && s.calls[c] < s.hi_f[v] { crosses = true }
-            }
+            let crosses = has_call_between(s.calls, s.lo_f[v], s.hi_f[v])
             out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses })
         }
     }
@@ -565,14 +576,43 @@ priv fn out_of_order(a: MInterval, b: MInterval) -> bool {
 
 priv fn sort_intervals(mut v: Vec<MInterval>) {
     let n = v.len()
-    for i in 1..n {
-        let x = v[i]
-        let j = i
-        while j > 0 && out_of_order(v[j - 1], x) {
-            v[j] = v[j - 1]
-            j -= 1
+    if n < 2 { return }
+    let tmp: Vec<MInterval> = Vec.filled(n, v[0])
+    let width: u64 = 1
+    while width < n {
+        let base: u64 = 0
+        while base < n {
+            let mid = if base + width < n { base + width } else { n }
+            let end = if base + 2 * width < n { base + 2 * width } else { n }
+            let li = base
+            let ri = mid
+            let oi = base
+            while li < mid && ri < end {
+                if out_of_order(v[li], v[ri]) {
+                    tmp[oi] = v[ri]
+                    ri += 1
+                } else {
+                    tmp[oi] = v[li]
+                    li += 1
+                }
+                oi += 1
+            }
+            while li < mid {
+                tmp[oi] = v[li]
+                li += 1
+                oi += 1
+            }
+            while ri < end {
+                tmp[oi] = v[ri]
+                ri += 1
+                oi += 1
+            }
+            base += 2 * width
         }
-        v[j] = x
+        for i in 0..n {
+            v[i] = tmp[i]
+        }
+        width *= 2
     }
 }
 
@@ -611,16 +651,17 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
     let active: Vec<u64> = []
     for i in 0..ivs.len() {
         let start = ivs[i].start
-        let keep: Vec<u64> = []
+        let w: u64 = 0
         for k in 0..active.len() {
             let a = active[k]
             if ivs[a].end < start {
                 free[ivs[a].phys.to_u64()] = true
             } else {
-                keep.push(a)
+                active[w] = a
+                w += 1
             }
         }
-        active = keep
+        active.truncate(w)
         let got: Option<u32> = pick_free(free, caller, callee, ivs[i].crosses)
         if got is Option.Some { value } {
             ivs[i].phys = value
@@ -644,11 +685,14 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
                 ivs[i].phys = ivs[victim].phys
                 used[ivs[victim].phys.to_u64()] = true
                 ivs[victim].spill = true
-                let keep2: Vec<u64> = []
+                let w2: u64 = 0
                 for k in 0..active.len() {
-                    if active[k] != victim { keep2.push(active[k]) }
+                    if active[k] != victim {
+                        active[w2] = active[k]
+                        w2 += 1
+                    }
                 }
-                active = keep2
+                active.truncate(w2)
                 active.push(i)
             }
         }
