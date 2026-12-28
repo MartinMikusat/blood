@@ -67,28 +67,100 @@ priv fn mir_opt_remap_term(t: MTerm, map: Vec<u32>) -> MTerm {
     }
 }
 
-/// Pre-allocation peepholes: single-use immediate folding into `AluRI`/`CmpRI`, algebraic
-/// identity cleanup, and `CmpRI 0` + `BrCond` fusion into `Cbz`/`Cbnz`.
+priv fn mir_invert_cond(c: MCond) -> MCond {
+    match c {
+        MCond.Eq => MCond.Ne,
+        MCond.Ne => MCond.Eq,
+        MCond.Hs => MCond.Lo,
+        MCond.Lo => MCond.Hs,
+        MCond.Ge => MCond.Lt,
+        MCond.Lt => MCond.Ge,
+        MCond.Gt => MCond.Le,
+        MCond.Le => MCond.Gt,
+        MCond.Hi => MCond.Ls,
+        MCond.Ls => MCond.Hi,
+    }
+}
+
+// CmpRI 0 + BrCond has already been normalized to Cbz or Cbnz.
+priv fn fuse_cset(mut block: MBlock, uses: Vec<u64>) {
+    let n = block.insts.len()
+    if n < 2 { return }
+    let MInst.CSet { dst, cond } = block.insts[n - 1].clone() else { return }
+    let MReg.Virt { id } = dst else { return }
+    if id.to_u64() >= uses.len() || uses[id.to_u64()] != 1 { return }
+    match block.insts[n - 2] {
+        MInst.CmpRR { .. } => (),
+        MInst.CmpRI { .. } => (),
+        _ => return,
+    }
+    match block.term.clone() {
+        MTerm.Cbz { reg, then_bb, else_bb } if reg == dst => {
+            block.term = MTerm.BrCond { cond: mir_invert_cond(cond), then_bb: then_bb, else_bb: else_bb }
+        }
+        MTerm.Cbnz { reg, then_bb, else_bb } if reg == dst => {
+            block.term = MTerm.BrCond { cond: cond, then_bb: then_bb, else_bb: else_bb }
+        }
+        _ => return,
+    }
+    block.insts.truncate(n - 1)
+}
+
+// Only consume a use when we can encode its replacement. A constant can feed
+// multiple immediate instructions and still be needed by another operation.
+priv fn fold_operand(r: MReg, op: MAluOp, immv: Vec<u64>, mut uses: Vec<u64>) -> Option<u64> {
+    let MReg.Virt { id } = r else { return .None }
+    let k = id.to_u64()
+    if k >= immv.len() || !mir_opt_imm_fits(op, immv[k]) { return .None }
+    uses[k] -= 1
+    return .Some(immv[k])
+}
+
+priv fn fold_immediate(inst: MInst, immv: Vec<u64>, mut uses: Vec<u64>) -> Option<MInst> {
+    // ADD/SUB immediate (including CMP) interpret register 31 as SP, not XZR.
+    let zero = MReg.Phys { id: 32 }
+    match inst {
+        MInst.AluRR { op, dst, lhs, rhs } => {
+            let arithmetic = op == MAluOp.Add || op == MAluOp.Sub
+            if arithmetic && dst == zero { return .None }
+            if !arithmetic || lhs != zero {
+                if fold_operand(rhs, op, immv, mut uses) is .Some(imm) {
+                    return .Some(MInst.AluRI { op: op, dst: dst, lhs: lhs, imm: imm })
+                }
+            }
+            if op == MAluOp.Add && rhs != zero {
+                if fold_operand(lhs, op, immv, mut uses) is .Some(imm) {
+                    return .Some(MInst.AluRI { op: op, dst: dst, lhs: rhs, imm: imm })
+                }
+            }
+        }
+        MInst.CmpRR { lhs, rhs } if lhs != zero => {
+            if fold_operand(rhs, MAluOp.Sub, immv, mut uses) is .Some(imm) {
+                return .Some(MInst.CmpRI { lhs: lhs, imm: imm })
+            }
+        }
+        _ => (),
+    }
+    .None
+}
+
+/// Fold single-definition constants across blocks, remove dead materializations,
+/// and branch directly on comparison flags when the boolean has no other use.
 pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     let nb = f.blocks.len()
     let nv = f.next_vreg.to_u64()
+    // MAX cannot fit any supported immediate form.
+    let immv = Vec.filled(nv, std.u64.MAX)
+    let writes = Vec.filled(nv, 0u64)
+    let uses = Vec.filled(nv, 0u64)
     for b in 0..nb {
         let n = f.blocks[b].insts.len()
-        let is_imm = Vec.filled(nv, false)
-        let immv = Vec.filled(nv, 0u64)
-        let def_at = Vec.filled(nv, std.u32.MAX)
-        let writes = Vec.filled(nv, 0u64)
-        let uses = Vec.filled(nv, 0u64)
         for i in 0..n {
-            match f.blocks[b].insts[i].clone() {
+            match f.blocks[b].insts[i] {
                 MInst.MovImm { dst, imm } => {
                     if dst is MReg.Virt { id } {
                         let k = id.to_u64()
-                        if k < nv {
-                            is_imm[k] = true
-                            immv[k] = imm
-                            def_at[k] = i.to_u32()
-                        }
+                        if k < nv { immv[k] = imm }
                     }
                     mir_opt_w(mut writes, dst)
                 }
@@ -148,61 +220,40 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
             MTerm.Cbnz { reg, .. } => mir_opt_u(mut uses, reg),
             _ => (),
         }
+    }
+    for k in 0..nv {
+        if writes[k] != 1 { immv[k] = std.u64.MAX }
+    }
 
-        let remove = Vec.filled(n, false)
-        let out: Vec<MInst> = []
-        for i in 0..n {
-            match f.blocks[b].insts[i].clone() {
-                MInst.AluRR { op, dst, lhs, rhs } => {
-                    let folded = false
-                    if rhs is MReg.Virt { id } {
-                        let k = id.to_u64()
-                        if k < nv && is_imm[k] && writes[k] == 1 && uses[k] == 1
-                            && def_at[k] < i.to_u32() && mir_opt_imm_fits(op, immv[k]) {
-                            remove[def_at[k].to_u64()] = true
-                            out.push(MInst.AluRI { op: op, dst: dst, lhs: lhs, imm: immv[k] })
-                            stats.imm_folded += 1
-                            folded = true
-                        }
-                    }
-                    if !folded { out.push(f.blocks[b].insts[i].clone()) }
-                }
-                MInst.CmpRR { lhs, rhs } => {
-                    let folded = false
-                    if rhs is MReg.Virt { id } {
-                        let k = id.to_u64()
-                        if k < nv && is_imm[k] && writes[k] == 1 && uses[k] == 1
-                            && def_at[k] < i.to_u32() && immv[k] < 4096 {
-                            remove[def_at[k].to_u64()] = true
-                            out.push(MInst.CmpRI { lhs: lhs, imm: immv[k] })
-                            stats.imm_folded += 1
-                            folded = true
-                        }
-                    }
-                    if !folded { out.push(f.blocks[b].insts[i].clone()) }
-                }
-                _ => out.push(f.blocks[b].insts[i].clone()),
+    // Finish folding in every block before deciding whether a preheader
+    // materialization still has any users.
+    for b in 0..nb {
+        for i in 0..f.blocks[b].insts.len() {
+            if fold_immediate(f.blocks[b].insts[i], immv, mut uses) is .Some(replacement) {
+                f.blocks[b].insts[i] = replacement.clone()
+                stats.imm_folded += 1
             }
         }
-        let kept: Vec<MInst> = []
-        for i in 0..n {
-            if !remove[i] { kept.push(out[i].clone()) }
-        }
+    }
 
-        let cleaned: Vec<MInst> = []
-        for i in 0..kept.len() {
-            match kept[i].clone() {
-                MInst.AluRI { op, dst, lhs, imm } => {
-                    if imm == 0 && mir_opt_zero_op(op) {
-                        cleaned.push(MInst.Mov { dst: dst, src: lhs })
-                        stats.add_zero_removed += 1
-                    } else {
-                        cleaned.push(kept[i].clone())
-                    }
-                }
-                _ => cleaned.push(kept[i].clone()),
+    for b in 0..nb {
+        let cleaned = std.mem.take(mut f.blocks[b].insts)
+        let kept = 0u64
+        for i in 0..cleaned.len() {
+            if cleaned[i] is MInst.MovImm { dst: MReg.Virt { id }, .. } {
+                let k = id.to_u64()
+                if k < nv && writes[k] == 1 && uses[k] == 0 { continue }
             }
+            if cleaned[i] is MInst.AluRI { op, dst, lhs, imm } {
+                if imm == 0 && mir_opt_zero_op(op) {
+                    cleaned[i] = MInst.Mov { dst: dst, src: lhs }
+                    stats.add_zero_removed += 1
+                }
+            }
+            if kept != i { cleaned[kept] = cleaned[i].clone() }
+            kept += 1
         }
+        cleaned.truncate(kept)
 
         let m = cleaned.len()
         if m > 0 {
@@ -233,11 +284,38 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
             }
         }
         f.blocks[b].insts = cleaned
+        fuse_cset(mut f.blocks[b], uses)
     }
 }
 
-/// Post-allocation peepholes: self-move elimination, adjacent store-to-load forwarding, and
-/// sinking blocks that end in a trap past the non-trap blocks.
+// Resolve every destination against the same graph so the hop limit is
+// independent of block order, including for cycles of empty blocks.
+priv fn thread_empty_jumps(mut f: MirFunc) {
+    let n = f.blocks.len()
+    let targets = Vec.filled(n, 0u32)
+    let changed = false
+    for b in 0..n {
+        let at = b
+        for _ in 0..4 {
+            if !f.blocks[at].insts.is_empty() { break }
+            let MTerm.Br { target } = f.blocks[at].term.clone() else { break }
+            let next = target.to_u64()
+            if next == at || next >= n { break }
+            at = next
+        }
+        targets[b] = at.to_u32()
+        if at != b { changed = true }
+    }
+    if changed {
+        for b in 0..n {
+            let term = mir_opt_remap_term(f.blocks[b].term.clone(), targets)
+            f.blocks[b].term = term
+        }
+    }
+}
+
+/// Remove redundant moves, forward adjacent slot stores, thread empty jumps,
+/// and sink trap blocks past the non-trap blocks.
 pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
     let nb = f.blocks.len()
     for b in 0..nb {
@@ -249,7 +327,13 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
                     if dst == src {
                         stats.self_movs_removed += 1
                     } else {
-                        nomove.push(f.blocks[b].insts[i].clone())
+                        let n_kept = nomove.len()
+                        if n_kept > 0 {
+                            if nomove[n_kept - 1] is MInst.Mov { dst: prior, .. } {
+                                if prior == dst { nomove.truncate(n_kept - 1) }
+                            }
+                        }
+                        nomove.push(MInst.Mov { dst: dst, src: src })
                     }
                 }
                 _ => nomove.push(f.blocks[b].insts[i].clone()),
@@ -290,6 +374,7 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
 
     let n = f.blocks.len()
     if n > 1 {
+        thread_empty_jumps(mut f)
         let order: Vec<u64> = []
         order.push(0)
         for i in 1..n {

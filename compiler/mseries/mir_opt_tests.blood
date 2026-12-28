@@ -34,6 +34,144 @@ test "mir_opt pre-ra folds single-use immediates into AluRI and CmpRI" {
     verify_mir(f, true)?
 }
 
+test "mir_opt folds a preheader shift count and removes its definition" {
+    let f = mir_opt_t_func("hoisted_shift")
+    f.next_vreg = 1
+    let count = MReg.Virt { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [MInst.MovImm { dst: count, imm: 27 }], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.AluRR { op: MAluOp.Lsr, dst: x, lhs: x, rhs: count },
+    ], MTerm.Cbnz { reg: x, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.is_empty()
+    assert f.blocks[1].insts.len() == 1
+    match f.blocks[1].insts[0] {
+        MInst.AluRI { op, dst, lhs, imm } => {
+            assert op == MAluOp.Lsr
+            assert imm == 27
+            assert lhs == x
+            assert dst == x
+        }
+        _ => fail MirVerifyError { func: "hoisted_shift", msg: "expected immediate shift" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt folds shared constants but preserves other uses and multiple definitions" {
+    let f = mir_opt_t_func("shared_constant")
+    f.next_vreg = 2
+    let one = MReg.Virt { id: 0 }
+    let varying = MReg.Virt { id: 1 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: one, imm: 1 },
+        MInst.MovImm { dst: varying, imm: 2 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.MovImm { dst: varying, imm: 3 },
+        MInst.AluRR { op: MAluOp.Add, dst: x, lhs: one, rhs: x },
+        MInst.AluRR { op: MAluOp.Sub, dst: x, lhs: x, rhs: varying },
+        MInst.CmpRR { lhs: x, rhs: one },
+    ], MTerm.Cbz { reg: one, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded == 2
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[1].insts[1] is MInst.AluRI { .. }
+    assert f.blocks[1].insts[2] is MInst.AluRR { .. }
+    assert f.blocks[1].insts[3] is MInst.CmpRI { .. }
+    verify_mir(f, false)?
+}
+
+priv fn mir_opt_t_compare() -> MirFunc {
+    let f = mir_opt_t_func("compare_branch")
+    f.next_vreg = 1
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.CSet { dst: c, cond: MCond.Lo },
+    ], MTerm.Cbz { reg: c, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    f
+}
+
+test "mir_opt fuses CSet Lo and a nonzero comparison into BrCond Lo" {
+    let f = mir_opt_t_compare()
+    f.blocks[0].insts.push(MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 })
+    f.blocks[0].term = MTerm.BrCond { cond: MCond.Ne, then_bb: 1, else_bb: 2 }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.CmpRR { .. }
+    match f.blocks[0].term.clone() {
+        MTerm.BrCond { cond, then_bb, else_bb } => {
+            assert cond == MCond.Lo
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "compare_branch", msg: "expected BrCond Lo" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt inverts CSet Lo followed by Cbz into BrCond Hs" {
+    let f = mir_opt_t_compare()
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.CmpRR { .. }
+    match f.blocks[0].term.clone() {
+        MTerm.BrCond { cond, then_bb, else_bb } => {
+            assert cond == MCond.Hs
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "compare_branch", msg: "expected BrCond Hs" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt keeps CSet when a successor reads its result" {
+    let f = mir_opt_t_compare()
+    f.blocks[1].insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } })
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].term is MTerm.Cbz { .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt threads jumps after eliminating redundant moves" {
+    let f = mir_opt_t_func("thread_jump")
+    let x = MReg.Phys { id: 0 }
+    let y = MReg.Phys { id: 1 }
+    let z = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x, src: y },
+        MInst.Mov { dst: x, src: z },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [MInst.Mov { dst: y, src: y }], MTerm.Br { target: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    match f.blocks[0].insts[0] {
+        MInst.Mov { src, .. } => assert src == z
+        _ => fail MirVerifyError { func: "thread_jump", msg: "expected final move" },
+    }
+    assert f.blocks[1].insts.is_empty()
+    match f.blocks[0].term.clone() {
+        MTerm.Br { target } => assert target == 2
+        _ => fail MirVerifyError { func: "thread_jump", msg: "expected direct jump" },
+    }
+    verify_mir(f, true)?
+}
+
 test "mir_opt pre-ra removes zero-identity AluRI" {
     let f = mir_opt_t_func("add_zero")
     f.next_vreg = 2

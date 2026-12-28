@@ -237,7 +237,7 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>) fails { A64Erro
         .AddrSym { dst, sym } => emit_address(mut b, physical(dst)?, sym)
         .TlvAddr { dst, sym } => {
             a64_tlv_adrp_sym(mut b, .X0, sym, 0)
-            a64_tlv_ldr_pageoff_sym(mut b, .X0, .X0, sym, 0)
+            a64_add_pageoff_sym(mut b, .X0, .X0, sym, 0)
             a64_ldr_x_imm(mut b, .X16, .X0, 0)
             a64_blr(mut b, .X16)
             a64_mov_x(mut b, physical(dst)?, .X0)
@@ -295,8 +295,24 @@ priv fn saved_doubles(f: MirFunc) -> Vec<Fpr> fails { A64Error } {
     saved
 }
 
+priv fn invert_cond(c: Cond) -> Cond { cond_invert(c) }
+
+priv fn is_frameless_leaf(f: MirFunc, doubles: Vec<Fpr>) -> bool {
+    !f.has_calls && f.slots.is_empty() && f.saved_gprs.is_empty() && doubles.is_empty()
+}
+
 priv fn emit_saves(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, restore: bool) {
-    for i in 0..f.saved_gprs.len() {
+    let n = f.saved_gprs.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let lo = gpr_from_u32(f.saved_gprs[i])
+        let hi = gpr_from_u32(f.saved_gprs[i + 1])
+        let offset = -(((i + 2) * 8).to_i32())
+        if restore { a64_ldp_x(mut b, hi, lo, .X29, offset) }
+        else { a64_stp_x(mut b, hi, lo, .X29, offset) }
+        i += 2
+    }
+    if i < n {
         let reg = gpr_from_u32(f.saved_gprs[i])
         let offset = -(((i + 1) * 8).to_i32())
         if restore { a64_ldur_x(mut b, reg, .X29, offset) }
@@ -310,6 +326,7 @@ priv fn emit_saves(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, restore: bool) 
 }
 
 priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
+    if is_frameless_leaf(f, doubles) { return }
     a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
     a64_mov_sp(mut b, .X29, .Sp)
     // The layout counts the frame record in negative slot distances. The actual
@@ -332,27 +349,52 @@ priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
     emit_saves(mut b, f, doubles, false)
 }
 
-priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, labels: Vec<A64Label>) fails { A64Error } {
+priv fn emit_epilogue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
+    if !is_frameless_leaf(f, doubles) {
+        emit_saves(mut b, f, doubles, true)
+        a64_mov_sp(mut b, .Sp, .X29)
+        a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    }
+    a64_ret(mut b)
+}
+
+priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, labels: Vec<A64Label>, next_block: Option<u32>) fails { A64Error } {
     match term {
-        .Br { target } => a64_b(mut b, labels[target.to_u64()])
+        .Br { target } => {
+            if next_block is Option.Some(nb) && target == nb { return }
+            a64_b(mut b, labels[target.to_u64()])
+        }
         .BrCond { cond, then_bb, else_bb } => {
-            a64_b_cond(mut b, condition(cond), labels[then_bb.to_u64()])
-            a64_b(mut b, labels[else_bb.to_u64()])
+            if next_block is Option.Some(nb) && else_bb == nb {
+                a64_b_cond(mut b, condition(cond), labels[then_bb.to_u64()])
+            } else if next_block is Option.Some(nb) && then_bb == nb {
+                a64_b_cond(mut b, invert_cond(condition(cond)), labels[else_bb.to_u64()])
+            } else {
+                a64_b_cond(mut b, condition(cond), labels[then_bb.to_u64()])
+                a64_b(mut b, labels[else_bb.to_u64()])
+            }
         }
         .Cbz { reg, then_bb, else_bb } => {
-            a64_cbz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
-            a64_b(mut b, labels[else_bb.to_u64()])
+            if next_block is Option.Some(nb) && else_bb == nb {
+                a64_cbz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+            } else if next_block is Option.Some(nb) && then_bb == nb {
+                a64_cbnz_x(mut b, physical(reg)?, labels[else_bb.to_u64()])
+            } else {
+                a64_cbz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+                a64_b(mut b, labels[else_bb.to_u64()])
+            }
         }
         .Cbnz { reg, then_bb, else_bb } => {
-            a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
-            a64_b(mut b, labels[else_bb.to_u64()])
+            if next_block is Option.Some(nb) && else_bb == nb {
+                a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+            } else if next_block is Option.Some(nb) && then_bb == nb {
+                a64_cbz_x(mut b, physical(reg)?, labels[else_bb.to_u64()])
+            } else {
+                a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+                a64_b(mut b, labels[else_bb.to_u64()])
+            }
         }
-        .Ret => {
-            emit_saves(mut b, f, doubles, true)
-            a64_mov_sp(mut b, .Sp, .X29)
-            a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
-            a64_ret(mut b)
-        }
+        .Ret => emit_epilogue(mut b, f, doubles),
         .Trap { kind, site } => {
             a64_mov_u64(mut b, .X0, kind.to_u64())
             a64_mov_u64(mut b, .X1, site)
@@ -372,11 +414,17 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
     emit_prologue(mut b, f, doubles)
     let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
     for _block in f.blocks { labels.push(a64_label(mut b)) }
-    for block in f.blocks {
+    for bi in 0..f.blocks.len() {
+        let block = f.blocks[bi].clone()
         if block.id.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
         a64_bind(mut b, labels[block.id.to_u64()])?
         for inst in block.insts { emit_inst(mut b, inst, f.slots)? }
-        emit_term(mut b, block.term, f, doubles, labels)?
+        let next_block: Option<u32> = if bi + 1 < f.blocks.len() {
+            Option.Some(f.blocks[bi + 1].id)
+        } else {
+            Option.None
+        }
+        emit_term(mut b, block.term, f, doubles, labels, next_block)?
     }
     finish_func(move b, f.name, f.exported)?
 }

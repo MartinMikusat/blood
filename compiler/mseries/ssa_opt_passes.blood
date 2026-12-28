@@ -688,9 +688,62 @@ priv fn optp_elim_trivial_params(mut f: SsaFunc) {
     }
 }
 
+/// Single-block scalar slot promotion: replaces loads with copies of the latest
+/// stored value and drops stores, creating zero block parameters.
+priv fn optp_promote_single_block(mut f: SsaFunc, sid: SsaSlotId, ty: SsaTy, bi: u64) {
+    let cur: Option<SsaVal> = Option.None
+    let nv: u32 = f.next_val
+    let out: Vec<SsaInst> = Vec.with_capacity(f.blocks[bi].insts.len())
+    for inst in f.blocks[bi].insts {
+        match inst.op {
+            SsaOp.SlotStore { slot, val, .. } => {
+                if slot == sid {
+                    cur = Option.Some(val)
+                } else {
+                    out.push(inst.clone())
+                }
+            }
+            SsaOp.SlotLoad { slot, .. } => {
+                if slot == sid {
+                    if inst.dst is Option.Some(dst) {
+                        match cur {
+                            Option.Some(v) => out.push(SsaInst { dst: Option.Some(dst), ty: inst.ty, op: SsaOp.Copy { src: v }, facts: inst.facts })
+                            Option.None => {
+                                let zop = if ssa_ty_is_float(ty) { SsaOp.ConstFloat { bits: 0 } } else { SsaOp.ConstInt { val: 0 } }
+                                out.push(SsaInst { dst: Option.Some(dst), ty: inst.ty, op: zop, facts: inst.facts })
+                            }
+                        }
+                    }
+                } else {
+                    out.push(inst.clone())
+                }
+            }
+            _ => out.push(inst.clone())
+        }
+    }
+    f.blocks[bi].insts = out
+    f.next_val = nv
+}
+
+/// Drops all `SlotStore` instructions targeting a write-only scalar slot.
+priv fn optp_drop_write_only_slot(mut f: SsaFunc, sid: SsaSlotId) {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let out: Vec<SsaInst> = Vec.with_capacity(f.blocks[bi].insts.len())
+        for inst in f.blocks[bi].insts {
+            if inst.op is SsaOp.SlotStore { slot, .. } && slot == sid {
+                ()
+            } else {
+                out.push(inst.clone())
+            }
+        }
+        f.blocks[bi].insts = out
+        bi += 1
+    }
+}
+
 /// Scalar slot promotion (mem2reg). Returns the number of promoted slots.
 pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
-    let _ = stats
     if f.blocks.len() == 0 { return 0 }
     if optp_has_switch(f) { return 0 }
     let n = f.blocks.len()
@@ -698,17 +751,75 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let preds = optp_preds_from(n, succs.clone())
     if preds[0].len() > 0 { return 0 }
     let (order, reachable) = optp_reachable_order(n, succs)
+    // Pre-scan slot usage in ONE linear pass over the function:
+    // track eligible, read_count, block_count, and single touching block index.
+    let max_sid: u64 = 0
+    for slot in f.slots {
+        if slot.id.id.to_u64() + 1 > max_sid { max_sid = slot.id.id.to_u64() + 1 }
+    }
+    let taken: Vec<bool> = Vec.filled(max_sid, false)
+    let bad_off: Vec<bool> = Vec.filled(max_sid, false)
+    let reads: Vec<u64> = Vec.filled(max_sid, 0u64)
+    let writes: Vec<u64> = Vec.filled(max_sid, 0u64)
+    let only_blk: Vec<u64> = Vec.filled(max_sid, n)
+    let multi_blk: Vec<bool> = Vec.filled(max_sid, false)
+    let bi: u64 = 0
+    while bi < n {
+        if reachable[bi] {
+            for inst in f.blocks[bi].insts {
+                match inst.op {
+                    SsaOp.SlotAddr { slot } => {
+                        let k = slot.id.to_u64()
+                        if k < max_sid { taken[k] = true }
+                    }
+                    SsaOp.SlotLoad { slot, offset } => {
+                        let k = slot.id.to_u64()
+                        if k < max_sid {
+                            if offset != 0 { bad_off[k] = true }
+                            reads[k] += 1
+                            if only_blk[k] == n { only_blk[k] = bi }
+                            else if only_blk[k] != bi { multi_blk[k] = true }
+                        }
+                    }
+                    SsaOp.SlotStore { slot, offset, .. } => {
+                        let k = slot.id.to_u64()
+                        if k < max_sid {
+                            if offset != 0 { bad_off[k] = true }
+                            writes[k] += 1
+                            if only_blk[k] == n { only_blk[k] = bi }
+                            else if only_blk[k] != bi { multi_blk[k] = true }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        bi += 1
+    }
     let slots = f.slots.clone()
     let promoted: u64 = 0
     let promoted_ids: Vec<SsaSlotId> = []
+    let multi_promoted: u64 = 0
     for slot in slots {
         let sid = slot.id
+        let k = sid.id.to_u64()
         if !optp_slot_scalar(slot.ty) { continue }
-        if !optp_slot_eligible(f, sid, reachable) { continue }
-        if !optp_slot_has_access(f, sid) { continue }
-        optp_promote_one(mut f, sid, slot.ty, preds.clone(), order.clone(), reachable.clone(), n)
-        promoted += 1
-        promoted_ids.push(sid)
+        if k >= max_sid || taken[k] || bad_off[k] { continue }
+        if reads[k] == 0 && writes[k] == 0 { continue }
+        if reads[k] == 0 {
+            optp_drop_write_only_slot(mut f, sid)
+            promoted += 1
+            promoted_ids.push(sid)
+        } else if !multi_blk[k] && only_blk[k] < n {
+            optp_promote_single_block(mut f, sid, slot.ty, only_blk[k])
+            promoted += 1
+            promoted_ids.push(sid)
+        } else if multi_promoted < 32 {
+            optp_promote_one(mut f, sid, slot.ty, preds.clone(), order.clone(), reachable.clone(), n)
+            promoted += 1
+            multi_promoted += 1
+            promoted_ids.push(sid)
+        }
     }
     if promoted_ids.len() > 0 {
         let kept: Vec<SsaSlot> = []
@@ -721,7 +832,9 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         }
         f.slots = kept
     }
-    optp_elim_trivial_params(mut f)
+    if multi_promoted > 0 {
+        let _ = ssa_prune_block_params(mut f, mut stats)
+    }
     promoted
 }
 
@@ -1404,12 +1517,19 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
 pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
     if optimize {
         let _ = ssa_promote_slots(mut f, mut stats)
+        let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)
+        let _ = ssa_simplify_cfg(mut f, mut stats)
+        let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_strength_reduce(mut f, mut stats)
         let _ = ssa_local_cse(mut f, mut stats)
         let _ = ssa_licm(mut f, mut stats)
+        let _ = ssa_prune_block_params(mut f, mut stats)
+        let _ = ssa_simplify_cfg(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)
+        let _ = ssa_simplify_cfg(mut f, mut stats)
+        ssa_order_blocks_for_loops(mut f)
     } else {
         ssa_optimize(mut f, false, mut stats)
     }
