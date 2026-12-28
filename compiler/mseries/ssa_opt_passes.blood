@@ -1,0 +1,1415 @@
+/// Stage 2 Semantic-SSA optimization passes: scalar slot promotion (mem2reg),
+/// algebraic/ARM64 strength reduction, local CSE, and bounds/overflow proof propagation.
+namespace blood.mseries
+
+@overflow(wrap)
+priv fn optp_wadd(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn optp_wsub(a: u64, b: u64) -> u64 { a - b }
+
+priv fn optp_refresh_next_val(mut f: SsaFunc) {
+    let next: u32 = f.next_val
+    for p in f.params {
+        if p.val.id >= next { next = p.val.id + 1 }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val.id >= next { next = p.val.id + 1 }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(v) {
+                if v.id >= next { next = v.id + 1 }
+            }
+        }
+    }
+    f.next_val = next
+}
+
+priv fn optp_table_size(f: SsaFunc) -> u64 {
+    let size = f.next_val.to_u64()
+    for p in f.params {
+        if p.val.id.to_u64() + 1 > size { size = p.val.id.to_u64() + 1 }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val.id.to_u64() + 1 > size { size = p.val.id.to_u64() + 1 }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(v) {
+                if v.id.to_u64() + 1 > size { size = v.id.to_u64() + 1 }
+            }
+        }
+    }
+    size
+}
+
+priv fn optp_block_index(blocks: Vec<SsaBlock>, id: SsaBlockId) -> u64 {
+    let i: u64 = 0
+    while i < blocks.len() {
+        if blocks[i].id == id { return i }
+        i += 1
+    }
+    blocks.len()
+}
+
+priv fn optp_succs(f: SsaFunc) -> Vec<Vec<u64>> {
+    let n = f.blocks.len()
+    let succs: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < n {
+        succs.push([])
+        i += 1
+    }
+    let bi: u64 = 0
+    while bi < n {
+        match f.blocks[bi].term.clone() {
+            SsaTerm.Jump { target, .. } => {
+                let ti = optp_block_index(f.blocks, target)
+                if ti < n { succs[bi].push(ti) }
+            }
+            SsaTerm.Branch { then_bb, else_bb, .. } => {
+                let ti = optp_block_index(f.blocks, then_bb)
+                if ti < n { succs[bi].push(ti) }
+                let ei = optp_block_index(f.blocks, else_bb)
+                if ei < n { succs[bi].push(ei) }
+            }
+            SsaTerm.Switch { cases, default_bb, .. } => {
+                let di = optp_block_index(f.blocks, default_bb)
+                if di < n { succs[bi].push(di) }
+                for c in cases {
+                    let ci = optp_block_index(f.blocks, c.1)
+                    if ci < n { succs[bi].push(ci) }
+                }
+            }
+            _ => ()
+        }
+        bi += 1
+    }
+    succs
+}
+
+priv fn optp_preds_from(n: u64, succs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let preds: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < n {
+        preds.push([])
+        i += 1
+    }
+    let b: u64 = 0
+    while b < n {
+        for s in succs[b] { preds[s].push(b) }
+        b += 1
+    }
+    preds
+}
+
+/// Breadth-first order from entry; single-predecessor blocks follow their pred.
+priv fn optp_reachable_order(n: u64, succs: Vec<Vec<u64>>) -> (Vec<u64>, Vec<bool>) {
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    if n == 0 { return (order, visited) }
+    let work: Vec<u64> = [0]
+    visited[0] = true
+    let at: u64 = 0
+    while at < work.len() {
+        let b = work[at]
+        at += 1
+        order.push(b)
+        for s in succs[b] {
+            if !visited[s] {
+                visited[s] = true
+                work.push(s)
+            }
+        }
+    }
+    (order, visited)
+}
+
+priv fn optp_has_switch(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        if b.term is SsaTerm.Switch { .. } { return true }
+    }
+    false
+}
+
+priv fn optp_slot_scalar(ty: SsaTy) -> bool {
+    ssa_ty_is_int(ty) || ssa_ty_is_float(ty) || ty is SsaTy.Bool || ty is SsaTy.Ptr
+}
+
+priv fn optp_slot_eligible(f: SsaFunc, sid: SsaSlotId, reachable: Vec<bool>) -> bool {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let blk = f.blocks[bi].clone()
+        for inst in blk.insts {
+            match inst.op {
+                SsaOp.SlotAddr { slot } => if slot == sid { return false }
+                SsaOp.SlotLoad { slot, offset } => {
+                    if slot == sid {
+                        if offset != 0 { return false }
+                        if !reachable[bi] { return false }
+                    }
+                }
+                SsaOp.SlotStore { slot, offset, .. } => {
+                    if slot == sid {
+                        if offset != 0 { return false }
+                        if !reachable[bi] { return false }
+                    }
+                }
+                _ => ()
+            }
+        }
+        bi += 1
+    }
+    true
+}
+
+priv fn optp_slot_has_access(f: SsaFunc, sid: SsaSlotId) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                SsaOp.SlotLoad { slot, .. } => if slot == sid { return true }
+                SsaOp.SlotStore { slot, .. } => if slot == sid { return true }
+                _ => ()
+            }
+        }
+    }
+    false
+}
+
+priv fn optp_zero_op(ty: SsaTy) -> SsaOp {
+    if ssa_ty_is_float(ty) {
+        SsaOp.ConstFloat { bits: 0 }
+    } else {
+        SsaOp.ConstInt { val: 0 }
+    }
+}
+
+priv fn optp_append_edge_args(mut f: SsaFunc, bi: u64, cur: SsaVal, needs_param: Vec<bool>) {
+    let term = f.blocks[bi].term.clone()
+    match term {
+        SsaTerm.Jump { target, args } => {
+            let ti = optp_block_index(f.blocks, target)
+            let new_args = args.clone()
+            if ti < needs_param.len() && needs_param[ti] { new_args.push(cur) }
+            f.blocks[bi].term = SsaTerm.Jump { target: target, args: new_args }
+        }
+        SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+            let ti = optp_block_index(f.blocks, then_bb)
+            let ei = optp_block_index(f.blocks, else_bb)
+            let new_then = then_args.clone()
+            if ti < needs_param.len() && needs_param[ti] { new_then.push(cur) }
+            let new_else = else_args.clone()
+            if ei < needs_param.len() && needs_param[ei] { new_else.push(cur) }
+            f.blocks[bi].term = SsaTerm.Branch {
+                cond: cond,
+                then_bb: then_bb,
+                then_args: new_then,
+                else_bb: else_bb,
+                else_args: new_else,
+                cold_else: cold_else
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Promotes one eligible slot across the whole function.
+/// ponytail: functions with a Switch terminator skip promotion because Switch targets
+/// cannot take block parameters; extend Switch with args when BIR starts emitting switches
+/// over promoted locals.
+priv fn optp_promote_one(
+    mut f: SsaFunc,
+    sid: SsaSlotId,
+    ty: SsaTy,
+    preds: Vec<Vec<u64>>,
+    order: Vec<u64>,
+    reachable: Vec<bool>,
+    n: u64,
+) {
+    optp_refresh_next_val(mut f)
+    let needs_param: Vec<bool> = Vec.filled(n, false)
+    let param_val: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
+    let i: u64 = 0
+    while i < n {
+        if preds[i].len() > 1 {
+            let v = SsaVal { id: f.next_val }
+            f.next_val += 1
+            param_val[i] = v
+            needs_param[i] = true
+            f.blocks[i].params.push(SsaBlockParam { val: v, ty: ty })
+        }
+        i += 1
+    }
+    let end_val: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
+    for bi in order {
+        let entry_zero = bi == 0 && !needs_param[bi]
+        let cur0 = if needs_param[bi] {
+            param_val[bi]
+        } else if entry_zero {
+            let z = SsaVal { id: f.next_val }
+            f.next_val += 1
+            z
+        } else {
+            end_val[preds[bi][0]]
+        }
+        let new_insts: Vec<SsaInst> = []
+        if entry_zero {
+            new_insts.push(SsaInst {
+                dst: Option.Some(cur0),
+                ty: ty,
+                op: optp_zero_op(ty),
+                facts: SsaFacts {}
+            })
+        }
+        let cur = cur0
+        for inst in f.blocks[bi].insts.clone() {
+            match inst.op.clone() {
+                SsaOp.SlotStore { slot, offset, val } => {
+                    if slot == sid && offset == 0 {
+                        cur = val
+                    } else {
+                        new_insts.push(inst.clone())
+                    }
+                }
+                SsaOp.SlotLoad { slot, offset } => {
+                    if slot == sid && offset == 0 {
+                        new_insts.push(SsaInst {
+                            dst: inst.dst,
+                            ty: inst.ty,
+                            op: SsaOp.Copy { src: cur },
+                            facts: inst.facts
+                        })
+                    } else {
+                        new_insts.push(inst.clone())
+                    }
+                }
+                _ => new_insts.push(inst.clone())
+            }
+        }
+        f.blocks[bi].insts = new_insts
+        end_val[bi] = cur
+        optp_append_edge_args(mut f, bi, cur, needs_param)
+    }
+    let bi: u64 = 0
+    while bi < n {
+        if !reachable[bi] {
+            let z = SsaVal { id: f.next_val }
+            f.next_val += 1
+            let new_insts: Vec<SsaInst> = [SsaInst {
+                dst: Option.Some(z),
+                ty: ty,
+                op: optp_zero_op(ty),
+                facts: SsaFacts {}
+            }]
+            for inst in f.blocks[bi].insts.clone() { new_insts.push(inst.clone()) }
+            f.blocks[bi].insts = new_insts
+            end_val[bi] = z
+            optp_append_edge_args(mut f, bi, z, needs_param)
+        }
+        bi += 1
+    }
+}
+
+priv fn optp_val_defined_in_block(f: SsaFunc, bi: u64, v: SsaVal) -> bool {
+    for p in f.blocks[bi].params {
+        if p.val == v { return true }
+    }
+    for inst in f.blocks[bi].insts {
+        if inst.dst is Option.Some(dst) {
+            if dst == v { return true }
+        }
+    }
+    false
+}
+
+priv fn optp_def_block(f: SsaFunc, v: SsaVal) -> Option<u64> {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        if optp_val_defined_in_block(f, bi, v) { return Option.Some(bi) }
+        bi += 1
+    }
+    Option.None
+}
+
+priv fn optp_dom(n: u64, succs: Vec<Vec<u64>>, preds: Vec<Vec<u64>>) -> Vec<Vec<bool>> {
+    let reachable: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = []
+    if n > 0 {
+        work.push(0)
+        reachable[0] = true
+    }
+    let at: u64 = 0
+    while at < work.len() {
+        let b = work[at]
+        at += 1
+        for s in succs[b] {
+            if !reachable[s] {
+                reachable[s] = true
+                work.push(s)
+            }
+        }
+    }
+    let dom: Vec<Vec<bool>> = []
+    let i: u64 = 0
+    while i < n {
+        let row: Vec<bool> = Vec.filled(n, false)
+        if i == 0 {
+            row[0] = true
+        } else if reachable[i] {
+            let j: u64 = 0
+            while j < n {
+                row[j] = true
+                j += 1
+            }
+        } else {
+            row[i] = true
+        }
+        dom.push(row)
+        i += 1
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let b: u64 = 1
+        while b < n {
+            if reachable[b] {
+                let new_row: Vec<bool> = Vec.filled(n, true)
+                let first = true
+                for p in preds[b] {
+                    if reachable[p] {
+                        let j: u64 = 0
+                        while j < n {
+                            if first {
+                                new_row[j] = dom[p][j]
+                            } else {
+                                new_row[j] = new_row[j] && dom[p][j]
+                            }
+                            j += 1
+                        }
+                        first = false
+                    }
+                }
+                new_row[b] = true
+                let j: u64 = 0
+                while j < n {
+                    if dom[b][j] != new_row[j] {
+                        dom[b][j] = new_row[j]
+                        changed = true
+                    }
+                    j += 1
+                }
+            }
+            b += 1
+        }
+    }
+    dom
+}
+
+priv fn optp_rep_val(v: SsaVal, from: SsaVal, to: SsaVal, mut changed: bool) -> SsaVal {
+    if v == from {
+        changed = true
+        to
+    } else {
+        v
+    }
+}
+
+priv fn optp_rep_args(mut args: Vec<SsaVal>, from: SsaVal, to: SsaVal, mut changed: bool) {
+    let i: u64 = 0
+    while i < args.len() {
+        args[i] = optp_rep_val(args[i], from, to, mut changed)
+        i += 1
+    }
+}
+
+priv fn optp_rep_op(op: SsaOp, from: SsaVal, to: SsaVal, mut changed: bool) -> SsaOp {
+    match op {
+        SsaOp.ConstInt { val } => SsaOp.ConstInt { val: val }
+        SsaOp.ConstFloat { bits } => SsaOp.ConstFloat { bits: bits }
+        SsaOp.ConstSymAddr { sym } => SsaOp.ConstSymAddr { sym: sym.clone() }
+        SsaOp.Copy { src } => SsaOp.Copy { src: optp_rep_val(src, from, to, mut changed) }
+        SsaOp.Bin { op: bop, lhs, rhs } => SsaOp.Bin {
+            op: bop,
+            lhs: optp_rep_val(lhs, from, to, mut changed),
+            rhs: optp_rep_val(rhs, from, to, mut changed)
+        }
+        SsaOp.Un { op: uop, src } => SsaOp.Un { op: uop, src: optp_rep_val(src, from, to, mut changed) }
+        SsaOp.Cast { op: cop, src } => SsaOp.Cast { op: cop, src: optp_rep_val(src, from, to, mut changed) }
+        SsaOp.Select { cond, then_v, else_v } => SsaOp.Select {
+            cond: optp_rep_val(cond, from, to, mut changed),
+            then_v: optp_rep_val(then_v, from, to, mut changed),
+            else_v: optp_rep_val(else_v, from, to, mut changed)
+        }
+        SsaOp.SlotAddr { slot } => SsaOp.SlotAddr { slot: slot }
+        SsaOp.SlotLoad { slot, offset } => SsaOp.SlotLoad { slot: slot, offset: offset }
+        SsaOp.SlotStore { slot, offset, val } => SsaOp.SlotStore {
+            slot: slot,
+            offset: offset,
+            val: optp_rep_val(val, from, to, mut changed)
+        }
+        SsaOp.Load { ptr, offset } => SsaOp.Load {
+            ptr: optp_rep_val(ptr, from, to, mut changed),
+            offset: offset
+        }
+        SsaOp.Store { ptr, offset, val } => SsaOp.Store {
+            ptr: optp_rep_val(ptr, from, to, mut changed),
+            offset: offset,
+            val: optp_rep_val(val, from, to, mut changed)
+        }
+        SsaOp.Call { sym, args, is_c_abi } => {
+            let new_args = args.clone()
+            optp_rep_args(mut new_args, from, to, mut changed)
+            SsaOp.Call { sym: sym.clone(), args: new_args, is_c_abi: is_c_abi }
+        }
+        SsaOp.CallIndirect { callee, args, is_c_abi } => {
+            let new_args = args.clone()
+            optp_rep_args(mut new_args, from, to, mut changed)
+            SsaOp.CallIndirect {
+                callee: optp_rep_val(callee, from, to, mut changed),
+                args: new_args,
+                is_c_abi: is_c_abi
+            }
+        }
+        SsaOp.TlvAddr { sym } => SsaOp.TlvAddr { sym: sym.clone() }
+        SsaOp.Memcpy { dst, src, len } => SsaOp.Memcpy {
+            dst: optp_rep_val(dst, from, to, mut changed),
+            src: optp_rep_val(src, from, to, mut changed),
+            len: optp_rep_val(len, from, to, mut changed)
+        }
+        SsaOp.BlackBox { src } => SsaOp.BlackBox { src: optp_rep_val(src, from, to, mut changed) }
+        SsaOp.BoundsCheck { idx, len, site } => SsaOp.BoundsCheck {
+            idx: optp_rep_val(idx, from, to, mut changed),
+            len: optp_rep_val(len, from, to, mut changed),
+            site: site
+        }
+        SsaOp.CheckedAdd { lhs, rhs, signed, site } => SsaOp.CheckedAdd {
+            lhs: optp_rep_val(lhs, from, to, mut changed),
+            rhs: optp_rep_val(rhs, from, to, mut changed),
+            signed: signed,
+            site: site
+        }
+        SsaOp.CheckedSub { lhs, rhs, signed, site } => SsaOp.CheckedSub {
+            lhs: optp_rep_val(lhs, from, to, mut changed),
+            rhs: optp_rep_val(rhs, from, to, mut changed),
+            signed: signed,
+            site: site
+        }
+        SsaOp.CheckedMul { lhs, rhs, signed, site } => SsaOp.CheckedMul {
+            lhs: optp_rep_val(lhs, from, to, mut changed),
+            rhs: optp_rep_val(rhs, from, to, mut changed),
+            signed: signed,
+            site: site
+        }
+        SsaOp.SliceLen { slice_ptr } => SsaOp.SliceLen { slice_ptr: optp_rep_val(slice_ptr, from, to, mut changed) }
+        SsaOp.SliceData { slice_ptr } => SsaOp.SliceData { slice_ptr: optp_rep_val(slice_ptr, from, to, mut changed) }
+        SsaOp.StrLen { str_ptr } => SsaOp.StrLen { str_ptr: optp_rep_val(str_ptr, from, to, mut changed) }
+        SsaOp.ArenaSave => SsaOp.ArenaSave
+        SsaOp.ArenaRestore { mark } => SsaOp.ArenaRestore { mark: optp_rep_val(mark, from, to, mut changed) }
+    }
+}
+
+priv fn optp_rep_term(term: SsaTerm, from: SsaVal, to: SsaVal, mut changed: bool) -> SsaTerm {
+    match term {
+        SsaTerm.Jump { target, args } => {
+            let new_args = args.clone()
+            optp_rep_args(mut new_args, from, to, mut changed)
+            SsaTerm.Jump { target: target, args: new_args }
+        }
+        SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+            let new_then = then_args.clone()
+            optp_rep_args(mut new_then, from, to, mut changed)
+            let new_else = else_args.clone()
+            optp_rep_args(mut new_else, from, to, mut changed)
+            SsaTerm.Branch {
+                cond: optp_rep_val(cond, from, to, mut changed),
+                then_bb: then_bb,
+                then_args: new_then,
+                else_bb: else_bb,
+                else_args: new_else,
+                cold_else: cold_else
+            }
+        }
+        SsaTerm.Switch { discr, cases, default_bb } => SsaTerm.Switch {
+            discr: optp_rep_val(discr, from, to, mut changed),
+            cases: cases.clone(),
+            default_bb: default_bb
+        }
+        SsaTerm.Return { val } => match val {
+            Option.Some(v) => SsaTerm.Return { val: Option.Some(optp_rep_val(v, from, to, mut changed)) }
+            Option.None => SsaTerm.Return { val: Option.None }
+        }
+        SsaTerm.Trap { kind, site } => SsaTerm.Trap { kind: kind, site: site }
+    }
+}
+
+priv fn optp_replace_all_uses(mut f: SsaFunc, from: SsaVal, to: SsaVal) {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii].clone()
+            let changed = false
+            let new_op = optp_rep_op(inst.op.clone(), from, to, mut changed)
+            if changed {
+                f.blocks[bi].insts[ii] = SsaInst {
+                    dst: inst.dst,
+                    ty: inst.ty,
+                    op: new_op,
+                    facts: inst.facts
+                }
+            }
+            ii += 1
+        }
+        let changed = false
+        let new_term = optp_rep_term(f.blocks[bi].term.clone(), from, to, mut changed)
+        if changed { f.blocks[bi].term = new_term }
+        bi += 1
+    }
+}
+
+priv fn optp_remove_param_arg(mut f: SsaFunc, target_bi: u64, param_i: u64) {
+    let target_id = f.blocks[target_bi].id
+    let bj: u64 = 0
+    while bj < f.blocks.len() {
+        let term = f.blocks[bj].term.clone()
+        match term {
+            SsaTerm.Jump { target, args } => {
+                if target == target_id {
+                    let new_args: Vec<SsaVal> = []
+                    let ai: u64 = 0
+                    while ai < args.len() {
+                        if ai != param_i { new_args.push(args[ai]) }
+                        ai += 1
+                    }
+                    f.blocks[bj].term = SsaTerm.Jump { target: target, args: new_args }
+                }
+            }
+            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                let new_then: Vec<SsaVal> = []
+                if then_bb == target_id {
+                    let ai: u64 = 0
+                    while ai < then_args.len() {
+                        if ai != param_i { new_then.push(then_args[ai]) }
+                        ai += 1
+                    }
+                } else {
+                    for a in then_args { new_then.push(a) }
+                }
+                let new_else: Vec<SsaVal> = []
+                if else_bb == target_id {
+                    let ai: u64 = 0
+                    while ai < else_args.len() {
+                        if ai != param_i { new_else.push(else_args[ai]) }
+                        ai += 1
+                    }
+                } else {
+                    for a in else_args { new_else.push(a) }
+                }
+                f.blocks[bj].term = SsaTerm.Branch {
+                    cond: cond,
+                    then_bb: then_bb,
+                    then_args: new_then,
+                    else_bb: else_bb,
+                    else_args: new_else,
+                    cold_else: cold_else
+                }
+            }
+            _ => ()
+        }
+        bj += 1
+    }
+}
+
+/// Drops block params whose non-self incoming arguments are all one dominating value.
+priv fn optp_elim_trivial_params(mut f: SsaFunc) {
+    let n = f.blocks.len()
+    if n == 0 { return }
+    let succs = optp_succs(f)
+    let preds = optp_preds_from(n, succs.clone())
+    let dom = optp_dom(n, succs, preds)
+    let changed = true
+    while changed {
+        changed = false
+        let bi: u64 = 0
+        while bi < n && !changed {
+            let pi: u64 = 0
+            while pi < f.blocks[bi].params.len() && !changed {
+                let p = f.blocks[bi].params[pi]
+                let target_id = f.blocks[bi].id
+                let args: Vec<SsaVal> = []
+                let bj: u64 = 0
+                while bj < n {
+                    match f.blocks[bj].term.clone() {
+                        SsaTerm.Jump { target, args: a } => {
+                            if target == target_id && pi < a.len() { args.push(a[pi]) }
+                        }
+                        SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == target_id && pi < then_args.len() { args.push(then_args[pi]) }
+                            if else_bb == target_id && pi < else_args.len() { args.push(else_args[pi]) }
+                        }
+                        _ => ()
+                    }
+                    bj += 1
+                }
+                let common: Option<SsaVal> = Option.None
+                let ok = true
+                for a in args {
+                    if a != p.val {
+                        match common {
+                            Option.None => common = Option.Some(a)
+                            Option.Some(c) => if a != c { ok = false }
+                        }
+                    }
+                }
+                if ok && common is Option.Some(v) {
+                    let dominates = true
+                    match optp_def_block(f, v) {
+                        Option.None => ()
+                        Option.Some(db) => if db == bi || !dom[bi][db] { dominates = false }
+                    }
+                    if dominates {
+                        let kept_params: Vec<SsaBlockParam> = []
+                        let pj: u64 = 0
+                        while pj < f.blocks[bi].params.len() {
+                            if pj != pi { kept_params.push(f.blocks[bi].params[pj]) }
+                            pj += 1
+                        }
+                        f.blocks[bi].params = kept_params
+                        optp_remove_param_arg(mut f, bi, pi)
+                        optp_replace_all_uses(mut f, p.val, v)
+                        changed = true
+                    }
+                }
+                pi += 1
+            }
+            bi += 1
+        }
+    }
+}
+
+/// Scalar slot promotion (mem2reg). Returns the number of promoted slots.
+pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let _ = stats
+    if f.blocks.len() == 0 { return 0 }
+    if optp_has_switch(f) { return 0 }
+    let n = f.blocks.len()
+    let succs = optp_succs(f)
+    let preds = optp_preds_from(n, succs.clone())
+    if preds[0].len() > 0 { return 0 }
+    let (order, reachable) = optp_reachable_order(n, succs)
+    let slots = f.slots.clone()
+    let promoted: u64 = 0
+    let promoted_ids: Vec<SsaSlotId> = []
+    for slot in slots {
+        let sid = slot.id
+        if !optp_slot_scalar(slot.ty) { continue }
+        if !optp_slot_eligible(f, sid, reachable) { continue }
+        if !optp_slot_has_access(f, sid) { continue }
+        optp_promote_one(mut f, sid, slot.ty, preds.clone(), order.clone(), reachable.clone(), n)
+        promoted += 1
+        promoted_ids.push(sid)
+    }
+    if promoted_ids.len() > 0 {
+        let kept: Vec<SsaSlot> = []
+        for s in f.slots {
+            let drop_slot = false
+            for pid in promoted_ids {
+                if pid == s.id { drop_slot = true }
+            }
+            if !drop_slot { kept.push(s) }
+        }
+        f.slots = kept
+    }
+    optp_elim_trivial_params(mut f)
+    promoted
+}
+
+priv fn optp_const_of(consts: Vec<Option<u64>>, v: SsaVal) -> Option<u64> {
+    if v.id.to_u64() < consts.len() {
+        consts[v.id.to_u64()]
+    } else {
+        Option.None
+    }
+}
+
+priv fn optp_const_eq(c: Option<u64>, v: u64) -> bool {
+    match c {
+        Option.Some(x) => x == v
+        Option.None => false
+    }
+}
+
+priv fn optp_ctz(x: u64) -> u64 {
+    let n = x
+    let k: u64 = 0
+    while k < 64 && (n & 1) == 0 {
+        n = n >> 1
+        k += 1
+    }
+    k
+}
+
+priv fn optp_is_pow2(c: u64) -> bool {
+    c > 0 && (c & (c - 1)) == 0
+}
+
+/// Algebraic identities, power-of-two strength reduction, and ARM64 shift/mask rewrites.
+pub fn ssa_strength_reduce(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    optp_refresh_next_val(mut f)
+    let size = optp_table_size(f)
+    let consts: Vec<Option<u64>> = Vec.filled(size, Option.None)
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if inst.op is SsaOp.ConstInt { val } {
+                    if dst.id.to_u64() < consts.len() { consts[dst.id.to_u64()] = Option.Some(val) }
+                }
+            }
+        }
+    }
+    let nv: u32 = f.next_val
+    let count: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let new_insts: Vec<SsaInst> = []
+        for inst in f.blocks[bi].insts.clone() {
+            let replacement: Option<SsaOp> = Option.None
+            if inst.dst is Option.Some(_) {
+                if inst.op is SsaOp.Bin { op: bop, lhs, rhs } {
+                    let lc = optp_const_of(consts, lhs)
+                    let rc = optp_const_of(consts, rhs)
+                    match bop {
+                        SsaBinOp.Add => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            } else if optp_const_eq(lc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: rhs })
+                            }
+                        }
+                        SsaBinOp.Sub => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            } else if lhs == rhs {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                            }
+                        }
+                        SsaBinOp.Mul => {
+                            if optp_const_eq(rc, 0) || optp_const_eq(lc, 0) {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                            } else if optp_const_eq(rc, 1) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            } else if optp_const_eq(lc, 1) {
+                                replacement = Option.Some(SsaOp.Copy { src: rhs })
+                            } else if rc is Option.Some(c) && optp_is_pow2(c) && c > 1 {
+                                let k = optp_ctz(c)
+                                let cv = SsaVal { id: nv }
+                                nv += 1
+                                new_insts.push(SsaInst {
+                                    dst: Option.Some(cv),
+                                    ty: inst.ty,
+                                    op: SsaOp.ConstInt { val: k },
+                                    facts: SsaFacts {}
+                                })
+                                replacement = Option.Some(SsaOp.Bin { op: SsaBinOp.Shl, lhs: lhs, rhs: cv })
+                            } else if lc is Option.Some(c) && optp_is_pow2(c) && c > 1 {
+                                let k = optp_ctz(c)
+                                let cv = SsaVal { id: nv }
+                                nv += 1
+                                new_insts.push(SsaInst {
+                                    dst: Option.Some(cv),
+                                    ty: inst.ty,
+                                    op: SsaOp.ConstInt { val: k },
+                                    facts: SsaFacts {}
+                                })
+                                replacement = Option.Some(SsaOp.Bin { op: SsaBinOp.Shl, lhs: rhs, rhs: cv })
+                            }
+                        }
+                        SsaBinOp.And => {
+                            if optp_const_eq(rc, 0) || optp_const_eq(lc, 0) {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                            }
+                        }
+                        SsaBinOp.Or => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            } else if optp_const_eq(lc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: rhs })
+                            }
+                        }
+                        SsaBinOp.Xor => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            } else if optp_const_eq(lc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: rhs })
+                            } else if lhs == rhs {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                            }
+                        }
+                        SsaBinOp.Shl => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            }
+                        }
+                        SsaBinOp.ShrU => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            }
+                        }
+                        SsaBinOp.ShrS => {
+                            if optp_const_eq(rc, 0) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            }
+                        }
+                        SsaBinOp.Eq => {
+                            if lhs == rhs && !ssa_ty_is_float(inst.ty) {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 1 })
+                            }
+                        }
+                        SsaBinOp.Ne => {
+                            if lhs == rhs && !ssa_ty_is_float(inst.ty) {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                            }
+                        }
+                        SsaBinOp.DivU => {
+                            if rc is Option.Some(c) && optp_is_pow2(c) {
+                                let k = optp_ctz(c)
+                                if k == 0 {
+                                    replacement = Option.Some(SsaOp.Copy { src: lhs })
+                                } else {
+                                    let cv = SsaVal { id: nv }
+                                    nv += 1
+                                    new_insts.push(SsaInst {
+                                        dst: Option.Some(cv),
+                                        ty: inst.ty,
+                                        op: SsaOp.ConstInt { val: k },
+                                        facts: SsaFacts {}
+                                    })
+                                    replacement = Option.Some(SsaOp.Bin { op: SsaBinOp.ShrU, lhs: lhs, rhs: cv })
+                                }
+                            }
+                        }
+                        SsaBinOp.RemU => {
+                            if rc is Option.Some(c) && optp_is_pow2(c) {
+                                if c == 1 {
+                                    replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                                } else {
+                                    let cv = SsaVal { id: nv }
+                                    nv += 1
+                                    new_insts.push(SsaInst {
+                                        dst: Option.Some(cv),
+                                        ty: inst.ty,
+                                        op: SsaOp.ConstInt { val: c - 1 },
+                                        facts: SsaFacts {}
+                                    })
+                                    replacement = Option.Some(SsaOp.Bin { op: SsaBinOp.And, lhs: lhs, rhs: cv })
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+            if replacement is Option.Some(rep) {
+                new_insts.push(SsaInst { dst: inst.dst, ty: inst.ty, op: rep, facts: inst.facts })
+                count += 1
+                stats.const_folded += 1
+            } else {
+                new_insts.push(inst.clone())
+            }
+        }
+        f.blocks[bi].insts = new_insts
+        bi += 1
+    }
+    f.next_val = nv
+    count
+}
+
+priv struct OptpCseEntry {
+    priv tag: u8
+    priv sub: u64
+    priv ty: SsaTy
+    priv a: SsaVal
+    priv b: SsaVal
+    priv val: SsaVal
+}
+
+priv fn optp_bin_code(op: SsaBinOp) -> u64 {
+    match op {
+        SsaBinOp.Add => 1
+        SsaBinOp.Sub => 2
+        SsaBinOp.Mul => 3
+        SsaBinOp.DivS => 4
+        SsaBinOp.DivU => 5
+        SsaBinOp.RemS => 6
+        SsaBinOp.RemU => 7
+        SsaBinOp.And => 8
+        SsaBinOp.Or => 9
+        SsaBinOp.Xor => 10
+        SsaBinOp.Shl => 11
+        SsaBinOp.ShrU => 12
+        SsaBinOp.ShrS => 13
+        SsaBinOp.Eq => 14
+        SsaBinOp.Ne => 15
+        SsaBinOp.LtS => 16
+        SsaBinOp.LeS => 17
+        SsaBinOp.GtS => 18
+        SsaBinOp.GeS => 19
+        SsaBinOp.LtU => 20
+        SsaBinOp.LeU => 21
+        SsaBinOp.GtU => 22
+        SsaBinOp.GeU => 23
+        SsaBinOp.FAdd => 24
+        SsaBinOp.FSub => 25
+        SsaBinOp.FMul => 26
+        SsaBinOp.FDiv => 27
+        SsaBinOp.FEq => 28
+        SsaBinOp.FNe => 29
+        SsaBinOp.FLt => 30
+        SsaBinOp.FLe => 31
+        SsaBinOp.FGt => 32
+        SsaBinOp.FGe => 33
+    }
+}
+
+priv fn optp_bin_commutative(op: SsaBinOp) -> bool {
+    match op {
+        SsaBinOp.Add => true
+        SsaBinOp.Mul => true
+        SsaBinOp.And => true
+        SsaBinOp.Or => true
+        SsaBinOp.Xor => true
+        SsaBinOp.Eq => true
+        SsaBinOp.Ne => true
+        _ => false
+    }
+}
+
+priv fn optp_un_code(op: SsaUnOp) -> u64 {
+    match op {
+        SsaUnOp.Neg => 1
+        SsaUnOp.Not => 2
+        SsaUnOp.BitNot => 3
+        SsaUnOp.FNeg => 4
+        SsaUnOp.FAbs => 5
+        SsaUnOp.FSqrt => 6
+        SsaUnOp.FFloor => 7
+        SsaUnOp.FCeil => 8
+        SsaUnOp.FTrunc => 9
+        SsaUnOp.FRound => 10
+        SsaUnOp.Clz => 11
+        SsaUnOp.Bswap => 12
+    }
+}
+
+priv fn optp_cast_code(op: SsaCastOp) -> u64 {
+    match op {
+        SsaCastOp.Sext => 1
+        SsaCastOp.Zext => 2
+        SsaCastOp.Trunc => 3
+        SsaCastOp.Sitofp => 4
+        SsaCastOp.Uitofp => 5
+        SsaCastOp.FptosiSat => 6
+        SsaCastOp.FptouiSat => 7
+        SsaCastOp.Fext => 8
+        SsaCastOp.Ftrunc => 9
+        SsaCastOp.Bitcast => 10
+    }
+}
+
+priv fn optp_cse_entry(op: SsaOp, ty: SsaTy) -> Option<OptpCseEntry> {
+    let zero = SsaVal { id: 0 }
+    match op {
+        SsaOp.Bin { op: bop, lhs, rhs } => {
+            let a = lhs
+            let b = rhs
+            if optp_bin_commutative(bop) && lhs.id > rhs.id {
+                a = rhs
+                b = lhs
+            }
+            Option.Some(OptpCseEntry {
+                tag: 1,
+                sub: optp_bin_code(bop),
+                ty: ty,
+                a: a,
+                b: b,
+                val: zero
+            })
+        }
+        SsaOp.Un { op: uop, src } => Option.Some(OptpCseEntry {
+            tag: 2,
+            sub: optp_un_code(uop),
+            ty: ty,
+            a: src,
+            b: zero,
+            val: zero
+        })
+        SsaOp.Cast { op: cop, src } => Option.Some(OptpCseEntry {
+            tag: 3,
+            sub: optp_cast_code(cop),
+            ty: ty,
+            a: src,
+            b: zero,
+            val: zero
+        })
+        SsaOp.ConstInt { val } => Option.Some(OptpCseEntry {
+            tag: 4,
+            sub: val,
+            ty: ty,
+            a: zero,
+            b: zero,
+            val: zero
+        })
+        SsaOp.SlotAddr { slot } => Option.Some(OptpCseEntry {
+            tag: 5,
+            sub: slot.id.to_u64(),
+            ty: ty,
+            a: zero,
+            b: zero,
+            val: zero
+        })
+        _ => Option.None
+    }
+}
+
+priv fn optp_cse_eq(x: OptpCseEntry, y: OptpCseEntry) -> bool {
+    x.tag == y.tag && x.sub == y.sub && x.ty == y.ty && x.a == y.a && x.b == y.b
+}
+
+/// Local common-subexpression elimination within each basic block.
+pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let count: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let table: Vec<OptpCseEntry> = []
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii].clone()
+            if inst.dst is Option.Some(dv) {
+                if optp_cse_entry(inst.op.clone(), inst.ty) is Option.Some(entry) {
+                    let found: Option<SsaVal> = Option.None
+                    for e in table {
+                        if optp_cse_eq(e, entry) { found = Option.Some(e.val) }
+                    }
+                    if found is Option.Some(existing) {
+                        f.blocks[bi].insts[ii] = SsaInst {
+                            dst: inst.dst,
+                            ty: inst.ty,
+                            op: SsaOp.Copy { src: existing },
+                            facts: inst.facts
+                        }
+                        stats.copy_propagated += 1
+                        count += 1
+                    } else {
+                        table.push(OptpCseEntry {
+                            tag: entry.tag,
+                            sub: entry.sub,
+                            ty: entry.ty,
+                            a: entry.a,
+                            b: entry.b,
+                            val: dv
+                        })
+                    }
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    count
+}
+
+priv struct OptpRange {
+    priv lo: u64
+    priv hi: u64
+    priv valid: bool
+}
+
+priv fn optp_invalid_range() -> OptpRange {
+    OptpRange { lo: 0, hi: 0, valid: false }
+}
+
+priv fn optp_range_of(ranges: Vec<OptpRange>, v: SsaVal) -> OptpRange {
+    if v.id.to_u64() < ranges.len() {
+        ranges[v.id.to_u64()]
+    } else {
+        optp_invalid_range()
+    }
+}
+
+priv fn optp_range_exact(r: OptpRange) -> bool {
+    r.valid && r.lo == r.hi
+}
+
+priv fn optp_ty_is_unsigned(ty: SsaTy) -> bool {
+    match ty {
+        SsaTy.U8 => true
+        SsaTy.U16 => true
+        SsaTy.U32 => true
+        SsaTy.U64 => true
+        SsaTy.Bool => true
+        SsaTy.Ptr => true
+        _ => false
+    }
+}
+
+priv fn optp_bits(ty: SsaTy) -> u64 {
+    let sz = ssa_ty_size(ty)
+    if sz == 0 { 64 } else { sz * 8 }
+}
+
+priv fn optp_mask(bits: u64) -> u64 {
+    if bits >= 64 { std.u64.MAX } else { (1u64 << bits) - 1 }
+}
+
+priv fn optp_unsigned_max(ty: SsaTy) -> u64 {
+    optp_mask(optp_bits(ty))
+}
+
+priv fn optp_inst_range(op: SsaOp, ty: SsaTy, ranges: Vec<OptpRange>) -> OptpRange {
+    match op {
+        SsaOp.ConstInt { val } => OptpRange { lo: val, hi: val, valid: true }
+        SsaOp.Copy { src } => optp_range_of(ranges, src),
+        SsaOp.Bin { op: bop, lhs, rhs } => {
+            if !optp_ty_is_unsigned(ty) { return optp_invalid_range() }
+            let l = optp_range_of(ranges, lhs)
+            let r = optp_range_of(ranges, rhs)
+            if !l.valid || !r.valid { return optp_invalid_range() }
+            let max = optp_unsigned_max(ty)
+            match bop {
+                SsaBinOp.Add => {
+                    if l.hi <= max && r.hi <= max && l.hi <= max - r.hi {
+                        OptpRange { lo: l.lo + r.lo, hi: l.hi + r.hi, valid: true }
+                    } else {
+                        optp_invalid_range()
+                    }
+                }
+                SsaBinOp.Sub => {
+                    if l.lo >= r.hi && l.hi <= max && r.hi <= max {
+                        OptpRange { lo: l.lo - r.hi, hi: l.hi - r.lo, valid: true }
+                    } else {
+                        optp_invalid_range()
+                    }
+                }
+                SsaBinOp.And => {
+                    if optp_range_exact(l) && l.lo <= max {
+                        OptpRange { lo: 0, hi: l.lo, valid: true }
+                    } else if optp_range_exact(r) && r.lo <= max {
+                        OptpRange { lo: 0, hi: r.lo, valid: true }
+                    } else {
+                        optp_invalid_range()
+                    }
+                }
+                _ => optp_invalid_range()
+            }
+        }
+        _ => optp_invalid_range()
+    }
+}
+
+priv fn optp_signed_add_ok(a: u64, b: u64, bits: u64) -> bool {
+    let m = optp_mask(bits)
+    let x = a & m
+    let y = b & m
+    let res = optp_wadd(x, y) & m
+    let sign = 1u64 << (bits - 1)
+    let sx = (x & sign) != 0
+    let sy = (y & sign) != 0
+    let sr = (res & sign) != 0
+    !(sx == sy && sr != sx)
+}
+
+priv fn optp_signed_sub_ok(a: u64, b: u64, bits: u64) -> bool {
+    let m = optp_mask(bits)
+    let x = a & m
+    let y = b & m
+    let res = optp_wsub(x, y) & m
+    let sign = 1u64 << (bits - 1)
+    let sx = (x & sign) != 0
+    let sy = (y & sign) != 0
+    let sr = (res & sign) != 0
+    !(sx != sy && sr != sx)
+}
+
+priv fn optp_checked_add_ok(
+    ty: SsaTy,
+    lhs: SsaVal,
+    rhs: SsaVal,
+    signed: bool,
+    ranges: Vec<OptpRange>,
+) -> bool {
+    let l = optp_range_of(ranges, lhs)
+    let r = optp_range_of(ranges, rhs)
+    if signed {
+        if optp_range_exact(l) && optp_range_exact(r) {
+            return optp_signed_add_ok(l.lo, r.lo, optp_bits(ty))
+        }
+        if optp_range_exact(l) && l.lo == 0 { return true }
+        if optp_range_exact(r) && r.lo == 0 { return true }
+        false
+    } else {
+        if !l.valid || !r.valid { return false }
+        let max = optp_unsigned_max(ty)
+        l.hi <= max && r.hi <= max && l.hi <= max - r.hi
+    }
+}
+
+priv fn optp_checked_sub_ok(
+    ty: SsaTy,
+    lhs: SsaVal,
+    rhs: SsaVal,
+    signed: bool,
+    ranges: Vec<OptpRange>,
+) -> bool {
+    if lhs == rhs { return true }
+    let l = optp_range_of(ranges, lhs)
+    let r = optp_range_of(ranges, rhs)
+    if signed {
+        if optp_range_exact(l) && optp_range_exact(r) {
+            return optp_signed_sub_ok(l.lo, r.lo, optp_bits(ty))
+        }
+        if optp_range_exact(r) && r.lo == 0 { return true }
+        false
+    } else {
+        if !l.valid || !r.valid { return false }
+        let max = optp_unsigned_max(ty)
+        l.lo >= r.hi && l.hi <= max && r.hi <= max
+    }
+}
+
+priv fn optp_find_def(f: SsaFunc, v: SsaVal) -> Option<SsaInst> {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == v { return Option.Some(inst.clone()) }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn optp_bounds_proved(
+    idx: SsaVal,
+    len: SsaVal,
+    guards: Vec<(SsaVal, SsaVal)>,
+    ranges: Vec<OptpRange>,
+) -> bool {
+    for g in guards {
+        if g.0 == idx && g.1 == len { return true }
+    }
+    let ir = optp_range_of(ranges, idx)
+    let lr = optp_range_of(ranges, len)
+    if ir.valid && lr.valid && ir.hi < lr.lo { return true }
+    false
+}
+
+/// Proves BoundsCheck/CheckedAdd/CheckedSub facts from dominating comparisons and ranges.
+pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let _ = stats
+    if f.blocks.len() == 0 { return 0 }
+    let n = f.blocks.len()
+    let succs = optp_succs(f)
+    let preds = optp_preds_from(n, succs.clone())
+    let dom = optp_dom(n, succs, preds)
+    let size = optp_table_size(f)
+    let ranges: Vec<OptpRange> = Vec.filled(size, OptpRange { lo: 0, hi: 0, valid: false })
+    let changed = true
+    while changed {
+        changed = false
+        let bi: u64 = 0
+        while bi < n {
+            for inst in f.blocks[bi].insts.clone() {
+                if inst.dst is Option.Some(dst) {
+                    let di = dst.id.to_u64()
+                    if di < size && !ranges[di].valid {
+                        let nr = optp_inst_range(inst.op.clone(), inst.ty, ranges)
+                        if nr.valid {
+                            ranges[di] = nr
+                            changed = true
+                        }
+                    }
+                }
+            }
+            bi += 1
+        }
+    }
+    let count: u64 = 0
+    let bi: u64 = 0
+    while bi < n {
+        let guards: Vec<(SsaVal, SsaVal)> = []
+        let d: u64 = 0
+        while d < n {
+            if dom[bi][d] {
+                match f.blocks[d].term.clone() {
+                    SsaTerm.Branch { cond, then_bb, .. } => {
+                        let ti = optp_block_index(f.blocks, then_bb)
+                        if ti < n && dom[bi][ti] {
+                            if optp_find_def(f, cond) is Option.Some(definst) {
+                                if definst.op is SsaOp.Bin { op: bop, lhs, rhs } {
+                                    if bop == SsaBinOp.LtU {
+                                        guards.push((lhs, rhs))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            d += 1
+        }
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let inst = f.blocks[bi].insts[ii].clone()
+            let mut_facts = inst.facts
+            let proved = false
+            match inst.op.clone() {
+                SsaOp.BoundsCheck { idx, len, .. } => {
+                    if !inst.facts.proved_bounds && optp_bounds_proved(idx, len, guards.clone(), ranges) {
+                        mut_facts.proved_bounds = true
+                        proved = true
+                    }
+                }
+                SsaOp.CheckedAdd { lhs, rhs, signed, .. } => {
+                    if !inst.facts.no_wrap && optp_checked_add_ok(inst.ty, lhs, rhs, signed, ranges) {
+                        mut_facts.no_wrap = true
+                        proved = true
+                    }
+                }
+                SsaOp.CheckedSub { lhs, rhs, signed, .. } => {
+                    if !inst.facts.no_wrap && optp_checked_sub_ok(inst.ty, lhs, rhs, signed, ranges) {
+                        mut_facts.no_wrap = true
+                        proved = true
+                    }
+                }
+                _ => ()
+            }
+            if proved {
+                f.blocks[bi].insts[ii] = SsaInst {
+                    dst: inst.dst,
+                    ty: inst.ty,
+                    op: inst.op,
+                    facts: mut_facts
+                }
+                count += 1
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    count
+}
+
+/// Runs the full Stage 2 optimization pipeline when `optimize` is set.
+pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
+    if optimize {
+        let _ = ssa_promote_slots(mut f, mut stats)
+        let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+        ssa_optimize(mut f, true, mut stats)
+        let _ = ssa_strength_reduce(mut f, mut stats)
+        let _ = ssa_local_cse(mut f, mut stats)
+        ssa_optimize(mut f, true, mut stats)
+    } else {
+        ssa_optimize(mut f, false, mut stats)
+    }
+}
