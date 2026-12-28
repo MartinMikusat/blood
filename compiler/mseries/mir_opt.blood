@@ -10,6 +10,8 @@ pub struct MirOptStats {
     pub imm_folded: u64 = 0,
     pub store_load_forwarded: u64 = 0,
     pub cold_traps_sunk: u64 = 0,
+    pub copies_propagated: u64 = 0,
+    pub dead_insts_removed: u64 = 0,
 }
 
 priv fn mir_opt_w(mut writes: Vec<u64>, r: MReg) {
@@ -144,26 +146,13 @@ priv fn fold_immediate(inst: MInst, immv: Vec<u64>, mut uses: Vec<u64>) -> Optio
     .None
 }
 
-/// Fold single-definition constants across blocks, remove dead materializations,
-/// and branch directly on comparison flags when the boolean has no other use.
-pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
-    let nb = f.blocks.len()
-    let nv = f.next_vreg.to_u64()
-    // MAX cannot fit any supported immediate form.
-    let immv = Vec.filled(nv, std.u64.MAX)
-    let writes = Vec.filled(nv, 0u64)
-    let uses = Vec.filled(nv, 0u64)
-    for b in 0..nb {
+/// Add every virtual GPR write and use in `f`, terminators included, to the counters.
+priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
+    for b in 0..f.blocks.len() {
         let n = f.blocks[b].insts.len()
         for i in 0..n {
             match f.blocks[b].insts[i] {
-                MInst.MovImm { dst, imm } => {
-                    if dst is MReg.Virt { id } {
-                        let k = id.to_u64()
-                        if k < nv { immv[k] = imm }
-                    }
-                    mir_opt_w(mut writes, dst)
-                }
+                MInst.MovImm { dst, .. } => mir_opt_w(mut writes, dst),
                 MInst.Mov { dst, src } => {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, src)
@@ -221,8 +210,235 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
             _ => (),
         }
     }
+}
+
+/// The final source of `id`, halving the path so chains stay near-linear.
+priv fn copy_root(mut copy_of: Vec<u32>, id: u32) -> u32 {
+    let at = id
+    while copy_of[at.to_u64()] != at {
+        let up = copy_of[copy_of[at.to_u64()].to_u64()]
+        copy_of[at.to_u64()] = up
+        at = up
+    }
+    at
+}
+
+priv fn copy_use(copy_of: Vec<u32>, r: MReg) -> MReg {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < copy_of.len() { return MReg.Virt { id: copy_of[k] } }
+    }
+    r
+}
+
+/// `inst` with each GPR read replaced by its copy source, or `None` when it reads no GPR.
+priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
+    match inst {
+        MInst.Mov { dst, src } => .Some(MInst.Mov { dst: dst, src: copy_use(m, src) }),
+        MInst.AluRR { op, dst, lhs, rhs } => .Some(MInst.AluRR {
+            op: op, dst: dst, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
+        }),
+        MInst.AluRI { op, dst, lhs, imm } => .Some(MInst.AluRI {
+            op: op, dst: dst, lhs: copy_use(m, lhs), imm: imm,
+        }),
+        MInst.Unary { op, dst, src } => .Some(MInst.Unary { op: op, dst: dst, src: copy_use(m, src) }),
+        MInst.CmpRR { lhs, rhs } => .Some(MInst.CmpRR { lhs: copy_use(m, lhs), rhs: copy_use(m, rhs) }),
+        MInst.CmpRI { lhs, imm } => .Some(MInst.CmpRI { lhs: copy_use(m, lhs), imm: imm }),
+        MInst.CSel { dst, cond, lhs, rhs } => .Some(MInst.CSel {
+            dst: dst, cond: cond, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
+        }),
+        MInst.Load { width, dst, base, offset } => .Some(MInst.Load {
+            width: width, dst: dst, base: copy_use(m, base), offset: offset,
+        }),
+        MInst.Store { width, src, base, offset } => .Some(MInst.Store {
+            width: width, src: copy_use(m, src), base: copy_use(m, base), offset: offset,
+        }),
+        MInst.StoreSlot { width, src, slot, offset } => .Some(MInst.StoreSlot {
+            width: width, src: copy_use(m, src), slot: slot, offset: offset,
+        }),
+        MInst.CallIndirect { target, arg_count, has_ret } => .Some(MInst.CallIndirect {
+            target: copy_use(m, target), arg_count: arg_count, has_ret: has_ret,
+        }),
+        MInst.FMovFromGpr { dst, src, is_f32 } => .Some(MInst.FMovFromGpr {
+            dst: dst, src: copy_use(m, src), is_f32: is_f32,
+        }),
+        MInst.SCvtF { dst, src, is_signed, is_f32 } => .Some(MInst.SCvtF {
+            dst: dst, src: copy_use(m, src), is_signed: is_signed, is_f32: is_f32,
+        }),
+        MInst.FLoad { dst, base, offset, is_f32 } => .Some(MInst.FLoad {
+            dst: dst, base: copy_use(m, base), offset: offset, is_f32: is_f32,
+        }),
+        MInst.FStore { src, base, offset, is_f32 } => .Some(MInst.FStore {
+            src: src, base: copy_use(m, base), offset: offset, is_f32: is_f32,
+        }),
+        _ => .None,
+    }
+}
+
+// Definitions dominate uses in lowered MIR, so a copy between two
+// single-definition registers holds the same value at every use. Physical
+// sources never qualify because calls and later writes can clobber them.
+priv fn propagate_copies(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStats) {
+    let nv = writes.len()
+    let copy_of: Vec<u32> = Vec.with_capacity(nv)
+    for k in 0..nv { copy_of.push(k.to_u32()) }
+    let found = false
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i] is MInst.Mov { dst: MReg.Virt { id: d }, src: MReg.Virt { id: s } } {
+                let dk = d.to_u64()
+                let sk = s.to_u64()
+                if dk >= nv || sk >= nv || writes[dk] != 1 || writes[sk] != 1 { continue }
+                let root = copy_root(mut copy_of, s)
+                // Unreachable code can hold a copy cycle. Leave its last edge alone.
+                if root == d { continue }
+                copy_of[dk] = root
+                found = true
+            }
+        }
+    }
+    if !found { return }
     for k in 0..nv {
-        if writes[k] != 1 { immv[k] = std.u64.MAX }
+        let root = copy_root(mut copy_of, k.to_u32())
+        copy_of[k] = root
+    }
+
+    for b in 0..f.blocks.len() {
+        let insts = std.mem.take(mut f.blocks[b].insts)
+        let kept = 0u64
+        for i in 0..insts.len() {
+            if insts[i] is MInst.Mov { dst: MReg.Virt { id }, .. } {
+                let k = id.to_u64()
+                if k < nv && copy_of[k] != id {
+                    stats.copies_propagated += 1
+                    continue
+                }
+            }
+            if rewrite_uses(insts[i], copy_of) is .Some(replacement) {
+                insts[kept] = replacement.clone()
+            } else if kept != i {
+                insts[kept] = insts[i].clone()
+            }
+            kept += 1
+        }
+        insts.truncate(kept)
+        f.blocks[b].insts = insts
+        match f.blocks[b].term.clone() {
+            MTerm.Cbz { reg, then_bb, else_bb } => {
+                f.blocks[b].term = MTerm.Cbz { reg: copy_use(copy_of, reg), then_bb: then_bb, else_bb: else_bb }
+            }
+            MTerm.Cbnz { reg, then_bb, else_bb } => {
+                f.blocks[b].term = MTerm.Cbnz { reg: copy_use(copy_of, reg), then_bb: then_bb, else_bb: else_bb }
+            }
+            _ => (),
+        }
+    }
+}
+
+priv fn is_dead_reg(r: MReg, uses: Vec<u64>) -> bool {
+    let MReg.Virt { id } = r else { return false }
+    let k = id.to_u64()
+    k < uses.len() && uses[k] == 0
+}
+
+priv fn drop_use(mut uses: Vec<u64>, r: MReg) {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < uses.len() { uses[k] -= 1 }
+    }
+}
+
+// Release the operands of a dead pure instruction, so a reverse scan also finds
+// the definitions that fed it. Anything not listed here is kept.
+priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
+    match inst {
+        MInst.MovImm { dst, .. } => is_dead_reg(dst, uses),
+        MInst.CSet { dst, .. } => is_dead_reg(dst, uses),
+        MInst.AddrSlot { dst, .. } => is_dead_reg(dst, uses),
+        MInst.AddrSym { dst, .. } => is_dead_reg(dst, uses),
+        MInst.Mov { dst, src } => {
+            if !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, src)
+            true
+        }
+        MInst.AluRI { op, dst, lhs, .. } => {
+            if op == MAluOp.UDiv || op == MAluOp.SDiv || !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, lhs)
+            true
+        }
+        MInst.AluRR { op, dst, lhs, rhs } => {
+            if op == MAluOp.UDiv || op == MAluOp.SDiv || !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, lhs)
+            drop_use(mut uses, rhs)
+            true
+        }
+        MInst.Unary { dst, src, .. } => {
+            if !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, src)
+            true
+        }
+        MInst.CSel { dst, lhs, rhs, .. } => {
+            if !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, lhs)
+            drop_use(mut uses, rhs)
+            true
+        }
+        _ => false,
+    }
+}
+
+// The second pass catches chains whose definition sits in a later block than
+// its use. `uses` stays exact throughout.
+priv fn remove_dead(mut f: MirFunc, mut uses: Vec<u64>, mut stats: MirOptStats) {
+    for _ in 0..2 {
+        let removed = 0u64
+        let nb = f.blocks.len()
+        for back in 0..nb {
+            let b = nb - back - 1
+            let n = f.blocks[b].insts.len()
+            let dead = 0u64
+            for up in 0..n {
+                let i = n - up - 1
+                if release_if_dead(f.blocks[b].insts[i], mut uses) {
+                    f.blocks[b].insts[i] = MInst.Nop
+                    dead += 1
+                }
+            }
+            if dead == 0 { continue }
+            removed += dead
+            let insts = std.mem.take(mut f.blocks[b].insts)
+            let kept = 0u64
+            for i in 0..n {
+                if insts[i] is MInst.Nop { continue }
+                if kept != i { insts[kept] = insts[i].clone() }
+                kept += 1
+            }
+            insts.truncate(kept)
+            f.blocks[b].insts = insts
+        }
+        stats.dead_insts_removed += removed
+        if removed == 0 { return }
+    }
+}
+
+/// Fold single-definition constants across blocks, propagate single-definition
+/// copies, remove dead pure instructions, and branch directly on comparison
+/// flags when the boolean has no other use.
+pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
+    let nb = f.blocks.len()
+    let nv = f.next_vreg.to_u64()
+    // MAX cannot fit any supported immediate form.
+    let immv = Vec.filled(nv, std.u64.MAX)
+    let writes = Vec.filled(nv, 0u64)
+    let uses = Vec.filled(nv, 0u64)
+    count_gprs(f, mut writes, mut uses)
+    for b in 0..nb {
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i] is MInst.MovImm { dst: MReg.Virt { id }, imm } {
+                let k = id.to_u64()
+                if k < nv && writes[k] == 1 { immv[k] = imm }
+            }
+        }
     }
 
     // Finish folding in every block before deciding whether a preheader
@@ -284,8 +500,14 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
             }
         }
         f.blocks[b].insts = cleaned
-        fuse_cset(mut f.blocks[b], uses)
     }
+
+    propagate_copies(mut f, writes, mut stats)
+    let live_writes = Vec.filled(nv, 0u64)
+    let live_uses = Vec.filled(nv, 0u64)
+    count_gprs(f, mut live_writes, mut live_uses)
+    remove_dead(mut f, mut live_uses, mut stats)
+    for b in 0..nb { fuse_cset(mut f.blocks[b], live_uses) }
 }
 
 // Resolve every destination against the same graph so the hop limit is

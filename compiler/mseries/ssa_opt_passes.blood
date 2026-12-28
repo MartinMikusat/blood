@@ -941,6 +941,8 @@ pub fn ssa_strength_reduce(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         SsaBinOp.And => {
                             if optp_const_eq(rc, 0) || optp_const_eq(lc, 0) {
                                 replacement = Option.Some(SsaOp.ConstInt { val: 0 })
+                            } else if lhs == rhs {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
                             }
                         }
                         SsaBinOp.Or => {
@@ -948,6 +950,8 @@ pub fn ssa_strength_reduce(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                                 replacement = Option.Some(SsaOp.Copy { src: lhs })
                             } else if optp_const_eq(lc, 0) {
                                 replacement = Option.Some(SsaOp.Copy { src: rhs })
+                            } else if lhs == rhs {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
                             }
                         }
                         SsaBinOp.Xor => {
@@ -1000,6 +1004,16 @@ pub fn ssa_strength_reduce(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                                     })
                                     replacement = Option.Some(SsaOp.Bin { op: SsaBinOp.ShrU, lhs: lhs, rhs: cv })
                                 }
+                            }
+                        }
+                        SsaBinOp.DivS => {
+                            if optp_const_eq(rc, 1) {
+                                replacement = Option.Some(SsaOp.Copy { src: lhs })
+                            }
+                        }
+                        SsaBinOp.RemS => {
+                            if optp_const_eq(rc, 1) {
+                                replacement = Option.Some(SsaOp.ConstInt { val: 0 })
                             }
                         }
                         SsaBinOp.RemU => {
@@ -1390,17 +1404,6 @@ priv fn optp_checked_sub_ok(
     }
 }
 
-priv fn optp_find_def(f: SsaFunc, v: SsaVal) -> Option<SsaInst> {
-    for b in f.blocks {
-        for inst in b.insts {
-            if inst.dst is Option.Some(dst) {
-                if dst == v { return Option.Some(inst.clone()) }
-            }
-        }
-    }
-    Option.None
-}
-
 priv fn optp_bounds_proved(
     idx: SsaVal,
     len: SsaVal,
@@ -1422,7 +1425,7 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
     if f.blocks.len() == 0 { return 0 }
     let n = f.blocks.len()
     let succs = optp_succs(f)
-    let preds = optp_preds_from(n, succs.clone())
+    let preds = optp_preds_from(n, succs)
     let dom = optp_dom(n, succs, preds)
     let size = optp_table_size(f)
     let ranges: Vec<OptpRange> = Vec.filled(size, OptpRange { lo: 0, hi: 0, valid: false })
@@ -1446,6 +1449,28 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
             bi += 1
         }
     }
+    // One def index (val id -> binop code/lhs/rhs) built once, so guard
+    // collection below is O(blocks^2) over the dominator matrix instead of
+    // rescanning every block for every branch condition.
+    let def_code: Vec<u64> = Vec.filled(size, 0)
+    let def_lhs: Vec<SsaVal> = Vec.filled(size, SsaVal { id: 0 })
+    let def_rhs: Vec<SsaVal> = Vec.filled(size, SsaVal { id: 0 })
+    let def_valid: Vec<bool> = Vec.filled(size, false)
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size && inst.op is SsaOp.Bin { op: bop, lhs, rhs } {
+                    def_code[di] = optp_bin_code(bop)
+                    def_lhs[di] = lhs
+                    def_rhs[di] = rhs
+                    def_valid[di] = true
+                }
+            }
+        }
+    }
+    let ltu_code = optp_bin_code(SsaBinOp.LtU)
+    let geu_code = optp_bin_code(SsaBinOp.GeU)
     let count: u64 = 0
     let bi: u64 = 0
     while bi < n {
@@ -1454,14 +1479,24 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
         while d < n {
             if dom[bi][d] {
                 match f.blocks[d].term.clone() {
-                    SsaTerm.Branch { cond, then_bb, .. } => {
-                        let ti = optp_block_index(f.blocks, then_bb)
-                        if ti < n && dom[bi][ti] {
-                            if optp_find_def(f, cond) is Option.Some(definst) {
-                                if definst.op is SsaOp.Bin { op: bop, lhs, rhs } {
-                                    if bop == SsaBinOp.LtU {
-                                        guards.push((lhs, rhs))
-                                    }
+                    SsaTerm.Branch { cond, then_bb, else_bb, .. } => {
+                        let ci = cond.id.to_u64()
+                        if ci < size && def_valid[ci] {
+                            // On the then edge LtU(lhs, rhs) holds; on the
+                            // else edge of GeU(lhs, rhs) it holds too. The
+                            // fact may only flow into blocks dominated by
+                            // that edge target when the target's ONLY
+                            // predecessor is this branch block, so merged
+                            // or loop-back-edge blocks never inherit it.
+                            if def_code[ci] == ltu_code {
+                                let ti = optp_block_index(f.blocks, then_bb)
+                                if ti < n && preds[ti].len() == 1 && preds[ti][0] == d && dom[bi][ti] {
+                                    guards.push((def_lhs[ci], def_rhs[ci]))
+                                }
+                            } else if def_code[ci] == geu_code {
+                                let ei = optp_block_index(f.blocks, else_bb)
+                                if ei < n && preds[ei].len() == 1 && preds[ei][0] == d && dom[bi][ei] {
+                                    guards.push((def_lhs[ci], def_rhs[ci]))
                                 }
                             }
                         }
@@ -1478,7 +1513,7 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
             let proved = false
             match inst.op.clone() {
                 SsaOp.BoundsCheck { idx, len, .. } => {
-                    if !inst.facts.proved_bounds && optp_bounds_proved(idx, len, guards.clone(), ranges) {
+                    if !inst.facts.proved_bounds && optp_bounds_proved(idx, len, guards, ranges) {
                         mut_facts.proved_bounds = true
                         proved = true
                     }

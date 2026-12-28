@@ -71,17 +71,68 @@ priv fn simd_crc32_entry() -> MachoFunc fails { A64Error } {
     finish_func(move b, "user_main", false)?
 }
 
+priv fn check_atomic_old(mut b: A64Buf, failed: A64Label, name: str, value: u64, old: u64) {
+    a64_mov_sp(mut b, .X0, .Sp)
+    a64_mov_u64(mut b, .X1, value)
+    a64_bl_sym(mut b, name, 0)
+    a64_mov_u64(mut b, .X16, old)
+    a64_cmp_x(mut b, .X0, .X16)
+    a64_b_cond(mut b, .Ne, failed)
+}
+
+priv fn simd_atomic_entry() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let failed = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_sub_imm_x(mut b, .Sp, .Sp, 16)
+    a64_mov_sp(mut b, .X0, .Sp)
+    a64_mov_u64(mut b, .X1, 0x1_0000_000A)
+    a64_bl_sym(mut b, "__blood_ms_atomic_store_8", 0)
+    // Each returned value also checks the preceding update.
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_load_8", 0, 0x1_0000_000A)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_rmw_add_8", 7, 0x1_0000_000A)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_rmw_sub_8", 4, 0x1_0000_0011)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_rmw_xchg_8", 12, 0x1_0000_000D)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_rmw_or_8", 10, 12)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_rmw_and_8", 11, 14)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_rmw_xor_8", 6, 10)
+    a64_mov_u64(mut b, .X2, 42)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_cas_8", 12, 12)
+    // Only the high word differs. A 32-bit CAS would overwrite 42.
+    a64_mov_u64(mut b, .X2, 99)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_cas_8", 0x1_0000_002A, 42)
+    a64_bl_sym(mut b, "__blood_ms_atomic_fence", 0)
+    check_atomic_old(mut b, failed, "__blood_ms_atomic_load_8", 0, 42)
+    a64_b(mut b, done)
+    a64_bind(mut b, failed)?
+    a64_mov_u64(mut b, .X0, 1)
+    a64_bind(mut b, done)?
+    a64_add_imm_x(mut b, .Sp, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "user_main", false)?
+}
+
 priv fn simd_apple_silicon() -> bool {
     std.os.macos() && (std.os.host_cpu() is std.os.CpuArch.Aarch64)
 }
 
 test "mseries rt extra bundle exposes every helper and import" {
     let (funcs, imports) = mseries_rt_extra_funcs()?
-    assert funcs.len() == 8
-    for name in [
+    let names: Vec<str> = [
         "__blood_rt_free_guarded", "__blood_ms_crc32_ieee", "__blood_ms_park_wait",
         "__blood_ms_park_wake", "__blood_ms_sha256_blocks",
-    ] {
+        "blood_rt_run_job", "blood_rt_lockdep_atfork_child", "blood_rt_profile_exit",
+        "__blood_ms_atomic_load_1", "__blood_ms_atomic_load_4", "__blood_ms_atomic_load_8",
+        "__blood_ms_atomic_store_1", "__blood_ms_atomic_store_4", "__blood_ms_atomic_store_8",
+        "__blood_ms_atomic_rmw_add_8", "__blood_ms_atomic_rmw_sub_8", "__blood_ms_atomic_rmw_xchg_8",
+        "__blood_ms_atomic_rmw_and_8", "__blood_ms_atomic_rmw_or_8", "__blood_ms_atomic_rmw_xor_8",
+        "__blood_ms_atomic_cas_8", "__blood_ms_atomic_cas_4", "__blood_ms_atomic_fence",
+    ]
+    assert funcs.len() == names.len()
+    for name in names {
         let found: bool = false
         let i: u64 = 0
         while i < funcs.len() {
@@ -95,12 +146,11 @@ test "mseries rt extra bundle exposes every helper and import" {
     assert imports[1].name == "sched_yield"
 }
 
-test "native mseries hardware crc32 matches IEEE 802.3 check value" {
-    if !simd_apple_silicon() { return }
+priv fn run_simd_entry(move entry: MachoFunc) -> std.sys.Output fails { A64Error, MachoError, std.sys.IoError, std.sys.Nonzero } {
     let rt = mseries_runtime_stubs("user_main", true)?
     let (extra_funcs, extra_imports) = mseries_rt_extra_funcs()?
     let funcs: Vec<MachoFunc> = std.mem.take(mut rt.funcs)
-    funcs.push(simd_crc32_entry()?)
+    funcs.push(move entry)
     let h: u64 = 0
     while h < extra_funcs.len() { funcs.push(extra_funcs[h].clone()); h += 1 }
     let imports: Vec<MachoImport> = std.mem.take(mut rt.imports)
@@ -138,8 +188,19 @@ test "native mseries hardware crc32 matches IEEE 802.3 check value" {
         if !(mode.status is std.sys.Exit.Code { code: 0 }) {
             fail std.sys.Nonzero { output: mode }
         }
-        let out = std.sys.Process.run_status(std.sys.command(path))?
-        // 0xCBF43926 & 0xFF == 0x26 == 38
-        assert out.status is std.sys.Exit.Code { code: 38 }
+        std.sys.Process.run_status(std.sys.command(path))?
     }
+}
+
+test "native mseries hardware crc32 matches IEEE 802.3 check value" {
+    if !simd_apple_silicon() { return }
+    let out = run_simd_entry(simd_crc32_entry()?)?
+    // 0xCBF43926 & 0xFF == 0x26 == 38
+    assert out.status is std.sys.Exit.Code { code: 38 }
+}
+
+test "native mseries atomic helpers return old values and preserve memory on CAS mismatch" {
+    if !simd_apple_silicon() { return }
+    let out = run_simd_entry(simd_atomic_entry()?)?
+    assert out.status is std.sys.Exit.Code { code: 42 }
 }
