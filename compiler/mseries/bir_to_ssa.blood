@@ -452,6 +452,40 @@ priv fn b2s_field_offset(
     }
 }
 
+priv fn b2s_is_cell_variant(ctx: B2sCtx, def: u32, variant_idx: u32) -> bool {
+    for e in ctx.m.enums {
+        if e.def == def && variant_idx.to_u64() < e.variants.len() {
+            return compiler.is_cell(e, ctx.m, variant_idx)
+        }
+    }
+    false
+}
+
+priv fn b2s_variant_cell_field_offset(
+    mut ctx: B2sCtx,
+    def: u32,
+    variant_idx: u32,
+    field_idx: u64,
+) -> (u64, u64) fails { BirLowerError } {
+    let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, def) {
+        Option.Some(l) => l,
+        Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
+    }
+    let payload_off = if compiler.is_cell_niche(ctx.m, ctx.memo, def, layout) {
+        0u64
+    } else {
+        match compiler.enum_variant_payload_offset(ctx.m, mut ctx.memo, def, variant_idx) {
+            Option.Some(off) => off,
+            Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
+        }
+    }
+    let foff = match compiler.variant_plan(ctx.m, mut ctx.memo, def, variant_idx) {
+        Option.Some(plan) => if field_idx < plan.offsets.len() { plan.offsets[field_idx] } else { fail BirLowerError { unit: ctx.unit.clone(), msg: "enum field $field_idx out of range" } },
+        Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum variant layout failed" },
+    }
+    (payload_off, foff)
+}
+
 priv fn b2s_variant_field_offset(
     mut ctx: B2sCtx,
     def: u32,
@@ -576,8 +610,14 @@ priv fn b2s_place_ptr(
                     compiler.BirTypeNode.Enum { def } => def,
                     _ => fail BirLowerError { unit: ctx.unit.clone(), msg: "variant projection on non-enum" },
                 }
-                let off = b2s_variant_field_offset(mut ctx, def, variant_idx, field_idx)?
-                ptr = b2s_ptr_add(mut insts, mut next_val, ptr, off)
+                if b2s_is_cell_variant(ctx, def, variant_idx) {
+                    let (poff, foff) = b2s_variant_cell_field_offset(mut ctx, def, variant_idx, field_idx)?
+                    let cell_p = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, ptr, poff.to_i64())
+                    ptr = b2s_ptr_add(mut insts, mut next_val, cell_p, foff)
+                } else {
+                    let off = b2s_variant_field_offset(mut ctx, def, variant_idx, field_idx)?
+                    ptr = b2s_ptr_add(mut insts, mut next_val, ptr, off)
+                }
                 cur_ty = field_ty
             }
             compiler.BirProj.Index { index, elem_ty, bounds } => {
@@ -1966,7 +2006,6 @@ priv fn b2s_lower_op(
             }
         }
         compiler.BirOp.ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => {
-            let off = b2s_variant_field_offset(mut ctx, enum_hash, variant_idx, field_idx)?
             let fty_idx = b2s_enum_variant_field_ty(ctx, enum_hash, variant_idx, field_idx)?
             let fty = b2s_ty(ctx, fty_idx)?
             let fsz = ssa_ty_size(fty)
@@ -1974,32 +2013,52 @@ priv fn b2s_lower_op(
                 compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
                 _ => false,
             })
-            if fsz > 8 {
-                let dst_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+            if b2s_is_cell_variant(ctx, enum_hash, variant_idx) {
+                let (poff, foff) = b2s_variant_cell_field_offset(mut ctx, enum_hash, variant_idx, field_idx)?
                 let base_p = if is_view_ptr {
                     b2s_load_reg(ctx, mut insts, mut next_val, src)?
                 } else {
                     b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
                 }
-                let src_p = b2s_ptr_add(mut insts, mut next_val, base_p, off)
-                let src_sz = if is_view_ptr { fsz } else { ssa_ty_size(b2s_reg_ty(ctx, src)?) }
-                let avail = if off < src_sz { src_sz - off } else { fsz }
-                let csz = if fsz > avail { avail } else { fsz }
-                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
-                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
-                if csz == 16 && fsz == 24 {
-                    let dst_slot = b2s_reg_slot(ctx, dst)?
-                    b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
+                let cell_p = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, base_p, poff.to_i64())
+                if fsz > 8 {
+                    let dst_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                    let src_p = b2s_ptr_add(mut insts, mut next_val, cell_p, foff)
+                    let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
+                } else if fsz > 0 {
+                    let val = b2s_load_at(mut insts, mut next_val, fty, cell_p, foff.to_i64())
+                    b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?
                 }
-            } else if fsz > 0 {
-                let val = if is_view_ptr {
-                    let base_p = b2s_load_reg(ctx, mut insts, mut next_val, src)?
-                    b2s_load_at(mut insts, mut next_val, fty, base_p, off.to_i64())
-                } else {
-                    let src_slot = b2s_reg_slot(ctx, src)?
-                    b2s_emit(mut insts, mut next_val, fty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: off }, SsaFacts {})
+            } else {
+                let off = b2s_variant_field_offset(mut ctx, enum_hash, variant_idx, field_idx)?
+                if fsz > 8 {
+                    let dst_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                    let base_p = if is_view_ptr {
+                        b2s_load_reg(ctx, mut insts, mut next_val, src)?
+                    } else {
+                        b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
+                    }
+                    let src_p = b2s_ptr_add(mut insts, mut next_val, base_p, off)
+                    let src_sz = if is_view_ptr { fsz } else { ssa_ty_size(b2s_reg_ty(ctx, src)?) }
+                    let avail = if off < src_sz { src_sz - off } else { fsz }
+                    let csz = if fsz > avail { avail } else { fsz }
+                    let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
+                    if csz == 16 && fsz == 24 {
+                        let dst_slot = b2s_reg_slot(ctx, dst)?
+                        b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
+                    }
+                } else if fsz > 0 {
+                    let val = if is_view_ptr {
+                        let base_p = b2s_load_reg(ctx, mut insts, mut next_val, src)?
+                        b2s_load_at(mut insts, mut next_val, fty, base_p, off.to_i64())
+                    } else {
+                        let src_slot = b2s_reg_slot(ctx, src)?
+                        b2s_emit(mut insts, mut next_val, fty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: off }, SsaFacts {})
+                    }
+                    b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?
                 }
-                b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?
             }
         }
         compiler.BirOp.ConstructRec { dst, enum_hash, variant_idx, fields } => {
