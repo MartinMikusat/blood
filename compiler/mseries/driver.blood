@@ -23,13 +23,25 @@ pub fn compile_ssa_module_to_exe(
     optimize: bool,
 ) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
     let entry_sym = m.entry_sym.clone()
-    let funcs_in = m.funcs
+    let funcs_in = m.funcs.clone()
     let data_in = m.data
     let imports_in = m.imports
     let defined_names: Vec<str> = [f.name.clone() for f in funcs_in]
     let call_syms: Vec<str> = []
     let stats = SsaOptStats {}
     let mir_stats = MirOptStats {}
+    if optimize {
+        let fi: u64 = 0
+        while fi < funcs_in.len() {
+            let f_pre = funcs_in[fi].clone()
+            let _ = ssa_promote_slots(mut f_pre, mut stats)
+            let _ = ssa_prove_bounds_and_ranges(mut f_pre, mut stats)
+            ssa_optimize(mut f_pre, true, mut stats)
+            funcs_in[fi] = f_pre
+            fi += 1
+        }
+        let _ = ssa_inline_module(mut funcs_in, mut stats)
+    }
     let macho_funcs: Vec<MachoFunc> = []
     for f0 in funcs_in {
         for b in f0.blocks {
@@ -51,9 +63,16 @@ pub fn compile_ssa_module_to_exe(
     }
     let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
     let (h_funcs, h_bss, h_imports) = try { mseries_rt_helper_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
+    let (e_funcs, e_imports) = try { mseries_rt_extra_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
     let rb_names: Vec<str> = [f.name.clone() for f in rb.funcs]
     for f in rb.funcs { macho_funcs.push(f.clone()) }
     for f in h_funcs {
+        if !rb_names.contains(f.name) && !defined_names.contains(f.name) {
+            rb_names.push(f.name.clone())
+            macho_funcs.push(f.clone())
+        }
+    }
+    for f in e_funcs {
         if !rb_names.contains(f.name) && !defined_names.contains(f.name) {
             rb_names.push(f.name.clone())
             macho_funcs.push(f.clone())
@@ -97,6 +116,12 @@ pub fn compile_ssa_module_to_exe(
         }
     }
     for imp in h_imports {
+        if !import_names.contains(imp.name) {
+            imports.push(imp.clone())
+            import_names.push(imp.name.clone())
+        }
+    }
+    for imp in e_imports {
         if !import_names.contains(imp.name) {
             imports.push(imp.clone())
             import_names.push(imp.name.clone())
@@ -212,6 +237,54 @@ priv fn ms_decode_unit(
     try { blood.link.finish_decoded_consts(move f, cu.unit.unit.types.clone(), move refs, prog.rt_by_name.clone(), const_u8.view_of())? } catch { _ => fail ms_build_fail("failed to rewrite runtime markers") }
 }
 
+// MachoData has no pointer relocations. Keep the baked bytes immutable and
+// fix up a private copy of each pointer-bearing row once at entry.
+priv struct MsConstRows {
+    priv seen: Set<str> = Set.new()
+    priv copies: Map<str, str> = Map.new()
+    priv fixes: Vec<(str, u64, str)> = []
+}
+
+priv fn ms_const_row(mut rows: MsConstRows, mut data: Vec<SsaData>, name: str, bytes: Vec<u8>, scope: str, ptrs: Vec<compiler.ConstPtr>) {
+    if rows.seen.contains(name) { return }
+    rows.seen.insert(name.clone())
+    data.push(SsaData { name: name.clone(), bytes: bytes.clone(), align: 8, writable: false })
+    if ptrs.len() == 0 { return }
+    let copy_name = "${name}_resolved"
+    rows.copies.insert(name.clone(), copy_name.clone())
+    data.push(SsaData { name: copy_name.clone(), bytes: bytes.clone(), align: 8, writable: true })
+    for p in ptrs { rows.fixes.push((copy_name.clone(), p.at, "${scope}_${p.sym}")) }
+}
+
+priv fn ms_const_addr(mut code: Vec<SsaInst>, mut next: u32, name: str) -> SsaVal {
+    let val = SsaVal { id: next }
+    next += 1
+    code.push(SsaInst { dst: .Some(val), ty: .Ptr, op: .ConstSymAddr { sym: name.clone() }, facts: SsaFacts {} })
+    val
+}
+
+priv fn ms_resolve_consts(mut f: SsaFunc, rows: MsConstRows, entry: bool) {
+    if rows.fixes.len() == 0 { return }
+    for i in 0..f.blocks.len() {
+        let code: Vec<SsaInst> = []
+        if entry && i == 0 {
+            for fix in rows.fixes {
+                let ptr = ms_const_addr(mut code, mut f.next_val, fix.0)
+                let target = rows.copies.get_cloned(fix.2) ?? fix.2.clone()
+                let val = ms_const_addr(mut code, mut f.next_val, target)
+                code.push(SsaInst { dst: .None, ty: .Ptr, op: .Store { ptr, offset: fix.1.to_i64(), val }, facts: SsaFacts {} })
+            }
+        }
+        for inst in f.blocks[i].insts {
+            let item = inst.clone()
+            if inst.op is .ConstSymAddr { sym } {
+                if rows.copies.get_cloned(sym) is .Some(name) { item.op = .ConstSymAddr { sym: name } }
+            }
+            code.push(item)
+        }
+        f.blocks[i].insts = code
+    }
+}
 pub fn build_closed_bundle_mseries(
     prog: blood.query.ClosedBundle,
     optimize: bool,
@@ -228,6 +301,28 @@ pub fn build_closed_bundle_mseries(
     for i in 0..prog.consts.len() { const_by_hash.insert(prog.consts[i].baked.def, prog.consts[i].id) }
     let funcs: Vec<SsaFunc> = []
     let data: Vec<SsaData> = []
+    let rows = MsConstRows {}
+    let nom_env = blood.link.DirectEmitEnv.of_nominals(prog.nominals.clone())
+    for c in prog.consts {
+        let packed = try {
+            blood.link.direct_const_unit_input_with_nominals(c.id, c.baked, c.row, prog.sigs, nom_env.clone(), prog.target, .Value)?
+        } catch {
+            compiler.BodyGap { reason } => fail ms_build_fail(reason)
+            blood.Unsupported { .. } => fail ms_build_fail("unsupported baked constant")
+        }
+        let root = compiler.unit_sym_text(packed.sym)
+        for s in packed.strings {
+            let bytes = std.bytes.of_str(s.text)
+            bytes.push(0u8)
+            ms_const_row(mut rows, mut data, "${root}_${s.sym}", bytes, root, [])
+        }
+        for s in packed.side {
+            let bytes = s.bytes.clone()
+            if s.hdr { for _ in 0..8 { bytes.push(0u8) } }
+            ms_const_row(mut rows, mut data, "${root}_${s.sym}", bytes, root, s.ptrs)
+        }
+        ms_const_row(mut rows, mut data, root, packed.bytes, root, packed.ptrs)
+    }
     let call_syms: Vec<str> = []
     let entry_sym = ""
     let ret_u8 = false
@@ -258,6 +353,7 @@ pub fn build_closed_bundle_mseries(
             }
         }
         let sf = try { lower_unit_input_to_ssa(input, fn_name, is_entry, mut data)? } catch { BirLowerError { unit, msg } => fail ms_build_fail("$unit: $msg") }
+        ms_resolve_consts(mut sf, rows, is_entry)
         for b in sf.blocks {
             for inst in b.insts {
                 if inst.op is SsaOp.Call { sym, .. } && !call_syms.contains(sym) { call_syms.push(sym.clone()) }

@@ -1,0 +1,128 @@
+// Role: Encoding and native execution checks for the mseries SIMD/CRC32 emitters and rt extras.
+// Wiring: Links mseries_runtime_stubs with rt_extra into a Mach-O and runs it on Apple Silicon.
+namespace blood.mseries
+
+priv fn simd_word_at(bytes: Vec<u8>, at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1].to_u32() << 8)
+        | (bytes[at + 2].to_u32() << 16)
+        | (bytes[at + 3].to_u32() << 24)
+}
+
+test "mseries a64 simd and crc32 emitters write exact instruction words" {
+    let b = a64_new()
+    a64_crc32b(mut b, .X0, .X1, .X2)
+    a64_crc32h(mut b, .X0, .X1, .X2)
+    a64_crc32w(mut b, .X0, .X1, .X2)
+    a64_crc32x(mut b, .X0, .X1, .X2)
+    a64_ldr_q_imm(mut b, .V3, .X4, 32)
+    a64_str_q_imm(mut b, .V5, .X6, 16)
+    a64_fadd_4s(mut b, .V0, .V1, .V2)
+    a64_fmla_2d(mut b, .V0, .V1, .V2)
+    a64_faddp_d(mut b, .V0, .V1)
+    assert b.code.len() == 36
+    assert simd_word_at(b.code, 0) == 0x1AC2_4020
+    assert simd_word_at(b.code, 4) == 0x1AC2_4420
+    assert simd_word_at(b.code, 8) == 0x1AC2_4820
+    assert simd_word_at(b.code, 12) == 0x9AC2_4C20
+    // ldr q3, [x4, #32]: 0x3DC0_0000 | (2 << 10) | (4 << 5) | 3
+    assert simd_word_at(b.code, 16) == 0x3DC0_0883
+    // str q5, [x6, #16]: 0x3D80_0000 | (1 << 10) | (6 << 5) | 5
+    assert simd_word_at(b.code, 20) == 0x3D80_04C5
+    assert simd_word_at(b.code, 24) == 0x4E22_D420
+    assert simd_word_at(b.code, 28) == 0x4E62_CC20
+    assert simd_word_at(b.code, 32) == 0x7E70_D820
+}
+
+priv fn simd_crc32_entry() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_sub_imm_x(mut b, .Sp, .Sp, 16)
+    // Store "12345678" little-endian at [sp] and '9' at [sp, #8].
+    a64_mov_u64(mut b, .X16, 0x3837363534333231)
+    a64_str_x_imm(mut b, .X16, .Sp, 0)
+    a64_mov_u64(mut b, .X16, 57)
+    a64_strb_imm(mut b, .X16, .Sp, 8)
+    a64_mov_u64(mut b, .X0, 0)
+    a64_mov_x(mut b, .X1, .Sp)
+    a64_mov_u64(mut b, .X2, 9)
+    a64_bl_sym(mut b, "__blood_ms_crc32_ieee", 0)
+    a64_add_imm_x(mut b, .Sp, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "user_main", false)?
+}
+
+priv fn simd_apple_silicon() -> bool {
+    std.os.macos() && (std.os.host_cpu() is std.os.CpuArch.Aarch64)
+}
+
+test "mseries rt extra bundle exposes every helper and import" {
+    let (funcs, imports) = mseries_rt_extra_funcs()?
+    assert funcs.len() == 5
+    for name in [
+        "__blood_rt_free_guarded", "__blood_ms_crc32_ieee", "__blood_ms_park_wait",
+        "__blood_ms_park_wake", "__blood_ms_sha256_blocks",
+    ] {
+        let found: bool = false
+        let i: u64 = 0
+        while i < funcs.len() {
+            if funcs[i].name == name { found = true; break }
+            i += 1
+        }
+        assert found
+    }
+    assert imports.len() == 2
+    assert imports[0].name == "free"
+    assert imports[1].name == "sched_yield"
+}
+
+test "native mseries hardware crc32 matches IEEE 802.3 check value" {
+    if !simd_apple_silicon() { return }
+    let rt = mseries_runtime_stubs("user_main", true)?
+    let (extra_funcs, extra_imports) = mseries_rt_extra_funcs()?
+    let funcs: Vec<MachoFunc> = std.mem.take(mut rt.funcs)
+    funcs.push(simd_crc32_entry()?)
+    let h: u64 = 0
+    while h < extra_funcs.len() { funcs.push(extra_funcs[h].clone()); h += 1 }
+    let imports: Vec<MachoImport> = std.mem.take(mut rt.imports)
+    let q: u64 = 0
+    while q < extra_imports.len() {
+        let item = extra_imports[q]
+        let have: bool = false
+        let k: u64 = 0
+        while k < imports.len() {
+            if imports[k].name == item.name { have = true; break }
+            k += 1
+        }
+        if !have { imports.push(item.clone()) }
+        q += 1
+    }
+    let input = MachoLinkInput {
+        entry_sym: "main", dylibs: [],
+        imports: imports,
+        funcs: funcs,
+        data: std.mem.take(mut rt.data),
+        bss: std.mem.take(mut rt.bss),
+        tlvs: std.mem.take(mut rt.tlvs),
+        min_macos_major: 12, min_macos_minor: 0,
+    }
+    let linked = link_macho64_exe(input)?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-mseries-simd")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("simd_entry")?
+        std.sys.Fs.write(path, linked.bytes)?
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "700")
+        std.sys.arg(mut chmod, path)
+        let mode = std.sys.Process.run_status(chmod)?
+        if !(mode.status is std.sys.Exit.Code { code: 0 }) {
+            fail std.sys.Nonzero { output: mode }
+        }
+        let out = std.sys.Process.run_status(std.sys.command(path))?
+        // 0xCBF43926 & 0xFF == 0x26 == 38
+        assert out.status is std.sys.Exit.Code { code: 38 }
+    }
+}
