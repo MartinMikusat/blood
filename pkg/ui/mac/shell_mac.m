@@ -143,6 +143,7 @@ typedef struct MacShell {
     uint8_t            left_drag_owner;
     uint8_t            right_drag_owner;
     uint8_t            middle_drag_owner;
+    NSEvent           *last_left_down;
     NSView            *left_drag_sibling;
     NSView            *right_drag_sibling;
     NSView            *middle_drag_sibling;
@@ -1256,6 +1257,7 @@ static inline double shell_overlay_edge_eps(double ui_sc) {
 }
 
 static inline void shell_clear_pointer_latch(MacShell *s) {
+    s->last_left_down = nil;
     s->left_drag_owner = 0u;
     s->right_drag_owner = 0u;
     s->middle_drag_owner = 0u;
@@ -1526,8 +1528,10 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
         BORROW_SHELL(s, self.shellHandle);
         if (s && !s->is_panel) {
             // AppKit may consume a frame or resize hit before it reaches this view.
-            if (button == UI_BUTTON_LEFT) s->left_drag_owner = 1u;
-            else if (button == UI_BUTTON_RIGHT) s->right_drag_owner = 1u;
+            if (button == UI_BUTTON_LEFT) {
+                s->left_drag_owner = 1u;
+                s->last_left_down = e;
+            } else if (button == UI_BUTTON_RIGHT) s->right_drag_owner = 1u;
             else s->middle_drag_owner = 1u;
             s->pointer_on_sibling = false;
             double inv_ui = (s->ui_scale > 0.0f) ? (1.0 / (double)s->ui_scale) : 1.0;
@@ -1573,7 +1577,9 @@ static void dispatch_edit_action(NSView *view, uint64_t handle, SEL action) {
     (void)e;
     BORROW_SHELL(s, self.shellHandle);
     if (!s) return;
-    if (s->left_drag_owner != 0u || s->right_drag_owner != 0u || s->middle_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 7u) != 0u) return;
+    // AppKit can consume the release after a native window drag.
+    if ((s->left_drag_owner != 0u && s->left_drag_owner != 3u) || s->right_drag_owner != 0u
+        || s->middle_drag_owner != 0u || ([NSEvent pressedMouseButtons] & 7u) != 0u) return;
     inbox_push(s, (HostEvent){ .kind = 3u, .a = -16, .b = -16, .t_ns = shell_now_ns(s) });
     post_wakeup_event();
 }
@@ -2416,10 +2422,7 @@ static void detach_appkit(MacShell *s) {
     s->window = nil;
     if (s->metal) ui_metal_set_overlay_layer(s->metal, NULL);
     s->overlay_metal_view = nil;
-    s->left_drag_sibling = nil;
-    s->right_drag_sibling = nil;
-    s->middle_drag_sibling = nil;
-    s->pointer_on_sibling = false;
+    shell_clear_pointer_latch(s);
     s->metal_view = nil;
     s->vibrancy = nil;
     s->content_bg = nil;
@@ -3297,13 +3300,15 @@ static NSView *hosted_sibling_root(const MacShell *s, NSView *v) {
 static bool hosted_sibling_for_view(const MacShell *s, NSView *v) {
     return hosted_sibling_root(s, v) != nil;
 }
-static bool titlebar_drag_hit(const MacShell *s, NSWindow *win, NSPoint location, double inv_ui) {
+static bool titlebar_drag_hit(MacShell *s, NSWindow *win, NSPoint location, double inv_ui) {
     NSView *view = s->metal_view;
     NSPoint pt = [view convertPoint:location fromView:nil];
     float lx = (float)(pt.x * inv_ui);
     float ly = (float)(pt.y * inv_ui);
     float content_w = (float)(NSWidth(view.bounds) * inv_ui);
     if (!(lx >= 0.0f && lx < content_w && ly >= 0.0f && ly < s->titlebar_h_pt)) return false;
+    // Without hosted siblings, Blood draws overlays directly in the main view.
+    if (shell_overlay_has_hits(s) && shell_overlay_hits_point(s->handle, pt, true, false, view.bounds)) return false;
     // AppKit resize zones and button bounds use native points, independent of UI scale.
     if (pt.y < 4.0 || pt.x < 4.0 || pt.x >= NSWidth(view.bounds) - 4.0) return false;
     if ((s->titlebar_flags & BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS) != 0u && pt.x < 78.0 && pt.y < 36.0) return false;
@@ -3410,6 +3415,7 @@ static uint64_t blood_ui_poll_impl(
                         uint8_t *owner_ptr = NULL;
                         NSView *__strong *sib_ptr = NULL;
                         if (t == NSEventTypeMouseMoved) {
+                            dst->last_left_down = nil;
                             dst->left_drag_owner = 0u;
                             dst->right_drag_owner = 0u;
                             dst->middle_drag_owner = 0u;
@@ -3558,6 +3564,7 @@ static uint64_t blood_ui_poll_impl(
                         NSView *__strong *sib_ptr = (btn == UI_BUTTON_LEFT) ? &dst->left_drag_sibling
                             : (btn == UI_BUTTON_RIGHT ? &dst->right_drag_sibling : &dst->middle_drag_sibling);
                         uint8_t drag_owner = *owner_ptr;
+                        if (btn == UI_BUTTON_LEFT) dst->last_left_down = nil;
                         *owner_ptr = 0u;
                         *sib_ptr = nil;
                         bool over_overlay = overlay_active && shell_hit_view(dst, e.locationInWindow) == dst->overlay_metal_view;
@@ -5400,15 +5407,20 @@ uint64_t blood_mac_window_begin_move(uint64_t host) {
     if (![NSThread isMainThread] || tl_live_poll.in_appkit_send) return 0uLL;
     if (([NSEvent pressedMouseButtons] & 1u) == 0u) return 0uLL;
     NSEvent *ev = [NSApp currentEvent];
-    if (!ev || ev.type != NSEventTypeLeftMouseDown) return 0uLL;
     NSWindow *w = nil;
     {
         BORROW_SHELL(s, host);
         if (!s || s->headless || s->is_panel || !s->window) return 0uLL;
+        // The same poll may already have drained a drag after the initiating press.
+        if (!ev || ev.type != NSEventTypeLeftMouseDown) {
+            if (s->left_drag_owner != 1u || !s->last_left_down) return 0uLL;
+            ev = s->last_left_down;
+        }
         w = s->window;
         if (ev.window != w || (w.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0uLL;
         // AppKit may consume the release. End Blood capture off bounds and swallow any late up.
         s->left_drag_owner = 3u;
+        s->last_left_down = nil;
         s->left_drag_sibling = nil;
         inbox_push(s, (HostEvent){
             .kind = 5u,
@@ -5657,6 +5669,7 @@ uint64_t blood_ui_adopt(uint64_t host) {
 
     @autoreleasepool {
         if (!s->headless) {
+            s->last_left_down = nil;
             s->left_drag_sibling = nil;
             s->right_drag_sibling = nil;
             s->middle_drag_sibling = nil;

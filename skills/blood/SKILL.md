@@ -7,7 +7,8 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 Store-backed `.blood` language (store in the user cache; `--db DIR` / `$BLOOD_DB`). Verdicts auto-sync disk edits on the default branch unless `--read-only-store`.
 
-- **Inner loop:** edit, run `blood test` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
+- **Inner loop:** edit, run targeted `blood test <file_tests.blood>` (skip `check`/`lint`; checks selected tests & what they reach; may skip untested `main()`).
+- **Broad sweeps (RAM guardrail):** for large trees (`pkg/ui/`, `compiler/`, `std/`, or `> 6` test files), always use `~/.local/bin/blood-test-batched [--blood <bin>] <targets...>` so tests run in small sequential low-QoS batches behind a machine-wide lock instead of spiking swap.
 - **Finish gate (once at end):** `blood check` + `blood lint` (plus `blood build` for binaries).
 - **Compiler/repo work:** see `AGENTS.md`, `docs/compiler-workflow.md`, `docs/style.md`, `docs/invariants.md`.
 

@@ -5813,6 +5813,11 @@ static bool verify_mac_chrome(void) {
     // gesture without zooming or starting a native window drag that synthetic events cannot finish.
     CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, bar_excl, 4uLL) == 1uLL);
     CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 120.0, 50.0, 3)));
+    // This standard window has no hosted sibling. A Blood overlay still owns the same point.
+    ClipRect bar_overlay = { .rect = { 110.0f, 40.0f, 24.0f, 20.0f } };
+    CHROME_CHECK(blood_ui_set_overlay_hits(host, &bar_overlay, 1uLL, 1uLL) == 1uLL);
+    CHROME_CHECK(chrome_click_blood(chrome_click(host, w, 120.0, 50.0, 3), 120.0, 50.0));
+    CHROME_CHECK(blood_ui_set_overlay_hits(host, NULL, 0uLL, 0uLL) == 1uLL);
     // The exclusion rect and the content below the bar keep their gestures and never zoom.
     CHROME_CHECK(chrome_click_blood(chrome_click(host, w, 240.0, 50.0, 2), 240.0, 50.0));
     CHROME_CHECK(chrome_click_blood(chrome_click(host, w, 120.0, 100.0, 2), 120.0, 100.0));
