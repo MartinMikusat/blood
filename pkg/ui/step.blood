@@ -593,38 +593,11 @@ pub fn Scene.hovered<Msg>(w: ui.Scene<Msg>) -> ui.Id {
 
 namespace ui.engine
 
-/// Whether live row `i` is visible and holds `(x, y)` under the geometry `Routing.push_region`
-/// gives a hit: its accumulated clip, rounded clip corners, and any enclosing rotated card.
+/// Whether live row `i` is visible and its `cursor_region` holds `(x, y)`.
 @budget(max_heap_allocs: 0)
 priv fn row_holds_point(s: Shown, i: u64, x: f32, y: f32) -> bool {
-    if !std.f32.is_finite(s.alpha[i]) || !(s.alpha[i] > 0.0) { return false }
-    let clip = s.clip[i]
-    let at = clip_to(clip, s.presented[i])
-    if !(at.w > 0.0 && at.h > 0.0) { return false }
-    let area = ui.authority.Region { x: at.x, y: at.y, w: at.w, h: at.h, target: .None }
-    let cr = s.clip_radii_at(i)
-    if ui.has_clip_radii(cr) {
-        area.clip_x = clip.x
-        area.clip_y = clip.y
-        area.clip_w = clip.w
-        area.clip_h = clip.h
-        area.r_tl = cr[0u64]
-        area.r_tr = cr[1u64]
-        area.r_br = cr[2u64]
-        area.r_bl = cr[3u64]
-    }
-    let cards = s.cards()
-    for k in 0u64..cards.len() {
-        if !cards[k].is_stretch() && i >= cards[k].from && i < cards[k].to {
-            let root = cards[k].from
-            let box = s.presented[root]
-            area.degrees = s.style[root].rotation
-            area.pivot_x = box.x + box.w * s.style[root].anchor_x
-            area.pivot_y = box.y + box.h * s.style[root].anchor_y
-            break
-        }
-    }
-    ui.authority.rect_ok(area) && ui.authority.rect_holds(area, x, y)
+    let .Some(area) = cursor_region(s, i) else { return false }
+    ui.authority.rect_holds(area, x, y)
 }
 
 /// Shape node `i` itself asks for: its `View.cursor`, else `Text` for an enabled editable field and
@@ -635,7 +608,7 @@ priv fn own_cursor(d: Decl, i: u64) -> Option<ui.PointerCursor> {
     if explicit is .Some(_) { return explicit }
     let clicks = d.msg[i] is .Some(_) && !(d.kind[i] is .Scroll)
     let edits = !clicks && d.kind[i] is .Button && field_flags(d, i).1 && !has_node_mark(d, i, .Flag(ui.READ_ONLY))
-    if !(clicks || edits) || node_in_disabled_subtree(d, i) { return .None }
+    if !(clicks || edits) || is_disabled_node(d, i) { return .None }
     if edits { .Some(ui.PointerCursor.Text) } else { .Some(ui.PointerCursor.Pointer) }
 }
 
@@ -652,9 +625,7 @@ priv fn cursor_row_at(d: Decl, s: Shown, x: f32, y: f32) -> Option<u64> {
         while i > 0u64 {
             i = i - 1u64
             if s.style[i].overlay != overlay || s.id[i] != d.id[i] { continue }
-            if !row_holds_point(s, i, x, y) { continue }
-            if is_modal_backdrop(d, i) || find_node_cursor(d, i.to_u32()) is .Some(_) { return .Some(i) }
-            if is_clickable(d, i, d.kind[i]) && !node_in_disabled_subtree(d, i) { return .Some(i) }
+            if row_holds_point(s, i, x, y) && decides_cursor(d, i) { return .Some(i) }
         }
     }
     .None
@@ -697,28 +668,26 @@ namespace ui
 /// While a `View.on_drag` capture is live the shape is locked to the captured owner (its own
 /// `View.cursor`, else an ancestor's, else the implicit control shape), so dragging a
 /// `ResizeEW` splitter across a button keeps `ResizeEW` until the pointer is released or
-/// cancelled. When `auto_confirm` is off and the newest committed frame is ahead of the
-/// displayed latch revision, the shape resolves against `w.slab.prev` (the last displayed
-/// presentation rotated out by `Frame.swap_shown` at commit) instead of the submitted
-/// `w.slab.shown`, so an unconfirmed or dropped frame never flickers the cursor. A staged
-/// draft (`w.staged`) never swaps `shown`: `w.slab.v.decl`/`w.slab.shown` remain the pair
-/// on screen until the staged frame is stepped and committed, so it needs no special case.
+/// cancelled. Shapes and geometry come from the confirmed `FrameData` (or its frozen copy while
+/// a mixed input batch holds `pointer_frozen`), so unconfirmed and dropped frames never change
+/// the cursor.
 @budget(max_heap_allocs: 0)
 pub fn Scene.cursor<Msg>(w: ui.Scene<Msg>) -> ui.PointerCursor {
     if w.eph.pointer is .Away { return ui.PointerCursor.Default }
-    let unconfirmed = !w.auto_confirm && w.routing.revision > w.latch.routes().stamp.rev
     if w.eph.drag is .Some(dg) && ui.engine.drag_grip_live(w.authority, w.members, dg) {
-        let .Some(ix) = w.slab.v.decl.find(ui.Id { bits: dg.owner.key }) else {
-            return ui.PointerCursor.Default
+        let captured = if w.routing.pointer_frozen {
+            ui.engine.drag_cursor_in_list(w.routing.pointer_frame.drags, dg.owner.key)
+        } else {
+            ui.engine.drag_cursor_in_list(w.routing.displayed.drags, dg.owner.key)
         }
-        let node = ix.to_u64()
-        if unconfirmed { return ui.engine.cursor_for_node(w.slab.v.decl, w.slab.prev, node) }
-        return ui.engine.cursor_for_node(w.slab.v.decl, w.slab.shown, node)
+        if captured is .Some(shape) { return shape }
+        // A handle dragged out of view has no displayed route; keep the confirmed shape latched at drag start.
+        return dg.cursor
     }
-    if unconfirmed {
-        return ui.engine.cursor_at(w.slab.v.decl, w.slab.prev, w.eph.pointer_x, w.eph.pointer_y)
+    if w.routing.pointer_frozen {
+        return ui.engine.cursor_in_list(w.routing.pointer_frame.cursors, w.eph.pointer_x, w.eph.pointer_y)
     }
-    ui.engine.cursor_at(w.slab.v.decl, w.slab.shown, w.eph.pointer_x, w.eph.pointer_y)
+    ui.engine.cursor_in_list(w.routing.displayed.cursors, w.eph.pointer_x, w.eph.pointer_y)
 }
 
 /// Returns the currently focused control `Id`, or `Id.none()` when none is focused.
@@ -5029,9 +4998,17 @@ fn input_begin<Msg: std.Clone>(mut w: Scene<Msg>, ev: Input, serial: u64) -> Inp
             let next_grip: Option<ui.engine.DragGrip> = if picked is .Some(p)
                 && std.f32.is_finite(x) && std.f32.is_finite(y)
                 && w.drag_rect_for(id.bits) is .Some(rect) {
+                let latched_cursor = match (if w.routing.pointer_frozen {
+                    ui.engine.drag_cursor_in_list(w.routing.pointer_frame.drags, p.target.owner.key)
+                } else {
+                    ui.engine.drag_cursor_in_list(w.routing.displayed.drags, p.target.owner.key)
+                }) {
+                    .Some(shape) => shape
+                    .None => ui.PointerCursor.Default
+                }
                 let cand = ui.engine.DragGrip {
                     owner: p.target.owner, window: p.target.window, epoch: p.target.epoch,
-                    rect, start_x: x, start_y: y,
+                    rect, start_x: x, start_y: y, cursor: latched_cursor,
                 }
                 if ui.engine.drag_grip_live(w.authority, w.members, cand) { .Some(cand) } else { .None }
             } else {

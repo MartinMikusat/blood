@@ -116,8 +116,14 @@ priv fn laid_scroll_range(decl: Decl, laid: Laid, i: u64, id: ui.Id) -> ScrollRa
 }
 
 /// Unclipped presented bounds of one draggable or `View.on_input` node captured under a confirmed route stamp.
+/// `cursor` is the resolved pointer shape of a draggable node, used while it holds the drag.
 @derive(Copy, Eq)
-pub struct DisplayedRect { key: u64, rect: ui.Rect }
+pub struct DisplayedRect { key: u64, rect: ui.Rect, cursor: ui.PointerCursor = ui.PointerCursor.Default }
+
+/// Pick geometry, resolved pointer shape, and layer of one row that decides the pointer shape,
+/// captured in declaration order so `Scene.cursor` never reads an unconfirmed or dropped frame.
+@derive(Copy)
+pub struct DisplayedCursor { area: ui.authority.Region, shape: ui.PointerCursor, overlay: bool }
 
 /// Focused, enabled, non-occluded `View.on_input` node clipped out of the visible viewport.
 /// Kept separate from `RouteTable.rows` so offscreen nodes stay unpickable while keyboard and
@@ -170,6 +176,7 @@ pub struct FrameData {
     fields: Vec<DisplayedField>
     drags: Vec<DisplayedRect>
     inputs: Vec<DisplayedRect> = []
+    cursors: Vec<DisplayedCursor> = []
     keys: Vec<DisplayedKey>
     occluded: Vec<ui.Id>
 }
@@ -182,6 +189,7 @@ fn FrameData.new(cap: u64) -> FrameData {
         fields: Vec.with_capacity(cap)
         drags: Vec.with_capacity(cap)
         inputs: Vec.with_capacity(cap)
+        cursors: Vec.with_capacity(cap)
         keys: Vec.with_capacity(frame_keys_cap(cap))
         occluded: Vec.with_capacity(cap)
     }
@@ -200,6 +208,7 @@ priv fn FrameData.clear(mut f: FrameData) {
     f.fields.clear()
     f.drags.clear()
     f.inputs.clear()
+    f.cursors.clear()
     f.keys.clear()
     f.occluded.clear()
 }
@@ -264,7 +273,7 @@ priv fn copy_vec<T: std.Copy>(mut dst: Vec<T>, src: Vec<T>) {
 }
 
 /// Snapshots `src` (rows, field routes, glyph stops) and the displayed `FrameData` (binding
-/// block, scroll ranges, displayed fields) once before the first mid-batch route step; later
+/// block, scroll ranges, displayed fields, cursor rows) once before the first mid-batch route step; later
 /// steps in the same batch keep the earliest presented geometry until a normal `Window.step`.
 pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     if r.pointer_frozen { return }
@@ -277,6 +286,7 @@ pub fn Routing.freeze_pointer(mut r: Routing, src: ui.authority.RouteTable) {
     copy_vec(mut r.pointer_frame.fields, r.displayed.fields)
     copy_vec(mut r.pointer_frame.drags, r.displayed.drags)
     copy_vec(mut r.pointer_frame.inputs, r.displayed.inputs)
+    copy_vec(mut r.pointer_frame.cursors, r.displayed.cursors)
     r.pointer_frozen = true
 }
 
@@ -370,7 +380,7 @@ fn push_region(mut r: Routing, h: Hit, m: Membership, decl: Decl, laid: Laid, sh
     } else if is_draggable_node(decl, h.node.to_u64()) {
         let i = h.node.to_u64()
         let at = if i < shown.presented.len() { shown.presented[i] } else { h.at }
-        r.staged.drags.push(DisplayedRect { key: target.owner.key, rect: at })
+        r.staged.drags.push(DisplayedRect { key: target.owner.key, rect: at, cursor: cursor_for_node(decl, shown, i) })
     }
     if !(h.kind is .Scroll) && is_input_handler_node(decl, h.node.to_u64()) {
         let i = h.node.to_u64()
@@ -488,6 +498,62 @@ priv fn find_decl_node(d: Decl, m: Membership, use_m_index: bool, id: ui.Id) -> 
     }
 }
 
+/// Region live row `i` occupies on screen under the geometry `push_region` gives a hit: its
+/// accumulated clip, rounded clip corners, and any enclosing rotated card. `.None` when the row is
+/// transparent, fully clipped, or not finite.
+@budget(max_heap_allocs: 0)
+pub fn cursor_region(s: Shown, i: u64) -> Option<ui.authority.Region> {
+    if !std.f32.is_finite(s.alpha[i]) || !(s.alpha[i] > 0.0) { return .None }
+    let clip = s.clip[i]
+    let at = clip_to(clip, s.presented[i])
+    if !(at.w > 0.0 && at.h > 0.0) { return .None }
+    let area = ui.authority.Region { x: at.x, y: at.y, w: at.w, h: at.h, target: .None }
+    let cr = s.clip_radii_at(i)
+    if ui.has_clip_radii(cr) {
+        area.clip_x = clip.x
+        area.clip_y = clip.y
+        area.clip_w = clip.w
+        area.clip_h = clip.h
+        area.r_tl = cr[0u64]
+        area.r_tr = cr[1u64]
+        area.r_br = cr[2u64]
+        area.r_bl = cr[3u64]
+    }
+    let cards = s.cards()
+    for k in 0u64..cards.len() {
+        if !cards[k].is_stretch() && i >= cards[k].from && i < cards[k].to {
+            let root = cards[k].from
+            let box = s.presented[root]
+            area.degrees = s.style[root].rotation
+            area.pivot_x = box.x + box.w * s.style[root].anchor_x
+            area.pivot_y = box.y + box.h * s.style[root].anchor_y
+            break
+        }
+    }
+    if ui.authority.rect_ok(area) { .Some(area) } else { .None }
+}
+
+/// Whether row `i` decides the pointer shape at points it holds: it blocks input, sets
+/// `View.cursor`, or is an enabled primary control.
+@budget(max_heap_allocs: 0)
+pub fn decides_cursor(d: Decl, i: u64) -> bool {
+    if is_modal_backdrop(d, i) || find_node_cursor(d, i.to_u32()) is .Some(_) { return true }
+    is_clickable(d, i, d.kind[i]) && !is_disabled_node(d, i)
+}
+
+/// Captures the cursor rows of the aligned pair `(d, shown)`. All three rotating frames grow
+/// together to the node reservation of their sibling lists, so later frames allocate nothing.
+priv fn stage_cursors(mut r: Routing, d: Decl, shown: Shown) {
+    let n = std.num.min<u64>(d.len(), shown.live_row_len())
+    for i in 0..n {
+        if shown.id[i] != d.id[i] || !decides_cursor(d, i) { continue }
+        let .Some(area) = cursor_region(shown, i) else { continue }
+        r.staged.cursors.push(DisplayedCursor {
+            area, shape: cursor_for_node(d, shown, i), overlay: shown.style[i].overlay
+        })
+    }
+}
+
 /// Stages the frame's routes, prepares the displayed latch, and returns the hover pick.
 fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m: Membership,
     d: Decl, laid: Laid, shown: Shown, hits: [Hit], fields: [FieldBinding], stops: [ui.authority.GlyphStop],
@@ -532,6 +598,7 @@ fn Routing.prepare_at(mut r: Routing, mut latch: ui.authority.DisplayedLatch, m:
             }
         }
     }
+    stage_cursors(mut r, d, shown)
     // Reserve the maximum number of hover recipients outside pointer dispatch.
     r.hover_path.clear()
     r.published_path.clear()
@@ -910,6 +977,33 @@ fn rect_in_list(list: Vec<DisplayedRect>, key: u64) -> Option<ui.Rect> {
         if item.key == key { return .Some(item.rect) }
     }
     .None
+}
+
+/// Pointer shape captured for the draggable node `key`, or `.None` when it had no visible route.
+@budget(max_heap_allocs: 0)
+pub fn drag_cursor_in_list(list: Vec<DisplayedRect>, key: u64) -> Option<ui.PointerCursor> {
+    for item in list {
+        if item.key == key { return .Some(item.cursor) }
+    }
+    .None
+}
+
+/// Pointer shape of the front-most captured row holding `(x, y)`, or `Default` when none does.
+/// Overlay rows lie in front of every base row, matching `Routing` pick order.
+@budget(max_heap_allocs: 0)
+pub fn cursor_in_list(list: Vec<DisplayedCursor>, x: f32, y: f32) -> ui.PointerCursor {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return ui.PointerCursor.Default }
+    let base: Option<ui.PointerCursor> = .None
+    let i = list.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let row = list[i]
+        if !row.overlay && base is .Some(_) { continue }
+        if !ui.authority.rect_holds(row.area, x, y) { continue }
+        if row.overlay { return row.shape }
+        base = .Some(row.shape)
+    }
+    base ?? ui.PointerCursor.Default
 }
 
 namespace ui

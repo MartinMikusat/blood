@@ -3306,7 +3306,7 @@ static bool titlebar_drag_hit(const MacShell *s, NSWindow *win, NSPoint location
     if (!(lx >= 0.0f && lx < content_w && ly >= 0.0f && ly < s->titlebar_h_pt)) return false;
     // AppKit resize zones and button bounds use native points, independent of UI scale.
     if (pt.y < 4.0 || pt.x < 4.0 || pt.x >= NSWidth(view.bounds) - 4.0) return false;
-    if ((s->titlebar_flags & BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS) != 0u && pt.x < 78.0) return false;
+    if ((s->titlebar_flags & BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS) != 0u && pt.x < 78.0 && pt.y < 36.0) return false;
     const NSWindowButton buttons[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
     for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
         NSButton *button = [win standardWindowButton:buttons[i]];
@@ -5362,6 +5362,7 @@ uint64_t blood_mac_window_zoom(uint64_t host) {
         w = s->window;
     }
     if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0uLL;
+    if ((w.styleMask & NSWindowStyleMaskResizable) == 0) return 0uLL;
     @autoreleasepool { [w performZoom:nil]; }
     return 1uLL;
 }
@@ -5375,6 +5376,7 @@ uint64_t blood_mac_window_minimize(uint64_t host) {
         w = s->window;
     }
     if (w.miniaturized) return 1uLL;
+    if ((w.styleMask & NSWindowStyleMaskMiniaturizable) == 0) return 0uLL;
     @autoreleasepool { [w performMiniaturize:nil]; }
     return 1uLL;
 }
@@ -5395,7 +5397,8 @@ uint64_t blood_mac_window_restore(uint64_t host) {
 }
 
 uint64_t blood_mac_window_begin_move(uint64_t host) {
-    if (![NSThread isMainThread]) return 0uLL;
+    if (![NSThread isMainThread] || tl_live_poll.in_appkit_send) return 0uLL;
+    if (([NSEvent pressedMouseButtons] & 1u) == 0u) return 0uLL;
     NSEvent *ev = [NSApp currentEvent];
     if (!ev || ev.type != NSEventTypeLeftMouseDown) return 0uLL;
     NSWindow *w = nil;
@@ -5414,7 +5417,9 @@ uint64_t blood_mac_window_begin_move(uint64_t host) {
             .t_ns = shell_now_ns(s),
         });
     }
+    tl_live_poll.in_appkit_send = true;
     @autoreleasepool { [w performWindowDragWithEvent:ev]; }
+    tl_live_poll.in_appkit_send = false;
     return 1uLL;
 }
 
