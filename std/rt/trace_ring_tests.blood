@@ -30,7 +30,6 @@ priv fn trace_test_rd64(bytes: Vec<u8>, off: u64) -> u64 {
 
 /// What one `.btr` parse found: header fields, section presence, manual/auto record counts,
 /// whether manual `seq` values are non-zero and strictly increasing, and the loss counters.
-@derive(Copy)
 priv struct TraceTestParse {
     priv walk_ok: bool,
     priv version: u32,
@@ -52,8 +51,8 @@ priv struct TraceTestParse {
 }
 
 /// Validate each interleaved payload against its own count and record width.
-priv fn trace_test_walk(bytes: Vec<u8>, p0: TraceTestParse) -> TraceTestParse {
-    let p = p0
+priv fn trace_test_walk(bytes: Vec<u8>, move p0: TraceTestParse) -> TraceTestParse {
+    let p = move p0
     let n = bytes.len()
     let count = p.section_count.to_u64()
     if n < 96 || trace_test_rd64(bytes, 0) != 0x31525442 || p.version != 1
@@ -147,6 +146,18 @@ priv fn trace_test_hot_path(site_id: u32, flow_id: u64) {
     let start_ns: u64 = rt_trace_manual_begin(site_id, flow_id, 1, 2, TRACE_FLAG_NONE)
     rt_trace_manual_end(site_id, start_ns, flow_id, 1, 2, TRACE_FLAG_NONE, 0)
     rt_trace_manual_event(site_id, TRACE_REC_INSTANT, flow_id, 3, 4, TRACE_FLAG_NONE, 0)
+}
+
+/// Whether `bytes` holds `want` (UTF-8) starting at `off`.
+priv fn trace_test_ascii_at(bytes: Vec<u8>, off: u64, want: str) -> bool {
+    let (p, n, _) = rt_str_parts(want)
+    if off + n > bytes.len() { return false }
+    let i = 0u64
+    while i < n {
+        if bytes[off + i] != rt_load_u8(p, i) { return false }
+        i = i + 1
+    }
+    true
 }
 
 @budget(max_heap_allocs: 0)
@@ -490,5 +501,86 @@ test "trace ring folds retired records and suppression into process loss" {
         assert parsed.overwritten == 1
         assert parsed.incomplete == 0
         assert parsed.suppressed == 257
+    }
+}
+
+test "trace ring auto catalog shares one text base with the auto records" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        // Two 16-byte relative descriptors plus their NUL-terminated strings, one allocation.
+        let table = rt_alloc_host(256)
+        assert table != 0
+        zero_bytes(table, 256)
+        let fn_lo = table + 64
+        let fn_hi = table + 96
+        let name = table + 160
+        let file = table + 176
+        rt_memcpy(name, 0, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(file, 0, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        let desc0 = table
+        let desc1 = table + 16
+        rt_store_u64(desc0, 0, (fn_lo - desc0) | ((name - desc0) << 32))
+        rt_store_u64(desc0, 8, (file - desc0) | (42u64 << 32))
+        rt_store_u64(desc1, 0, (fn_hi - desc1) | ((name - desc1) << 32))
+        rt_store_u64(desc1, 8, (file - desc1) | (42u64 << 32))
+        assert (trace_init_tag() & 7) == 2
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        let busy = blood_rt_trace_register_catalog(table, table + 32)
+        tls_set(TLS_FLAGS, flags)
+        assert busy == 0
+        assert blood_rt_trace_register_catalog(0, 0) == 1
+        assert blood_rt_trace_register_catalog(table, table + 32) == 1
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire) == table + 32
+        assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire) == table
+        assert std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire) == fn_lo
+        blood_rt_trace_auto_enter(fn_hi)
+        blood_rt_trace_auto_exit(fn_hi)
+        assert rt_trace_flush_now()
+        rt_free_host(table)
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes = raw?
+        assert bytes.len() >= 96
+        assert (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_AUTO_CATALOG) != 0
+        let sections = trace_test_rd32(bytes, 80).to_u64()
+        let cursor = 96u64
+        let cat = 0u64
+        let cat_len = 0u64
+        let auto = 0u64
+        let auto_len = 0u64
+        let i = 0u64
+        while i < sections && cursor + 16 <= bytes.len() {
+            let kind = trace_test_rd32(bytes, cursor)
+            let plen = trace_test_rd64(bytes, cursor + 8)
+            if kind == 2 { cat = cursor + 16; cat_len = plen }
+            if kind == 5 { auto = cursor + 16; auto_len = plen }
+            cursor = cursor + 16 + plen
+            i = i + 1
+        }
+        assert cursor == bytes.len()
+        assert cat != 0 && cat_len >= 24
+        assert trace_test_rd64(bytes, cat) == trace_test_rd64(bytes, 56)
+        assert trace_test_rd64(bytes, cat + 8) == trace_test_rd64(bytes, 64)
+        assert trace_test_rd32(bytes, cat + 16) == 2
+        let e0 = cat + 24
+        assert trace_test_rd32(bytes, e0) == 0
+        assert trace_test_rd32(bytes, e0 + 4) == 42
+        assert (trace_test_rd32(bytes, e0 + 8) & 65535) == 7
+        assert (trace_test_rd32(bytes, e0 + 8) >> 16) == 10
+        assert trace_test_ascii_at(bytes, e0 + 12, "demo_fn")
+        assert trace_test_ascii_at(bytes, e0 + 19, "demo.blood")
+        let e1 = e0 + 12 + 7 + 10
+        assert trace_test_rd32(bytes, e1) == 32
+        assert trace_test_rd32(bytes, e1 + 4) == 42
+        assert trace_test_ascii_at(bytes, e1 + 12, "demo_fn")
+        assert trace_test_ascii_at(bytes, e1 + 19, "demo.blood")
+        assert cat + cat_len == e1 + 12 + 7 + 10
+        assert auto != 0 && auto_len == 48
+        assert trace_test_rd32(bytes, auto + 40) == 32
     }
 }

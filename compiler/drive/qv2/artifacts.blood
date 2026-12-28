@@ -137,17 +137,20 @@ priv fn is_trusted_std_runtime_form(
 
 /// Shared collector for `qv2_runtime` and `qv2_b2b_runtime`: only public `std` declarations whose
 /// stored form is vouched `PackageTrust.Std` and public may become implicit runtime roots.
+/// Names already rooted on `target` (a reused or catalog runtime being topped up) are skipped,
+/// so a second collect over one target never duplicates a root.
 priv fn collect_std_runtime_roots(
     mut owner: blood.store_v2.Session,
     decls: [V2Decl],
     move target: blood.query.CloseTarget,
+    wanted: Set<str>,
 ) -> blood.query.CloseTarget needs { std.sys.Fs } {
-    let wanted = qv2_runtime_labels()
     let seen = Set.new<str>()
     for d in decls {
         if d.name.pkg != "std" || !(d.key is .Item { scope: .Public, .. }) { continue }
         let full = blood.declared_join(d.name.ns, d.name.label)
         if !wanted.contains(full) || seen.contains(full) { continue }
+        if for rt in target.runtime.view_of() { if rt.name == full { break true } } else { false } { continue }
         let .Some(id) = qv2_maybe_id(mut owner, d.name) else { continue }
         if !(is_trusted_std_runtime_form(mut owner, d.name, id) is .Ok(true)) { continue }
         let _ = seen.insert_str_view(full)
@@ -165,15 +168,57 @@ pub fn qv2_runtime(
     decls: Vec<V2Decl>,
     move target: blood.query.CloseTarget,
 ) -> blood.query.CloseTarget needs { std.sys.Fs } {
-    collect_std_runtime_roots(mut owner, decls.view_of(), move target)
+    collect_std_runtime_roots(mut owner, decls.view_of(), move target, qv2_runtime_labels())
+}
+
+/// Resolve the strong trace-hook roots (`blood.link.RT_TRACE_HELPERS`) directly from the mounted
+/// store (`owner`) rather than scanning `decls`, so traced builds root them even when `std` comes
+/// from `sites.reuse` or a sealed `std-store` (`sites.library.catalog`) with zero `std` rows in
+/// `decls`. Every candidate is still checked against `is_trusted_std_runtime_form` (`PackageTrust.Std`
+/// and `Public`), and any name already present on `target` is skipped.
+priv fn collect_std_trace_roots(
+    mut owner: blood.store_v2.Session,
+    move target: blood.query.CloseTarget,
+) -> blood.query.CloseTarget needs { std.sys.Fs } {
+    for full in blood.link.RT_TRACE_HELPERS {
+        if for rt in target.runtime.view_of() { if rt.name == full { break true } } else { false } { continue }
+        let .Ok(label) = try std.text.strip_prefix(full, "std.rt.") else { continue }
+        let name = blood.store_v2.named("std", "std.rt", label)
+        let .Some(id) = qv2_maybe_id(mut owner, name) else { continue }
+        if !(is_trusted_std_runtime_form(mut owner, name, id) is .Ok(true)) { continue }
+        target.runtime.push(blood.query.RuntimeRoot { name: full.clone(), id })
+    }
+    target
+}
+
+/// Strip every trace-hook root from `target`, so a plain (non-traced) close never roots the
+/// trace ring even when a reused or catalog runtime was written by a traced build.
+priv fn qv2_strip_trace_roots(move target: blood.query.CloseTarget) -> blood.query.CloseTarget {
+    let kept: Vec<blood.query.RuntimeRoot> = []
+    for rt in target.runtime.view_of() {
+        if !blood.link.rt_is_trace_helper(rt.name) { kept.push(rt.clone()) }
+    }
+    target.runtime = move kept
+    target
 }
 
 /// The close target carrying its runtime roots: reused from the staged sites, the mounted library
-/// catalog, or every runtime helper the checkout declares.
-pub fn qv2_close_target_runtime(mut owner: blood.store_v2.Session, decls: Vec<V2Decl>, sites: ImportSites, move target: blood.query.CloseTarget) -> blood.query.CloseTarget needs { std.sys.Fs } {
-    if sites.reuse is .Some((_, runtime)) { return blood.query.CloseTarget { runtime: runtime.clone(), ..target } }
-    if sites.library.catalog is .Some(c) { return blood.query.CloseTarget { runtime: c.runtime.clone(), ..target } }
-    qv2_runtime(mut owner, decls, target)
+/// catalog, or every runtime helper the checkout declares. A traced build additionally seeds the
+/// strong trace hooks (`blood.link.RT_TRACE_HELPERS`) directly from the store so an executable
+/// that never imports `std.perf.trace` still links the real runtime hooks, while a plain build
+/// strips any trace roots a reused runtime carries so plain closes stay byte-identical.
+pub fn qv2_close_target_runtime(mut owner: blood.store_v2.Session, decls: [V2Decl], sites: ImportSites, move target: blood.query.CloseTarget, trace_instrument: bool) -> blood.query.CloseTarget needs { std.sys.Fs } {
+    let closed = if sites.reuse is .Some((_, runtime)) {
+        blood.query.CloseTarget { runtime: runtime.clone(), ..target }
+    } else if sites.library.catalog is .Some(c) {
+        blood.query.CloseTarget { runtime: c.runtime.clone(), ..target }
+    } else {
+        qv2_b2b_runtime(mut owner, decls, target)
+    }
+    if trace_instrument {
+        return collect_std_trace_roots(mut owner, move closed)
+    }
+    qv2_strip_trace_roots(move closed)
 }
 
 /// Host path spelling reduced to a slash key with an upper-case drive letter, so Windows drive
@@ -790,7 +835,10 @@ priv fn qv2_binary_archived(
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
     }
-    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let .Build { dev, kind, symbols, strip_blame, rt_prefix, sanitizer, lto, pgo, opt, trace_instrument, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    if trace_instrument && !target.is_apple() && !target.is_elf() {
+        fail HostRefusal { text: "--trace-instrument is supported only on Apple Mach-O and ELF targets" }
+    }
     let cc_path = try { blood.drive_core.cc_program_for_link(target, kind, sanitizer)? } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
     }
@@ -817,7 +865,7 @@ priv fn qv2_binary_archived(
     let stage_out: Option<(str, blood.emit.PgoReport)> = if purpose is .Release && !blood.drive_core.link_is_embedded_library(kind) {
         try {
             let sid_cc = blood.emit.cc_identity_from_digest(blood.emit.emit_cc_digest_for_build(cc_path, prog.target, purpose, kind, sanitizer, knobs)?)
-            let sid_emitter = compiler.unit_emitter_id_sanitizer(emitter, sanitizer)
+            let sid_emitter = compiler.unit_emitter_id_trace(compiler.unit_emitter_id_sanitizer(emitter, sanitizer), trace_instrument)
             let sid_cache: Option<str> = if host_cache_access is .ReadWrite {
                 eff_host_cache.clone()
             } else { Option<str>.None }
@@ -838,8 +886,9 @@ priv fn qv2_binary_archived(
     let (result, cc) = try {
         blood.emit.emit_with_sources_for_build_archived(
             move prog, purpose, kind, cc_path, dir, receipts, emitter, eff_host_cache,
-            host_cache_access, sources, locate, cold_oracle, nominal_labels, move debug_labels,
+            host_cache_access, sources, locate, nominal_labels, move debug_labels,
             sanitizer, knobs, move backing_objs, move staged_archive,
+            blood.emit.EmitArchiveFlags { cold_oracle, trace_instrument },
         )?
     } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(blood.emit.emit_fault_to_fault(why, root.name), .Compact) }
@@ -907,7 +956,7 @@ priv fn qv2_binary_archived(
         if staged_hdr is .Some(tmp) { std.sys.Fs.remove(tmp) ?? () }
     }
     let plan_knobs = blood.drive_core.LinkKnobs { thinlto_cache_shared: used_host_thinlto }
-    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, output_mode, header: plan_header }
+    let plan = blood.drive_core.LinkPlan { objects: link_objs, out_path: dest.clone(), purpose, target, keep_syms, debug_symbols: symbols, kind, export_symbols: export_symbols.clone(), state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto, knobs: plan_knobs, output_mode, header: plan_header, trace_instrument }
     let native_host_cache: Option<str> = if blood.emit.emit_receipt_oracle(cold_oracle) {
         .None
     } else {
@@ -1410,6 +1459,16 @@ fn qv2_artifacts(
 ) -> Artifacts needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
     blood.drive_core.advance_span(mut prof, mut phase, .ArtifactPrep)
     let triple = qv2_target_triple(env.cmd)
+    let cmd_trace_instrument = match env.cmd {
+        .Build { trace_instrument, .. } => trace_instrument
+        _ => false
+    }
+    if cmd_trace_instrument {
+        let parsed = (try blood.drive_core.Target.parse_or_host(triple.clone())).ok()
+        if parsed is .Some(pt) && !pt.is_apple() && !pt.is_elf() {
+            fail HostRefusal { text: "--trace-instrument is supported only on Apple Mach-O and ELF targets" }
+        }
+    }
     let cold_oracle = env.cache is ArtifactsCache.Scratch
     // Skip direct dev-image assembly under scratch isolation: its emitted executable embeds paths
     // into the provider directory, which cannot outlive the disposable scratch dir.

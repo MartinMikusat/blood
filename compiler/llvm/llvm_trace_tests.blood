@@ -1,0 +1,146 @@
+/// Selective post-inline tracing, catalog records and runtime hooks.
+namespace compiler;
+
+test "trace emitter identity is opt-in and idempotent" {
+    let base = test_emitter_id(42, "-O2")?
+    let off = unit_emitter_id_trace(base, false)
+    let on = unit_emitter_id_trace(base, true)
+    assert off.tool_flags == base.tool_flags
+    assert on.tool_flags == "-O2;trace=v1"
+    assert unit_emitter_id_trace(on, true).tool_flags == on.tool_flags
+    assert unit_emitter_id_trace(test_emitter_id(42, "")?, true).tool_flags == "trace=v1"
+    let u = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    u.function.blocks[0].loop_origin = .Some(0u32)
+    let explicit = UnitInput { trace_instrument: false, ..u.clone() }
+    let ir = emit_fn_unit(u)?
+    assert emit_fn_unit(explicit)? == ir
+    assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_")
+    let key = hash_hex(unit_input_key(u, base), 64)
+    assert hash_hex(unit_input_key(u, off), 64) == key
+    assert hash_hex(unit_input_key(u, on), 64) != key
+    u.trace_instrument = true
+    assert hash_hex(unit_input_key(u, base), 64) != key
+}
+
+test "trace skips small leaves, runtime symbols, cold, signal-safe, fork and imported definitions" {
+    let w = three_fn_wire(7, false)
+    let small = fixture_unit_input(w, 2, StepCount.Off, false)?
+    small.trace_instrument = true
+    let looped = small.clone()
+    looped.function.blocks[0].loop_origin = .Some(0u32)
+    assert trace_instrument_eligible(looped.function, "@demo", .X86_64Linux)
+    assert !trace_instrument_eligible(test_leaf_ops(small.function, 22), "@demo", .X86_64Linux)
+    assert trace_instrument_eligible(test_leaf_ops(small.function, 23), "@demo", .X86_64Linux)
+    let cold = looped.clone()
+    cold.function.cold = true
+    let signal = looped.clone()
+    signal.function.signal_safe = true
+    let forked = looped.clone()
+    forked.function.fork_role = .Sink
+    let runtime = looped.clone()
+    runtime.self_sym.fn_sym = unit_sym("@blood$$std.rt.worker")?
+    let caller = fixture_unit_input(w, 1, StepCount.Off, false)?
+    caller.trace_instrument = true
+    let leaf = looped.function.clone()
+    leaf.def = caller.callees[0].def
+    let sym = unit_sym_text(caller.callees[0].syms.fn_sym)
+    caller.leaves = [UnitLeaf { sym, function: leaf }]
+    for u in [small, cold, signal, forked, runtime, caller] {
+        let ir = emit_fn_unit(u)?
+        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_")
+    }
+    for name in ["@blood$$std$$rt$$worker", "@blood$$std$$perf$$trace", "@blood$$std.perf.trace", "@blood_rt_worker", "@__blood_worker", "@blood_trace_log", "@blood_restore_hook", "@blood_term_exit", "@blood_sys_write", "@blood_run_job", "@blood_win_exit", "@blood_watch_poll", "@priv.std_rt.worker"] {
+        assert !trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+}
+
+test "trace hooks belong to definitions and each anchored catalog record holds four words" {
+    let base = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    base.function.blocks[0].loop_origin = .Some(0u32)
+    base.source = .Some(UnitSource { file: "demo.blood", name: "demo.work", line: 37 })
+    base.trace_instrument = true
+    for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let u = UnitInput { target: target.clone(), ..base.clone() }
+        let ir = emit_fn_unit(u)?
+        let sym = unit_sym_text(u.self_sym.fn_sym)
+        let desc = "@.trace_d_${sym_ident(sym)}"
+        let found = false
+        for line in ir.split("\n") {
+            if line.starts_with("attributes #0") { assert !line.contains("instrument-function-") }
+            if line.starts_with("define ") && line.contains("$sym(") {
+                assert line.contains("\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\"")
+                assert line.contains("\"instrument-function-exit-inlined\"=\"__cyg_profile_func_exit\"")
+                found = true
+            }
+        }
+        assert found
+        assert ir.contains("call void asm sideeffect \"\", \"r\"(ptr $desc)")
+        assert ir.contains("constant { i32, i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $sym to i64), i64 ptrtoint (ptr $desc to i64)) to i32)")
+        assert ir.contains("demo.work\\00") && ir.contains("demo.blood\\00")
+        assert !ir.contains("!associated") && !ir.contains("no_dead_strip") && !ir.contains("live_support")
+        if target == "aarch64-apple-darwin" {
+            assert ir.contains("$desc = private constant")
+            assert ir.contains("i32 37 }, section \"__DATA,__blood_trace\", align 4")
+        } else {
+            assert ir.contains("$$.trace_d_${sym_ident(sym)} = comdat any\n$desc = linkonce hidden constant")
+            assert ir.contains("i32 37 }, section \"blood_trace\", comdat, align 4")
+        }
+        provide { std.os.Libc } {
+            ir_judge(ir_judge_cc(), "trace_body", "target triple = \"$target\"\n$ir")?
+        }
+    }
+}
+
+test "Windows and WebAssembly omit trace attributes, descriptors and runtime hooks" {
+    let base = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    base.function.blocks[0].loop_origin = .Some(0u32)
+    base.trace_instrument = true
+    for target in ["x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm32-wasip1"] {
+        let u = UnitInput { target: target.clone(), ..base.clone() }
+        let ir = emit_fn_unit(u)?
+        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_")
+        let rt = RtInput { target: target.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, trace_instrument: true }
+        assert !unit_rt_ir(rt)?.contains("__cyg_profile_func_")
+    }
+}
+
+test "trace runtime retains guarded hooks and registers the native catalog once" {
+    for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let rt = RtInput { target: target.clone(), arena_capacity_bytes: 0, unchecked_bounds: false }
+        assert !unit_rt_ir(rt)?.contains("__cyg_profile_func_")
+        rt.trace_instrument = true
+        let ir = unit_rt_ir(rt)?
+        for hook in ["enter", "exit"] {
+            assert ir.contains("define hidden void @__cyg_profile_func_$hook(ptr %fn, ptr %caller) noinline #0")
+            assert ir.contains("declare hidden void @blood_rt_trace_auto_$hook(i64)")
+            assert ir.contains("call void @blood_rt_trace_auto_$hook(i64 %addr)")
+        }
+        assert ir.contains("@llvm.used = appending global [2 x ptr] [ptr @__cyg_profile_func_enter, ptr @__cyg_profile_func_exit], section \"llvm.metadata\"")
+        assert ir.contains("load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 288) monotonic, align 8")
+        let enter = extract_ir_fn(ir, "define hidden void @__cyg_profile_func_enter(")
+        let leave = extract_ir_fn(ir, "define hidden void @__cyg_profile_func_exit(")
+        assert leave.contains("icmp uge i64 %state, 4096")
+        assert !enter.contains("icmp uge i64 %state, 4096")
+        assert enter.contains("icmp eq i64 %state, 1\n  br i1 %off, label %done, label %check_tag")
+        assert enter.contains("and i64 %state, 7\n  %busy = icmp eq i64 %tag, 2")
+        assert enter.contains("load atomic i8, ptr @__blood_trace_cat_done acquire, align 1")
+        assert enter.contains("icmp eq i8 %seen, 2\n  br i1 %ready, label %enter")
+        assert enter.contains("cmpxchg ptr @__blood_trace_cat_done, i8 0, i8 1 acq_rel acquire")
+        assert ir.contains("declare hidden i32 @blood_rt_trace_register_catalog(i64, i64)")
+        assert enter.contains("call i32 @blood_rt_trace_register_catalog(i64 %start, i64 %end)")
+        assert enter.contains("icmp eq i32 %status, 1\n  br i1 %registered, label %publish, label %retry")
+        assert enter.contains("retry:\n  store atomic i8 0, ptr @__blood_trace_cat_done release, align 1")
+        assert enter.contains("publish:\n  store atomic i8 2, ptr @__blood_trace_cat_done release, align 1")
+        if target == "aarch64-apple-darwin" {
+            assert ir.contains("@\"\\01section$$start$$__DATA$$__blood_trace\" = external global i8")
+            assert ir.contains("@\"\\01section$$end$$__DATA$$__blood_trace\" = external global i8")
+        } else {
+            for bound in ["@__start_blood_trace", "@__stop_blood_trace"] {
+                assert ir.contains("$bound = extern_weak hidden global i8")
+                assert enter.contains("icmp ne ptr $bound, null")
+                assert enter.contains("ptrtoint ptr $bound to i64")
+            }
+        }
+        provide { std.os.Libc } { ir_judge(ir_judge_cc(), "trace_runtime", ir)? }
+    }
+}

@@ -17,6 +17,7 @@ pub const TRACE_FLAG_UNWOUND: u8 = 4u8;
 pub const TRACE_FLAG_GPU: u8 = 8u8;
 pub const TRACE_HEADER_FLAG_CRASH: u32 = 1u32;
 pub const TRACE_HEADER_FLAG_HITCH: u32 = 2u32;
+pub const TRACE_HEADER_FLAG_AUTO_CATALOG: u32 = 4u32;
 pub const TRACE_CLOCK_UNKNOWN: u32 = 0u32;
 pub const TRACE_CLOCK_UPTIME_RAW: u32 = 1u32;
 pub const TRACE_CLOCK_MONOTONIC: u32 = 2u32;
@@ -48,6 +49,11 @@ priv const TG_HITCH_COOLDOWN_NS: u64 = 2256
 priv const TG_LAST_HITCH_DUMP_NS: u64 = 2264
 priv const TG_HITCH_WARNINGS: u64 = 2272
 priv const TG_HITCH_DUMPS: u64 = 2280
+// Auto-instrumentation catalog: one descriptor table plus the image base both the
+// auto records and the catalog entry offsets are relative to.
+priv const TG_TEXT_LOAD: u64 = 2288
+priv const TG_CATALOG_START: u64 = 2296
+priv const TG_CATALOG_END: u64 = 2304
 priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
 priv const TG_PATH: u64 = 4096
 priv const TG_SITES: u64 = 8192
@@ -233,14 +239,14 @@ priv fn trace_from_env() -> u64 {
     trace_configure(0, path, n, 100_000, trace_hitch_ns(hitch))
 }
 
-// Mapped globals are page aligned. Publish the PID and busy tag in one CAS.
+// The LLVM entry hook checks the low three bits for the busy tag.
 priv fn trace_init_tag() -> u64 {
     if std.os.target_os() >= 2 { return 2 }
     let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
-    (pid.to_u64() << 2) | 2
+    (pid.to_u64() << 3) | 2
 }
 
-priv fn trace_ready(g: u64) -> bool { g >= 4096 && (g & 3) == 0 }
+priv fn trace_ready(g: u64) -> bool { g >= 4096 && (g & 7) == 0 }
 
 priv fn trace_global() -> u64 {
     let at = root_at(ROOT_TRACE_STATE)
@@ -401,6 +407,9 @@ pub fn rt_trace_test_disable() {
     trace_store(g + TG_RETIRED_SUPPRESSED, 0)
     trace_store(g + TG_RETIRED_OVERFLOW, 0)
     trace_store(g + TG_DROPPED_THREADS, 0)
+    trace_store(g + TG_TEXT_LOAD, 0)
+    trace_store(g + TG_CATALOG_START, 0)
+    trace_store(g + TG_CATALOG_END, 0)
     trace_store(g + TG_COUNT, 0)
     trace_store(g + TG_FLOW, 0)
     trace_store(g + TG_DROPPED, 0)
@@ -623,6 +632,43 @@ pub fn rt_trace_manual_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_i
     trace_manual(site_id, TRACE_REC_ASYNC_INTERVAL, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
 }
 
+// === Section: Auto catalog (trace_catalog) ===
+
+/// Sign-extend the low 32 bits of `raw`, the relative `i32` form a 16-byte auto descriptor holds.
+@inline(always)
+priv fn trace_sext32(raw: u64) -> u64 {
+    let word = raw & 0xffff_ffffu64
+    if (word & 0x8000_0000u64) != 0u64 { 0xffff_ffff_0000_0000u64 | word } else { word }
+}
+
+/// Publish the compiler's 16-byte auto-descriptor table (`fn_rel: i32`, `name_rel: i32`,
+/// `file_rel: i32`, `line: u32`) for `SEC_AUTO_CATALOG`, and republish the image base both the
+/// catalog and `SEC_AUTO_RECORDS` offsets are relative to: the lowest descriptor's function.
+@overflow(wrap)
+pub fn rt_trace_register_catalog(start: u64, end: u64) -> bool {
+    if !trace_guard() { return false }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return trace_load(root_at(ROOT_TRACE_STATE)) == 1 }
+    // An empty linked image still has to settle the environment on first entry.
+    if start == end { return true }
+    if start == 0 || end < start || ((end - start) & 15u64) != 0u64 { return false }
+    let count = (end - start) / 16
+    let low = 0u64
+    let i = 0u64
+    while i < count {
+        let desc = start + i * 16
+        let fn_addr = desc + trace_sext32(rt_load_u64(desc, 0))
+        if low == 0 || fn_addr < low { low = fn_addr }
+        i = i + 1
+    }
+    if low == 0 { return false }
+    std.rt.atomic_store_at<u64>(g + TG_TEXT_LOAD, low, .Release)
+    std.rt.atomic_store_at<u64>(g + TG_CATALOG_START, start, .Release)
+    std.rt.atomic_store_at<u64>(g + TG_CATALOG_END, end, .Release)
+    true
+}
+
 pub fn rt_trace_auto_enter(fn_addr: u64) {
     if !trace_guard() { return () }
     defer trace_leave()
@@ -689,7 +735,12 @@ pub fn rt_trace_auto_exit(fn_addr: u64) {
                 return ()
             }
             let flags = if depth + 1 == logical_depth { TRACE_FLAG_NONE } else { TRACE_FLAG_UNWOUND }
-            let rel = (fn_addr - rt_load_u64(g, TG_BASE)) & 0xffff_ffffu64
+            let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
+            let rel = if text_base != 0 && fn_addr >= text_base {
+                (fn_addr - text_base) & 0xffff_ffffu64
+            } else {
+                fn_addr & 0xffff_ffffu64
+            }
             trace_publish(t, start, dur, rel.to_u32(), TRACE_REC_AUTO_SPAN, flags, depth, 0, 0, 0, 0)
             return ()
         }
@@ -796,6 +847,90 @@ priv fn trace_section(mut w: ProfWriter, kind: u64, bytes: u64) {
     trace_word(mut w, bytes)
 }
 
+/// A single little-endian `u32`. The store keeps the writer's 8-byte alignment; the four bytes
+/// past `pos` are rewritten by the next field and never reach the file.
+priv fn trace_half_word(mut w: ProfWriter, value: u32) {
+    if w.pos + 8 > w.cap { trace_drain(mut w) }
+    if !w.ok { return () }
+    rt_store_u64(w.base, w.pos, value.to_u64())
+    w.pos = w.pos + 4
+}
+
+/// NUL-terminated prefix of `p` clamped to a valid UTF-8 prefix, bounded by `limit`.
+@overflow(wrap)
+priv fn trace_cstr_len(p: u64, limit: u64) -> u64 {
+    if p == 0 { return 0 }
+    let len = prof_cstr_len_bounded(p, limit)
+    while len != 0 && !str_utf8_valid(p, len) { len = len - 1 }
+    len
+}
+
+/// One descriptor's `(fn_rel, line, name_ptr, file_ptr, name_len, file_len)` decoded from the
+/// relative table `start`.
+@derive(Copy)
+priv struct TraceDescEntry {
+    priv fn_rel: u32,
+    priv line: u32,
+    priv name_ptr: u64,
+    priv file_ptr: u64,
+    priv name_len: u64,
+    priv file_len: u64,
+}
+
+@overflow(wrap)
+priv fn trace_desc_entry(start: u64, i: u64, text_base: u64) -> TraceDescEntry {
+    let desc = start + i * 16
+    let head = rt_load_u64(desc, 0)
+    let tail = rt_load_u64(desc, 8)
+    let name_rel = head >> 32
+    let file_rel = tail & 0xffff_ffffu64
+    let fn_addr = desc + trace_sext32(head)
+    let name_ptr = if name_rel == 0 { 0u64 } else { desc + trace_sext32(name_rel) }
+    let file_ptr = if file_rel == 0 { 0u64 } else { desc + trace_sext32(file_rel) }
+    let rel = if text_base != 0 && fn_addr >= text_base { fn_addr - text_base } else { fn_addr }
+    TraceDescEntry {
+        fn_rel: (rel & 0xffff_ffffu64).to_u32(),
+        line: (tail >> 32).to_u32(),
+        name_ptr,
+        file_ptr,
+        name_len: trace_cstr_len(name_ptr, 256),
+        file_len: trace_cstr_len(file_ptr, 256),
+    }
+}
+
+/// `(count, payload_bytes)` for `SEC_AUTO_CATALOG`, precomputed so the section header and the
+/// emitted payload never disagree.
+@overflow(wrap)
+priv fn trace_catalog_bytes(start: u64, end: u64) -> (u64, u64) {
+    let count = (end - start) / 16
+    let bytes = 24u64
+    let i = 0u64
+    while i < count {
+        let entry = trace_desc_entry(start, i, 0)
+        bytes = bytes + 12 + entry.name_len + entry.file_len
+        i = i + 1
+    }
+    (count, bytes)
+}
+
+/// `SEC_AUTO_CATALOG` (`kind = 2`): the header's `image_id`, then one entry per descriptor.
+priv fn trace_catalog(mut w: ProfWriter, g: u64, start: u64, end: u64) {
+    let (count, bytes) = trace_catalog_bytes(start, end)
+    let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
+    trace_section(mut w, 2, bytes)
+    trace_bytes(mut w, g + TG_IMAGE, 16)
+    trace_word(mut w, count)
+    let i = 0u64
+    while i < count && w.ok {
+        let entry = trace_desc_entry(start, i, text_base)
+        trace_word(mut w, entry.fn_rel.to_u64() | (entry.line.to_u64() << 32))
+        trace_half_word(mut w, entry.name_len.to_u32() | (entry.file_len.to_u32() << 16))
+        trace_bytes(mut w, entry.name_ptr, entry.name_len)
+        trace_bytes(mut w, entry.file_ptr, entry.file_len)
+        i = i + 1
+    }
+}
+
 priv fn trace_sites(mut w: ProfWriter, g: u64) {
     let bytes = 8u64
     let count = 0u64
@@ -829,8 +964,13 @@ priv fn trace_emit(mut w: ProfWriter, g: u64, flags: u64, count: u64) {
     let overwritten = rt_load_u64(g, TG_LOSS + 8)
     let incomplete = rt_load_u64(g, TG_LOSS + 16)
     let overflows = rt_load_u64(g, TG_LOSS + 24)
+    let catalog_end = std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire)
+    let catalog_start = std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire)
+    let has_catalog = catalog_start != 0 && catalog_end > catalog_start
+    let out_flags = if has_catalog { flags | TRACE_HEADER_FLAG_AUTO_CATALOG.to_u64() } else { flags }
+    let sections = if has_catalog { 4 + count * 2 } else { 3 + count * 2 }
     trace_word(mut w, 0x31525442)
-    trace_word(mut w, 1 | (flags << 32))
+    trace_word(mut w, 1 | (out_flags << 32))
     trace_word(mut w, rt_load_u64(g, TG_CLOCK))
     trace_word(mut w, rt_load_u64(g, TG_FREQ))
     trace_word(mut w, rt_load_u64(g, TG_MONO))
@@ -838,9 +978,10 @@ priv fn trace_emit(mut w: ProfWriter, g: u64, flags: u64, count: u64) {
     trace_word(mut w, rt_load_u64(g, TG_PID))
     trace_bytes(mut w, g + TG_IMAGE, 16)
     trace_word(mut w, rt_load_u64(g, TG_BASE))
-    trace_word(mut w, (3 + count * 2) | (96u64 << 32))
+    trace_word(mut w, sections | (96u64 << 32))
     trace_word(mut w, 0)
     trace_sites(mut w, g)
+    if has_catalog { trace_catalog(mut w, g, catalog_start, catalog_end) }
     trace_section(mut w, 3, 8 + count * 64)
     trace_word(mut w, count)
     let i = 0u64
@@ -996,6 +1137,17 @@ pub fn blood_trace_flush() -> u32 {
     if rt_trace_flush_now() { 1u32 } else { 0u32 }
 }
 
+@c_fn("blood_rt_trace_auto_enter")
+pub fn blood_rt_trace_auto_enter(fn_addr: u64) { rt_trace_auto_enter(fn_addr) }
+
+@c_fn("blood_rt_trace_auto_exit")
+pub fn blood_rt_trace_auto_exit(fn_addr: u64) { rt_trace_auto_exit(fn_addr) }
+
+@c_fn("blood_rt_trace_register_catalog")
+pub fn blood_rt_trace_register_catalog(start: u64, end: u64) -> u32 {
+    if rt_trace_register_catalog(start, end) { 1u32 } else { 0u32 }
+}
+
 priv fn trace_root_c_hooks() {
     let _ = blood_trace_hitch_count()
     let _ = blood_trace_intern(0, 0, 0, 0)
@@ -1007,4 +1159,7 @@ priv fn trace_root_c_hooks() {
     blood_trace_interval(0u32, 0, 0, 0, 0, 0, 0u8, 0)
     let _ = blood_trace_flush()
     blood_rt_trace_crash_flush()
+    blood_rt_trace_auto_enter(0)
+    blood_rt_trace_auto_exit(0)
+    let _ = blood_rt_trace_register_catalog(0, 0)
 }
