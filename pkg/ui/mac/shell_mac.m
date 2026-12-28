@@ -3495,6 +3495,7 @@ static uint64_t blood_ui_poll_impl(
                         if (over_overlay) {
                             *owner_ptr = 1u;
                             *sib_ptr = nil;
+                            if (btn == UI_BUTTON_LEFT) dst->last_left_down = dst->is_panel ? nil : e;
                             dst->pointer_on_sibling = false;
                             // Route clicks on an active Blood overlay straight to Blood without
                             // forwarding to AppKit so they never leak through to occluded sibling NSViews.
