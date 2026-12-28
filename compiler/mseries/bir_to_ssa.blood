@@ -658,6 +658,7 @@ priv fn b2s_load_c_args(
     params: Vec<compiler.CParam>,
     args: Vec<compiler.BirCallArg>,
     skip_first_param_match: bool,
+    mut cstr_tmps: Vec<SsaVal>,
 ) -> Vec<SsaVal> fails { BirLowerError } {
     let out: Vec<SsaVal> = []
     let pi: u64 = 0
@@ -683,6 +684,23 @@ priv fn b2s_load_c_args(
                     }
                     out.push(b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, hdr, 0))
                     out.push(b2s_load_at(mut insts, mut next_val, SsaTy.U64, hdr, 8))
+                }
+                compiler.CParam.CStr => {
+                    let hdr = match args[ai] {
+                        compiler.BirCallArg.ByPlace { place, .. } => b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?,
+                        compiler.BirCallArg.ByValue { reg, .. } => b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?,
+                    }
+                    let ptr = b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [hdr], false)
+                    let len = b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [hdr], false)
+                    let one = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 1)
+                    let cap = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.Add, len, one)
+                    let buf = b2s_call(mut insts, mut next_val, SsaTy.Ptr, "malloc", [cap], true)
+                    b2s_call_void(mut insts, "memcpy", [buf, ptr, len], true)
+                    let nul_addr = b2s_bin(mut insts, mut next_val, SsaTy.Ptr, SsaBinOp.Add, buf, len)
+                    let nul = b2s_const_int(mut insts, mut next_val, SsaTy.U8, 0)
+                    b2s_store_at(mut insts, nul_addr, 0, nul)
+                    out.push(buf)
+                    cstr_tmps.push(buf)
                 }
                 compiler.CParam.SlicePtr { .. } => {
                     let hdr = match args[ai] {
@@ -917,19 +935,22 @@ priv fn b2s_make_closure(
 /// Load call arguments the way `lower_unit_input_to_ssa` binds the callee's parameter slots:
 /// an address for every `Inout`, every `Read` that `compiler.reads_by_value_in` rejects
 /// (`ParamBorrow`), and anything over 8 bytes; otherwise the value itself.
-priv fn b2s_load_abi_args(
+priv fn b2s_load_abi_args_for(
     mut ctx: B2sCtx,
     mut insts: Vec<SsaInst>,
     mut next_val: u32,
     args: Vec<compiler.BirCallArg>,
+    callee_convs: Vec<compiler.ParamConvention>,
 ) -> Vec<SsaVal> fails { BirLowerError } {
     let out: Vec<SsaVal> = []
-    for a in args {
+    for i in 0..args.len() {
+        let a = args[i]
         match a {
             compiler.BirCallArg.ByValue { reg, convention } => {
                 let rty = b2s_reg_ty(ctx, reg)?
                 let bir_ty = ctx.reg_types[reg.to_u64()]
-                let by_addr = b2s_arg_by_addr(mut ctx, bir_ty, convention)
+                let conv = if i < callee_convs.len() { callee_convs[i] } else { convention }
+                let by_addr = b2s_arg_by_addr(mut ctx, bir_ty, conv)
                 if by_addr || ssa_ty_size(rty) > 8 {
                     let addr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?
                     out.push(addr)
@@ -942,7 +963,8 @@ priv fn b2s_load_abi_args(
                 let bir_ty = b2s_place_ty(ctx, place)?
                 let pty = b2s_ty(ctx, bir_ty)?
                 let size = ssa_ty_size(pty)
-                let by_addr = b2s_arg_by_addr(mut ctx, bir_ty, convention)
+                let conv = if i < callee_convs.len() { callee_convs[i] } else { convention }
+                let by_addr = b2s_arg_by_addr(mut ctx, bir_ty, conv)
                 let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 if by_addr || size > 8 || size == 0 {
                     out.push(ptr)
@@ -954,6 +976,15 @@ priv fn b2s_load_abi_args(
         }
     }
     out
+}
+
+priv fn b2s_load_abi_args(
+    mut ctx: B2sCtx,
+    mut insts: Vec<SsaInst>,
+    mut next_val: u32,
+    args: Vec<compiler.BirCallArg>,
+) -> Vec<SsaVal> fails { BirLowerError } {
+    b2s_load_abi_args_for(mut ctx, mut insts, mut next_val, args, [])?
 }
 
 /// Whether the callee binds a parameter of `ty` to a pointer slot regardless of its size.
@@ -1138,8 +1169,25 @@ priv fn b2s_lower_unary(
         compiler.BirUnaryOp.FloatNeg => (b2s_emit(mut insts, mut next_val, ty, SsaOp.Un { op: SsaUnOp.FNeg, src }, SsaFacts {}), ty),
         compiler.BirUnaryOp.BoolNot => (b2s_emit(mut insts, mut next_val, SsaTy.Bool, SsaOp.Un { op: SsaUnOp.Not, src }, SsaFacts {}), SsaTy.Bool),
         compiler.BirUnaryOp.BitNot => (b2s_emit(mut insts, mut next_val, ty, SsaOp.Un { op: SsaUnOp.BitNot, src }, SsaFacts {}), ty),
-        compiler.BirUnaryOp.LeadingZeros => (b2s_emit(mut insts, mut next_val, ty, SsaOp.Un { op: SsaUnOp.Clz, src }, SsaFacts {}), ty),
-        compiler.BirUnaryOp.SwapBytes => (b2s_emit(mut insts, mut next_val, ty, SsaOp.Un { op: SsaUnOp.Bswap, src }, SsaFacts {}), ty),
+        compiler.BirUnaryOp.LeadingZeros => {
+            let bits = ssa_ty_size(ty) * 8
+            let src_z = if bits < 64 {
+                b2s_imm(mut insts, mut next_val, .And, src, (1u64 << bits) - 1)
+            } else { src }
+            let clz64 = b2s_emit(mut insts, mut next_val, .U64, SsaOp.Un { op: SsaUnOp.Clz, src: src_z }, SsaFacts {})
+            let out = if bits < 64 {
+                b2s_imm(mut insts, mut next_val, .Sub, clz64, 64 - bits)
+            } else { clz64 }
+            (out, ty)
+        }
+        compiler.BirUnaryOp.SwapBytes => {
+            let bits = ssa_ty_size(ty) * 8
+            let rev64 = b2s_emit(mut insts, mut next_val, .U64, SsaOp.Un { op: SsaUnOp.Bswap, src }, SsaFacts {})
+            let out = if bits < 64 {
+                b2s_imm(mut insts, mut next_val, .ShrU, rev64, 64 - bits)
+            } else { rev64 }
+            (out, ty)
+        }
         .PopCount => (b2s_popcount(mut insts, mut next_val, src), ty),
         .TrailingZeros => {
             let below = b2s_imm(mut insts, mut next_val, .Sub, src, 1)
@@ -1583,8 +1631,7 @@ priv fn b2s_lower_op(
         }
         compiler.BirOp.CheckBounds { place, index } => {
             let pt = b2s_place_ty(ctx, place)?
-            let root_idx = b2s_bir_slot_index(ctx, place.root)?
-            let ptr = b2s_root_ptr(ctx, mut insts, mut next_val, root_idx)
+            let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
             let len = b2s_container_len(mut ctx, mut insts, mut next_val, pt, ptr)?
             let idx_val = b2s_load_reg(ctx, mut insts, mut next_val, index)?
             b2s_push_void(mut insts, SsaTy.Unit, SsaOp.BoundsCheck { idx: idx_val, len, site }, SsaFacts {})
@@ -1592,9 +1639,11 @@ priv fn b2s_lower_op(
         compiler.BirOp.Call { dst, callee, args } => {
             let sym = ""
             let ret_idx: Option<u32> = Option.None
+            let callee_convs: Vec<compiler.ParamConvention> = []
             if ctx.callee_by_def.lookup(callee) is Option.Some(ci) {
                 sym = compiler.unit_sym_text(ctx.callees[ci].syms.fn_sym)
                 ret_idx = Option.Some(ctx.callees[ci].return_type)
+                for p in ctx.callees[ci].params { callee_convs.push(p.convention) }
             }
             if sym.len == 0 && ctx.runtime_by_def.lookup(callee) is Option.Some(ri) {
                 sym = ctx.runtime[ri].name.clone()
@@ -1602,6 +1651,7 @@ priv fn b2s_lower_op(
             if sym.len == 0 && callee == ctx.f_def {
                 sym = ctx.unit.clone()
                 ret_idx = Option.Some(ctx.f_return_type)
+                for p in ctx.self_params { callee_convs.push(p.convention) }
             }
             if sym.len == 0 {
                 fail BirLowerError { unit: ctx.unit.clone(), msg: "unknown callee def $callee" }
@@ -1610,7 +1660,7 @@ priv fn b2s_lower_op(
                 Option.Some(t) => b2s_ty(ctx, t)?,
                 Option.None => SsaTy.U64,
             }
-            let arg_vals = b2s_load_abi_args(mut ctx, mut insts, mut next_val, args)?
+            let arg_vals = b2s_load_abi_args_for(mut ctx, mut insts, mut next_val, args, callee_convs)?
             if ssa_ty_size(ret_ssa) > 8 {
                 let sret_ptr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                 let full_args: Vec<SsaVal> = [sret_ptr]
@@ -1631,7 +1681,11 @@ priv fn b2s_lower_op(
             } else {
             let ret_ssa = b2s_cret_ty(mut ctx, sig.ret)?
             let is_ind = sig.symbol.starts_with("indirect:")
-            let arg_vals = b2s_load_c_args(mut ctx, mut insts, mut next_val, sig.params, args, is_ind)?
+            let cstr_tmps: Vec<SsaVal> = []
+            let arg_vals = b2s_load_c_args(mut ctx, mut insts, mut next_val, sig.params, args, is_ind, mut cstr_tmps)?
+            let c_facts = SsaFacts {
+                variadic_from: match sig.variadic_from { Option.Some(k) => k.to_u32() + 1, Option.None => 0 },
+            }
             if is_ind && arg_vals.len() >= 1 {
                 let callee_v = arg_vals[0]
                 let call_args: Vec<SsaVal> = []
@@ -1641,9 +1695,9 @@ priv fn b2s_lower_op(
                     ai += 1
                 }
                 if ret_ssa is SsaTy.Unit {
-                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.CallIndirect { callee: callee_v, args: call_args, is_c_abi: true }, SsaFacts {})
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.CallIndirect { callee: callee_v, args: call_args, is_c_abi: true }, c_facts)
                 } else {
-                    let val = b2s_emit(mut insts, mut next_val, ret_ssa, SsaOp.CallIndirect { callee: callee_v, args: call_args, is_c_abi: true }, SsaFacts {})
+                    let val = b2s_emit(mut insts, mut next_val, ret_ssa, SsaOp.CallIndirect { callee: callee_v, args: call_args, is_c_abi: true }, c_facts)
                     match sig.ret {
                         compiler.CRet.Handle { .. } => b2s_store_cptr_result(mut ctx, mut insts, mut next_val, dst, sig.ret, val)?,
                         _ => b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?,
@@ -1652,9 +1706,9 @@ priv fn b2s_lower_op(
             } else {
                 let csym = if sig.symbol == "__error" { "___error" } else { sig.symbol.clone() }
                 if ret_ssa is SsaTy.Unit {
-                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Call { sym: csym, args: arg_vals, is_c_abi: true }, SsaFacts {})
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Call { sym: csym, args: arg_vals, is_c_abi: true }, c_facts)
                 } else {
-                    let val = b2s_emit(mut insts, mut next_val, ret_ssa, SsaOp.Call { sym: csym, args: arg_vals, is_c_abi: true }, SsaFacts {})
+                    let val = b2s_emit(mut insts, mut next_val, ret_ssa, SsaOp.Call { sym: csym, args: arg_vals, is_c_abi: true }, c_facts)
                     match sig.ret {
                         compiler.CRet.Handle { .. } => b2s_store_cptr_result(mut ctx, mut insts, mut next_val, dst, sig.ret, val)?,
                         _ => b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?,
@@ -1665,6 +1719,9 @@ priv fn b2s_lower_op(
                 let ep = b2s_call(mut insts, mut next_val, SsaTy.Ptr, "___error", [], true)
                 let ev = b2s_load_at(mut insts, mut next_val, SsaTy.I32, ep, 0)
                 b2s_store_reg(ctx, mut insts, mut next_val, ereg, ev)?
+            }
+            for tmp in cstr_tmps {
+                b2s_call_void(mut insts, "free", [tmp], true)
             }
             }
         }
@@ -1774,13 +1831,15 @@ priv fn b2s_lower_op(
                             let off = payload_off + if i < vplan.offsets.len() { vplan.offsets[i] } else { fail BirLowerError { unit: ctx.unit.clone(), msg: "enum field $i out of range" } }
                             let fty = b2s_reg_ty(ctx, fields[i])?
                             let fsz = ssa_ty_size(fty)
-                            if fsz > 8 {
+                            let dsz = ssa_ty_size(b2s_reg_ty(ctx, dst)?)
+                            let csz = if off < dsz && fsz > dsz - off { dsz - off } else { fsz }
+                            if csz > 8 {
                                 let base_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                                 let dst_p = b2s_ptr_add(mut insts, mut next_val, base_p, off)
                                 let src_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, fields[i])?
-                                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
                                 b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
-                            } else if fsz > 0 {
+                            } else if csz > 0 {
                                 let fv = b2s_load_reg(ctx, mut insts, mut next_val, fields[i])?
                                 b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: off, val: fv }, SsaFacts {})
                             }
@@ -1805,13 +1864,15 @@ priv fn b2s_lower_op(
                             let off = payload_off + if i < vplan.offsets.len() { vplan.offsets[i] } else { fail BirLowerError { unit: ctx.unit.clone(), msg: "enum field $i out of range" } }
                             let fty = b2s_reg_ty(ctx, fields[i])?
                             let fsz = ssa_ty_size(fty)
-                            if fsz > 8 {
+                            let dsz = ssa_ty_size(b2s_reg_ty(ctx, dst)?)
+                            let csz = if off < dsz && fsz > dsz - off { dsz - off } else { fsz }
+                            if csz > 8 {
                                 let base_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                                 let dst_p = b2s_ptr_add(mut insts, mut next_val, base_p, off)
                                 let src_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, fields[i])?
-                                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
                                 b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
-                            } else if fsz > 0 {
+                            } else if csz > 0 {
                                 let fv = b2s_load_reg(ctx, mut insts, mut next_val, fields[i])?
                                 b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: off, val: fv }, SsaFacts {})
                             }
@@ -1826,12 +1887,21 @@ priv fn b2s_lower_op(
                 Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
             }
             let tag_ty = b2s_scalar_ty(layout.tag)
+            let is_view_ptr = src.to_u64() < ctx.reg_types.len() && (match ctx.types[ctx.reg_types[src.to_u64()].to_u64()] {
+                compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
+                _ => false,
+            })
             let src_slot = b2s_reg_slot(ctx, src)?
             match layout.encoding {
                 compiler.EnumEncoding.Uninhabited => fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" },
                 compiler.EnumEncoding.Niche { niche } => {
                     let nty = b2s_scalar_ty(niche.scalar)
-                    let raw = b2s_emit(mut insts, mut next_val, nty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: niche.offset }, SsaFacts {})
+                    let raw = if is_view_ptr {
+                        let ptr = b2s_load_reg(ctx, mut insts, mut next_val, src)?
+                        b2s_load_at(mut insts, mut next_val, nty, ptr, niche.offset.to_i64())
+                    } else {
+                        b2s_emit(mut insts, mut next_val, nty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: niche.offset }, SsaFacts {})
+                    }
                     let tag = b2s_const_int(mut insts, mut next_val, tag_ty, niche.dataful_variant.to_u64())
                     let vcount = b2s_enum_variant_count(ctx, enum_hash)?
                     let vi: u32 = 0
@@ -1847,7 +1917,12 @@ priv fn b2s_lower_op(
                     b2s_store_reg(ctx, mut insts, mut next_val, dst, tag)?
                 }
                 compiler.EnumEncoding.Tagged | compiler.EnumEncoding.Fieldless => {
-                    let val = b2s_emit(mut insts, mut next_val, tag_ty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: 0 }, SsaFacts {})
+                    let val = if is_view_ptr {
+                        let ptr = b2s_load_reg(ctx, mut insts, mut next_val, src)?
+                        b2s_load_at(mut insts, mut next_val, tag_ty, ptr, 0)
+                    } else {
+                        b2s_emit(mut insts, mut next_val, tag_ty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: 0 }, SsaFacts {})
+                    }
                     b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?
                 }
             }
@@ -1857,15 +1932,35 @@ priv fn b2s_lower_op(
             let fty_idx = b2s_enum_variant_field_ty(ctx, enum_hash, variant_idx, field_idx)?
             let fty = b2s_ty(ctx, fty_idx)?
             let fsz = ssa_ty_size(fty)
+            let is_view_ptr = src.to_u64() < ctx.reg_types.len() && (match ctx.types[ctx.reg_types[src.to_u64()].to_u64()] {
+                compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
+                _ => false,
+            })
             if fsz > 8 {
                 let dst_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
-                let base_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
+                let base_p = if is_view_ptr {
+                    b2s_load_reg(ctx, mut insts, mut next_val, src)?
+                } else {
+                    b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
+                }
                 let src_p = b2s_ptr_add(mut insts, mut next_val, base_p, off)
-                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                let src_sz = if is_view_ptr { fsz } else { ssa_ty_size(b2s_reg_ty(ctx, src)?) }
+                let avail = if off < src_sz { src_sz - off } else { fsz }
+                let csz = if fsz > avail { avail } else { fsz }
+                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
                 b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
+                if csz == 16 && fsz == 24 {
+                    let dst_slot = b2s_reg_slot(ctx, dst)?
+                    b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
+                }
             } else if fsz > 0 {
-                let src_slot = b2s_reg_slot(ctx, src)?
-                let val = b2s_emit(mut insts, mut next_val, fty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: off }, SsaFacts {})
+                let val = if is_view_ptr {
+                    let base_p = b2s_load_reg(ctx, mut insts, mut next_val, src)?
+                    b2s_load_at(mut insts, mut next_val, fty, base_p, off.to_i64())
+                } else {
+                    let src_slot = b2s_reg_slot(ctx, src)?
+                    b2s_emit(mut insts, mut next_val, fty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: off }, SsaFacts {})
+                }
                 b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?
             }
         }
@@ -2682,12 +2777,33 @@ priv fn b2s_lower_op(
             let v = b2s_call(mut insts, mut next_val, dty, "__blood_ms_str_eq", [aaddr, baddr], false)
             b2s_store_reg(ctx, mut insts, mut next_val, dst, v)?
         }
-        compiler.BirOp.StrSlice { dst, src, start, end, bounds: _ } => {
-            let out_addr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+        compiler.BirOp.StrSlice { dst, src, start, end, bounds } => {
             let saddr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
             let start_v = b2s_load_reg(ctx, mut insts, mut next_val, start)?
             let end_v = b2s_load_reg(ctx, mut insts, mut next_val, end)?
-            b2s_call_void(mut insts, "__blood_ms_str_slice", [out_addr, saddr, start_v, end_v], false)
+            let dst_ty_idx = if dst.to_u64() < ctx.reg_types.len() { ctx.reg_types[dst.to_u64()].to_u64() } else { ctx.types.len() }
+            let dst_is_view = dst_ty_idx < ctx.types.len() && match ctx.types[dst_ty_idx] {
+                compiler.BirTypeNode.View { elem } => elem.to_u64() < ctx.types.len() && (ctx.types[elem.to_u64()] is compiler.BirTypeNode.Str),
+                _ => false,
+            }
+            if dst_is_view {
+                let data = b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [saddr], false)
+                let len_v = b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [saddr], false)
+                let one = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 1)
+                let len_p1 = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.Add, len_v, one)
+                let end_p1 = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.Add, end_v, one)
+                b2s_bounds_emit(mut insts, end_v, len_p1, site, b2s_proved(bounds))
+                b2s_bounds_emit(mut insts, start_v, end_p1, site, b2s_proved(bounds))
+                let sub_ptr = b2s_elem_addr(mut insts, mut next_val, data, start_v, 1)
+                let sub_len = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.Sub, end_v, start_v)
+                let dst_slot = b2s_reg_slot(ctx, dst)?
+                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: 0, val: sub_ptr }, SsaFacts {})
+                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: 8, val: sub_len }, SsaFacts {})
+                b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
+            } else {
+                let out_addr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                b2s_call_void(mut insts, "__blood_ms_str_slice", [out_addr, saddr, start_v, end_v], false)
+            }
         }
         compiler.BirOp.StrConcat { dst, lhs, rhs } => {
             let out_addr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
@@ -2718,8 +2834,21 @@ priv fn b2s_lower_op(
         compiler.BirOp.StrFromUtf8Unchecked { dst, src } => {
             let src_slot = b2s_reg_slot(ctx, src)?
             let dst_slot = b2s_reg_slot(ctx, dst)?
-            b2s_copy_words(mut insts, mut next_val, dst_slot, src_slot, 16)
+            let src_is_str = src.to_u64() < ctx.reg_types.len() && b2s_is_str_ty(ctx, ctx.reg_types[src.to_u64()].to_u64())
+            let tmp_slot = ctx.bir_slot_count + ctx.reg_types.len().to_u32() + ctx.extra_slots.len().to_u32()
+            ctx.extra_slots.push(SsaSlot { id: b2s_slot(tmp_slot), ty: SsaTy.Agg { size: 24, align: 8 }, size: 24, align: 8, no_alias: false })
+            if src_is_str {
+                b2s_copy_words(mut insts, mut next_val, tmp_slot, src_slot, 24)
+            } else {
+                b2s_copy_words(mut insts, mut next_val, tmp_slot, src_slot, 16)
+                b2s_store_slot_const(mut insts, mut next_val, tmp_slot, 16, 0)
+            }
+            b2s_store_slot_const(mut insts, mut next_val, dst_slot, 0, 0)
+            b2s_store_slot_const(mut insts, mut next_val, dst_slot, 8, 0)
             b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
+            let dst_addr = b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotAddr { slot: b2s_slot(dst_slot) }, SsaFacts {})
+            let tmp_addr = b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotAddr { slot: b2s_slot(tmp_slot) }, SsaFacts {})
+            b2s_call_void(mut insts, "__blood_ms_str_push_str", [dst_addr, tmp_addr], false)
         }
         compiler.BirOp.RtStrParts { dst, src } => {
             let out_addr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
@@ -3214,17 +3343,18 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         params.push(SsaBlockParam { val: sv, ty: SsaTy.Ptr })
         sret_param = Option.Some(sv)
     }
-    let param_stores: Vec<(u32, SsaVal, u64)> = Vec.with_capacity(f.params.len())
+    let param_stores: Vec<(u32, SsaVal, u64, bool, SsaTy)> = Vec.with_capacity(f.params.len())
     for p in f.params {
         let sidx = b2s_bir_slot_index(ctx, p.slot)?
         let is_ptr = b2s_is_ptr_slot(ctx, sidx)
+        let by_addr = b2s_arg_by_addr(mut ctx, p.ty, p.convention)
         let pty = b2s_ty(ctx, p.ty)?
         let psz = if is_ptr { 8u64 } else { ssa_ty_size(pty) }
         let val = SsaVal { id: next_val }
         next_val += 1
-        let pass_ty = b2s_pass_ty(pty, is_ptr)
+        let pass_ty = b2s_pass_ty(pty, is_ptr || by_addr)
         params.push(SsaBlockParam { val, ty: pass_ty })
-        param_stores.push((sidx, val, psz))
+        param_stores.push((sidx, val, psz, !is_ptr && by_addr, pty))
     }
     let blocks: Vec<SsaBlock> = Vec.with_capacity(f.blocks.len())
     for bi in 0..f.blocks.len() {
@@ -3236,7 +3366,10 @@ pub fn lower_unit_input_to_ssa_with_thunks(
                     let nb = b2s_const_int(mut insts, mut next_val, SsaTy.U64, ps.2)
                     b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dp, src: ps.1, len: nb }, SsaFacts {})
                 } else if ps.2 > 0 {
-                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(ps.0), offset: 0, val: ps.1 }, SsaFacts {})
+                    let sv = if ps.3 {
+                        b2s_load_at(mut insts, mut next_val, ps.4, ps.1, 0)
+                    } else { ps.1 }
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(ps.0), offset: 0, val: sv }, SsaFacts {})
                 }
             }
         }
