@@ -1593,6 +1593,153 @@ priv fn b2s_lower_op(
                 b2s_store_reg(ctx, mut insts, dst, val)?
             }
         }
+        compiler.BirOp.ConstructRec { dst, enum_hash, variant_idx, fields } => {
+            let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, enum_hash) {
+                Option.Some(l) => l,
+                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
+            }
+            let vfields: Vec<compiler.BirField> = []
+            let is_cell: bool = false
+            for e in ctx.m.enums {
+                if e.def == enum_hash && variant_idx.to_u64() < e.variants.len() {
+                    is_cell = compiler.is_cell(e, ctx.m, variant_idx)
+                    let v = e.variants[variant_idx.to_u64()]
+                    vfields = v.fields.clone()
+                }
+            }
+            if !is_cell { fail BirLowerError { unit: ctx.unit.clone(), msg: "ConstructRec needs a recursive cell" } }
+            let pay = match compiler.aggregate_fields(ctx.m, mut ctx.memo, vfields) {
+                Option.Some(p) => p,
+                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "recursive payload size" },
+            }
+            let cell_niche = compiler.is_cell_niche(ctx.m, ctx.memo, enum_hash, layout)
+            if layout.encoding is compiler.EnumEncoding.Uninhabited { fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" } }
+            if layout.encoding is compiler.EnumEncoding.Niche { .. } && !cell_niche { fail BirLowerError { unit: ctx.unit.clone(), msg: "ConstructRec needs a tagged or cell-niche enum" } }
+            let vplan = match compiler.variant_plan(ctx.m, mut ctx.memo, enum_hash, variant_idx) {
+                Option.Some(p) => p,
+                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum variant layout failed" },
+            }
+            let alloc_size: u64 = if pay.size == 0 { 8 } else { pay.size }
+            // `malloc` is 16B-aligned on the supported targets but no more; a payload needing
+            // wider alignment goes through `calloc` (still libc, never below malloc's floor).
+            let cell_p = if pay.align > 16 {
+                let nmemb = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 1)
+                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, alloc_size)
+                b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.Call { sym: "calloc", args: [nmemb, nbytes], is_c_abi: true }, SsaFacts {})
+            } else {
+                let size_v = b2s_const_int(mut insts, mut next_val, SsaTy.U64, alloc_size)
+                b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.Call { sym: "malloc", args: [size_v], is_c_abi: true }, SsaFacts {})
+            }
+            let dst_slot = b2s_reg_slot(ctx, dst)?
+            if cell_niche {
+                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: 0, val: cell_p }, SsaFacts {})
+            } else {
+                let total = ssa_ty_size(b2s_reg_ty(ctx, dst)?)
+                if total > 0 {
+                    let base_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                    let zero = b2s_const_int(mut insts, mut next_val, SsaTy.U32, 0)
+                    let len_v = b2s_const_int(mut insts, mut next_val, SsaTy.U64, total)
+                    b2s_call_void(mut insts, "memset", [base_p, zero, len_v], true)
+                }
+                let tag_ty = b2s_scalar_ty(layout.tag)
+                let tag_val = b2s_const_int(mut insts, mut next_val, tag_ty, variant_idx.to_u64())
+                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: 0, val: tag_val }, SsaFacts {})
+                let payload_off = match compiler.enum_variant_payload_offset(ctx.m, mut ctx.memo, enum_hash, variant_idx) {
+                    Option.Some(off) => off,
+                    Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum variant payload offset missing" },
+                }
+                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: payload_off, val: cell_p }, SsaFacts {})
+            }
+            for i in 0..fields.len() {
+                let off = if i < vplan.offsets.len() { vplan.offsets[i] } else { fail BirLowerError { unit: ctx.unit.clone(), msg: "enum field $i out of range" } }
+                let fty = b2s_reg_ty(ctx, fields[i])?
+                let fsz = ssa_ty_size(fty)
+                if fsz > 8 {
+                    let dst_p = b2s_ptr_add(mut insts, mut next_val, cell_p, off)
+                    let src_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, fields[i])?
+                    let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
+                } else if fsz > 0 {
+                    let fv = b2s_load_reg(ctx, mut insts, mut next_val, fields[i])?
+                    b2s_write(mut insts, fty, cell_p, off.to_i64(), fv)
+                }
+            }
+        }
+        compiler.BirOp.TakeRec { dst, owner, enum_hash, variant_idx, field_idx } => {
+            let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, enum_hash) {
+                Option.Some(l) => l,
+                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
+            }
+            let cell_niche = compiler.is_cell_niche(ctx.m, ctx.memo, enum_hash, layout)
+            if layout.encoding is compiler.EnumEncoding.Uninhabited { fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" } }
+            if layout.encoding is compiler.EnumEncoding.Niche { .. } && !cell_niche { fail BirLowerError { unit: ctx.unit.clone(), msg: "TakeRec needs a tagged or cell-niche enum" } }
+            let root_idx = b2s_bir_slot_index(ctx, owner)?
+            let owner_p = b2s_root_ptr(ctx, mut insts, mut next_val, root_idx)
+            let cell_p = if cell_niche {
+                b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, owner_p, 0)
+            } else {
+                let payload_off = match compiler.enum_variant_payload_offset(ctx.m, mut ctx.memo, enum_hash, variant_idx) {
+                    Option.Some(off) => off,
+                    Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum variant payload offset missing" },
+                }
+                b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, owner_p, payload_off.to_i64())
+            }
+            let foff = match compiler.variant_plan(ctx.m, mut ctx.memo, enum_hash, variant_idx) {
+                Option.Some(plan) => if field_idx < plan.offsets.len() { plan.offsets[field_idx] } else { fail BirLowerError { unit: ctx.unit.clone(), msg: "enum field $field_idx out of range" } },
+                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum variant layout failed" },
+            }
+            let fty_idx = b2s_enum_variant_field_ty(ctx, enum_hash, variant_idx, field_idx)?
+            let fty = b2s_ty(ctx, fty_idx)?
+            let fsz = ssa_ty_size(fty)
+            if fsz > 8 {
+                let dst_p = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                let src_p = b2s_ptr_add(mut insts, mut next_val, cell_p, foff)
+                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dst_p, src: src_p, len: nbytes }, SsaFacts {})
+            } else if fsz > 0 {
+                let val = b2s_load_at(mut insts, mut next_val, fty, cell_p, foff.to_i64())
+                b2s_store_reg(ctx, mut insts, dst, val)?
+            }
+            let dst_ty_idx: u32 = if dst.to_u64() < ctx.reg_types.len() { ctx.reg_types[dst.to_u64()] } else { fail BirLowerError { unit: ctx.unit.clone(), msg: "register $dst out of range" } }
+            if fsz > 0 && compiler.owns_buf(ctx.m, dst_ty_idx, mut ctx.memo) {
+                let fp = b2s_ptr_add(mut insts, mut next_val, cell_p, foff)
+                let zero = b2s_const_int(mut insts, mut next_val, SsaTy.U32, 0)
+                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, fsz)
+                b2s_call_void(mut insts, "memset", [fp, zero, nbytes], true)
+            }
+        }
+        compiler.BirOp.ReadRecTag { dst, enum_hash, place } => {
+            let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, enum_hash) {
+                Option.Some(l) => l,
+                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
+            }
+            let tag_ty = b2s_scalar_ty(layout.tag)
+            let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
+            match layout.encoding {
+                compiler.EnumEncoding.Uninhabited => fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" },
+                compiler.EnumEncoding.Niche { niche } => {
+                    let nty = b2s_scalar_ty(niche.scalar)
+                    let raw = b2s_load_at(mut insts, mut next_val, nty, ptr, niche.offset.to_i64())
+                    let tag = b2s_const_int(mut insts, mut next_val, tag_ty, niche.dataful_variant.to_u64())
+                    let vcount = b2s_enum_variant_count(ctx, enum_hash)?
+                    let vi: u32 = 0
+                    while vi < vcount {
+                        if compiler.encoded_unit(layout, vi) is Option.Some(sentinel) {
+                            let sv = b2s_const_int(mut insts, mut next_val, nty, sentinel)
+                            let eq = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, raw, sv)
+                            let vtag = b2s_const_int(mut insts, mut next_val, tag_ty, vi.to_u64())
+                            tag = b2s_emit(mut insts, mut next_val, tag_ty, SsaOp.Select { cond: eq, then_v: vtag, else_v: tag }, SsaFacts {})
+                        }
+                        vi += 1
+                    }
+                    b2s_store_reg(ctx, mut insts, dst, tag)?
+                }
+                compiler.EnumEncoding.Tagged | compiler.EnumEncoding.Fieldless => {
+                    let val = b2s_load_at(mut insts, mut next_val, tag_ty, ptr, 0)
+                    b2s_store_reg(ctx, mut insts, dst, val)?
+                }
+            }
+        }
         compiler.BirOp.TypeSize { dst, ty, query } => {
             let val: u64 = match query {
                 compiler.LayoutQuery.Size => compiler.type_size_align(ctx.m, mut ctx.memo, ty).size,
@@ -2616,7 +2763,6 @@ priv fn b2s_lower_op(
             }
             b2s_store_reg(ctx, mut insts, dst, v)?
         }
-        other => fail BirLowerError { unit: ctx.unit.clone(), msg: "unsupported Stage 0 BIR op: ${compiler.bir_op_name(other)}" },
     }
 }
 
