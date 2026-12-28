@@ -5247,6 +5247,9 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
         ok = ok && blood_mac_window_titlebar_inset(hmat) == 0.0;
         float tb_rect[4] = { 10.0f, 4.0f, 80.0f, 28.0f };
         float tb_nan[4] = { NAN, 0.0f, 10.0f, 10.0f };
+        float tb_negative_w[4] = { 0.0f, 0.0f, -1.0f, 10.0f };
+        float tb_negative_h[4] = { 0.0f, 0.0f, 10.0f, -1.0f };
+        float tb_empty[8] = { 0.0f, 0.0f, 0.0f, 10.0f, 0.0f, 0.0f, 10.0f, 0.0f };
         ok = ok && blood_mac_set_titlebar(0uLL, 40.0f, BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM, NULL, 0uLL) == 0uLL;
         ok = ok && blood_mac_set_titlebar(hmat, -1.0f, 0u, NULL, 0uLL) == 0uLL;
         ok = ok && blood_mac_set_titlebar(hmat, NAN, 0u, NULL, 0uLL) == 0uLL;
@@ -5254,6 +5257,10 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
         ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_rect, 3uLL) == 0uLL;
         ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, NULL, 4uLL) == 0uLL;
         ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_nan, 4uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_negative_w, 4uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_negative_h, 4uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0x80000000u, NULL, 0uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_empty, 8uLL) == 1uLL;
         ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_rect, (BLOOD_MAC_TITLEBAR_MAX_RECTS + 1uLL) * 4uLL) == 0uLL;
         ok = ok && blood_mac_set_titlebar(hmat, 40.0f, BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM | BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS, tb_rect, 4uLL) == 1uLL;
         ok = ok && blood_mac_set_titlebar(hmat, 0.0f, 0u, NULL, 0uLL) == 1uLL;
