@@ -254,9 +254,7 @@ priv struct RegScan {
     priv first_use_f: Vec<u32> = []
     priv calls: Vec<u32> = []
     priv real_calls: u32 = 0
-    priv base: Vec<u32> = []
-    priv term_pos: Vec<u32> = []
-    priv edges: Vec<(u32, u32)> = []
+    priv backs: Vec<(u32, u32)> = []
 }
 
 /// The virtual-to-physical answer for one register class: `phys[vreg]` when `slot[vreg]` is
@@ -308,8 +306,12 @@ priv fn fpr_use(mut s: RegScan, r: MFReg, pos: u32) {
     }
 }
 
+priv fn record_back_edge(mut s: RegScan, base: Vec<u32>, b: u64, target: u32, at_term: u32) {
+    if target.to_u64() <= b { s.backs.push((base[target.to_u64()], at_term)) }
+}
+
 /// Walks every block and instruction once, recording each virtual register's first and last
-/// position, def counts, the call positions, and the block edges.
+/// position, def counts, the call positions, and the back edges.
 priv fn scan_func(f: MirFunc) -> RegScan {
     let nv = f.next_vreg.to_u64()
     let nf = f.next_vfreg.to_u64()
@@ -319,19 +321,14 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         lo_f: Vec.filled(nf, std.u32.MAX), hi_f: Vec.filled(nf, 0u32), seen_f: Vec.filled(nf, false),
         defs_f: Vec.filled(nf, 0u32), first_def_f: Vec.filled(nf, std.u32.MAX), first_use_f: Vec.filled(nf, std.u32.MAX),
     }
+    let block_starts: Vec<u32> = Vec.with_capacity(f.blocks.len())
     let pos: u32 = 0
     for b in 0..f.blocks.len() {
-        s.base.push(pos)
+        block_starts.push(pos)
         let n = f.blocks[b].insts.len()
         let at_term = pos + n.to_u32() * 2
-        s.term_pos.push(at_term)
-        pos = at_term + 2
-    }
-    for b in 0..f.blocks.len() {
-        let n = f.blocks[b].insts.len()
-        let at_term = s.term_pos[b]
         for i in 0..n {
-            let at = s.base[b] + i.to_u32() * 2
+            let at = pos + i.to_u32() * 2
             match f.blocks[b].insts[i] {
                 MInst.MovImm { dst, .. } => gpr_def(mut s, dst, at)
                 MInst.Mov { dst, src } => {
@@ -442,24 +439,25 @@ priv fn scan_func(f: MirFunc) -> RegScan {
             }
         }
         match f.blocks[b].term {
-            MTerm.Br { target } => s.edges.push((b.to_u32(), target))
+            MTerm.Br { target } => record_back_edge(mut s, block_starts, b, target, at_term)
             MTerm.BrCond { then_bb, else_bb, .. } => {
-                s.edges.push((b.to_u32(), then_bb))
-                s.edges.push((b.to_u32(), else_bb))
+                record_back_edge(mut s, block_starts, b, then_bb, at_term)
+                record_back_edge(mut s, block_starts, b, else_bb, at_term)
             }
             MTerm.Cbz { reg, then_bb, else_bb } => {
                 gpr_use(mut s, reg, at_term)
-                s.edges.push((b.to_u32(), then_bb))
-                s.edges.push((b.to_u32(), else_bb))
+                record_back_edge(mut s, block_starts, b, then_bb, at_term)
+                record_back_edge(mut s, block_starts, b, else_bb, at_term)
             }
             MTerm.Cbnz { reg, then_bb, else_bb } => {
                 gpr_use(mut s, reg, at_term)
-                s.edges.push((b.to_u32(), then_bb))
-                s.edges.push((b.to_u32(), else_bb))
+                record_back_edge(mut s, block_starts, b, then_bb, at_term)
+                record_back_edge(mut s, block_starts, b, else_bb, at_term)
             }
             MTerm.Ret => ()
             MTerm.Trap { .. } => ()
         }
+        pos = at_term + 2
     }
     s
 }
@@ -471,7 +469,6 @@ priv fn scan_func(f: MirFunc) -> RegScan {
 /// falsely interfere across the entire loop body.
 priv fn live_in_loop(mut s: RegScan, v: u64, lo_pos: u32, hi_pos: u32, is_fpr: bool) -> bool {
     if is_fpr {
-        if !s.seen_f[v] { return false }
         if s.lo_f[v] < lo_pos && s.hi_f[v] >= lo_pos {
             if hi_pos > s.hi_f[v] {
                 s.hi_f[v] = hi_pos
@@ -487,7 +484,6 @@ priv fn live_in_loop(mut s: RegScan, v: u64, lo_pos: u32, hi_pos: u32, is_fpr: b
         }
         false
     } else {
-        if !s.seen[v] { return false }
         if s.lo[v] < lo_pos && s.hi[v] >= lo_pos {
             if hi_pos > s.hi[v] {
                 s.hi[v] = hi_pos
@@ -508,22 +504,24 @@ priv fn live_in_loop(mut s: RegScan, v: u64, lo_pos: u32, hi_pos: u32, is_fpr: b
 /// Extends every interval that touches a loop head across the whole loop, so a value carried
 /// around a back edge stays live for the entire body instead of only up to its last use.
 priv fn extend_loops(mut s: RegScan, is_fpr: bool) {
-    let backs: Vec<(u32, u32)> = []
-    for ei in 0..s.edges.len() {
-        let (from, to) = s.edges[ei]
-        if to <= from {
-            backs.push((s.base[to.to_u64()], s.term_pos[from.to_u64()]))
-        }
+    if s.backs.is_empty() { return }
+    let count = if is_fpr { s.seen_f.len() } else { s.seen.len() }
+    if count == 0 { return }
+    // Extending a range never changes membership. Keep virtual-id order across rounds.
+    let active_vregs: Vec<u64> = Vec.with_capacity(count)
+    for v in 0..count {
+        let seen = if is_fpr { s.seen_f[v] } else { s.seen[v] }
+        if seen { active_vregs.push(v) }
     }
-    if backs.len() == 0 { return }
+    if active_vregs.is_empty() { return }
     let changed = true
     let rounds: u32 = 0
     while changed && rounds < 8 {
         changed = false
-        for bi in 0..backs.len() {
-            let (lo_pos, hi_pos) = backs[bi]
-            let count = if is_fpr { s.lo_f.len() } else { s.lo.len() }
-            for v in 0..count {
+        for bi in 0..s.backs.len() {
+            let (lo_pos, hi_pos) = s.backs[bi]
+            for k in 0..active_vregs.len() {
+                let v = active_vregs[k]
                 if live_in_loop(mut s, v, lo_pos, hi_pos, is_fpr) { changed = true }
             }
         }
@@ -547,7 +545,7 @@ priv fn has_call_between(calls: Vec<u32>, lo: u32, hi: u32) -> bool {
 /// The GPR intervals of `s`, loop-extended, ordered by virtual id.
 priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     extend_loops(mut s, false)
-    let out: Vec<MInterval> = []
+    let out: Vec<MInterval> = Vec.with_capacity(count)
     for v in 0..count {
         if s.seen[v] {
             let crosses = has_call_between(s.calls, s.lo[v], s.hi[v])
@@ -560,7 +558,7 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
 /// The FPR intervals of `s`, loop-extended, ordered by virtual id.
 priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     extend_loops(mut s, true)
-    let out: Vec<MInterval> = []
+    let out: Vec<MInterval> = Vec.with_capacity(count)
     for v in 0..count {
         if s.seen_f[v] {
             let crosses = has_call_between(s.calls, s.lo_f[v], s.hi_f[v])
@@ -609,9 +607,7 @@ priv fn sort_intervals(mut v: Vec<MInterval>) {
             }
             base += 2 * width
         }
-        for i in 0..n {
-            v[i] = tmp[i]
-        }
+        std.mem.swap(mut v, mut tmp)
         width *= 2
     }
 }
@@ -646,9 +642,11 @@ priv fn pick_free(free: Vec<bool>, caller: [u32], callee: [u32], crosses: bool) 
 /// Linear scan: expire finished intervals, take a free register from the pool the interval prefers,
 /// and otherwise spill whichever of the active intervals (or this one) ends last.
 priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], mut used: Vec<bool>) -> Vec<MInterval> {
+    if ivs.is_empty() { return ivs }
     sort_intervals(mut ivs)
     let free: Vec<bool> = Vec.filled(used.len(), true)
-    let active: Vec<u64> = []
+    let pool_size = caller.len() + callee.len()
+    let active: Vec<u64> = Vec.with_capacity(if ivs.len() < pool_size { ivs.len() } else { pool_size })
     for i in 0..ivs.len() {
         let start = ivs[i].start
         let w: u64 = 0
@@ -744,8 +742,38 @@ priv fn fpr_of(m: RegMap, r: MFReg, idx: u32) -> MFReg {
     }
 }
 
+// The first output fits in the input slot we just consumed. Only a second output
+// (a spill) needs a separate buffer to avoid overwriting unread instructions.
+priv struct RewriteBlock {
+    priv insts: Vec<MInst> = []
+    priv expanded: Vec<MInst> = []
+    priv index: u64 = 0
+    priv filled: bool = false
+}
+
+@inline
+priv fn RewriteBlock.push(mut out: RewriteBlock, move inst: MInst) {
+    if out.expanded.is_empty() {
+        if out.index == out.insts.len() {
+            // A terminator reload has no unread instructions after it.
+            out.insts.push(move inst)
+            return
+        }
+        if !out.filled {
+            out.insts[out.index] = move inst
+            out.filled = true
+            return
+        }
+        out.expanded.reserve(out.insts.len() * 2 + 4)
+        for j in 0..=out.index {
+            out.expanded.push(std.mem.replace(mut out.insts[j], MInst.Nop))
+        }
+    }
+    out.expanded.push(move inst)
+}
+
 /// The reload that puts a spilled read into its scratch register.
-priv fn gpr_load(m: RegMap, r: MReg, idx: u32, mut out: Vec<MInst>) {
+priv fn gpr_load(m: RegMap, r: MReg, idx: u32, mut out: RewriteBlock) {
     if r is MReg.Virt { id } {
         let s = m.slot[id.to_u64()]
         if s != NO_SLOT {
@@ -755,7 +783,7 @@ priv fn gpr_load(m: RegMap, r: MReg, idx: u32, mut out: Vec<MInst>) {
 }
 
 /// The spill that writes a spilled result back to its slot.
-priv fn gpr_store(m: RegMap, r: MReg, mut out: Vec<MInst>) {
+priv fn gpr_store(m: RegMap, r: MReg, mut out: RewriteBlock) {
     if r is MReg.Virt { id } {
         let s = m.slot[id.to_u64()]
         if s != NO_SLOT {
@@ -765,7 +793,7 @@ priv fn gpr_store(m: RegMap, r: MReg, mut out: Vec<MInst>) {
 }
 
 /// A spilled FPR value reloads through `X16` into its scratch FPR.
-priv fn fpr_load(m: RegMap, r: MFReg, is_f32: bool, idx: u32, mut out: Vec<MInst>) {
+priv fn fpr_load(m: RegMap, r: MFReg, is_f32: bool, idx: u32, mut out: RewriteBlock) {
     if r is MFReg.Virt { id } {
         let s = m.slot[id.to_u64()]
         if s != NO_SLOT {
@@ -776,7 +804,7 @@ priv fn fpr_load(m: RegMap, r: MFReg, is_f32: bool, idx: u32, mut out: Vec<MInst
 }
 
 /// A spilled FPR result stores back through `X16` from its scratch FPR.
-priv fn fpr_store(m: RegMap, r: MFReg, is_f32: bool, mut out: Vec<MInst>) {
+priv fn fpr_store(m: RegMap, r: MFReg, is_f32: bool, mut out: RewriteBlock) {
     if r is MFReg.Virt { id } {
         let s = m.slot[id.to_u64()]
         if s != NO_SLOT {
@@ -795,9 +823,12 @@ priv fn gpr_spilled(m: RegMap, r: MReg) -> bool {
 /// registers and the result can reuse the first scratch after all reads.
 priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
     let n = f.blocks[b].insts.len()
-    let out: Vec<MInst> = Vec.with_capacity(n * 2 + 4)
+    let out = RewriteBlock { insts: std.mem.take(mut f.blocks[b].insts) }
     for i in 0..n {
-        match f.blocks[b].insts[i] {
+        out.index = i
+        out.filled = false
+        let inst = std.mem.replace(mut out.insts[i], MInst.Nop)
+        match move inst {
             MInst.MovImm { dst, imm } => {
                 out.push(MInst.MovImm { dst: gpr_of(gm, dst, 0), imm: imm })
                 gpr_store(gm, dst, mut out)
@@ -884,15 +915,15 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 gpr_store(gm, dst, mut out)
             }
             MInst.AddrSym { dst, sym } => {
-                out.push(MInst.AddrSym { dst: gpr_of(gm, dst, 0), sym: sym.clone() })
+                out.push(MInst.AddrSym { dst: gpr_of(gm, dst, 0), sym: move sym })
                 gpr_store(gm, dst, mut out)
             }
             MInst.TlvAddr { dst, sym } => {
-                out.push(MInst.TlvAddr { dst: gpr_of(gm, dst, 0), sym: sym.clone() })
+                out.push(MInst.TlvAddr { dst: gpr_of(gm, dst, 0), sym: move sym })
                 gpr_store(gm, dst, mut out)
             }
             MInst.CallDirect { sym, arg_count, has_ret } => {
-                out.push(MInst.CallDirect { sym: sym.clone(), arg_count: arg_count, has_ret: has_ret })
+                out.push(MInst.CallDirect { sym: move sym, arg_count: arg_count, has_ret: has_ret })
             }
             MInst.CallIndirect { target, arg_count, has_ret } => {
                 gpr_load(gm, target, 0, mut out)
@@ -959,6 +990,7 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
             MInst.Nop => out.push(MInst.Nop)
         }
     }
+    out.index = n
     let term = match f.blocks[b].term {
         MTerm.Br { target } => MTerm.Br { target: target }
         MTerm.BrCond { cond, then_bb, else_bb } => MTerm.BrCond { cond: cond, then_bb: then_bb, else_bb: else_bb }
@@ -973,7 +1005,11 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
         MTerm.Ret => MTerm.Ret
         MTerm.Trap { kind, site } => MTerm.Trap { kind: kind, site: site }
     }
-    f.blocks[b].insts = out
+    if out.expanded.is_empty() {
+        f.blocks[b].insts = std.mem.take(mut out.insts)
+    } else {
+        f.blocks[b].insts = std.mem.take(mut out.expanded)
+    }
     f.blocks[b].term = term
 }
 
@@ -984,10 +1020,10 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
     let fivs = fpr_intervals(mut s, f.next_vfreg.to_u64())
     let gused: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
-    let fused: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
+    let fused: Vec<bool> = if fivs.is_empty() { [] } else { Vec.filled(REG_TABLE.to_u64(), false) }
     let gdone = alloc_intervals(move givs, CALLER_GPRS, CALLEE_GPRS, mut gused)
     let fdone = alloc_intervals(move fivs, CALLER_FPRS, CALLEE_FPRS, mut fused)
-    let saved: Vec<u32> = []
+    let saved: Vec<u32> = Vec.with_capacity(CALLEE_GPRS.len())
     for i in 0..CALLEE_GPRS.len() {
         let id = CALLEE_GPRS[i]
         if gused[id.to_u64()] { saved.push(id) }
@@ -1002,8 +1038,8 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
     mir_layout_frame(mut f)
 }
 
-priv fn verify_bad(f: MirFunc, msg: str) -> MirVerifyError {
-    MirVerifyError { func: f.name.clone(), msg: msg.clone() }
+priv fn verify_bad(f: MirFunc, move msg: str) -> MirVerifyError {
+    MirVerifyError { func: f.name.clone(), msg: move msg }
 }
 
 priv fn check_reserved(f: MirFunc, id: u32) fails { MirVerifyError } {
@@ -1043,11 +1079,9 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
     if f.blocks.is_empty() {
         fail verify_bad(f, "the function has no blocks")
     }
-    for i in 0..f.saved_gprs.len() {
-        check_reserved(f, f.saved_gprs[i])?
-    }
-    for b in 0..f.blocks.len() {
-        match f.blocks[b].term {
+    for id in f.saved_gprs { check_reserved(f, id)? }
+    for block in f.blocks {
+        match block.term {
             MTerm.Br { target } => check_target(f, target)?
             MTerm.BrCond { then_bb, else_bb, .. } => {
                 check_target(f, then_bb)?
@@ -1066,9 +1100,8 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
             MTerm.Ret => ()
             MTerm.Trap { .. } => ()
         }
-        let n = f.blocks[b].insts.len()
-        for i in 0..n {
-            match f.blocks[b].insts[i] {
+        for inst in block.insts {
+            match inst {
                 MInst.MovImm { dst, .. } => check_gpr(f, dst, post_ra)?
                 MInst.Mov { dst, src } => {
                     check_gpr(f, dst, post_ra)?
