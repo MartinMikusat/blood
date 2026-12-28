@@ -1,6 +1,7 @@
 // A headless end-to-end judge of the Mac host (pkg/ui/mac/smoke_mac.m), linked against
 // shell_mac.m and metal_mac.m and run by pkg/ui/mac_smoke_tests.blood:
 //   smoke_mac --metal-startup (UI_METAL_TEST: compiled library, live reload and staging growth)
+//   smoke_mac --mac-chrome-test (live NSWindow: zoom, style-mask guards, titlebar config and hits)
 //   smoke_mac --headless-render out.png --frames 180
 //   smoke_mac --headless-render out.png --large-glyphs (per-glyph ink and bounded cache pressure)
 // It drives every blood_ui_* entry the way Window does: the generic input script through
@@ -18,6 +19,7 @@
 #endif
 #import <Foundation/Foundation.h>
 #import <AppKit/NSAccessibilityElement.h>
+#import <AppKit/NSApplication.h>
 #import <AppKit/NSCursor.h>
 #import <AppKit/NSEvent.h>
 #import <AppKit/NSMenuItem.h>
@@ -5524,7 +5526,168 @@ static bool verify_growable_hotkeys(void) {
     return ok && close_a == 0uLL && close_b == 0uLL;
 }
 
+// Prints the failing condition and clears the caller's `ok`, so one run names every broken check.
+#define CHROME_CHECK(cond) do { \
+    if (!(cond)) { fprintf(stderr, "mac_chrome failed: line %d: %s\n", __LINE__, #cond); ok = false; } \
+} while (0)
+
+// Lets AppKit settle ordering, zoom and style-mask changes on a live window.
+static void chrome_pump(double seconds) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:seconds];
+    while (until.timeIntervalSinceNow > 0.0) {
+        @autoreleasepool {
+            NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES];
+            if (e) [NSApp sendEvent:e];
+        }
+    }
+}
+
+typedef struct {
+    uint32_t downs;
+    uint32_t ups;
+    uint32_t drags; // Moves that land exactly on the posted drag point.
+} ChromeClick;
+
+// Posts a left down, drag (3 pt right) and up at content point (x, y), top-left origin, and counts
+// what blood_ui_poll reports. A gesture the custom titlebar owns must report none of the three.
+static ChromeClick chrome_click(uint64_t host, NSWindow *w, double x, double y, NSInteger clicks) {
+    HostEvent ev[32];
+    for (int i = 0; i < 16 && blood_ui_poll(host, 0uLL, ev, 32uLL) != 0uLL; i++) {}
+    const double h = NSHeight(w.contentView.bounds);
+    const NSEventType types[3] = { NSEventTypeLeftMouseDown, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseUp };
+    for (int i = 0; i < 3; i++) {
+        NSEvent *e = [NSEvent mouseEventWithType:types[i]
+                                        location:NSMakePoint(i == 0 ? x : x + 3.0, h - y)
+                                   modifierFlags:0
+                                       timestamp:NSProcessInfo.processInfo.systemUptime
+                                    windowNumber:w.windowNumber
+                                         context:nil
+                                     eventNumber:i
+                                      clickCount:clicks
+                                        pressure:(i == 2 ? 0.0f : 1.0f)];
+        [NSApp postEvent:e atStart:NO];
+    }
+    ChromeClick got = { 0 };
+    for (int i = 0; i < 16; i++) {
+        uint64_t n = blood_ui_poll(host, 0uLL, ev, 32uLL);
+        if (n == 0uLL) break;
+        for (uint64_t k = 0; k < n; k++) {
+            if (ev[k].kind == 4u) got.downs++;
+            else if (ev[k].kind == 5u) got.ups++;
+            else if (ev[k].kind == 3u && ev[k].a == (int32_t)lround((x + 3.0) * 16.0)
+                     && ev[k].b == (int32_t)lround(y * 16.0)) got.drags++;
+        }
+    }
+    return got;
+}
+
+static bool chrome_same_frame(NSRect a, NSRect b) {
+    return fabs(a.origin.x - b.origin.x) <= 1.0 && fabs(a.origin.y - b.origin.y) <= 1.0
+        && fabs(a.size.width - b.size.width) <= 1.0 && fabs(a.size.height - b.size.height) <= 1.0;
+}
+
+// Drives the native window-chrome entries and custom titlebar hit-testing on a real NSWindow.
+static bool verify_mac_chrome(void) {
+    static const char title[] = "UI Chrome Smoke";
+    // Opening makes the app Regular, so open hidden and prohibit activation before the window shows.
+    uint64_t host = blood_ui_open(W_PT, H_PT, (const uint8_t *)title, sizeof(title) - 1u,
+                                  UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN);
+    if (host == 0uLL) { fprintf(stderr, "mac_chrome failed: no host\n"); return false; }
+    bool ok = true;
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    NSWindow *w = (__bridge NSWindow *)blood_mac_nswindow(host);
+    CHROME_CHECK(w != nil);
+    if (!w) { (void)blood_ui_close(host); return false; }
+    CHROME_CHECK(blood_ui_set_visible(host, 1uLL) == 1uLL);
+    chrome_pump(0.1);
+
+    double inset = blood_mac_window_titlebar_inset(host);
+    CHROME_CHECK(isfinite(inset) && inset >= 0.0 && inset < 120.0);
+
+    // An invalid handle fails closed.
+    CHROME_CHECK(blood_mac_window_state(0uLL) == 0uLL);
+    CHROME_CHECK(blood_mac_window_titlebar_inset(0uLL) == 0.0);
+
+    // Titlebar configuration: one valid call, then every malformed input.
+    const uint32_t tb_flags = BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM | BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS;
+    const float excl[4] = { 200.0f, 40.0f, 80.0f, 20.0f };
+    const float neg_w[4] = { 200.0f, 40.0f, -80.0f, 20.0f };
+    const float neg_h[4] = { 200.0f, 40.0f, 80.0f, -20.0f };
+    static const float too_many[(BLOOD_MAC_TITLEBAR_MAX_RECTS + 1u) * 4u] = { 0 };
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, excl, 4uLL) == 1uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, excl, 1uLL) == 0uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, neg_w, 4uLL) == 0uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, neg_h, 4uLL) == 0uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, NAN, tb_flags, excl, 4uLL) == 0uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, 0x8000u, excl, 4uLL) == 0uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, too_many, (BLOOD_MAC_TITLEBAR_MAX_RECTS + 1uLL) * 4uLL) == 0uLL);
+
+    // No press is in flight, so there is no gesture to hand to AppKit.
+    CHROME_CHECK(blood_mac_window_begin_move(host) == 0uLL);
+
+    const NSRect start = w.frame;
+    CHROME_CHECK((blood_mac_window_state(host) & BLOOD_MAC_WIN_STATE_ZOOMED) == 0uLL);
+    CHROME_CHECK(blood_mac_window_zoom(host) == 1uLL);
+    chrome_pump(0.1);
+    CHROME_CHECK(NSWidth(w.frame) > NSWidth(start) && NSHeight(w.frame) > NSHeight(start));
+    CHROME_CHECK((blood_mac_window_state(host) & BLOOD_MAC_WIN_STATE_ZOOMED) != 0uLL);
+    CHROME_CHECK(blood_mac_window_zoom(host) == 1uLL);
+    chrome_pump(0.1);
+    CHROME_CHECK(chrome_same_frame(w.frame, start));
+    CHROME_CHECK((blood_mac_window_state(host) & BLOOD_MAC_WIN_STATE_ZOOMED) == 0uLL);
+    CHROME_CHECK(blood_mac_window_restore(host) == 1uLL);
+
+    const NSWindowStyleMask mask = w.styleMask;
+    w.styleMask = mask & ~NSWindowStyleMaskResizable;
+    CHROME_CHECK(blood_mac_window_zoom(host) == 0uLL);
+    w.styleMask = mask & ~NSWindowStyleMaskMiniaturizable;
+    CHROME_CHECK(blood_mac_window_minimize(host) == 0uLL);
+    w.styleMask = mask;
+    chrome_pump(0.05);
+    CHROME_CHECK(w.styleMask == mask && !w.miniaturized && chrome_same_frame(w.frame, start));
+
+    // Hit geometry at y = 50, below AppKit's own titlebar strip. A triple click latches the titlebar
+    // gesture without zooming or starting a native window drag that synthetic events cannot finish.
+    CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, excl, 4uLL) == 1uLL);
+    ChromeClick in_bar = chrome_click(host, w, 120.0, 50.0, 3);
+    CHROME_CHECK(in_bar.downs == 0u && in_bar.drags == 0u && in_bar.ups == 0u);
+    // The exclusion rect and the content below the bar keep their gestures and never zoom.
+    ChromeClick in_excl = chrome_click(host, w, 240.0, 50.0, 2);
+    CHROME_CHECK(in_excl.ups == 1u);
+    ChromeClick below = chrome_click(host, w, 120.0, 100.0, 2);
+    CHROME_CHECK(below.ups == 1u);
+    CHROME_CHECK(!w.zoomed && chrome_same_frame(w.frame, start));
+    // A double click inside the bar zooms, and Blood still sees none of the gesture.
+    ChromeClick dbl = chrome_click(host, w, 120.0, 50.0, 2);
+    chrome_pump(0.1);
+    CHROME_CHECK(dbl.downs == 0u && dbl.ups == 0u);
+    CHROME_CHECK((blood_mac_window_state(host) & BLOOD_MAC_WIN_STATE_ZOOMED) != 0uLL);
+    CHROME_CHECK(blood_mac_window_zoom(host) == 1uLL);
+    chrome_pump(0.1);
+    CHROME_CHECK(chrome_same_frame(w.frame, start));
+
+    // A zero height clears the bar, so the same point belongs to Blood again.
+    CHROME_CHECK(blood_mac_set_titlebar(host, 0.0f, 0u, NULL, 0uLL) == 1uLL);
+    ChromeClick cleared = chrome_click(host, w, 120.0, 50.0, 2);
+    CHROME_CHECK(cleared.ups == 1u);
+    CHROME_CHECK(!w.zoomed);
+
+    CHROME_CHECK(blood_ui_close(host) == 0uLL);
+    chrome_pump(0.05);
+    CHROME_CHECK(blood_mac_nswindow(host) == NULL && !w.visible);
+    CHROME_CHECK(blood_mac_window_state(host) == 0uLL);
+    return ok;
+}
+#undef CHROME_CHECK
+
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--mac-chrome-test") == 0) {
+        @autoreleasepool {
+            bool chrome = verify_mac_chrome();
+            printf("mac_chrome=%s\n", chrome ? "ok" : "FAILED");
+            return chrome ? 0 : 1;
+        }
+    }
 #ifdef UI_METAL_TEST
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
         @autoreleasepool {
