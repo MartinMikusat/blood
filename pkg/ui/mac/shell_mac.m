@@ -3306,7 +3306,7 @@ static bool titlebar_drag_hit(const MacShell *s, NSWindow *win, NSPoint location
     if (!(lx >= 0.0f && lx < content_w && ly >= 0.0f && ly < s->titlebar_h_pt)) return false;
     // AppKit resize zones and button bounds use native points, independent of UI scale.
     if (pt.y < 4.0 || pt.x < 4.0 || pt.x >= NSWidth(view.bounds) - 4.0) return false;
-    if ((s->titlebar_flags & BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS) != 0u && lx < 78.0f) return false;
+    if ((s->titlebar_flags & BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS) != 0u && pt.x < 78.0) return false;
     const NSWindowButton buttons[] = { NSWindowCloseButton, NSWindowMiniaturizeButton, NSWindowZoomButton };
     for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) {
         NSButton *button = [win standardWindowButton:buttons[i]];
@@ -3520,14 +3520,17 @@ static uint64_t blood_ui_poll_impl(
                                 && titlebar_drag_hit(dst, tb_win, e.locationInWindow, inv_ui);
                             if (handled_titlebar) {
                                 bool tb_dbl_zoom = (dst->titlebar_flags & BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM) != 0u
-                                    && e.clickCount >= 2;
+                                    && e.clickCount == 2;
                                 *owner_ptr = 3u;
                                 *sib_ptr = nil;
                                 end_shell_borrow(dst);
                                 dst = NULL;
                                 tl_live_poll.in_appkit_send = true;
+                                if (!tb_win.isKeyWindow && (e.modifierFlags & NSEventModifierFlagCommand) == 0) {
+                                    [tb_win makeKeyAndOrderFront:nil];
+                                }
                                 if (tb_dbl_zoom) [tb_win performZoom:nil];
-                                else [tb_win performWindowDragWithEvent:e];
+                                else if (e.clickCount < 3) [tb_win performWindowDragWithEvent:e];
                                 tl_live_poll.in_appkit_send = false;
                             } else {
                                 *owner_ptr = hit_sibling ? 2u : (dst->is_panel ? 1u : 0u);
@@ -5393,17 +5396,24 @@ uint64_t blood_mac_window_restore(uint64_t host) {
 
 uint64_t blood_mac_window_begin_move(uint64_t host) {
     if (![NSThread isMainThread]) return 0uLL;
+    NSEvent *ev = [NSApp currentEvent];
+    if (!ev || ev.type != NSEventTypeLeftMouseDown) return 0uLL;
     NSWindow *w = nil;
     {
         BORROW_SHELL(s, host);
         if (!s || s->headless || s->is_panel || !s->window) return 0uLL;
         w = s->window;
+        if (ev.window != w || (w.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0uLL;
+        // AppKit may consume the release. End Blood capture off bounds and swallow any late up.
+        s->left_drag_owner = 3u;
+        s->left_drag_sibling = nil;
+        inbox_push(s, (HostEvent){
+            .kind = 5u,
+            .mods = translate_mods(ev.modifierFlags) | (UI_BUTTON_LEFT << UI_BUTTON_SHIFT),
+            .a = -16, .b = -16,
+            .t_ns = shell_now_ns(s),
+        });
     }
-    if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0uLL;
-    NSEvent *ev = [NSApp currentEvent];
-    // Strictly guard against non-leftMouseDown events so AppKit never emits
-    // "Warning: Window move completed without beginning".
-    if (!ev || ev.type != NSEventTypeLeftMouseDown || ev.window != w) return 0uLL;
     @autoreleasepool { [w performWindowDragWithEvent:ev]; }
     return 1uLL;
 }
@@ -5604,6 +5614,10 @@ uint64_t blood_ui_adopt(uint64_t host) {
     s->overlay_hits_len = 0u;
     s->overlay_hits_blocking = 0u;
     s->overlay_hits_explicit = false;
+    s->has_titlebar_cfg = false;
+    s->titlebar_h_pt = 0.0f;
+    s->titlebar_flags = 0u;
+    s->titlebar_rect_count = 0u;
     s->left_drag_owner = 0u;
     s->right_drag_owner = 0u;
     s->middle_drag_owner = 0u;
