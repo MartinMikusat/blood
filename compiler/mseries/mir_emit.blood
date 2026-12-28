@@ -102,6 +102,16 @@ priv fn emit_unary(mut b: A64Buf, op: MUnaryOp, d: Gpr, s: Gpr) {
         .Neg => a64_neg_x(mut b, d, s)
         .Not => a64_mvn_x(mut b, d, s)
         .Clz => a64_clz_x(mut b, d, s)
+        .Ctz => {
+            a64_rbit_x(mut b, d, s)
+            a64_clz_x(mut b, d, d)
+        }
+        .Popcnt => {
+            a64_fmov_d_x(mut b, .V29, s)
+            a64_cnt_8b(mut b, .V29, .V29)
+            a64_addv_8b(mut b, .V29, .V29)
+            a64_umov_w_b_i(mut b, d, .V29, 0)
+        }
         .Bswap => a64_rev_x(mut b, d, s)
         .Sxtb => a64_sxtb_x(mut b, d, s)
         .Sxth => a64_sxth_x(mut b, d, s)
@@ -306,47 +316,37 @@ priv fn emit_vec_shr_imm(mut b: A64Buf, d: Fpr, s: Fpr, lane: MLane, shift: u32)
     }
 }
 
-/// Extract lane `i` of `v` (already reduced to 0/1 elements) into X16.
-priv fn emit_vec_lane_to_x16(mut b: A64Buf, v: Fpr, lane: MLane, i: u64) {
-    match lane {
-        .U16 | .I16 => a64_umov_w_h_i(mut b, .X16, v, i.to_u32())
-        .U32 | .I32 | .F32 => a64_umov_w_s_i(mut b, .X16, v, i.to_u32())
-        .U64 | .I64 | .F64 => {
-            if i == 0 {
-                a64_umov_x_d_i(mut b, .X16, v, 0)
-            } else {
-                a64_ext_16b(mut b, .V31, v, v, 8)
-                a64_umov_x_d_i(mut b, .X16, .V31, 0)
-            }
-        }
-        _ => a64_umov_w_b_i(mut b, .X16, v, i.to_u32())
-    }
-}
-
-/// Movemask: compare against a zero vector (V30), shift each element's
-/// all-ones/zero result down to a single 0/1 bit (USHR by lane_bits-1 in
-/// V31), then place bit `i` from lane `i` into the GPR destination.
+/// Boolean bytes use bit zero for both 01 and FF. Wider lanes use their sign bit.
 priv fn emit_vec_movemask(mut b: A64Buf, dst: Gpr, src: Fpr, lane: MLane) {
-    a64_movi_16b_zero(mut b, .V30)
-    match lane {
-        .U16 | .I16 => a64_cmeq_8h(mut b, .V31, src, .V30)
-        .U32 | .I32 | .F32 => a64_cmeq_4s(mut b, .V31, src, .V30)
-        .U64 | .I64 | .F64 => a64_cmeq_2d(mut b, .V31, src, .V30)
-        _ => a64_cmeq_16b(mut b, .V31, src, .V30)
+    let bytes = mlane_size(lane)
+    if bytes == 1 {
+        // Consume src before reusing V30, which may hold a reloaded vector.
+        a64_shl_16b_imm(mut b, .V31, src, 7)
+        a64_ushr_16b_imm(mut b, .V31, .V31, 7)
+        a64_mov_u64(mut b, dst, 0x8040_2010_0804_0201)
+        a64_dup_2d_x(mut b, .V30, dst)
+        a64_mul_16b(mut b, .V31, .V31, .V30)
+        // Each group of eight has disjoint weights. Reduce pairs, then
+        // quartets, then octets into bytes 0 and 1 of the low halfword.
+        a64_addp_16b(mut b, .V31, .V31, .V31)
+        a64_addp_16b(mut b, .V31, .V31, .V31)
+        a64_addp_16b(mut b, .V31, .V31, .V31)
+        a64_umov_w_h0(mut b, dst, .V31)
+        return
     }
-    let bits = mlane_size(lane)
-    emit_vec_shr_imm(mut b, .V31, .V31, lane, ((bits * 8) - 1).to_u32())
-    let n = 16 / bits
-    let i: u64 = 0
-    while i < n {
-        emit_vec_lane_to_x16(mut b, .V31, lane, i)
-        if i == 0 {
-            a64_mov_x(mut b, dst, .X16)
-        } else {
-            a64_lsl_imm_x(mut b, .X16, .X16, i.to_u32())
-            a64_orr_x(mut b, dst, dst, .X16)
+    emit_vec_shr_imm(mut b, .V31, src, lane, (bytes * 8 - 1).to_u32())
+    let tmp: Gpr = if dst is .X16 { .X17 } else { .X16 }
+    for i in 0..(16 / bytes) {
+        let reg = if i == 0 { dst } else { tmp }
+        match lane {
+            .U16 | .I16 => a64_umov_w_h_i(mut b, reg, .V31, i.to_u32())
+            .U32 | .I32 | .F32 => a64_umov_w_s_i(mut b, reg, .V31, i.to_u32())
+            _ => a64_umov_x_d_i(mut b, reg, .V31, i.to_u32())
         }
-        i += 1
+        if i != 0 {
+            a64_lsl_imm_x(mut b, tmp, tmp, i.to_u32())
+            a64_orr_x(mut b, dst, dst, tmp)
+        }
     }
 }
 
@@ -364,7 +364,7 @@ priv fn emit_vec_reduce_add(mut b: A64Buf, dst: Gpr, src: Fpr, lane: MLane) {
     a64_fmov_x_d(mut b, dst, .V30)
 }
 
-priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>) fails { A64Error } {
+priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr) fails { A64Error } {
     match inst {
         .MovImm { dst, imm } => a64_mov_u64(mut b, physical(dst)?, imm)
         .Mov { dst, src } => a64_mov_x(mut b, physical(dst)?, physical(src)?)
@@ -389,13 +389,13 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>) fails { A64Erro
         .Load { width, dst, base, offset } => emit_memory(mut b, width, physical(dst)?, physical(base)?, offset, false)
         .Store { width, src, base, offset } => emit_memory(mut b, width, physical(src)?, physical(base)?, offset, true)
         .LoadSlot { width, dst, slot, offset } => {
-            emit_memory(mut b, width, physical(dst)?, .X29, slots[slot.to_u64()].offset + offset, false)
+            emit_memory(mut b, width, physical(dst)?, slot_base, slots[slot.to_u64()].offset + offset, false)
         }
         .StoreSlot { width, src, slot, offset } => {
-            emit_memory(mut b, width, physical(src)?, .X29, slots[slot.to_u64()].offset + offset, true)
+            emit_memory(mut b, width, physical(src)?, slot_base, slots[slot.to_u64()].offset + offset, true)
         }
         .AddrSlot { dst, slot, offset } => {
-            offset_address(mut b, physical(dst)?, .X29, slots[slot.to_u64()].offset + offset)
+            offset_address(mut b, physical(dst)?, slot_base, slots[slot.to_u64()].offset + offset)
         }
         .AddrSym { dst, sym } => emit_address(mut b, physical(dst)?, sym)
         .TlvAddr { dst, sym } => {
@@ -445,10 +445,10 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>) fails { A64Erro
         .VLoad { dst, base, offset } => emit_vec_memory(mut b, float_reg(dst)?, physical(base)?, offset, false)
         .VStore { src, base, offset } => emit_vec_memory(mut b, float_reg(src)?, physical(base)?, offset, true)
         .VLoadSlot { dst, slot, offset } => {
-            emit_vec_memory(mut b, float_reg(dst)?, .X29, slots[slot.to_u64()].offset + offset, false)
+            emit_vec_memory(mut b, float_reg(dst)?, slot_base, slots[slot.to_u64()].offset + offset, false)
         }
         .VStoreSlot { src, slot, offset } => {
-            emit_vec_memory(mut b, float_reg(src)?, .X29, slots[slot.to_u64()].offset + offset, true)
+            emit_vec_memory(mut b, float_reg(src)?, slot_base, slots[slot.to_u64()].offset + offset, true)
         }
         .VMov { dst, src } => {
             let d = float_reg(dst)?
@@ -478,28 +478,41 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>) fails { A64Erro
 
 // MIR records only the saved GPRs. Preserve the low halves of written V8..V15
 // below all MIR slots, without changing any FP-relative address.
-priv fn saved_doubles(f: MirFunc) -> Vec<Fpr> fails { A64Error } {
+priv fn frame_info(f: MirFunc) -> (Vec<Fpr>, Gpr) fails { A64Error } {
     let saved: Vec<Fpr> = []
+    // Darwin reserves 128 bytes below SP. Keep the negative slot offsets
+    // unchanged and use the incoming SP for every slot access in a leaf.
+    let leaf = !f.has_calls && !f.has_stack_params && f.outgoing_arg_bytes == 0 &&
+        f.saved_gprs.is_empty() && f.frame_size <= 128
     for block in f.blocks {
+        if block.term is MTerm.Trap { .. } { leaf = false }
         for inst in block.insts {
+            match inst {
+                .Load { base, offset, .. } | .Store { base, offset, .. }
+                | .FLoad { base, offset, .. } | .FStore { base, offset, .. }
+                | .VLoad { base, offset, .. } | .VStore { base, offset, .. } => {
+                    // Large displacements can require LR in offset_address.
+                    if base is MReg.Phys { id: 29 } || base is MReg.Phys { id: 31 } ||
+                        offset <= -4096 || offset >= 4096 { leaf = false }
+                }
+                _ => ()
+            }
             let reg = match inst {
                 .FMovFromGpr { dst, .. } | .FAlu { dst, .. } | .FMAdd { dst, .. } | .FUnary { dst, .. }
-                | .SCvtF { dst, .. } | .FLoad { dst, .. } => float_reg(dst)?
+                | .SCvtF { dst, .. } | .FLoad { dst, .. } | .VLoad { dst, .. } | .VLoadSlot { dst, .. }
+                | .VMov { dst, .. } | .VDup { dst, .. } | .VBin { dst, .. } | .VFma { dst, .. }
+                | .VSwizzle { dst, .. } | .VShrImm { dst, .. } => float_reg(dst)?
                 _ => continue
             }
             let n = fpr_num(reg)
             if n >= 8 && n <= 15 && !saved.contains(reg) { saved.push(reg) }
         }
     }
-    saved
+    let base: Gpr = if leaf && saved.is_empty() { .Sp } else { .X29 }
+    (saved, base)
 }
 
 priv fn invert_cond(c: Cond) -> Cond { cond_invert(c) }
-
-priv fn is_frameless_leaf(f: MirFunc, doubles: Vec<Fpr>) -> bool {
-    !f.has_calls && !f.has_stack_params && f.outgoing_arg_bytes == 0 &&
-        f.slots.is_empty() && f.saved_gprs.is_empty() && doubles.is_empty()
-}
 
 priv fn emit_saves(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, restore: bool) {
     let n = f.saved_gprs.len()
@@ -541,7 +554,6 @@ priv fn frame_bytes_below_fp(f: MirFunc, doubles: Vec<Fpr>) -> u64 {
 }
 
 priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
-    if is_frameless_leaf(f, doubles) { return }
     a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
     a64_mov_sp(mut b, .X29, .Sp)
     let bytes = frame_bytes_below_fp(f, doubles)
@@ -561,8 +573,8 @@ priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
     emit_saves(mut b, f, doubles, false)
 }
 
-priv fn emit_epilogue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
-    if !is_frameless_leaf(f, doubles) {
+priv fn emit_epilogue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr) {
+    if slot_base is .X29 {
         emit_saves(mut b, f, doubles, true)
         if frame_bytes_below_fp(f, doubles) != 0 { a64_mov_sp(mut b, .Sp, .X29) }
         a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
@@ -570,7 +582,7 @@ priv fn emit_epilogue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
     a64_ret(mut b)
 }
 
-priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, labels: Vec<A64Label>, next_block: Option<u32>) fails { A64Error } {
+priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>) fails { A64Error } {
     match term {
         .Br { target } => {
             if next_block is Option.Some(nb) && target == nb { return }
@@ -606,7 +618,7 @@ priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, lab
                 a64_b(mut b, labels[else_bb.to_u64()])
             }
         }
-        .Ret => emit_epilogue(mut b, f, doubles),
+        .Ret => emit_epilogue(mut b, f, doubles, slot_base),
         .Trap { kind, site } => {
             a64_mov_u64(mut b, .X0, kind.to_u64())
             a64_mov_u64(mut b, .X1, site)
@@ -622,21 +634,21 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         fail A64Error { msg: "Invalid MIR frame size" }
     }
     let b = a64_new()
-    let doubles = saved_doubles(f)?
-    emit_prologue(mut b, f, doubles)
+    let (doubles, slot_base) = frame_info(f)?
+    if slot_base is .X29 { emit_prologue(mut b, f, doubles) }
     let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
     for _block in f.blocks { labels.push(a64_label(mut b)) }
     for bi in 0..f.blocks.len() {
         let bid = f.blocks[bi].id
         if bid.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
         a64_bind(mut b, labels[bid.to_u64()])?
-        for inst in f.blocks[bi].insts { emit_inst(mut b, inst, f.slots)? }
+        for inst in f.blocks[bi].insts { emit_inst(mut b, inst, f.slots, slot_base)? }
         let next_block: Option<u32> = if bi + 1 < f.blocks.len() {
             Option.Some(f.blocks[bi + 1].id)
         } else {
             Option.None
         }
-        emit_term(mut b, f.blocks[bi].term, f, doubles, labels, next_block)?
+        emit_term(mut b, f.blocks[bi].term, f, doubles, slot_base, labels, next_block)?
     }
     finish_func(move b, f.name, f.exported)?
 }

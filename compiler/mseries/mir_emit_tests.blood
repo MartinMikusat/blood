@@ -112,7 +112,7 @@ test "ARM64 integer conversions select S or D registers" {
     ]
     let b = a64_new()
     for i in 0..insts.len() {
-        emit_inst(mut b, insts[i], [])?
+        emit_inst(mut b, insts[i], [], .X29)?
         assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
     }
 }
@@ -158,6 +158,93 @@ test "native MIR frameless leaf emits only add and ret" {
     }
     let emitted = mir_emit_func(f)?
     assert emitted.code.len() == 8
+}
+
+test "native trailing zero and population counts use 64-bit inputs" {
+    let b = a64_new()
+    emit_unary(mut b, .Ctz, .X2, .X1)
+    emit_unary(mut b, .Popcnt, .X2, .X1)
+    let expected: Vec<u32> = [
+        0xDAC0_0022, 0xDAC0_1042,
+        0x9E67_003D, 0x0E20_5BBD, 0x0E31_BBBD, 0x0E01_3FA2,
+    ]
+    assert b.code.len() == expected.len() * 4
+    for i in 0..expected.len() {
+        assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
+    }
+    if !apple_silicon() { return }
+    let x = MReg.Phys { id: 0 }
+    let y = MReg.Phys { id: 1 }
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: x, imm: 0 },
+        MInst.Unary { op: .Ctz, dst: x, src: x },
+        MInst.MovImm { dst: y, imm: std.u64.MAX },
+        MInst.Unary { op: .Popcnt, dst: y, src: y },
+        MInst.AluRR { op: .Add, dst: x, lhs: x, rhs: y },
+    ]
+    let out = run_native_entry(move insts, .Ret, 0)?
+    assert out.status is std.sys.Exit.Code { code: 128 }
+}
+
+test "Darwin leaves address the last red zone slot through SP and frame larger slots" {
+    let x = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "red_zone", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.StoreSlot { width: .B8, src: x, slot: 0, offset: 0 },
+                MInst.AddrSlot { dst: x, slot: 0, offset: 0 },
+                MInst.LoadSlot { width: .B8, dst: x, slot: 0, offset: 0 },
+            ],
+        }],
+        slots: [MSlot { id: 0, size: 8, align: 8, offset: -128 }],
+        next_vreg: 0, next_vfreg: 0, frame_size: 128, saved_gprs: [], has_calls: false,
+    }
+    let leaf = mir_emit_func(f)?
+    assert leaf.code.len() == 16
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 0) == 0xF818_03E0
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 4) == 0xD102_03E0
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 8) == 0xF858_03E0
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 12) == 0xD65F_03C0
+    f.frame_size = 144
+    f.slots[0].offset = -144
+    let framed = mir_emit_func(f)?
+    assert std.bytes.load_u32_le(framed.code.view_of(), 0) == 0xA9BF_7BFD
+}
+
+test "byte movemask maps every boolean lane to its own bit with spill registers" {
+    if !apple_silicon() { return }
+    let errors = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 1 }
+    let mask = MReg.Phys { id: 16 }
+    let v = MFReg.Phys { id: 30 }
+    let insts: Vec<MInst> = [MInst.MovImm { dst: errors, imm: 0 }]
+    let values: Vec<u64> = [1, 255]
+    for value in values {
+        for i in 0..16u64 {
+            let byte = value << ((i % 8) * 8)
+            insts.push(MInst.MovImm { dst: x, imm: if i < 8 { byte } else { 0 } })
+            insts.push(MInst.StoreSlot { width: .B8, src: x, slot: 0, offset: 0 })
+            insts.push(MInst.MovImm { dst: x, imm: if i >= 8 { byte } else { 0 } })
+            insts.push(MInst.StoreSlot { width: .B8, src: x, slot: 0, offset: 8 })
+            insts.push(MInst.VLoadSlot { dst: v, slot: 0, offset: 0 })
+            insts.push(MInst.VMovemask { dst: mask, src: v, lane: .U8 })
+            insts.push(MInst.MovImm { dst: x, imm: 1u64 << i })
+            insts.push(MInst.AluRR { op: .Xor, dst: x, lhs: x, rhs: mask })
+            insts.push(MInst.AluRR { op: .Or, dst: errors, lhs: errors, rhs: x })
+        }
+    }
+    insts.push(MInst.CmpRI { lhs: errors, imm: 0 })
+    insts.push(MInst.CSet { dst: errors, cond: .Ne })
+    let f = MirFunc {
+        name: "user_entry", exported: false,
+        blocks: [MBlock { id: 0, insts: insts, term: MTerm.Ret }],
+        slots: [MSlot { id: 0, size: 16, align: 16, offset: -32 }],
+        next_vreg: 0, next_vfreg: 0, frame_size: 32, saved_gprs: [], has_calls: false,
+    }
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 0 }
 }
 
 test "native MIR fallthrough branch is elided and loop-free entry returns 42" {
