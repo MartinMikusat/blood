@@ -53,6 +53,14 @@ priv fn optp_block_index(blocks: Vec<SsaBlock>, id: SsaBlockId) -> u64 {
     blocks.len()
 }
 
+priv fn optp_push_succ(mut succs: Vec<Vec<u64>>, bi: u64, ti: u64, n: u64) {
+    if ti >= n { return }
+    for s in succs[bi] {
+        if s == ti { return }
+    }
+    succs[bi].push(ti)
+}
+
 priv fn optp_succs(f: SsaFunc) -> Vec<Vec<u64>> {
     let n = f.blocks.len()
     let succs: Vec<Vec<u64>> = []
@@ -66,20 +74,20 @@ priv fn optp_succs(f: SsaFunc) -> Vec<Vec<u64>> {
         match f.blocks[bi].term.clone() {
             SsaTerm.Jump { target, .. } => {
                 let ti = optp_block_index(f.blocks, target)
-                if ti < n { succs[bi].push(ti) }
+                optp_push_succ(mut succs, bi, ti, n)
             }
             SsaTerm.Branch { then_bb, else_bb, .. } => {
                 let ti = optp_block_index(f.blocks, then_bb)
-                if ti < n { succs[bi].push(ti) }
+                optp_push_succ(mut succs, bi, ti, n)
                 let ei = optp_block_index(f.blocks, else_bb)
-                if ei < n { succs[bi].push(ei) }
+                optp_push_succ(mut succs, bi, ei, n)
             }
             SsaTerm.Switch { cases, default_bb, .. } => {
                 let di = optp_block_index(f.blocks, default_bb)
-                if di < n { succs[bi].push(di) }
+                optp_push_succ(mut succs, bi, di, n)
                 for c in cases {
                     let ci = optp_block_index(f.blocks, c.1)
-                    if ci < n { succs[bi].push(ci) }
+                    optp_push_succ(mut succs, bi, ci, n)
                 }
             }
             _ => ()
@@ -131,6 +139,63 @@ priv fn optp_has_switch(f: SsaFunc) -> bool {
         if b.term is SsaTerm.Switch { .. } { return true }
     }
     false
+}
+
+/// Splits every `Switch` edge through a fresh single-predecessor trampoline
+/// block ending in `Jump { target, args: [] }`, so multi-block mem2reg can
+/// append edge args on the trampoline's `Jump` instead of the arg-less
+/// `Switch`. Cases of one switch sharing a target share its trampoline;
+/// trampolines are appended after the original blocks, so original indices
+/// stay put. `ssa_simplify_cfg` threads any trampoline left with no args.
+priv fn optp_split_switch_edges(mut f: SsaFunc) {
+    if !optp_has_switch(f) { return }
+    let orig_n = f.blocks.len()
+    let next_id: u32 = 0
+    let bi: u64 = 0
+    while bi < orig_n {
+        let bid = f.blocks[bi].id.id
+        if bid >= next_id { next_id = bid + 1 }
+        bi += 1
+    }
+    let links: Vec<(u64, SsaBlockId, SsaBlockId)> = []
+    let fresh: Vec<SsaBlock> = []
+    let bi: u64 = 0
+    while bi < orig_n {
+        let term = f.blocks[bi].term.clone()
+        if term is SsaTerm.Switch { discr, cases, default_bb } {
+            let new_cases: Vec<(u64, SsaBlockId)> = []
+            for case in cases {
+                let tramp = optp_switch_tramp(mut links, mut fresh, mut next_id, bi, case.1)
+                new_cases.push((case.0, tramp))
+            }
+            let tramp_default = optp_switch_tramp(mut links, mut fresh, mut next_id, bi, default_bb)
+            f.blocks[bi].term = SsaTerm.Switch { discr: discr, cases: new_cases, default_bb: tramp_default }
+        }
+        bi += 1
+    }
+    for blk in move fresh { f.blocks.push(move blk) }
+}
+
+priv fn optp_switch_tramp(
+    mut links: Vec<(u64, SsaBlockId, SsaBlockId)>,
+    mut fresh: Vec<SsaBlock>,
+    mut next_id: u32,
+    src: u64,
+    target: SsaBlockId,
+) -> SsaBlockId {
+    for link in links {
+        if link.0 == src && link.1 == target { return link.2 }
+    }
+    let tramp_id = SsaBlockId { id: next_id }
+    next_id += 1
+    links.push((src, target, tramp_id))
+    fresh.push(SsaBlock {
+        id: tramp_id,
+        params: [],
+        insts: [],
+        term: SsaTerm.Jump { target: target, args: [] }
+    })
+    tramp_id
 }
 
 priv fn optp_slot_scalar(ty: SsaTy) -> bool {
@@ -215,9 +280,9 @@ priv fn optp_append_edge_args(mut f: SsaFunc, bi: u64, cur: SsaVal, needs_param:
 }
 
 /// Promotes one eligible slot across the whole function.
-/// ponytail: functions with a Switch terminator skip promotion because Switch targets
-/// cannot take block parameters; extend Switch with args when BIR starts emitting switches
-/// over promoted locals.
+/// Callers split `Switch` edges first (`optp_split_switch_edges`), so every
+/// edge into a would-be parameter block is a `Jump`/`Branch` that can carry
+/// the incoming value; `Switch` blocks themselves never need to append args.
 priv fn optp_promote_one(
     mut f: SsaFunc,
     sid: SsaSlotId,
@@ -745,7 +810,10 @@ priv fn optp_drop_write_only_slot(mut f: SsaFunc, sid: SsaSlotId) {
 /// Scalar slot promotion (mem2reg). Returns the number of promoted slots.
 pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
-    if optp_has_switch(f) { return 0 }
+    // Split Switch edges before building succs/preds/order so every edge
+    // into a potential parameter block is a Jump/Branch carrying args.
+    // Trampolines have no slot ops, so single-block promotion is unaffected.
+    optp_split_switch_edges(mut f)
     let n = f.blocks.len()
     let succs = optp_succs(f)
     let preds = optp_preds_from(n, succs.clone())

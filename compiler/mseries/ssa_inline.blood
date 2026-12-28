@@ -404,18 +404,16 @@ priv fn inl_one_site(
     name_to_idx: Map<str, u64>,
     counts: Vec<u64>,
 ) -> bool {
-    let caller = funcs[ci].clone()
-    let caller_big = inl_count_insts(caller) > 600
+    let caller_big = inl_count_insts(funcs[ci]) > 800
     let bi0: u64 = 0
-    while bi0 < caller.blocks.len() {
+    while bi0 < funcs[ci].blocks.len() {
         let ii0: u64 = 0
-        while ii0 < caller.blocks[bi0].insts.len() {
-            if caller.blocks[bi0].insts[ii0].op is SsaOp.Call {
-                let site = caller.blocks[bi0].insts[ii0].clone()
-                let eligible = inl_try_site(
-                    mut funcs, mut caller, ci, bi0, ii0, site, name_to_idx, counts, caller_big,
-                )
-                if eligible { return true }
+        while ii0 < funcs[ci].blocks[bi0].insts.len() {
+            if funcs[ci].blocks[bi0].insts[ii0].op is SsaOp.Call {
+                let site = funcs[ci].blocks[bi0].insts[ii0].clone()
+                if inl_try_site(mut funcs, ci, bi0, ii0, site, name_to_idx, counts, caller_big) {
+                    return true
+                }
             }
             ii0 += 1
         }
@@ -424,9 +422,17 @@ priv fn inl_one_site(
     false
 }
 
+/// Total bytes of stack slots `f` declares.
+priv fn inl_frame_bytes(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for s in f.slots { n += s.size }
+    n
+}
+
+/// Inlines the call at `funcs[ci].blocks[bi].insts[ii]` when the callee fits
+/// the size, frame and recursion limits. The caller is cloned only on success.
 priv fn inl_try_site(
     mut funcs: Vec<SsaFunc>,
-    mut caller: SsaFunc,
     ci: u64,
     bi: u64,
     ii: u64,
@@ -440,7 +446,7 @@ priv fn inl_try_site(
     match site.op.clone() {
         SsaOp.Call { sym, args, is_c_abi } => {
             if is_c_abi { return false }
-            if sym == caller.name { return false }
+            if sym == funcs[ci].name { return false }
             let ki = match name_to_idx.lookup_str(sym) {
                 Option.Some(idx) => idx,
                 Option.None => return false,
@@ -455,10 +461,13 @@ priv fn inl_try_site(
             let callee_insts = inl_count_insts(funcs[ki])
             let tiny = callee_insts <= 8 && funcs[ki].blocks.len() == 1
             if caller_big && !tiny { return false }
-            let small = callee_insts <= 48
+            let small = callee_insts <= 48 || (callee_insts <= 80 && funcs[ki].blocks.len() <= 4)
             let single = ki < counts.len() && counts[ki] == 1 && callee_insts <= 160 && funcs[ki].blocks.len() <= 8
             if !small && !single { return false }
-            if inl_callee_calls_name(funcs[ki], caller.name) { return false }
+            if inl_frame_bytes(funcs[ki]) > 4096 { return false }
+            if inl_callee_calls_name(funcs[ki], funcs[ki].name) { return false }
+            if inl_callee_calls_name(funcs[ki], funcs[ci].name) { return false }
+            let caller = funcs[ci].clone()
             let callee = funcs[ki].clone()
             inl_splice(mut funcs, mut caller, ci, bi, ii, callee, args.clone(), call_dst, call_ty)
             true
@@ -680,9 +689,12 @@ pub fn ssa_inline_module(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) -> u64
 /// Pure, total ops that may be speculated into a preheader. Div/rem `Bin`
 /// ops are excluded: they trap on a zero divisor, and a hoisted divisor
 /// check would fire even when the loop body never executes.
+///
+/// Small `ConstInt`s are excluded too: one `mov #imm16` (or a folded immediate)
+/// is cheaper than keeping a register live across the whole loop.
 priv fn licm_hoistable(op: SsaOp) -> bool {
     match op {
-        SsaOp.ConstInt { .. } => true
+        SsaOp.ConstInt { val } => val >= 65536
         SsaOp.ConstFloat { .. } => true
         SsaOp.ConstSymAddr { .. } => true
         SsaOp.Copy { .. } => true
@@ -693,6 +705,35 @@ priv fn licm_hoistable(op: SsaOp) -> bool {
             bop != SsaBinOp.DivS && bop != SsaBinOp.DivU && bop != SsaBinOp.RemS && bop != SsaBinOp.RemU
         }
         _ => false
+    }
+}
+
+/// True for a constant that a single `mov #imm16` can materialize.
+priv fn licm_is_small_const(op: SsaOp) -> bool {
+    match op {
+        SsaOp.ConstInt { val } => val < 65536
+        _ => false
+    }
+}
+
+/// True for a plain copy of a small in-loop constant, which is as cheap to
+/// leave in the loop as the constant itself.
+priv fn licm_copies_cheap(op: SsaOp, cheap: Vec<bool>) -> bool {
+    match op {
+        SsaOp.Copy { src } => src.id.to_u64() < cheap.len() && cheap[src.id.to_u64()]
+        _ => false
+    }
+}
+
+/// Value operands of the ops accepted by `licm_hoistable`.
+priv fn licm_operands(op: SsaOp) -> Vec<SsaVal> {
+    match op {
+        SsaOp.Copy { src } => [src]
+        SsaOp.Un { src, .. } => [src]
+        SsaOp.Cast { src, .. } => [src]
+        SsaOp.Bin { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.Select { cond, then_v, else_v } => [cond, then_v, else_v]
+        _ => []
     }
 }
 
@@ -757,6 +798,22 @@ priv fn licm_redirect_edges(mut f: SsaFunc, in_loop: Vec<bool>, header_id: SsaBl
                             else_args: else_args.clone(),
                             cold_else: cold_else
                         }
+                    }
+                }
+                SsaTerm.Switch { discr, cases, default_bb } => {
+                    let changed = default_bb == header_id
+                    let new_def = if default_bb == header_id { pre_id } else { default_bb }
+                    let new_cases: Vec<(u64, SsaBlockId)> = []
+                    for c in cases {
+                        if c.1 == header_id {
+                            changed = true
+                            new_cases.push((c.0, pre_id))
+                        } else {
+                            new_cases.push(c)
+                        }
+                    }
+                    if changed {
+                        f.blocks[bi].term = SsaTerm.Switch { discr: discr, cases: new_cases, default_bb: new_def }
                     }
                 }
                 _ => ()
@@ -870,6 +927,27 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
         bi += 1
     }
     let invariant: Vec<bool> = Vec.filled(table_size, false)
+    // Small in-loop constants count as invariant operands but are not hoisted
+    // themselves. `cheap_at` records where each one is defined.
+    let cheap: Vec<bool> = Vec.filled(table_size, false)
+    let cheap_at: Vec<(u64, u64)> = Vec.filled(table_size, (0, 0))
+    let cb: u64 = 0
+    while cb < n {
+        if cb < in_loop.len() && in_loop[cb] && cb != pre_idx {
+            let ci: u64 = 0
+            while ci < f.blocks[cb].insts.len() {
+                if licm_is_small_const(f.blocks[cb].insts[ci].op) {
+                    if f.blocks[cb].insts[ci].dst is Option.Some(d) {
+                        cheap[d.id.to_u64()] = true
+                        cheap_at[d.id.to_u64()] = (cb, ci)
+                        invariant[d.id.to_u64()] = true
+                    }
+                }
+                ci += 1
+            }
+        }
+        cb += 1
+    }
     // Fixed point: each round picks up instructions whose operands are all
     // outside the loop or already picked in an earlier round, so the
     // hoist list stays in dominance (definition-before-use) order.
@@ -890,8 +968,9 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
                 while ii < f.blocks[b].insts.len() {
                     if !picked[b][ii] {
                         let inst = f.blocks[b].insts[ii].clone()
-                        if licm_hoistable(inst.op.clone())
-                            && licm_operands_invariant(inst.op.clone(), def_block.clone(), in_loop.clone(), invariant.clone()) {
+                        if licm_hoistable(inst.op)
+                            && !licm_copies_cheap(inst.op, cheap)
+                            && licm_operands_invariant(inst.op, def_block, in_loop, invariant) {
                             picked[b][ii] = true
                             hoist_order.push((b, ii))
                             changed = true
@@ -910,8 +989,27 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
     }
     if hoist_order.len() == 0 { return 0 }
     // Append to the preheader in picked order, then strip from loop blocks.
-    for h in hoist_order.clone() {
+    // Small constants stay in the loop, so a hoisted user gets its own copy in
+    // the preheader; a loop copy left without users falls to later DCE.
+    inl_refresh_next_val(mut f)
+    let remat: Vec<SsaVal> = Vec.filled(table_size, SsaVal { id: 0 })
+    let remat_valid: Vec<bool> = Vec.filled(table_size, false)
+    for h in hoist_order {
         let inst = f.blocks[h.0].insts[h.1].clone()
+        for v in licm_operands(inst.op) {
+            let id = v.id.to_u64()
+            if id < table_size && cheap[id] && !remat_valid[id] {
+                let fresh = SsaVal { id: f.next_val }
+                f.next_val += 1
+                remat[id] = fresh
+                remat_valid[id] = true
+                let at_def = cheap_at[id]
+                let small = f.blocks[at_def.0].insts[at_def.1].clone()
+                small.dst = Option.Some(fresh)
+                f.blocks[pre_idx].insts.push(small)
+            }
+        }
+        inst.op = inl_remap_op(inst.op.clone(), remat, remat_valid, 0)
         f.blocks[pre_idx].insts.push(inst)
     }
     let b2: u64 = 0

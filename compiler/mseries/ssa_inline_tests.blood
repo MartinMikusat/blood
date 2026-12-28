@@ -260,5 +260,118 @@ test "mseries inline test_licm_hoists_64bit_consts_and_invariant_bin" {
     assert inl_t_def_block(f.clone(), 4) == 0
     assert inl_t_def_block(f.clone(), 6) == 0
     assert inl_t_def_block(f.clone(), 8) == 2
+    // The small constants (v5 = 3, v7 = 1) stay in the body; the hoisted add
+    // reads a preheader copy of v5.
+    assert inl_t_def_block(f.clone(), 5) == 2
+    assert inl_t_def_block(f.clone(), 7) == 2
     verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries inline test_licm_keeps_small_consts_in_loop" {
+    let f = inl_t_loop()
+    // Body: 0, 1, 16 and a 64-bit mixing constant, plus the induction step.
+    f.blocks[2].insts = [
+        inl_t_inst(4, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+        inl_t_inst(5, SsaTy.U64, SsaOp.ConstInt { val: 16 }),
+        inl_t_inst(6, SsaTy.U64, SsaOp.ConstInt { val: 0x9e37_79b9_7f4a_7c15 }),
+        inl_t_inst(7, SsaTy.U64, SsaOp.ConstInt { val: 1 }),
+        inl_t_inst(8, SsaTy.U64, SsaOp.Bin {
+            op: SsaBinOp.Add,
+            lhs: SsaVal { id: 2 },
+            rhs: SsaVal { id: 7 }
+        })
+    ]
+    f.blocks[3].term = SsaTerm.Return { val: Option.Some(SsaVal { id: 2 }) }
+    let stats = SsaOptStats {}
+    assert ssa_licm(mut f, mut stats) == 1
+    assert inl_t_def_block(f.clone(), 4) == 2
+    assert inl_t_def_block(f.clone(), 5) == 2
+    assert inl_t_def_block(f.clone(), 6) == 0
+    assert inl_t_def_block(f.clone(), 7) == 2
+    // Only the original zero and the large constant sit in the preheader.
+    assert f.blocks[0].insts.len() == 2
+    verify_ssa_func(f.clone(), true)?
+}
+
+/// One-block helper of 52 instructions that round-trips `x` through a slot.
+priv fn inl_t_slot_helper() -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let insts: Vec<SsaInst> = [
+        SsaInst {
+            dst: Option.None,
+            ty: SsaTy.U64,
+            op: SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 0 } },
+            facts: SsaFacts {}
+        },
+        inl_t_inst(1, SsaTy.U64, SsaOp.SlotLoad { slot: slot, offset: 0 })
+    ]
+    let last: u32 = 1
+    while last < 51 {
+        insts.push(inl_t_inst(last + 1, SsaTy.U64, SsaOp.Bin {
+            op: SsaBinOp.Add,
+            lhs: SsaVal { id: last },
+            rhs: SsaVal { id: 0 }
+        }))
+        last += 1
+    }
+    SsaFunc {
+        name: "slot_helper",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [SsaSlot { id: slot, ty: SsaTy.U64, size: 8, align: 8, no_alias: true }],
+        blocks: [inl_t_block(0, [], insts, SsaTerm.Return { val: Option.Some(SsaVal { id: last }) })],
+        next_val: last + 1
+    }
+}
+
+test "mseries inline test_inline_slot_helper_called_three_times" {
+    let insts: Vec<SsaInst> = []
+    let k: u32 = 0
+    while k < 3 {
+        insts.push(inl_t_inst(k + 1, SsaTy.U64, SsaOp.Call {
+            sym: "slot_helper",
+            args: [SsaVal { id: k }],
+            is_c_abi: false
+        }))
+        k += 1
+    }
+    let caller = SsaFunc {
+        name: "slot_caller",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [SsaSlot { id: SsaSlotId { id: 0 }, ty: SsaTy.U64, size: 8, align: 8, no_alias: true }],
+        blocks: [inl_t_block(0, [], insts, SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) })],
+        next_val: 4
+    }
+    let funcs: Vec<SsaFunc> = [caller, inl_t_slot_helper()]
+    let stats = SsaOptStats {}
+    assert ssa_inline_module(mut funcs, mut stats) == 3
+    assert inl_t_count_calls(funcs[0].clone(), "slot_helper") == 0
+    // The caller keeps its slot 0 and gains one distinct slot per inlined call.
+    assert funcs[0].slots.len() == 4
+    let si: u64 = 0
+    while si < funcs[0].slots.len() {
+        assert funcs[0].slots[si].id.id.to_u64() == si
+        si += 1
+    }
+    verify_ssa_func(funcs[0].clone(), true)?
+}
+
+test "mseries inline test_inline_skips_self_recursive_callee" {
+    let caller = inl_t_caller()
+    caller.blocks[2].insts[0].op = SsaOp.Call {
+        sym: "fact_rec",
+        args: [SsaVal { id: 2 }],
+        is_c_abi: false
+    }
+    let funcs: Vec<SsaFunc> = [caller, inl_t_recursive()]
+    let stats = SsaOptStats {}
+    assert ssa_inline_module(mut funcs, mut stats) == 0
+    assert inl_t_count_calls(funcs[0].clone(), "fact_rec") == 1
 }

@@ -12,6 +12,7 @@ pub struct MirOptStats {
     pub cold_traps_sunk: u64 = 0,
     pub copies_propagated: u64 = 0,
     pub dead_insts_removed: u64 = 0,
+    pub addr_folded: u64 = 0,
 }
 
 priv fn mir_opt_w(mut writes: Vec<u64>, r: MReg) {
@@ -354,6 +355,7 @@ priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
     match inst {
         MInst.MovImm { dst, .. } => is_dead_reg(dst, uses),
         MInst.CSet { dst, .. } => is_dead_reg(dst, uses),
+        MInst.LoadSlot { dst, .. } => is_dead_reg(dst, uses),
         MInst.AddrSlot { dst, .. } => is_dead_reg(dst, uses),
         MInst.AddrSym { dst, .. } => is_dead_reg(dst, uses),
         MInst.Mov { dst, src } => {
@@ -419,6 +421,55 @@ priv fn remove_dead(mut f: MirFunc, mut uses: Vec<u64>, mut stats: MirOptStats) 
         stats.dead_insts_removed += removed
         if removed == 0 { return }
     }
+}
+
+priv fn fold_addr_use(
+    inst: MInst, addr_has: Vec<bool>, addr_src: Vec<u32>, addr_delta: Vec<i64>,
+) -> Option<MInst> {
+    match inst {
+        MInst.Load { width, dst, base, offset } => {
+            let MReg.Virt { id } = base else { return .None }
+            let k = id.to_u64()
+            if k >= addr_has.len() || !addr_has[k] { return .None }
+            let new_off = offset + addr_delta[k]
+            if new_off < -256 || new_off > 255 { return .None }
+            return .Some(MInst.Load {
+                width: width, dst: dst, base: MReg.Virt { id: addr_src[k] }, offset: new_off,
+            })
+        }
+        MInst.Store { width, src, base, offset } => {
+            let MReg.Virt { id } = base else { return .None }
+            let k = id.to_u64()
+            if k >= addr_has.len() || !addr_has[k] { return .None }
+            let new_off = offset + addr_delta[k]
+            if new_off < -256 || new_off > 255 { return .None }
+            return .Some(MInst.Store {
+                width: width, src: src, base: MReg.Virt { id: addr_src[k] }, offset: new_off,
+            })
+        }
+        MInst.FLoad { dst, base, offset, is_f32 } => {
+            let MReg.Virt { id } = base else { return .None }
+            let k = id.to_u64()
+            if k >= addr_has.len() || !addr_has[k] { return .None }
+            let new_off = offset + addr_delta[k]
+            if new_off < -256 || new_off > 255 { return .None }
+            return .Some(MInst.FLoad {
+                dst: dst, base: MReg.Virt { id: addr_src[k] }, offset: new_off, is_f32: is_f32,
+            })
+        }
+        MInst.FStore { src, base, offset, is_f32 } => {
+            let MReg.Virt { id } = base else { return .None }
+            let k = id.to_u64()
+            if k >= addr_has.len() || !addr_has[k] { return .None }
+            let new_off = offset + addr_delta[k]
+            if new_off < -256 || new_off > 255 { return .None }
+            return .Some(MInst.FStore {
+                src: src, base: MReg.Virt { id: addr_src[k] }, offset: new_off, is_f32: is_f32,
+            })
+        }
+        _ => (),
+    }
+    .None
 }
 
 /// Fold single-definition constants across blocks, propagate single-definition
@@ -500,6 +551,37 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
             }
         }
         f.blocks[b].insts = cleaned
+    }
+
+    let addr_has = Vec.filled(nv, false)
+    let addr_src = Vec.filled(nv, 0u32)
+    let addr_delta = Vec.filled(nv, 0i64)
+    for b in 0..nb {
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i] is MInst.AluRI { op, dst: MReg.Virt { id: d }, lhs: MReg.Virt { id: s }, imm } {
+                let dk = d.to_u64()
+                let sk = s.to_u64()
+                if dk >= nv || sk >= nv || dk == sk || writes[dk] != 1 || writes[sk] != 1 { continue }
+                if imm > 4095 { continue }
+                if op == MAluOp.Add {
+                    addr_has[dk] = true
+                    addr_src[dk] = s
+                    addr_delta[dk] = imm.to_i64()
+                } else if op == MAluOp.Sub {
+                    addr_has[dk] = true
+                    addr_src[dk] = s
+                    addr_delta[dk] = 0i64 - imm.to_i64()
+                }
+            }
+        }
+    }
+    for b in 0..nb {
+        for i in 0..f.blocks[b].insts.len() {
+            if fold_addr_use(f.blocks[b].insts[i], addr_has, addr_src, addr_delta) is .Some(replacement) {
+                f.blocks[b].insts[i] = replacement.clone()
+                stats.addr_folded += 1
+            }
+        }
     }
 
     propagate_copies(mut f, writes, mut stats)
