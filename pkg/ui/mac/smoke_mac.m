@@ -5730,19 +5730,43 @@ static bool verify_mac_chrome(void) {
     CHROME_CHECK(blood_mac_window_state(0uLL) == 0uLL);
     CHROME_CHECK(blood_mac_window_titlebar_inset(0uLL) == 0.0);
 
-    // Titlebar configuration: one valid call, then every malformed input.
+    // Exercise the exact capacity with nonempty rectangles.
     const uint32_t tb_flags = BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM | BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS;
-    const float excl[4] = { 200.0f, 40.0f, 80.0f, 20.0f };
+    float rects[(BLOOD_MAC_TITLEBAR_MAX_RECTS + 1u) * 4u];
+    for (size_t i = 0; i <= BLOOD_MAC_TITLEBAR_MAX_RECTS; ++i) {
+        rects[4 * i] = (float)i;
+        rects[4 * i + 1] = 8.0f;
+        rects[4 * i + 2] = 1.0f;
+        rects[4 * i + 3] = 24.0f;
+    }
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, rects, BLOOD_MAC_TITLEBAR_MAX_RECTS * 4uLL) == 1uLL);
+
+    // Probe the same bar and exclusion (at y = 50, below AppKit's 32pt native titlebar strip)
+    // before and after each rejection, without restoring them.
+    const float bar_excl[4] = { 200.0f, 40.0f, 80.0f, 20.0f };
     const float neg_w[4] = { 200.0f, 40.0f, -80.0f, 20.0f };
     const float neg_h[4] = { 200.0f, 40.0f, 80.0f, -20.0f };
-    static const float too_many[(BLOOD_MAC_TITLEBAR_MAX_RECTS + 1u) * 4u] = { 0 };
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, excl, 4uLL) == 1uLL);
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, excl, 1uLL) == 0uLL);
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, neg_w, 4uLL) == 0uLL);
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, neg_h, 4uLL) == 0uLL);
-    CHROME_CHECK(blood_mac_set_titlebar(host, NAN, tb_flags, excl, 4uLL) == 0uLL);
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, 0x8000u, excl, 4uLL) == 0uLL);
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, too_many, (BLOOD_MAC_TITLEBAR_MAX_RECTS + 1uLL) * 4uLL) == 0uLL);
+    const struct {
+        float height;
+        uint32_t flags;
+        const float *data;
+        uint64_t count;
+    } rejected[] = {
+        { NAN, tb_flags, NULL, 0uLL },
+        { 12.0f, tb_flags, neg_w, 4uLL },
+        { 12.0f, tb_flags, neg_h, 4uLL },
+        { 12.0f, 0x8000u, NULL, 0uLL },
+        { 12.0f, tb_flags, rects, 3uLL },
+        { 12.0f, tb_flags, rects, (BLOOD_MAC_TITLEBAR_MAX_RECTS + 1uLL) * 4uLL },
+    };
+    CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, bar_excl, 4uLL) == 1uLL);
+    for (size_t i = 0; ; ++i) {
+        CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 120.0, 50.0, 3)));
+        CHROME_CHECK(chrome_click_blood(chrome_click(host, w, 240.0, 50.0, 3), 240.0, 50.0));
+        if (i == sizeof(rejected) / sizeof(rejected[0])) break;
+        CHROME_CHECK(blood_mac_set_titlebar(host, rejected[i].height, rejected[i].flags,
+                                            rejected[i].data, rejected[i].count) == 0uLL);
+    }
 
     // No press is in flight, so there is no gesture to hand to AppKit.
     CHROME_CHECK(blood_mac_window_begin_move(host) == 0uLL);
@@ -5768,6 +5792,7 @@ static bool verify_mac_chrome(void) {
 
     // Hit geometry at y = 50, below AppKit's own titlebar strip. A triple click latches the titlebar
     // gesture without zooming or starting a native window drag that synthetic events cannot finish.
+    const float excl[4] = { 200.0f, 40.0f, 80.0f, 20.0f };
     CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, excl, 4uLL) == 1uLL);
     CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 120.0, 50.0, 3)));
     // The exclusion rect and the content below the bar keep their gestures and never zoom.
