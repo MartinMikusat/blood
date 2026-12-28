@@ -5729,6 +5729,18 @@ static bool verify_mac_chrome(void) {
     // An invalid handle fails closed.
     CHROME_CHECK(blood_mac_window_state(0uLL) == 0uLL);
     CHROME_CHECK(blood_mac_window_titlebar_inset(0uLL) == 0.0);
+    CHROME_CHECK(blood_ui_set_cursor(0uLL, UI_CURSOR_POINTER) == 0uLL);
+
+    for (uint32_t kind = UI_CURSOR_DEFAULT; kind <= UI_CURSOR_RESIZE_NS; ++kind) {
+        CHROME_CHECK(blood_ui_set_cursor(host, kind) == 1uLL);
+#ifdef UI_METAL_TEST
+        CHROME_CHECK(ui_shell_test_cursor_kind(host) == kind);
+#endif
+    }
+    CHROME_CHECK(blood_ui_set_cursor(host, UI_CURSOR_DEFAULT) == 1uLL);
+#ifdef UI_METAL_TEST
+    CHROME_CHECK(ui_shell_test_cursor_kind(host) == UI_CURSOR_DEFAULT);
+#endif
 
     // Exercise the exact capacity with nonempty rectangles.
     const uint32_t tb_flags = BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM | BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS;
@@ -5739,7 +5751,14 @@ static bool verify_mac_chrome(void) {
         rects[4 * i + 2] = 1.0f;
         rects[4 * i + 3] = 24.0f;
     }
-    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, rects, BLOOD_MAC_TITLEBAR_MAX_RECTS * 4uLL) == 1uLL);
+    float *last = &rects[(BLOOD_MAC_TITLEBAR_MAX_RECTS - 1u) * 4u];
+    last[0] = 300.0f;
+    last[1] = 40.0f;
+    last[2] = 60.0f;
+    last[3] = 20.0f;
+    CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, rects, BLOOD_MAC_TITLEBAR_MAX_RECTS * 4uLL) == 1uLL);
+    CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 120.0, 50.0, 3)));
+    CHROME_CHECK(chrome_click_blood(chrome_click(host, w, 330.0, 50.0, 3), 330.0, 50.0));
 
     // Probe the same bar and exclusion (at y = 50, below AppKit's 32pt native titlebar strip)
     // before and after each rejection, without restoring them.
@@ -5792,8 +5811,7 @@ static bool verify_mac_chrome(void) {
 
     // Hit geometry at y = 50, below AppKit's own titlebar strip. A triple click latches the titlebar
     // gesture without zooming or starting a native window drag that synthetic events cannot finish.
-    const float excl[4] = { 200.0f, 40.0f, 80.0f, 20.0f };
-    CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, excl, 4uLL) == 1uLL);
+    CHROME_CHECK(blood_mac_set_titlebar(host, 64.0f, tb_flags, bar_excl, 4uLL) == 1uLL);
     CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 120.0, 50.0, 3)));
     // The exclusion rect and the content below the bar keep their gestures and never zoom.
     CHROME_CHECK(chrome_click_blood(chrome_click(host, w, 240.0, 50.0, 2), 240.0, 50.0));
