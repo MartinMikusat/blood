@@ -274,9 +274,23 @@ pub fn ssa_op_is_semantic(op: SsaOp) -> bool {
 
 priv struct SsaDefs {
     // 0 undefined, 1 function parameter, 2 block parameter, 3 instruction.
+    priv sparse: bool
     priv def_kind: Vec<u8>
     priv def_block: Vec<u64>
     priv def_inst: Vec<u64>
+    priv sparse_map: Map<u32, (u8, u64, u64)>
+}
+
+priv struct SsaBlockLookup {
+    priv sparse: bool
+    priv dense: Vec<u64>
+    priv sparse_map: Map<u32, u64>
+}
+
+priv struct SsaSlotLookup {
+    priv sparse: bool
+    priv dense: Vec<bool>
+    priv sparse_set: Set<u32>
 }
 
 priv fn ssa_verify_fail(func: str, msg: str) fails { SsaVerifyError } {
@@ -284,6 +298,13 @@ priv fn ssa_verify_fail(func: str, msg: str) fails { SsaVerifyError } {
 }
 
 priv fn ssa_record_def(func: str, mut defs: SsaDefs, val: SsaVal, kind: u8, block: u64, inst: u64) fails { SsaVerifyError } {
+    if defs.sparse {
+        if defs.sparse_map.lookup(val.id) is .Some(_) {
+            ssa_verify_fail(func, "duplicate SSA value definition")?
+        }
+        defs.sparse_map.insert(val.id, (kind, block, inst))
+        return
+    }
     let i = val.id.to_u64()
     if defs.def_kind[i] != 0 { ssa_verify_fail(func, "duplicate SSA value definition")? }
     defs.def_kind[i] = kind
@@ -291,8 +312,37 @@ priv fn ssa_record_def(func: str, mut defs: SsaDefs, val: SsaVal, kind: u8, bloc
     defs.def_inst[i] = inst
 }
 
-priv fn ssa_target_index(func: str, block_idx: Vec<u64>, n: u64, id: SsaBlockId) -> u64 fails { SsaVerifyError } {
-    let i = optp_block_index(block_idx, id, n)
+priv fn ssa_build_block_lookup(f: SsaFunc) -> SsaBlockLookup fails { SsaVerifyError } {
+    let n = f.blocks.len()
+    let max_id: u64 = 0
+    for i in 0..n {
+        let bid = f.blocks[i].id.id.to_u64() + 1
+        if bid > max_id { max_id = bid }
+    }
+    if max_id > 65536 && max_id > n * 16 {
+        let m = Map.with_capacity<u32, u64>(n)
+        for i in 0..n {
+            let id = f.blocks[i].id.id
+            if m.lookup(id) is .Some(_) { ssa_verify_fail(f.name, "duplicate block id")? }
+            m.insert(id, i)
+        }
+        return SsaBlockLookup { sparse: true, dense: [], sparse_map: m }
+    }
+    let dense: Vec<u64> = Vec.filled(max_id, n)
+    for i in 0..n {
+        let bid = f.blocks[i].id.id.to_u64()
+        if dense[bid] != n { ssa_verify_fail(f.name, "duplicate block id")? }
+        dense[bid] = i
+    }
+    SsaBlockLookup { sparse: false, dense: dense, sparse_map: Map.new() }
+}
+
+priv fn ssa_target_index(func: str, block_idx: SsaBlockLookup, n: u64, id: SsaBlockId) -> u64 fails { SsaVerifyError } {
+    if block_idx.sparse {
+        if block_idx.sparse_map.lookup(id.id) is .Some(i) { return i }
+        fail SsaVerifyError { func: func.clone(), msg: "branch target block does not exist" }
+    }
+    let i = optp_block_index(block_idx.dense, id, n)
     if i < n { return i }
     fail SsaVerifyError { func: func.clone(), msg: "branch target block does not exist" }
 }
@@ -305,9 +355,37 @@ priv fn ssa_slot_table_size(slots: Vec<SsaSlot>) -> u64 {
     size
 }
 
-priv fn ssa_check_slot(func: str, slot_exists: Vec<bool>, id: SsaSlotId) fails { SsaVerifyError } {
+priv fn ssa_build_slot_lookup(func: str, slots: Vec<SsaSlot>) -> SsaSlotLookup fails { SsaVerifyError } {
+    let n = slots.len()
+    let max_id: u64 = 0
+    for slot in slots {
+        let sid = slot.id.id.to_u64() + 1
+        if sid > max_id { max_id = sid }
+    }
+    if max_id > 65536 && max_id > n * 16 {
+        let s = Set.new<u32>()
+        for slot in slots {
+            if s.contains(slot.id.id) { ssa_verify_fail(func, "duplicate slot id")? }
+            s.insert(slot.id.id)
+        }
+        return SsaSlotLookup { sparse: true, dense: [], sparse_set: s }
+    }
+    let dense: Vec<bool> = Vec.filled(max_id, false)
+    for slot in slots {
+        let i = slot.id.id.to_u64()
+        if dense[i] { ssa_verify_fail(func, "duplicate slot id")? }
+        dense[i] = true
+    }
+    SsaSlotLookup { sparse: false, dense: dense, sparse_set: Set.new() }
+}
+
+priv fn ssa_check_slot(func: str, slot_exists: SsaSlotLookup, id: SsaSlotId) fails { SsaVerifyError } {
+    if slot_exists.sparse {
+        if !slot_exists.sparse_set.contains(id.id) { ssa_verify_fail(func, "slot id does not exist")? }
+        return
+    }
     let i = id.id.to_u64()
-    if i >= slot_exists.len() || !slot_exists[i] { ssa_verify_fail(func, "slot id does not exist")? }
+    if i >= slot_exists.dense.len() || !slot_exists.dense[i] { ssa_verify_fail(func, "slot id does not exist")? }
 }
 
 priv fn ssa_check_use(
@@ -318,16 +396,27 @@ priv fn ssa_check_use(
     defs: SsaDefs,
     dom: SsaDomTree,
 ) fails { SsaVerifyError } {
-    let i = val.id.to_u64()
-    if i >= defs.def_kind.len() || defs.def_kind[i] == 0 {
-        ssa_verify_fail(func, "use of undefined SSA value")?
-        return
+    let kind: u8 = 0
+    let db: u64 = 0
+    let di: u64 = 0
+    if defs.sparse {
+        match defs.sparse_map.lookup(val.id) {
+            .Some(entry) => { kind = entry.0; db = entry.1; di = entry.2 }
+            .None => { ssa_verify_fail(func, "use of undefined SSA value")?; return }
+        }
+    } else {
+        let i = val.id.to_u64()
+        if i >= defs.def_kind.len() || defs.def_kind[i] == 0 {
+            ssa_verify_fail(func, "use of undefined SSA value")?
+            return
+        }
+        kind = defs.def_kind[i]
+        db = defs.def_block[i]
+        di = defs.def_inst[i]
     }
-    let kind = defs.def_kind[i]
     if kind == 1 { return }
-    let db = defs.def_block[i]
     if db == use_block {
-        if kind == 3 && defs.def_inst[i] >= use_inst {
+        if kind == 3 && di >= use_inst {
             ssa_verify_fail(func, "SSA value used before its definition")?
         }
     } else if !ssa_dominates(dom, db, use_block) {
@@ -342,7 +431,7 @@ priv fn ssa_verify_op(
     use_inst: u64,
     defs: SsaDefs,
     dom: SsaDomTree,
-    slot_exists: Vec<bool>,
+    slot_exists: SsaSlotLookup,
 ) fails { SsaVerifyError } {
     match node {
         SsaOp.ConstInt { .. } => ()
@@ -434,16 +523,44 @@ priv fn ssa_dominates(tree: SsaDomTree, def_b: u64, use_b: u64) -> bool {
 pub fn verify_ssa_func(f: SsaFunc, allow_semantic: bool) fails { SsaVerifyError } {
     let n = f.blocks.len()
     if n == 0 { ssa_verify_fail(f.name, "function has no blocks")? }
-    let block_idx = optp_block_indices(f)
-    // A duplicate overwrites the first block's index.
-    for i in 0..n {
-        if block_idx[f.blocks[i].id.id.to_u64()] != i { ssa_verify_fail(f.name, "duplicate block id")? }
+    let block_idx = ssa_build_block_lookup(f)?
+    let max_def: u64 = 0
+    let def_count: u64 = f.params.len()
+    for p in f.params {
+        let v = p.val.id.to_u64() + 1
+        if v > max_def { max_def = v }
     }
-    let size = optp_table_size(f)
-    let defs = SsaDefs {
-        def_kind: Vec.filled(size, 0),
-        def_block: Vec.filled(size, 0),
-        def_inst: Vec.filled(size, 0)
+    for b in 0..n {
+        def_count += f.blocks[b].params.len()
+        for p in f.blocks[b].params {
+            let v = p.val.id.to_u64() + 1
+            if v > max_def { max_def = v }
+        }
+        for inst in f.blocks[b].insts {
+            if inst.dst is .Some(dv) {
+                def_count += 1
+                let v = dv.id.to_u64() + 1
+                if v > max_def { max_def = v }
+            }
+        }
+    }
+    let use_sparse = max_def > 65536 && max_def > def_count * 16
+    let defs = if use_sparse {
+        SsaDefs {
+            sparse: true,
+            def_kind: [],
+            def_block: [],
+            def_inst: [],
+            sparse_map: Map.with_capacity(def_count)
+        }
+    } else {
+        SsaDefs {
+            sparse: false,
+            def_kind: Vec.filled(max_def, 0),
+            def_block: Vec.filled(max_def, 0),
+            def_inst: Vec.filled(max_def, 0),
+            sparse_map: Map.new()
+        }
     }
     for p in f.params { ssa_record_def(f.name, mut defs, p.val, 1, 0, 0)? }
     for b in 0..n {
@@ -454,12 +571,7 @@ pub fn verify_ssa_func(f: SsaFunc, allow_semantic: bool) fails { SsaVerifyError 
             }
         }
     }
-    let slot_exists: Vec<bool> = Vec.filled(ssa_slot_table_size(f.slots), false)
-    for slot in f.slots {
-        let i = slot.id.id.to_u64()
-        if slot_exists[i] { ssa_verify_fail(f.name, "duplicate slot id")? }
-        slot_exists[i] = true
-    }
+    let slot_exists = ssa_build_slot_lookup(f.name, f.slots)?
     let succs: Vec<Vec<u64>> = Vec.with_capacity(n)
     let preds: Vec<Vec<u64>> = Vec.with_capacity(n)
     for i in 0..n {
