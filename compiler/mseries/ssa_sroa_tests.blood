@@ -1,0 +1,309 @@
+/// Tests for scalar replacement of aggregates.
+namespace blood.mseries
+
+priv fn sroa_t_v(id: u32) -> SsaVal { SsaVal { id: id } }
+
+priv fn sroa_t_s(id: u32) -> SsaSlotId { SsaSlotId { id: id } }
+
+priv fn sroa_t_inst(dst: u32, ty: SsaTy, op: SsaOp) -> SsaInst {
+    SsaInst { dst: Option.Some(sroa_t_v(dst)), ty: ty, op: op.clone(), facts: SsaFacts {} }
+}
+
+priv fn sroa_t_void(op: SsaOp) -> SsaInst {
+    SsaInst { dst: Option.None, ty: SsaTy.Unit, op: op.clone(), facts: SsaFacts {} }
+}
+
+priv fn sroa_t_store(slot: u32, offset: u64, val: u32) -> SsaInst {
+    sroa_t_void(SsaOp.SlotStore { slot: sroa_t_s(slot), offset: offset, val: sroa_t_v(val) })
+}
+
+priv fn sroa_t_load(dst: u32, ty: SsaTy, slot: u32, offset: u64) -> SsaInst {
+    sroa_t_inst(dst, ty, SsaOp.SlotLoad { slot: sroa_t_s(slot), offset: offset })
+}
+
+priv fn sroa_t_addr(dst: u32, slot: u32) -> SsaInst {
+    sroa_t_inst(dst, SsaTy.Ptr, SsaOp.SlotAddr { slot: sroa_t_s(slot) })
+}
+
+priv fn sroa_t_const(dst: u32, val: u64) -> SsaInst {
+    sroa_t_inst(dst, SsaTy.U64, SsaOp.ConstInt { val: val })
+}
+
+priv fn sroa_t_add(dst: u32, lhs: u32, rhs: u32) -> SsaInst {
+    sroa_t_inst(dst, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sroa_t_v(lhs), rhs: sroa_t_v(rhs) })
+}
+
+priv fn sroa_t_copy(dst: u32, src: u32, len: u32) -> SsaInst {
+    sroa_t_void(SsaOp.Memcpy { dst: sroa_t_v(dst), src: sroa_t_v(src), len: sroa_t_v(len) })
+}
+
+priv fn sroa_t_agg(id: u32, size: u64) -> SsaSlot {
+    SsaSlot { id: sroa_t_s(id), ty: SsaTy.Agg { size: size, align: 8 }, size: size, align: 8, no_alias: false }
+}
+
+/// One-block function whose parameters are values `0..param_tys.len()`.
+priv fn sroa_t_func(
+    param_tys: Vec<SsaTy>,
+    slots: Vec<SsaSlot>,
+    insts: Vec<SsaInst>,
+    ret_ty: SsaTy,
+    ret: u32,
+) -> SsaFunc {
+    let params: Vec<SsaBlockParam> = []
+    let id: u32 = 0
+    for ty in param_tys {
+        params.push(SsaBlockParam { val: sroa_t_v(id), ty: ty })
+        id += 1
+    }
+    SsaFunc {
+        name: "sroa",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: params,
+        ret_ty: ret_ty,
+        slots: slots.clone(),
+        blocks: [SsaBlock {
+            id: SsaBlockId { id: 0 },
+            params: [],
+            insts: insts.clone(),
+            term: SsaTerm.Return { val: Option.Some(sroa_t_v(ret)) }
+        }],
+        next_val: 0
+    }
+}
+
+priv fn sroa_t_mem_ops(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                SsaOp.SlotLoad { .. } => n += 1
+                SsaOp.SlotStore { .. } => n += 1
+                SsaOp.SlotAddr { .. } => n += 1
+                SsaOp.Memcpy { .. } => n += 1
+                _ => ()
+            }
+        }
+    }
+    n
+}
+
+priv fn sroa_t_bin_count(f: SsaFunc, want: SsaBinOp) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.Bin { op: bop, .. } {
+                if bop == want { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+/// Follows copies and casts from `id` back to the value they started from.
+/// Each source is defined earlier in the block, so one reverse walk suffices.
+priv fn sroa_t_origin(f: SsaFunc, id: u32) -> u32 {
+    let cur = id
+    let i = f.blocks[0].insts.len()
+    while i > 0 {
+        i -= 1
+        let inst = f.blocks[0].insts[i].clone()
+        if inst.dst is Option.Some(d) {
+            if d.id == cur {
+                match inst.op {
+                    SsaOp.Copy { src } => cur = src.id
+                    SsaOp.Cast { src, .. } => cur = src.id
+                    _ => return cur
+                }
+            }
+        }
+    }
+    cur
+}
+
+test "mseries sroa splits a copied 32-byte struct into promotable lanes" {
+    let f = sroa_t_func(
+        [SsaTy.U64, SsaTy.U64, SsaTy.U64, SsaTy.U64],
+        [sroa_t_agg(0, 32), sroa_t_agg(1, 32)],
+        [
+            sroa_t_store(0, 0, 0),
+            sroa_t_store(0, 8, 1),
+            sroa_t_store(0, 16, 2),
+            sroa_t_store(0, 24, 3),
+            sroa_t_addr(4, 0),
+            sroa_t_addr(5, 1),
+            sroa_t_const(6, 32),
+            sroa_t_copy(5, 4, 6),
+            sroa_t_load(7, SsaTy.U64, 1, 0),
+            sroa_t_load(8, SsaTy.U64, 1, 8),
+            // The last two fields are read through the slot address.
+            sroa_t_inst(9, SsaTy.U64, SsaOp.Load { ptr: sroa_t_v(5), offset: 16 }),
+            sroa_t_const(10, 24),
+            sroa_t_inst(11, SsaTy.Ptr, SsaOp.Bin { op: SsaBinOp.Add, lhs: sroa_t_v(5), rhs: sroa_t_v(10) }),
+            sroa_t_inst(12, SsaTy.U64, SsaOp.Load { ptr: sroa_t_v(11), offset: 0 }),
+            sroa_t_add(13, 7, 8),
+            sroa_t_add(14, 13, 9),
+            sroa_t_add(15, 14, 12)
+        ],
+        SsaTy.U64,
+        15
+    )
+    verify_ssa_func(f, false)?
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 2
+    assert f.slots.len() == 8
+    verify_ssa_func(f, false)?
+    assert ssa_promote_slots(mut f, mut stats) == 8
+    verify_ssa_func(f, false)?
+    assert f.slots.len() == 0
+    assert sroa_t_mem_ops(f) == 0
+    assert sroa_t_origin(f, 7) == 0
+    assert sroa_t_origin(f, 8) == 1
+    assert sroa_t_origin(f, 9) == 2
+    assert sroa_t_origin(f, 12) == 3
+}
+
+test "mseries sroa keeps the tag and payload of a copied option" {
+    let f = sroa_t_func(
+        [SsaTy.Bool, SsaTy.U64],
+        [sroa_t_agg(0, 16), sroa_t_agg(1, 16)],
+        [
+            sroa_t_store(0, 0, 0),
+            sroa_t_store(0, 8, 1),
+            sroa_t_addr(2, 0),
+            sroa_t_addr(3, 1),
+            sroa_t_const(4, 16),
+            sroa_t_copy(3, 2, 4),
+            sroa_t_load(5, SsaTy.Bool, 1, 0),
+            sroa_t_load(6, SsaTy.U64, 1, 8),
+            sroa_t_const(7, 0),
+            sroa_t_inst(8, SsaTy.U64, SsaOp.Select { cond: sroa_t_v(5), then_v: sroa_t_v(6), else_v: sroa_t_v(7) })
+        ],
+        SsaTy.U64,
+        8
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 2
+    assert f.slots.len() == 4
+    verify_ssa_func(f, false)?
+    // Nothing wider ever fills the tag lane, so no merge is needed.
+    assert sroa_t_bin_count(f, SsaBinOp.Or) == 0
+    assert ssa_promote_slots(mut f, mut stats) == 4
+    verify_ssa_func(f, false)?
+    assert sroa_t_mem_ops(f) == 0
+    assert sroa_t_origin(f, 5) == 0
+    assert sroa_t_origin(f, 6) == 1
+}
+
+test "mseries sroa merges a narrow store into a lane filled by a wider copy" {
+    // *p is copied in, its low u32 is overwritten, and the result is copied out:
+    // the four bytes above the store must survive.
+    let f = sroa_t_func(
+        [SsaTy.Ptr, SsaTy.U32],
+        [sroa_t_agg(0, 16)],
+        [
+            sroa_t_addr(2, 0),
+            sroa_t_const(3, 16),
+            sroa_t_copy(2, 0, 3),
+            sroa_t_store(0, 0, 1),
+            sroa_t_copy(0, 2, 3)
+        ],
+        SsaTy.Ptr,
+        0
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 1
+    verify_ssa_func(f, false)?
+    assert sroa_t_bin_count(f, SsaBinOp.And) == 1
+    assert sroa_t_bin_count(f, SsaBinOp.Or) == 1
+    assert ssa_promote_slots(mut f, mut stats) == 2
+    verify_ssa_func(f, false)?
+    assert sroa_t_mem_ops(f) == 0
+}
+
+test "mseries sroa leaves a slot whose address reaches a call" {
+    let f = sroa_t_func(
+        [SsaTy.U64],
+        [sroa_t_agg(0, 16)],
+        [
+            sroa_t_store(0, 0, 0),
+            sroa_t_store(0, 8, 0),
+            sroa_t_addr(1, 0),
+            sroa_t_void(SsaOp.Call { sym: "sink", args: [sroa_t_v(1)], is_c_abi: false }),
+            sroa_t_load(2, SsaTy.U64, 0, 8)
+        ],
+        SsaTy.U64,
+        2
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 0
+    verify_ssa_func(f, false)?
+    assert f.slots.len() == 1
+    assert sroa_t_mem_ops(f) == 4
+}
+
+test "mseries sroa leaves a slot accessed inside a lane" {
+    let f = sroa_t_func(
+        [SsaTy.U32],
+        [sroa_t_agg(0, 16)],
+        [
+            sroa_t_store(0, 0, 0),
+            sroa_t_store(0, 4, 0),
+            sroa_t_load(1, SsaTy.U32, 0, 4)
+        ],
+        SsaTy.U32,
+        1
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 0
+    verify_ssa_func(f, false)?
+    assert f.slots.len() == 1
+    assert sroa_t_mem_ops(f) == 3
+}
+
+test "mseries sroa gives an all-f64 lane a float slot and rejects mixed lanes" {
+    let pure = sroa_t_func(
+        [SsaTy.F64],
+        [sroa_t_agg(0, 16)],
+        [sroa_t_store(0, 8, 0), sroa_t_load(1, SsaTy.F64, 0, 8)],
+        SsaTy.F64,
+        1
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut pure, mut stats) == 1
+    verify_ssa_func(pure, false)?
+    // Only the accessed lane gets storage.
+    assert pure.slots.len() == 1
+    assert pure.slots[0].ty == SsaTy.F64
+
+    let mixed = sroa_t_func(
+        [SsaTy.F64],
+        [sroa_t_agg(0, 16)],
+        [sroa_t_store(0, 8, 0), sroa_t_load(1, SsaTy.U64, 0, 8)],
+        SsaTy.U64,
+        1
+    )
+    assert ssa_sroa(mut mixed, mut stats) == 0
+    verify_ssa_func(mixed, false)?
+}
+
+test "mseries sroa keeps a narrow pointer load of a scalar slot" {
+    // Promotion would turn a U8 slot load of a U64 slot into an untruncated copy.
+    let f = sroa_t_func(
+        [SsaTy.U64],
+        [SsaSlot { id: sroa_t_s(0), ty: SsaTy.U64, size: 8, align: 8, no_alias: false }],
+        [
+            sroa_t_store(0, 0, 0),
+            sroa_t_addr(1, 0),
+            sroa_t_inst(2, SsaTy.U8, SsaOp.Load { ptr: sroa_t_v(1), offset: 0 })
+        ],
+        SsaTy.U8,
+        2
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 0
+    assert sroa_t_mem_ops(f) == 2
+    assert ssa_promote_slots(mut f, mut stats) == 0
+    verify_ssa_func(f, false)?
+}

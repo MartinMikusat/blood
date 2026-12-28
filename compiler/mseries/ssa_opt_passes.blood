@@ -141,15 +141,20 @@ priv fn optp_has_switch(f: SsaFunc) -> bool {
     false
 }
 
-/// Splits every `Switch` edge through a fresh single-predecessor trampoline
-/// block ending in `Jump { target, args: [] }`, so multi-block mem2reg can
-/// append edge args on the trampoline's `Jump` instead of the arg-less
-/// `Switch`. Cases of one switch sharing a target share its trampoline;
-/// trampolines are appended after the original blocks, so original indices
-/// stay put. `ssa_simplify_cfg` threads any trampoline left with no args.
+/// Splits `Switch` edges into join targets through a fresh
+/// single-predecessor trampoline block ending in `Jump { target, args: [] }`,
+/// so multi-block mem2reg can append edge args on the trampoline's `Jump`
+/// instead of the arg-less `Switch`. A target with a single predecessor
+/// never gains a block param in `optp_promote_one` (it only sets
+/// `needs_param[b]` when `preds[b].len() > 1`), so edges to such targets
+/// keep pointing straight at the target and get no trampoline. Cases of one
+/// switch sharing a target share its trampoline; trampolines are appended
+/// after the original blocks, so original indices stay put.
+/// `ssa_simplify_cfg` threads any trampoline left with no args.
 priv fn optp_split_switch_edges(mut f: SsaFunc) {
     if !optp_has_switch(f) { return }
     let orig_n = f.blocks.len()
+    let orig_preds = optp_preds_from(orig_n, optp_succs(f))
     let next_id: u32 = 0
     let bi: u64 = 0
     while bi < orig_n {
@@ -165,10 +170,20 @@ priv fn optp_split_switch_edges(mut f: SsaFunc) {
         if term is SsaTerm.Switch { discr, cases, default_bb } {
             let new_cases: Vec<(u64, SsaBlockId)> = []
             for case in cases {
-                let tramp = optp_switch_tramp(mut links, mut fresh, mut next_id, bi, case.1)
-                new_cases.push((case.0, tramp))
+                let ti = optp_block_index(f.blocks, case.1)
+                let dest = if ti < orig_n && orig_preds[ti].len() > 1 {
+                    optp_switch_tramp(mut links, mut fresh, mut next_id, bi, case.1)
+                } else {
+                    case.1
+                }
+                new_cases.push((case.0, dest))
             }
-            let tramp_default = optp_switch_tramp(mut links, mut fresh, mut next_id, bi, default_bb)
+            let di = optp_block_index(f.blocks, default_bb)
+            let tramp_default = if di < orig_n && orig_preds[di].len() > 1 {
+                optp_switch_tramp(mut links, mut fresh, mut next_id, bi, default_bb)
+            } else {
+                default_bb
+            }
             f.blocks[bi].term = SsaTerm.Switch { discr: discr, cases: new_cases, default_bb: tramp_default }
         }
         bi += 1
@@ -810,10 +825,10 @@ priv fn optp_drop_write_only_slot(mut f: SsaFunc, sid: SsaSlotId) {
 /// Scalar slot promotion (mem2reg). Returns the number of promoted slots.
 pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
-    // Split Switch edges before building succs/preds/order so every edge
-    // into a potential parameter block is a Jump/Branch carrying args.
-    // Trampolines have no slot ops, so single-block promotion is unaffected.
-    optp_split_switch_edges(mut f)
+    // `Switch` edges are split lazily below, only when an eligible
+    // multi-block slot actually needs a parameter edge. Splitting up front
+    // inflated the block count fed into the O(B^2) dominator passes on
+    // match-heavy functions with no multi-block slots to promote.
     let n = f.blocks.len()
     let succs = optp_succs(f)
     let preds = optp_preds_from(n, succs.clone())
@@ -867,7 +882,9 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let slots = f.slots.clone()
     let promoted: u64 = 0
     let promoted_ids: Vec<SsaSlotId> = []
-    let multi_promoted: u64 = 0
+    // First pass: write-only and single-block slots. Neither touches CFG
+    // edges, so neither needs `Switch` edges split first.
+    let multi_slots: Vec<SsaSlot> = []
     for slot in slots {
         let sid = slot.id
         let k = sid.id.to_u64()
@@ -882,12 +899,29 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             optp_promote_single_block(mut f, sid, slot.ty, only_blk[k])
             promoted += 1
             promoted_ids.push(sid)
-        } else if multi_promoted < 32 {
-            optp_promote_one(mut f, sid, slot.ty, preds.clone(), order.clone(), reachable.clone(), n)
-            promoted += 1
-            multi_promoted += 1
-            promoted_ids.push(sid)
+        } else {
+            multi_slots.push(slot)
         }
+    }
+    // Only split `Switch` edges when a multi-block slot is actually going
+    // to be promoted, then rebuild the CFG facts on the split graph
+    // (trampolines carry no slot ops, so the scan above stays valid).
+    if multi_slots.len() > 0 && optp_has_switch(f) {
+        optp_split_switch_edges(mut f)
+        n = f.blocks.len()
+        let succs2 = optp_succs(f)
+        preds = optp_preds_from(n, succs2.clone())
+        let ord2 = optp_reachable_order(n, succs2)
+        order = ord2.0
+        reachable = ord2.1
+    }
+    let multi_promoted: u64 = 0
+    for slot in multi_slots {
+        if multi_promoted >= 32 { continue }
+        optp_promote_one(mut f, slot.id, slot.ty, preds.clone(), order.clone(), reachable.clone(), n)
+        promoted += 1
+        multi_promoted += 1
+        promoted_ids.push(slot.id)
     }
     if promoted_ids.len() > 0 {
         let kept: Vec<SsaSlot> = []
@@ -1491,6 +1525,20 @@ priv fn optp_bounds_proved(
 pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let _ = stats
     if f.blocks.len() == 0 { return 0 }
+    // With no checkable ops the O(B^2) dominator/guard work below cannot
+    // prove anything, so skip it.
+    let has_checkable = false
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                SsaOp.BoundsCheck { .. } => has_checkable = true
+                SsaOp.CheckedAdd { .. } => has_checkable = true
+                SsaOp.CheckedSub { .. } => has_checkable = true
+                _ => ()
+            }
+        }
+    }
+    if !has_checkable { return 0 }
     let n = f.blocks.len()
     let succs = optp_succs(f)
     let preds = optp_preds_from(n, succs)
@@ -1619,6 +1667,7 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
 /// Runs the full Stage 2 optimization pipeline when `optimize` is set.
 pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
     if optimize {
+        let _ = ssa_sroa(mut f, mut stats)
         let _ = ssa_promote_slots(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)

@@ -6,8 +6,7 @@
 /// `MFReg.Phys` ids are ARM64 FP/SIMD register numbers `0..31`. Virtual ids `0..next_vreg` and
 /// `0..next_vfreg` are dense and are what the allocator removes.
 ///
-/// `X18` is Apple's reserved platform register and `X16`/`X17` (`V30`/`V31`) are this module's
-/// spill scratch: input MIR must leave those four alone, and the verifier rejects `X18` outright.
+/// Input MIR leaves X16, X17 and V29..V31 free for spills. The verifier rejects Apple's reserved X18.
 namespace blood.mseries
 
 /// A physical (`0..30`, `31` = SP, `32` = XZR) or virtual general-purpose register.
@@ -53,6 +52,7 @@ pub enum MAluOp {
     Lsl
     Lsr
     Asr
+    Ror
 }
 
 /// Floating-point arithmetic operations.
@@ -118,6 +118,7 @@ pub enum MInst {
     MovImm { dst: MReg, imm: u64 }
     Mov { dst: MReg, src: MReg }
     AluRR { op: MAluOp, dst: MReg, lhs: MReg, rhs: MReg }
+    MSub { dst: MReg, mul_l: MReg, mul_r: MReg, sub_from: MReg }
     AluRI { op: MAluOp, dst: MReg, lhs: MReg, imm: u64 }
     Unary { op: MUnaryOp, dst: MReg, src: MReg }
     CmpRR { lhs: MReg, rhs: MReg }
@@ -138,6 +139,7 @@ pub enum MInst {
     FMovFromGpr { dst: MFReg, src: MReg, is_f32: bool }
     FMovToGpr { dst: MReg, src: MFReg, is_f32: bool }
     FAlu { op: MFAluOp, dst: MFReg, lhs: MFReg, rhs: MFReg, is_f32: bool }
+    FMAdd { dst: MFReg, mul_l: MFReg, mul_r: MFReg, add: MFReg, is_f32: bool }
     FUnary { op: MFUnaryOp, dst: MFReg, src: MFReg, is_f32: bool }
     FCmp { lhs: MFReg, rhs: MFReg, is_f32: bool }
     SCvtF { dst: MFReg, src: MReg, is_signed: bool, is_f32: bool = false }
@@ -190,9 +192,10 @@ priv const X18: u32 = 18
 /// Spill scratch GPRs. Input MIR leaves both alone.
 priv const SCRATCH_GPR0: u32 = 16
 priv const SCRATCH_GPR1: u32 = 17
-/// Spill scratch FPRs. Input MIR leaves both alone.
+/// FMADD needs three distinct reload registers to preserve single rounding.
 priv const SCRATCH_FPR0: u32 = 30
 priv const SCRATCH_FPR1: u32 = 31
+priv const SCRATCH_FPR2: u32 = 29
 /// `RegMap.slot` value for a value that lives in a register.
 priv const NO_SLOT: u32 = std.u32.MAX
 /// Size of the physical-register table an allocation pass marks used.
@@ -201,9 +204,9 @@ priv const REG_TABLE: u32 = 64
 priv const CALLER_GPRS: [u32; 7] = [9, 10, 11, 12, 13, 14, 15]
 /// `X19..X28`: callee-saved, the only registers a value crossing a call may take.
 priv const CALLEE_GPRS: [u32; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
-/// `V16..V29`: caller-saved scratch FPRs, leaving `V0..V7` for ABI arguments and `V30`/`V31` to the spiller.
-priv const CALLER_FPRS: [u32; 14] = [
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29
+/// Leave V0..V7 for ABI arguments and V29..V31 for spills.
+priv const CALLER_FPRS: [u32; 13] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
 ]
 /// `V8..V15`: callee-saved.
 priv const CALLEE_FPRS: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
@@ -340,6 +343,12 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     gpr_use(mut s, lhs, at)
                     gpr_use(mut s, rhs, at)
                 }
+                MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+                    gpr_def(mut s, dst, at)
+                    gpr_use(mut s, mul_l, at)
+                    gpr_use(mut s, mul_r, at)
+                    gpr_use(mut s, sub_from, at)
+                }
                 MInst.AluRI { dst, lhs, .. } => {
                     gpr_def(mut s, dst, at)
                     gpr_use(mut s, lhs, at)
@@ -398,6 +407,12 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     fpr_def(mut s, dst, at)
                     fpr_use(mut s, lhs, at)
                     fpr_use(mut s, rhs, at)
+                }
+                MInst.FMAdd { dst, mul_l, mul_r, add, .. } => {
+                    fpr_def(mut s, dst, at)
+                    fpr_use(mut s, mul_l, at)
+                    fpr_use(mut s, mul_r, at)
+                    fpr_use(mut s, add, at)
                 }
                 MInst.FUnary { dst, src, .. } => {
                     fpr_def(mut s, dst, at)
@@ -658,7 +673,9 @@ priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>) -> Reg
 }
 
 priv fn gpr_scratch(idx: u32) -> u32 { if idx == 0 { SCRATCH_GPR0 } else { SCRATCH_GPR1 } }
-priv fn fpr_scratch(idx: u32) -> u32 { if idx == 0 { SCRATCH_FPR0 } else { SCRATCH_FPR1 } }
+priv fn fpr_scratch(idx: u32) -> u32 {
+    if idx == 0 { SCRATCH_FPR0 } else if idx == 1 { SCRATCH_FPR1 } else { SCRATCH_FPR2 }
+}
 priv fn width_of(is_f32: bool) -> MWidth { if is_f32 { MWidth.B4 } else { MWidth.B8 } }
 
 /// The register an operand is rewritten to: the allocated physical register, the spill scratch for
@@ -725,9 +742,13 @@ priv fn fpr_store(m: RegMap, r: MFReg, is_f32: bool, mut out: Vec<MInst>) {
     }
 }
 
-/// Rewrites one block into physical registers, inserting a reload before each spilled read and a
-/// spill after each spilled result. Reads take `X16` then `X17` (`V30` then `V31`) in operand order,
-/// results always take the first scratch, so a two-read instruction never collapses onto one.
+priv fn gpr_spilled(m: RegMap, r: MReg) -> bool {
+    let MReg.Virt { id } = r else { return false }
+    m.slot[id.to_u64()] != NO_SLOT
+}
+
+/// Rewrites one block into physical registers. Spilled reads use distinct scratch
+/// registers and the result can reuse the first scratch after all reads.
 priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
     let n = f.blocks[b].insts.len()
     let out: Vec<MInst> = Vec.with_capacity(n * 2 + 4)
@@ -746,6 +767,25 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 gpr_load(gm, lhs, 0, mut out)
                 gpr_load(gm, rhs, 1, mut out)
                 out.push(MInst.AluRR { op: op, dst: gpr_of(gm, dst, 0), lhs: gpr_of(gm, lhs, 0), rhs: gpr_of(gm, rhs, 1) })
+                gpr_store(gm, dst, mut out)
+            }
+            MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+                let right: u32 = if gpr_spilled(gm, mul_l) { 1 } else { 0 }
+                let third = if gpr_spilled(gm, mul_r) { right + 1 } else { right }
+                gpr_load(gm, mul_l, 0, mut out)
+                gpr_load(gm, mul_r, right, mut out)
+                let l = gpr_of(gm, mul_l, 0)
+                let r = gpr_of(gm, mul_r, right)
+                let d = gpr_of(gm, dst, 0)
+                if third == 2 && gpr_spilled(gm, sub_from) {
+                    // Keep the product in X16 and reuse X17 for the minuend.
+                    out.push(MInst.AluRR { op: .Mul, dst: l, lhs: l, rhs: r })
+                    gpr_load(gm, sub_from, 1, mut out)
+                    out.push(MInst.AluRR { op: .Sub, dst: d, lhs: r, rhs: l })
+                } else {
+                    gpr_load(gm, sub_from, third, mut out)
+                    out.push(MInst.MSub { dst: d, mul_l: l, mul_r: r, sub_from: gpr_of(gm, sub_from, third) })
+                }
                 gpr_store(gm, dst, mut out)
             }
             MInst.AluRI { op, dst, lhs, imm } => {
@@ -828,6 +868,16 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 fpr_load(fm, lhs, is_f32, 0, mut out)
                 fpr_load(fm, rhs, is_f32, 1, mut out)
                 out.push(MInst.FAlu { op: op, dst: fpr_of(fm, dst, 0), lhs: fpr_of(fm, lhs, 0), rhs: fpr_of(fm, rhs, 1), is_f32: is_f32 })
+                fpr_store(fm, dst, is_f32, mut out)
+            }
+            MInst.FMAdd { dst, mul_l, mul_r, add, is_f32 } => {
+                fpr_load(fm, mul_l, is_f32, 0, mut out)
+                fpr_load(fm, mul_r, is_f32, 1, mut out)
+                fpr_load(fm, add, is_f32, 2, mut out)
+                out.push(MInst.FMAdd {
+                    dst: fpr_of(fm, dst, 0), mul_l: fpr_of(fm, mul_l, 0), mul_r: fpr_of(fm, mul_r, 1),
+                    add: fpr_of(fm, add, 2), is_f32: is_f32,
+                })
                 fpr_store(fm, dst, is_f32, mut out)
             }
             MInst.FUnary { op, dst, src, is_f32 } => {
@@ -985,6 +1035,12 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_gpr(f, lhs, post_ra)?
                     check_gpr(f, rhs, post_ra)?
                 }
+                MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+                    check_gpr(f, dst, post_ra)?
+                    check_gpr(f, mul_l, post_ra)?
+                    check_gpr(f, mul_r, post_ra)?
+                    check_gpr(f, sub_from, post_ra)?
+                }
                 MInst.AluRI { dst, lhs, .. } => {
                     check_gpr(f, dst, post_ra)?
                     check_gpr(f, lhs, post_ra)?
@@ -1040,6 +1096,12 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_fpr(f, dst, post_ra)?
                     check_fpr(f, lhs, post_ra)?
                     check_fpr(f, rhs, post_ra)?
+                }
+                MInst.FMAdd { dst, mul_l, mul_r, add, .. } => {
+                    check_fpr(f, dst, post_ra)?
+                    check_fpr(f, mul_l, post_ra)?
+                    check_fpr(f, mul_r, post_ra)?
+                    check_fpr(f, add, post_ra)?
                 }
                 MInst.FUnary { dst, src, .. } => {
                     check_fpr(f, dst, post_ra)?

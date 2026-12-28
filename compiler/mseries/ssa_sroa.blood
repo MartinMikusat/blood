@@ -1,0 +1,517 @@
+/// Scalar replacement of aggregates: splits non-escaping 16/24/32-byte slots into
+/// 8-byte scalar lanes that `ssa_promote_slots` can turn into SSA values.
+namespace blood.mseries
+
+/// A value known to hold the address `slot + off`.
+@derive(Copy)
+priv struct SroaAddr {
+    priv slot: SsaSlotId
+    priv off: u64
+}
+
+/// Access summary of one 8-byte lane; widths are in bytes.
+@derive(Copy)
+priv struct SroaLane {
+    priv ints: bool = false
+    priv f64s: bool = false
+    priv load_w: u64 = 0
+    priv store_w: u64 = 0
+}
+
+/// Lanes tracked per slot: 32 bytes / 8.
+priv fn sroa_lane_index(slot: SsaSlotId, offset: u64) -> u64 {
+    slot.id.to_u64() * 4 + offset / 8
+}
+
+/// Highest constant offset folded into a slot address.
+priv fn sroa_max_base() -> u64 { 32 }
+
+priv fn sroa_addr_of(addrs: Vec<Option<SroaAddr>>, v: SsaVal) -> Option<SroaAddr> {
+    let i = v.id.to_u64()
+    if i < addrs.len() { addrs[i] } else { Option.None }
+}
+
+priv fn sroa_slot_of(slots: Vec<Option<SsaSlot>>, id: SsaSlotId) -> Option<SsaSlot> {
+    let i = id.id.to_u64()
+    if i < slots.len() { slots[i] } else { Option.None }
+}
+
+priv fn sroa_ty_of(types: Vec<SsaTy>, v: SsaVal) -> SsaTy {
+    let i = v.id.to_u64()
+    if i < types.len() { types[i] } else { SsaTy.Unit }
+}
+
+/// The type a store writes: its own type, or its value's type when left `Unit`.
+priv fn sroa_store_ty(types: Vec<SsaTy>, ty: SsaTy, val: SsaVal) -> SsaTy {
+    if ty == SsaTy.Unit { sroa_ty_of(types, val) } else { ty }
+}
+
+priv fn sroa_slot_table(f: SsaFunc) -> Vec<Option<SsaSlot>> {
+    let n: u64 = 0
+    for s in f.slots {
+        if s.id.id.to_u64() + 1 > n { n = s.id.id.to_u64() + 1 }
+    }
+    let table: Vec<Option<SsaSlot>> = Vec.filled(n, Option.None)
+    for s in f.slots { table[s.id.id.to_u64()] = Option.Some(s) }
+    table
+}
+
+priv fn sroa_type_table(f: SsaFunc) -> Vec<SsaTy> {
+    let types: Vec<SsaTy> = Vec.filled(f.next_val.to_u64(), SsaTy.Unit)
+    for p in f.params { types[p.val.id.to_u64()] = p.ty }
+    for b in f.blocks {
+        for p in b.params { types[p.val.id.to_u64()] = p.ty }
+        for inst in b.insts {
+            if inst.dst is Option.Some(d) { types[d.id.to_u64()] = inst.ty }
+        }
+    }
+    types
+}
+
+/// Records integer constants and slot addresses (`SlotAddr`, its copies, and small
+/// constant offsets from it). An address missed here only counts as an escape.
+priv fn sroa_scan_values(f: SsaFunc, mut addrs: Vec<Option<SroaAddr>>, mut consts: Vec<Option<u64>>) {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(d) {
+                let di = d.id.to_u64()
+                match inst.op {
+                    SsaOp.ConstInt { val } => consts[di] = Option.Some(val)
+                    SsaOp.SlotAddr { slot } => addrs[di] = Option.Some(SroaAddr { slot: slot, off: 0 })
+                    SsaOp.Copy { src } => addrs[di] = sroa_addr_of(addrs, src)
+                    SsaOp.Bin { op: bop, lhs, rhs } => {
+                        if bop == SsaBinOp.Add {
+                            if sroa_addr_of(addrs, lhs) is Option.Some(a) {
+                                if optp_const_of(consts, rhs) is Option.Some(k) {
+                                    if k <= sroa_max_base() && a.off + k <= sroa_max_base() {
+                                        addrs[di] = Option.Some(SroaAddr { slot: a.slot, off: a.off + k })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+}
+
+/// Resolves a scalar access through `ptr` to an in-bounds, aligned slot location.
+/// Scalar slots need an exact type match: `ssa_promote_slots` replaces their loads
+/// with plain copies, which cannot truncate or reinterpret.
+priv fn sroa_access(
+    addrs: Vec<Option<SroaAddr>>,
+    slots: Vec<Option<SsaSlot>>,
+    ptr: SsaVal,
+    offset: i64,
+    ty: SsaTy,
+) -> Option<SroaAddr> {
+    if !optp_slot_scalar(ty) || offset < -32 || offset > 4096 { return Option.None }
+    if sroa_addr_of(addrs, ptr) is Option.Some(a) {
+        if sroa_slot_of(slots, a.slot) is Option.Some(slot) {
+            let total = a.off.to_i64() + offset
+            if total < 0 { return Option.None }
+            let off = total.to_u64()
+            let size = ssa_ty_size(ty)
+            if off % size != 0 || off + size > slot.size || size > slot.align { return Option.None }
+            if optp_slot_scalar(slot.ty) && slot.ty != ty { return Option.None }
+            return Option.Some(SroaAddr { slot: a.slot, off: off })
+        }
+    }
+    Option.None
+}
+
+/// Resolves one side of an `n`-byte copy to an 8-byte aligned aggregate slot range.
+priv fn sroa_copy_side(
+    addrs: Vec<Option<SroaAddr>>,
+    slots: Vec<Option<SsaSlot>>,
+    ptr: SsaVal,
+    n: u64,
+) -> Option<SroaAddr> {
+    if sroa_addr_of(addrs, ptr) is Option.Some(a) {
+        if sroa_slot_of(slots, a.slot) is Option.Some(slot) {
+            if optp_slot_scalar(slot.ty) || slot.align < 8 { return Option.None }
+            if a.off % 8 != 0 || a.off + n > slot.size { return Option.None }
+            return Option.Some(a)
+        }
+    }
+    Option.None
+}
+
+priv fn sroa_at_base(side: Option<SroaAddr>) -> bool {
+    match side {
+        Option.Some(a) => a.off == 0
+        Option.None => false
+    }
+}
+
+priv fn sroa_push_void(mut out: Vec<SsaInst>, op: SsaOp) {
+    out.push(SsaInst { dst: Option.None, ty: SsaTy.Unit, op: op.clone(), facts: SsaFacts {} })
+}
+
+/// Expands an `n`-byte copy into 8-byte moves. Every load precedes every store, so
+/// a copy of a range onto itself stays correct.
+priv fn sroa_expand_copy(
+    mut out: Vec<SsaInst>,
+    mut next_val: u32,
+    dst: SsaVal,
+    src: SsaVal,
+    dst_side: Option<SroaAddr>,
+    src_side: Option<SroaAddr>,
+    n: u64,
+) {
+    let vals: Vec<SsaVal> = []
+    let off: u64 = 0
+    while off < n {
+        let op = match src_side {
+            Option.Some(a) => SsaOp.SlotLoad { slot: a.slot, offset: a.off + off }
+            Option.None => SsaOp.Load { ptr: src, offset: off.to_i64() }
+        }
+        vals.push(ssa_emit(mut out, mut next_val, SsaTy.U64, op, SsaFacts {}))
+        off += 8
+    }
+    let k: u64 = 0
+    while k < vals.len() {
+        let at = k * 8
+        let op = match dst_side {
+            Option.Some(a) => SsaOp.SlotStore { slot: a.slot, offset: a.off + at, val: vals[k] }
+            Option.None => SsaOp.Store { ptr: dst, offset: at.to_i64(), val: vals[k] }
+        }
+        sroa_push_void(mut out, op)
+        k += 1
+    }
+}
+
+/// Rewrites pointer accesses to known slots as slot accesses and expands small
+/// constant-size copies that touch a slot.
+priv fn sroa_canonicalize(
+    mut f: SsaFunc,
+    addrs: Vec<Option<SroaAddr>>,
+    consts: Vec<Option<u64>>,
+    slots: Vec<Option<SsaSlot>>,
+    types: Vec<SsaTy>,
+) {
+    let nv: u32 = f.next_val
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let out: Vec<SsaInst> = Vec.with_capacity(f.blocks[bi].insts.len())
+        for inst in f.blocks[bi].insts {
+            let done = false
+            match inst.op {
+                SsaOp.Load { ptr, offset } => {
+                    if sroa_access(addrs, slots, ptr, offset, inst.ty) is Option.Some(a) {
+                        out.push(SsaInst {
+                            dst: inst.dst,
+                            ty: inst.ty,
+                            op: SsaOp.SlotLoad { slot: a.slot, offset: a.off },
+                            facts: inst.facts
+                        })
+                        done = true
+                    }
+                }
+                SsaOp.Store { ptr, offset, val } => {
+                    let sty = sroa_store_ty(types, inst.ty, val)
+                    if sroa_access(addrs, slots, ptr, offset, sty) is Option.Some(a) {
+                        out.push(SsaInst {
+                            dst: inst.dst,
+                            ty: inst.ty,
+                            op: SsaOp.SlotStore { slot: a.slot, offset: a.off, val: val },
+                            facts: inst.facts
+                        })
+                        done = true
+                    }
+                }
+                SsaOp.Memcpy { dst, src, len } => {
+                    if inst.dst is Option.None {
+                        if optp_const_of(consts, len) is Option.Some(n) {
+                            if n == 16 || n == 24 || n == 32 {
+                                let dst_side = sroa_copy_side(addrs, slots, dst, n)
+                                let src_side = sroa_copy_side(addrs, slots, src, n)
+                                if sroa_at_base(dst_side) || sroa_at_base(src_side) {
+                                    sroa_expand_copy(mut out, mut nv, dst, src, dst_side, src_side, n)
+                                    done = true
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+            if !done { out.push(inst.clone()) }
+        }
+        f.blocks[bi].insts = out
+        bi += 1
+    }
+    f.next_val = nv
+}
+
+/// Whether `inst` only derives a tracked slot address, so it dies with its uses.
+priv fn sroa_defines_addr(addrs: Vec<Option<SroaAddr>>, inst: SsaInst) -> bool {
+    match inst.dst {
+        Option.Some(d) => sroa_addr_of(addrs, d) is Option.Some(_)
+        Option.None => false
+    }
+}
+
+/// Slots whose address is read by anything other than a tracked address derivation.
+priv fn sroa_escaped_slots(f: SsaFunc, addrs: Vec<Option<SroaAddr>>, n_slots: u64) -> Vec<bool> {
+    let used: Vec<bool> = Vec.filled(f.next_val.to_u64(), false)
+    for b in f.blocks {
+        for inst in b.insts {
+            if !sroa_defines_addr(addrs, inst) { opt_collect_op(inst.op, mut used) }
+        }
+        opt_collect_term(b.term, mut used)
+    }
+    let escaped: Vec<bool> = Vec.filled(n_slots, false)
+    let i: u64 = 0
+    while i < addrs.len() {
+        if used[i] {
+            if addrs[i] is Option.Some(a) {
+                let k = a.slot.id.to_u64()
+                if k < n_slots { escaped[k] = true }
+            }
+        }
+        i += 1
+    }
+    escaped
+}
+
+priv fn sroa_splittable(slot: SsaSlot) -> bool {
+    match slot.ty {
+        SsaTy.Agg { size, .. } => {
+            (size == 16 || size == 24 || size == 32) && slot.size == size && slot.align >= 8
+        }
+        _ => false
+    }
+}
+
+/// Folds one slot access into its lane summary, or marks the slot unsplittable.
+priv fn sroa_note_access(
+    mut lanes: Vec<SroaLane>,
+    mut blocked: Vec<bool>,
+    slots: Vec<Option<SsaSlot>>,
+    sid: SsaSlotId,
+    offset: u64,
+    ty: SsaTy,
+    is_store: bool,
+) {
+    if sroa_slot_of(slots, sid) is Option.Some(slot) {
+        let k = sid.id.to_u64()
+        if !sroa_splittable(slot) { return }
+        if offset >= slot.size || offset % 8 != 0 || !optp_slot_scalar(ty) || ty == SsaTy.F32 {
+            blocked[k] = true
+            return
+        }
+        let li = sroa_lane_index(sid, offset)
+        let lane = lanes[li]
+        if ty == SsaTy.F64 { lane.f64s = true } else { lane.ints = true }
+        if lane.f64s && lane.ints { blocked[k] = true }
+        let w = ssa_ty_size(ty)
+        if is_store {
+            if w > lane.store_w { lane.store_w = w }
+        } else {
+            if w > lane.load_w { lane.load_w = w }
+        }
+        lanes[li] = lane
+    }
+}
+
+/// Whether the stored value can fill `sty` without inventing bits or crossing
+/// register banks.
+priv fn sroa_store_ok(sty: SsaTy, vty: SsaTy) -> bool {
+    if !optp_slot_scalar(sty) || !optp_slot_scalar(vty) { return false }
+    if ssa_ty_is_float(sty) || ssa_ty_is_float(vty) { return sty == vty }
+    ssa_ty_size(sty) == 8 || ssa_ty_size(vty) >= ssa_ty_size(sty)
+}
+
+priv fn sroa_collect_lanes(
+    f: SsaFunc,
+    slots: Vec<Option<SsaSlot>>,
+    types: Vec<SsaTy>,
+    mut lanes: Vec<SroaLane>,
+    mut blocked: Vec<bool>,
+) {
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                SsaOp.SlotLoad { slot, offset } => {
+                    sroa_note_access(mut lanes, mut blocked, slots, slot, offset, inst.ty, false)
+                }
+                SsaOp.SlotStore { slot, offset, val } => {
+                    let sty = sroa_store_ty(types, inst.ty, val)
+                    if !sroa_store_ok(sty, sroa_ty_of(types, val)) && slot.id.to_u64() < blocked.len() {
+                        blocked[slot.id.to_u64()] = true
+                    }
+                    sroa_note_access(mut lanes, mut blocked, slots, slot, offset, sty, true)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn sroa_uint_of_width(w: u64) -> SsaTy {
+    if w == 1 { SsaTy.U8 } else if w == 2 { SsaTy.U16 } else if w == 4 { SsaTy.U32 } else { SsaTy.U64 }
+}
+
+/// Widens a `w`-byte store (`w < 8`) to the whole lane. The upper bytes become zero
+/// unless a wider store may have filled them and a wider load may read them back;
+/// then they are merged from the lane's old value.
+priv fn sroa_widen_store(
+    mut out: Vec<SsaInst>,
+    mut next_val: u32,
+    lane: SroaLane,
+    lane_slot: SsaSlotId,
+    val: SsaVal,
+    val_ty: SsaTy,
+    w: u64,
+) -> SsaVal {
+    let narrow = val
+    if ssa_ty_size(val_ty) != w {
+        narrow = ssa_emit(mut out, mut next_val, sroa_uint_of_width(w), SsaOp.Cast { op: SsaCastOp.Trunc, src: val }, SsaFacts {})
+    }
+    let wide = ssa_emit(mut out, mut next_val, SsaTy.U64, SsaOp.Cast { op: SsaCastOp.Zext, src: narrow }, SsaFacts {})
+    if w >= lane.store_w || w >= lane.load_w { return wide }
+    let old = ssa_emit(mut out, mut next_val, SsaTy.U64, SsaOp.SlotLoad { slot: lane_slot, offset: 0 }, SsaFacts {})
+    // 0 - 2^bits wraps to a mask of every bit above the stored ones.
+    let mask = ssa_const_int(mut out, mut next_val, SsaTy.U64, optp_wsub(0, 1u64 << (w * 8)))
+    let high = ssa_bin(mut out, mut next_val, SsaTy.U64, SsaBinOp.And, old, mask)
+    ssa_bin(mut out, mut next_val, SsaTy.U64, SsaBinOp.Or, high, wide)
+}
+
+/// Retargets accesses of split slots to their lanes and drops dead slot addresses.
+/// Returns the number of address instructions removed.
+priv fn sroa_rewrite(
+    mut f: SsaFunc,
+    addrs: Vec<Option<SroaAddr>>,
+    types: Vec<SsaTy>,
+    escaped: Vec<bool>,
+    lanes: Vec<SroaLane>,
+    lane_slots: Vec<Option<SsaSlotId>>,
+) -> u64 {
+    let nv: u32 = f.next_val
+    let removed: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let out: Vec<SsaInst> = Vec.with_capacity(f.blocks[bi].insts.len())
+        for inst in f.blocks[bi].insts {
+            let done = false
+            if inst.dst is Option.Some(d) {
+                if sroa_addr_of(addrs, d) is Option.Some(a) {
+                    let k = a.slot.id.to_u64()
+                    if k < escaped.len() && !escaped[k] {
+                        removed += 1
+                        done = true
+                    }
+                }
+            }
+            match inst.op {
+                SsaOp.SlotLoad { slot, offset } => {
+                    if sroa_lane_slot(lane_slots, slot, offset) is Option.Some(sub) {
+                        let op = SsaOp.SlotLoad { slot: sub, offset: 0 }
+                        if ssa_ty_size(inst.ty) == 8 {
+                            out.push(SsaInst { dst: inst.dst, ty: inst.ty, op: op, facts: inst.facts })
+                        } else {
+                            let t = ssa_emit(mut out, mut nv, SsaTy.U64, op, SsaFacts {})
+                            out.push(SsaInst {
+                                dst: inst.dst,
+                                ty: inst.ty,
+                                op: SsaOp.Cast { op: SsaCastOp.Trunc, src: t },
+                                facts: inst.facts
+                            })
+                        }
+                        done = true
+                    }
+                }
+                SsaOp.SlotStore { slot, offset, val } => {
+                    if sroa_lane_slot(lane_slots, slot, offset) is Option.Some(sub) {
+                        let w = ssa_ty_size(sroa_store_ty(types, inst.ty, val))
+                        if w == 8 {
+                            out.push(SsaInst {
+                                dst: inst.dst,
+                                ty: inst.ty,
+                                op: SsaOp.SlotStore { slot: sub, offset: 0, val: val },
+                                facts: inst.facts
+                            })
+                        } else {
+                            let lane = lanes[sroa_lane_index(slot, offset)]
+                            let wide = sroa_widen_store(mut out, mut nv, lane, sub, val, sroa_ty_of(types, val), w)
+                            sroa_push_void(mut out, SsaOp.SlotStore { slot: sub, offset: 0, val: wide })
+                        }
+                        done = true
+                    }
+                }
+                _ => ()
+            }
+            if !done { out.push(inst.clone()) }
+        }
+        f.blocks[bi].insts = out
+        bi += 1
+    }
+    f.next_val = nv
+    removed
+}
+
+/// The lane slot replacing `slot + offset`, or `None` when `slot` was not split.
+/// The bound keeps large slots' offsets from indexing a neighbour's lanes.
+priv fn sroa_lane_slot(lane_slots: Vec<Option<SsaSlotId>>, slot: SsaSlotId, offset: u64) -> Option<SsaSlotId> {
+    if offset >= 32 { return Option.None }
+    let i = sroa_lane_index(slot, offset)
+    if i < lane_slots.len() { lane_slots[i] } else { Option.None }
+}
+
+/// Splits non-escaping aggregate slots into 8-byte scalar slots. Returns the number
+/// of aggregates split. Run it right before `ssa_promote_slots`.
+///
+/// One round reaches the fixed point: all copies expand before any slot is examined,
+/// so chained copies split together, and splitting never creates new addresses.
+pub fn ssa_sroa(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    if f.blocks.len() == 0 || f.slots.len() == 0 { return 0 }
+    ssa_refresh_next_val(mut f)
+    let slots = sroa_slot_table(f)
+    let n_slots = slots.len()
+    let addrs: Vec<Option<SroaAddr>> = Vec.filled(f.next_val.to_u64(), Option.None)
+    let consts: Vec<Option<u64>> = Vec.filled(f.next_val.to_u64(), Option.None)
+    sroa_scan_values(f, mut addrs, mut consts)
+    let types = sroa_type_table(f)
+    sroa_canonicalize(mut f, addrs, consts, slots, types)
+
+    // Copy expansion added values, so the type table is rebuilt.
+    types = sroa_type_table(f)
+    let escaped = sroa_escaped_slots(f, addrs, n_slots)
+    let blocked = escaped.clone()
+    let lanes: Vec<SroaLane> = Vec.filled(n_slots * 4, SroaLane {})
+    sroa_collect_lanes(f, slots, types, mut lanes, mut blocked)
+
+    let lane_slots: Vec<Option<SsaSlotId>> = Vec.filled(n_slots * 4, Option.None)
+    let kept: Vec<SsaSlot> = []
+    let fresh: Vec<SsaSlot> = []
+    let next_slot: u32 = n_slots.to_u32()
+    let split: u64 = 0
+    for slot in f.slots {
+        let accessed = false
+        if sroa_splittable(slot) && !blocked[slot.id.id.to_u64()] {
+            let off: u64 = 0
+            while off < slot.size {
+                let li = sroa_lane_index(slot.id, off)
+                let lane = lanes[li]
+                // Untouched lanes (padding, unread fields) need no storage.
+                if lane.ints || lane.f64s {
+                    let id = SsaSlotId { id: next_slot }
+                    next_slot += 1
+                    lane_slots[li] = Option.Some(id)
+                    let ty = if lane.f64s { SsaTy.F64 } else { SsaTy.U64 }
+                    fresh.push(SsaSlot { id: id, ty: ty, size: 8, align: 8, no_alias: slot.no_alias })
+                    accessed = true
+                }
+                off += 8
+            }
+        }
+        if accessed { split += 1 } else { kept.push(slot) }
+    }
+    for s in fresh { kept.push(s) }
+    f.slots = kept
+    stats.dce_removed += sroa_rewrite(mut f, addrs, types, escaped, lanes, lane_slots)
+    split
+}

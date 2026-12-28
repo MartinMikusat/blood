@@ -13,6 +13,9 @@ pub struct MirOptStats {
     pub copies_propagated: u64 = 0,
     pub dead_insts_removed: u64 = 0,
     pub addr_folded: u64 = 0,
+    pub fmadd_fused: u64 = 0,
+    pub msub_fused: u64 = 0,
+    pub ror_fused: u64 = 0,
 }
 
 priv fn mir_opt_w(mut writes: Vec<u64>, r: MReg) {
@@ -36,7 +39,7 @@ priv fn mir_opt_imm_fits(op: MAluOp, imm: u64) -> bool {
         MAluOp.Sub => imm < 4096,
         MAluOp.Lsl => imm < 64,
         MAluOp.Lsr => imm < 64,
-        MAluOp.Asr => imm < 64,
+        MAluOp.Asr | MAluOp.Ror => imm < 64,
         _ => false,
     }
 }
@@ -48,7 +51,7 @@ priv fn mir_opt_zero_op(op: MAluOp) -> bool {
         MAluOp.Sub => true,
         MAluOp.Lsl => true,
         MAluOp.Lsr => true,
-        MAluOp.Asr => true,
+        MAluOp.Asr | MAluOp.Ror => true,
         _ => false,
     }
 }
@@ -163,6 +166,12 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
                     mir_opt_u(mut uses, lhs)
                     mir_opt_u(mut uses, rhs)
                 }
+                MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, mul_l)
+                    mir_opt_u(mut uses, mul_r)
+                    mir_opt_u(mut uses, sub_from)
+                }
                 MInst.AluRI { dst, lhs, .. } => {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, lhs)
@@ -238,6 +247,9 @@ priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
         MInst.Mov { dst, src } => .Some(MInst.Mov { dst: dst, src: copy_use(m, src) }),
         MInst.AluRR { op, dst, lhs, rhs } => .Some(MInst.AluRR {
             op: op, dst: dst, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
+        }),
+        MInst.MSub { dst, mul_l, mul_r, sub_from } => .Some(MInst.MSub {
+            dst: dst, mul_l: copy_use(m, mul_l), mul_r: copy_use(m, mul_r), sub_from: copy_use(m, sub_from),
         }),
         MInst.AluRI { op, dst, lhs, imm } => .Some(MInst.AluRI {
             op: op, dst: dst, lhs: copy_use(m, lhs), imm: imm,
@@ -363,6 +375,13 @@ priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
             drop_use(mut uses, src)
             true
         }
+        MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+            if !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, mul_l)
+            drop_use(mut uses, mul_r)
+            drop_use(mut uses, sub_from)
+            true
+        }
         MInst.AluRI { op, dst, lhs, .. } => {
             if op == MAluOp.UDiv || op == MAluOp.SDiv || !is_dead_reg(dst, uses) { return false }
             drop_use(mut uses, lhs)
@@ -470,6 +489,123 @@ priv fn fold_addr_use(
         _ => (),
     }
     .None
+}
+
+priv fn count_freg(mut counts: Vec<u64>, reg: MFReg) {
+    if reg is .Virt { id } {
+        let k = id.to_u64()
+        if k < counts.len() { counts[k] += 1 }
+    }
+}
+
+priv fn count_float_operands(inst: MInst, mut writes: Vec<u64>, mut uses: Vec<u64>) {
+    match inst {
+        .FMovFromGpr { dst, .. } | .SCvtF { dst, .. } | .FLoad { dst, .. } => count_freg(mut writes, dst)
+        .FMovToGpr { src, .. } | .FCvtToInt { src, .. } | .FStore { src, .. } => count_freg(mut uses, src)
+        .FUnary { dst, src, .. } => {
+            count_freg(mut writes, dst)
+            count_freg(mut uses, src)
+        }
+        .FAlu { dst, lhs, rhs, .. } => {
+            count_freg(mut writes, dst)
+            count_freg(mut uses, lhs)
+            count_freg(mut uses, rhs)
+        }
+        .FCmp { lhs, rhs, .. } => {
+            count_freg(mut uses, lhs)
+            count_freg(mut uses, rhs)
+        }
+        .FMAdd { dst, mul_l, mul_r, add, .. } => {
+            count_freg(mut writes, dst)
+            count_freg(mut uses, mul_l)
+            count_freg(mut uses, mul_r)
+            count_freg(mut uses, add)
+        }
+        _ => ()
+    }
+}
+
+priv fn single_temp(id: u32, writes: Vec<u64>, uses: Vec<u64>) -> bool {
+    let k = id.to_u64()
+    k < writes.len() && writes[k] == 1 && uses[k] == 1
+}
+
+// Require adjacent products so even physical inputs cannot change before the consumer.
+// FMADD rounds the full expression once, including when all inputs spill.
+priv fn fuse_products(
+    mut insts: Vec<MInst>, writes: Vec<u64>, uses: Vec<u64>,
+    f_writes: Vec<u64>, f_uses: Vec<u64>, mut stats: MirOptStats,
+) {
+    let kept = 0u64
+    for i in 0..insts.len() {
+        if kept > 0 {
+            match insts[i] {
+                .FAlu { op: .FAdd, dst, lhs, rhs, is_f32 } => {
+                    if insts[kept - 1] is .FAlu { op: .FMul, dst: p, lhs: a, rhs: b, is_f32: single } {
+                        if p is .Virt { id } {
+                            if single == is_f32 && (lhs == p || rhs == p) && single_temp(id, f_writes, f_uses) {
+                                let acc = if lhs == p { rhs } else { lhs }
+                                insts[kept - 1] = MInst.FMAdd { dst: dst, mul_l: a, mul_r: b, add: acc, is_f32: single }
+                                stats.fmadd_fused += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                .AluRR { op: .Sub, dst, lhs, rhs } => {
+                    if insts[kept - 1] is .AluRR { op: .Mul, dst: p, lhs: a, rhs: b } {
+                        if p is .Virt { id } {
+                            if rhs == p && single_temp(id, writes, uses) {
+                                insts[kept - 1] = MInst.MSub { dst: dst, mul_l: a, mul_r: b, sub_from: lhs }
+                                stats.msub_fused += 1
+                                continue
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        if kept != i { insts[kept] = insts[i].clone() }
+        kept += 1
+    }
+    insts.truncate(kept)
+}
+
+// Index single-definition shifts by virtual destination. Checking both destinations
+// also rejects stale indices from earlier blocks. DCE removes the consumed shifts.
+priv fn fuse_rotates(mut f: MirFunc, writes: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
+    let shifts = Vec.filled(writes.len(), std.u64.MAX)
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i] is .AluRI { dst: .Virt { id }, .. } {
+                if single_temp(id, writes, uses) { shifts[id.to_u64()] = i }
+                continue
+            }
+            let (dst, lhs, rhs) = match f.blocks[b].insts[i] {
+                .AluRR { op: .Or, dst, lhs, rhs } => (dst, lhs, rhs)
+                _ => continue
+            }
+            let MReg.Virt { id: l } = lhs else { continue }
+            let MReg.Virt { id: r } = rhs else { continue }
+            if l.to_u64() >= shifts.len() || r.to_u64() >= shifts.len() { continue }
+            let li = shifts[l.to_u64()]
+            let ri = shifts[r.to_u64()]
+            if li >= i || ri >= i { continue }
+            let MInst.AluRI { op: a, dst: ld, lhs: x, imm: k } = f.blocks[b].insts[li].clone() else { continue }
+            let MInst.AluRI { op: c, dst: rd, lhs: y, imm: j } = f.blocks[b].insts[ri].clone() else { continue }
+            if ld != lhs || rd != rhs || x != y || k == 0 || k >= 64 || j != 64 - k { continue }
+            let MReg.Virt { id } = x else { continue }
+            if id.to_u64() >= writes.len() || writes[id.to_u64()] != 1 { continue }
+            if !((a is .Lsl && c is .Lsr) || (a is .Lsr && c is .Lsl)) { continue }
+            let shift = if a is .Lsr { k } else { j }
+            f.blocks[b].insts[i] = MInst.AluRI { op: .Ror, dst: dst, lhs: x, imm: shift }
+            drop_use(mut uses, lhs)
+            drop_use(mut uses, rhs)
+            mir_opt_u(mut uses, x)
+            stats.ror_fused += 1
+        }
+    }
 }
 
 /// Fold single-definition constants across blocks, propagate single-definition
@@ -585,11 +721,23 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     }
 
     propagate_copies(mut f, writes, mut stats)
+    let nf = f.next_vfreg.to_u64()
+    let f_writes = Vec.filled(nf, 0u64)
+    let f_uses = Vec.filled(nf, 0u64)
+    if nf > 0 {
+        for block in f.blocks {
+            for inst in block.insts { count_float_operands(inst, mut f_writes, mut f_uses) }
+        }
+    }
     let live_writes = Vec.filled(nv, 0u64)
     let live_uses = Vec.filled(nv, 0u64)
     count_gprs(f, mut live_writes, mut live_uses)
+    fuse_rotates(mut f, live_writes, mut live_uses, mut stats)
     remove_dead(mut f, mut live_uses, mut stats)
-    for b in 0..nb { fuse_cset(mut f.blocks[b], live_uses) }
+    for b in 0..nb {
+        fuse_products(mut f.blocks[b].insts, live_writes, live_uses, f_writes, f_uses, mut stats)
+        fuse_cset(mut f.blocks[b], live_uses)
+    }
 }
 
 // Resolve every destination against the same graph so the hop limit is
