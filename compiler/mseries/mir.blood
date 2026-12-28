@@ -213,15 +213,148 @@ priv const CALLEE_FPRS: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
 
 priv fn align_up(v: u64, a: u64) -> u64 { if a > 1 { (v + a - 1) / a * a } else { v } }
 
+priv struct SlotLife {
+    priv seen: bool = false
+    priv addr_taken: bool = false
+    priv lo: u32 = std.u32.MAX
+    priv hi: u32 = 0
+}
+
+priv struct SlotPool {
+    priv offset: i64
+    priv size: u64
+    priv align: u64
+    priv end_pos: u32
+}
+
+priv fn note_slot_use(mut lives: Vec<SlotLife>, slot: u32, pos: u32, is_addr: bool) {
+    let i = slot.to_u64()
+    if i >= lives.len() { return }
+    let l = lives[i]
+    l.seen = true
+    if is_addr { l.addr_taken = true }
+    if pos < l.lo { l.lo = pos }
+    if pos > l.hi { l.hi = pos }
+    lives[i] = l
+}
+
+priv fn note_slot_back(mut backs: Vec<(u32, u32)>, bb_start: Vec<u32>, bb_end: Vec<u32>, cur_bb: u64, target: u32) {
+    let t = target.to_u64()
+    if t <= cur_bb && t < bb_start.len() && cur_bb < bb_end.len() {
+        backs.push((bb_start[t], bb_end[cur_bb]))
+    }
+}
+
 /// Lays the frame out: 16 bytes for `x29`/`x30`, `8 * saved_gprs.len()` rounded to 16, then every
-/// slot aligned to its own `align`, with `frame_size` 16-byte aligned. Slot offsets are negative
-/// distances from `FP`, so a slot is `[fp + offset, fp + offset + size)`.
+/// live slot aligned to its own `align`, with `frame_size` 16-byte aligned. Slot offsets are
+/// negative distances from `FP`, so a slot is `[fp + offset, fp + offset + size)`.
+/// When `f.blocks` is non-empty, dead slots take 0 bytes and non-address-taken slots with
+/// disjoint live intervals reuse frame space.
 pub fn mir_layout_frame(mut f: MirFunc) {
     let cur = 16 + align_up(f.saved_gprs.len() * 8, 16)
+    if f.blocks.is_empty() {
+        for i in 0..f.slots.len() {
+            let end = align_up(cur + f.slots[i].size, f.slots[i].align)
+            f.slots[i].offset = -(end.to_i64())
+            cur = end
+        }
+        f.frame_size = align_up(cur, 16)
+        return
+    }
+    let lives: Vec<SlotLife> = Vec.filled(f.slots.len(), SlotLife {})
+    let bb_start: Vec<u32> = Vec.with_capacity(f.blocks.len())
+    let bb_end: Vec<u32> = Vec.with_capacity(f.blocks.len())
+    let pos: u32 = 0
+    for b in 0..f.blocks.len() {
+        bb_start.push(pos)
+        let insts = f.blocks[b].insts
+        for k in 0..insts.len() {
+            match insts[k] {
+                MInst.LoadSlot { slot, .. } => note_slot_use(mut lives, slot, pos, false),
+                MInst.StoreSlot { slot, .. } => note_slot_use(mut lives, slot, pos, false),
+                MInst.AddrSlot { slot, .. } => note_slot_use(mut lives, slot, pos, true),
+                _ => (),
+            }
+            pos += 1
+        }
+        bb_end.push(pos)
+        pos += 1
+    }
+    let backs: Vec<(u32, u32)> = []
+    for b in 0..f.blocks.len() {
+        match f.blocks[b].term {
+            MTerm.Br { target } => note_slot_back(mut backs, bb_start, bb_end, b, target),
+            MTerm.BrCond { then_bb, else_bb, .. } => {
+                note_slot_back(mut backs, bb_start, bb_end, b, then_bb)
+                note_slot_back(mut backs, bb_start, bb_end, b, else_bb)
+            }
+            MTerm.Cbz { then_bb, else_bb, .. } => {
+                note_slot_back(mut backs, bb_start, bb_end, b, then_bb)
+                note_slot_back(mut backs, bb_start, bb_end, b, else_bb)
+            }
+            MTerm.Cbnz { then_bb, else_bb, .. } => {
+                note_slot_back(mut backs, bb_start, bb_end, b, then_bb)
+                note_slot_back(mut backs, bb_start, bb_end, b, else_bb)
+            }
+            MTerm.Ret | MTerm.Trap { .. } => (),
+        }
+    }
+    if !backs.is_empty() {
+        let changed = true
+        let rounds: u32 = 0
+        while changed && rounds < 8 {
+            changed = false
+            rounds += 1
+            for s in 0..lives.len() {
+                if !lives[s].seen || lives[s].addr_taken { continue }
+                let lo = lives[s].lo
+                let hi = lives[s].hi
+                for bi in 0..backs.len() {
+                    let (bs, be) = backs[bi]
+                    if lo <= be && hi >= bs {
+                        if bs < lo { lo = bs; changed = true }
+                        if be > hi { hi = be; changed = true }
+                    }
+                }
+                if changed {
+                    let l = lives[s]
+                    l.lo = lo
+                    l.hi = hi
+                    lives[s] = l
+                }
+            }
+        }
+    }
+    let pool: Vec<SlotPool> = []
     for i in 0..f.slots.len() {
-        let end = align_up(cur + f.slots[i].size, f.slots[i].align)
-        f.slots[i].offset = -(end.to_i64())
-        cur = end
+        let l = lives[i]
+        if !l.seen {
+            f.slots[i].offset = 0
+            continue
+        }
+        let sz = f.slots[i].size
+        let al = f.slots[i].align
+        if !l.addr_taken {
+            let reused = false
+            for p in 0..pool.len() {
+                if pool[p].end_pos < l.lo && pool[p].size >= sz && pool[p].align >= al {
+                    f.slots[i].offset = pool[p].offset
+                    pool[p].end_pos = l.hi
+                    reused = true
+                    break
+                }
+            }
+            if reused { continue }
+            let end = align_up(cur + sz, al)
+            let off = -(end.to_i64())
+            f.slots[i].offset = off
+            cur = end
+            pool.push(SlotPool { offset: off, size: sz, align: al, end_pos: l.hi })
+        } else {
+            let end = align_up(cur + sz, al)
+            f.slots[i].offset = -(end.to_i64())
+            cur = end
+        }
     }
     f.frame_size = align_up(cur, 16)
 }
