@@ -1531,6 +1531,7 @@ priv fn optp_is_pow2(c: u64) -> bool {
 pub fn ssa_strength_reduce(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     optp_refresh_next_val(mut f)
     let size = optp_table_size(f)
+    let types = sroa_type_table(f)
     let consts: Vec<Option<u64>> = Vec.filled(size, Option.None)
     for b in f.blocks {
         for inst in b.insts {
@@ -1556,7 +1557,12 @@ pub fn ssa_strength_reduce(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             let replacement: Option<SsaOp> = Option.None
             let extra: Option<SsaInst> = Option.None
             if dst0 is Option.Some(_) {
-                if f.blocks[bi].insts[ii].op is SsaOp.Bin { op: bop, lhs, rhs } {
+                if f.blocks[bi].insts[ii].op is SsaOp.Cast { op: cast_op, src } {
+                    if (cast_op == SsaCastOp.Zext || cast_op == SsaCastOp.Trunc)
+                        && sroa_ty_of(types, src) == ty0 {
+                        replacement = Option.Some(SsaOp.Copy { src: src })
+                    }
+                } else if f.blocks[bi].insts[ii].op is SsaOp.Bin { op: bop, lhs, rhs } {
                     let lc = optp_const_of(consts, lhs)
                     let rc = optp_const_of(consts, rhs)
                     match bop {
@@ -1845,6 +1851,14 @@ priv fn optp_cast_code(op: SsaCastOp) -> u64 {
     }
 }
 
+priv fn optp_memory_barrier(op: SsaOp) -> bool {
+    match op {
+        .Store | .SlotStore | .VecStore | .Memcpy | .Call | .CallIndirect
+        | .ArenaRestore | .ArenaSave | .BlackBox | .TlvAddr => true
+        _ => false
+    }
+}
+
 priv fn optp_cse_entry(op: SsaOp, ty: SsaTy) -> Option<OptpCseEntry> {
     let zero = SsaVal { id: 0 }
     match op {
@@ -1896,6 +1910,14 @@ priv fn optp_cse_entry(op: SsaOp, ty: SsaTy) -> Option<OptpCseEntry> {
             b: zero,
             val: zero
         })
+        SsaOp.Load { ptr, offset } => {
+            // Encode the sign separately so even i64.MIN converts without trapping.
+            let magnitude = if offset < 0 { (-(offset + 1)).to_u64() } else { offset.to_u64() }
+            Option.Some(OptpCseEntry {
+                tag: if offset < 0 { 7 } else { 6 },
+                sub: magnitude, ty: ty, a: ptr, b: zero, val: zero
+            })
+        }
         _ => Option.None
     }
 }
@@ -1963,10 +1985,14 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             let av: Vec<u32> = Vec.filled(cap, 0)
             let bv: Vec<u32> = Vec.filled(cap, 0)
             let vals: Vec<u32> = Vec.filled(cap, 0)
+            // A stale load can reuse its slot without breaking probe chains.
+            let positions: Vec<u64> = Vec.filled(cap, 0)
+            let memory_start: u64 = 0
             let ii: u64 = 0
             while ii < n_inst {
                 let dst0 = f.blocks[bi].insts[ii].dst
                 let ty0 = f.blocks[bi].insts[ii].ty
+                if optp_memory_barrier(f.blocks[bi].insts[ii].op) { memory_start = ii + 1 }
                 if dst0 is Option.Some(dv) {
                     if optp_cse_entry(f.blocks[bi].insts[ii].op, ty0) is Option.Some(entry) {
                         let slot = optp_cse_hash(entry) & mask
@@ -1985,7 +2011,7 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                                     val: SsaVal { id: vals[slot] }
                                 }
                                 if optp_cse_eq(probe, entry) {
-                                    hit = slot
+                                    if entry.tag < 6 || positions[slot] >= memory_start { hit = slot }
                                     probing = false
                                 } else {
                                     slot = (slot + 1) & mask
@@ -1998,6 +2024,7 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                             count += 1
                         } else {
                             used[slot] = true
+                            positions[slot] = ii
                             tags[slot] = entry.tag
                             subs[slot] = entry.sub
                             tys[slot] = entry.ty
@@ -2064,6 +2091,7 @@ priv fn optp_unsigned_max(ty: SsaTy) -> u64 {
 
 priv fn optp_inst_range(op: SsaOp, ty: SsaTy, ranges: Vec<OptpRange>) -> OptpRange {
     match op {
+        .SliceLen | .StrLen => OptpRange { lo: 0, hi: std.rt.BUF_CAP_LIMIT - 1, valid: true }
         SsaOp.ConstInt { val } => OptpRange { lo: val, hi: val, valid: true }
         SsaOp.Copy { src } => optp_range_of(ranges, src),
         SsaOp.Bin { op: bop, lhs, rhs } => {
@@ -2173,6 +2201,133 @@ priv fn optp_checked_sub_ok(
     }
 }
 
+// Only move loads that execute on every entry, before any potential trap.
+// A direct jump to the header and a single read-only latch exclude bypasses
+// and clobbers. Never speculate a body load on the zero-trip path.
+priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree) {
+    for h in tree.rpo {
+        if h == 0 || preds[h].len() != 2 { continue }
+        let pre = tree.idom[h]
+        let body = if preds[h][0] == pre { preds[h][1] } else { preds[h][0] }
+        if body == h || body == 0 || preds[body].len() != 1 || preds[body][0] != h { continue }
+        if !(f.blocks[pre].term is SsaTerm.Jump { .. }) { continue }
+        if preds[h][0] != pre && preds[h][1] != pre { continue }
+        let clean = true
+        for inst in f.blocks[h].insts {
+            if optp_memory_barrier(inst.op) { clean = false }
+        }
+        for inst in f.blocks[body].insts {
+            if optp_memory_barrier(inst.op) { clean = false }
+        }
+        if !clean { continue }
+        let available: Vec<OptpCseEntry> = []
+        for inst in f.blocks[pre].insts {
+            if optp_memory_barrier(inst.op) { available.truncate(0) }
+            if inst.op is .Load && inst.dst is .Some(dst) {
+                if optp_cse_entry(inst.op, inst.ty) is .Some(key) {
+                    let entry = key
+                    entry.val = dst
+                    available.push(entry)
+                }
+            }
+        }
+        for b in [h, body] {
+            let prefix = b == h
+            let ii: u64 = 0
+            while ii < f.blocks[b].insts.len() {
+                let ty = f.blocks[b].insts[ii].ty
+                let dst = f.blocks[b].insts[ii].dst
+                if f.blocks[b].insts[ii].op is .Load { ptr, offset } && dst is .Some(d) {
+                    let source: Option<SsaVal> = .None
+                    if optp_cse_entry(f.blocks[b].insts[ii].op, ty) is .Some(key) {
+                        for prev in available {
+                            if optp_cse_eq(prev, key) { source = .Some(prev.val) }
+                        }
+                        if source is .None && prefix && !optp_val_defined_in_block(f, h, ptr) {
+                            let v = ssa_alloc_val(mut f)
+                            f.blocks[pre].insts.push(SsaInst {
+                                dst: .Some(v), ty: ty, op: .Load { ptr: ptr, offset: offset }, facts: SsaFacts {}
+                            })
+                            source = .Some(v)
+                        }
+                        if source is .Some(v) {
+                            f.blocks[b].insts[ii].op = .Copy { src: v }
+                        } else {
+                            prefix = false
+                        }
+                        if b == h {
+                            let entry = key
+                            entry.val = d
+                            available.push(entry)
+                        }
+                    }
+                } else if !opt_is_pure(f.blocks[b].insts[ii].op) {
+                    prefix = false
+                }
+                ii += 1
+            }
+        }
+    }
+}
+
+// For i != limit, establish i <= limit by induction. Every entry must
+// supply zero and every recurrence must follow the guarded unit step.
+priv fn optp_unit_loop(
+    f: SsaFunc, h: u64, body: u64, idx: SsaVal, limit: SsaVal,
+    preds: Vec<Vec<u64>>, tree: OptpDomTree, ranges: Vec<OptpRange>,
+    codes: Vec<u64>, left: Vec<SsaVal>, right: Vec<SsaVal>,
+) -> bool {
+    if h == 0 || preds[h].len() != 2 { return false }
+    let k: u64 = 0
+    while k < f.blocks[h].params.len() && f.blocks[h].params[k].val != idx { k += 1 }
+    if k == f.blocks[h].params.len() || f.blocks[h].params[k].ty != SsaTy.U64 { return false }
+    if optp_val_defined_in_block(f, h, limit) { return false }
+    let initial = false
+    let step = false
+    for p in preds[h] {
+        let incoming: Option<SsaVal> = .None
+        match f.blocks[p].term {
+            .Jump { args, .. } => if k < args.len() { incoming = .Some(args[k]) }
+            .Branch { then_bb, then_args, else_bb, else_args, .. } => {
+                if then_bb == else_bb { return false }
+                if then_bb == f.blocks[h].id && k < then_args.len() { incoming = .Some(then_args[k]) }
+                if else_bb == f.blocks[h].id && k < else_args.len() { incoming = .Some(else_args[k]) }
+            }
+            _ => return false
+        }
+        let .Some(v) = incoming else { return false }
+        if optp_dominates(tree, body, p) {
+            let di = v.id.to_u64()
+            if di >= codes.len() || codes[di] != optp_bin_code(.Add) || left[di] != idx { return false }
+            let r = optp_range_of(ranges, right[di])
+            step = optp_range_exact(r) && r.lo == 1
+        } else {
+            let r = optp_range_of(ranges, v)
+            initial = optp_range_exact(r) && r.lo == 0
+        }
+    }
+    initial && step
+}
+
+priv fn optp_guarded_add(
+    lhs: SsaVal, rhs: SsaVal, bi: u64, tree: OptpDomTree,
+    guards: Vec<Option<(SsaVal, SsaVal)>>, nearest: Vec<u64>, ranges: Vec<OptpRange>,
+) -> bool {
+    let r = optp_range_of(ranges, rhs)
+    if !r.valid { return false }
+    let cur = nearest[bi]
+    while cur < tree.n {
+        if guards[cur] is .Some(g) && g.0 == lhs {
+            // lhs <= limit - 1. An unknown u64 limit still leaves room for one.
+            if r.hi <= 1 { return true }
+            let limit = optp_range_of(ranges, g.1)
+            if limit.valid && limit.hi <= std.u64.MAX - (r.hi - 1) { return true }
+        }
+        cur = nearest[tree.idom[cur]]
+    }
+    false
+}
+
 priv fn optp_bounds_proved(
     idx: SsaVal,
     len: SsaVal,
@@ -2197,12 +2352,15 @@ priv fn optp_bounds_proved(
 
 /// Proves BoundsCheck/CheckedAdd/CheckedSub facts from dominating comparisons and ranges.
 pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
-    let _ = stats
+    let has_load = false
+    let has_copy = false
     if f.blocks.len() == 0 { return 0 }
     let has_checkable = false
     for b in f.blocks {
         for inst in b.insts {
             match inst.op {
+                .Load => has_load = true
+                .Copy => has_copy = true
                 SsaOp.BoundsCheck { .. } => if !inst.facts.proved_bounds { has_checkable = true }
                 SsaOp.CheckedAdd { .. } => if !inst.facts.no_wrap { has_checkable = true }
                 SsaOp.CheckedSub { .. } => if !inst.facts.no_wrap { has_checkable = true }
@@ -2216,6 +2374,11 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
     let succs = optp_succs(f, id_to_idx)
     let preds = optp_preds_from(n, succs)
     let tree = optp_dom(n, succs, preds)
+    if has_load {
+        optp_refresh_next_val(mut f)
+        optp_loop_loads(mut f, preds, tree)
+    }
+    if has_load || has_copy { opt_copy_propagate(mut f, mut stats) }
     let size = optp_table_size(f)
     let ranges: Vec<OptpRange> = Vec.filled(size, OptpRange { lo: 0, hi: 0, valid: false })
     let changed = true
@@ -2252,6 +2415,10 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
                     def_lhs[di] = lhs
                     def_rhs[di] = rhs
                     def_valid[di] = true
+                } else if di < size && inst.op is .CheckedAdd { lhs, rhs, signed, .. } && !signed {
+                    def_code[di] = optp_bin_code(.Add)
+                    def_lhs[di] = lhs
+                    def_rhs[di] = rhs
                 }
             }
         }
@@ -2265,15 +2432,20 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
         if f.blocks[d].term is SsaTerm.Branch { cond, then_bb, else_bb, .. } {
             let ci = cond.id.to_u64()
             if then_bb == else_bb || ci >= size || !def_valid[ci] { continue }
-            let target = n
-            if def_code[ci] == ltu_code {
-                target = optp_block_index(id_to_idx, then_bb, n)
-            } else if def_code[ci] == geu_code {
-                target = optp_block_index(id_to_idx, else_bb, n)
+            let code = def_code[ci]
+            let ne = code == optp_bin_code(.Ne)
+            let reverse = code == optp_bin_code(.GtU) || code == optp_bin_code(.LeU)
+            let on_true = code == ltu_code || code == optp_bin_code(.GtU) || ne
+            if !on_true && code != geu_code && code != optp_bin_code(.LeU) { continue }
+            let edge = if on_true { then_bb } else { else_bb }
+            let target = optp_block_index(id_to_idx, edge, n)
+            if target == 0 || target >= n || preds[target].len() != 1 || preds[target][0] != d { continue }
+            let idx = if reverse { def_rhs[ci] } else { def_lhs[ci] }
+            let limit = if reverse { def_lhs[ci] } else { def_rhs[ci] }
+            if ne && !optp_unit_loop(f, d, target, idx, limit, preds, tree, ranges, def_code, def_lhs, def_rhs) {
+                continue
             }
-            if target != 0 && target < n && preds[target].len() == 1 && preds[target][0] == d {
-                guards[target] = Option.Some((def_lhs[ci], def_rhs[ci]))
-            }
+            guards[target] = .Some((idx, limit))
         }
     }
     // Dominators precede their descendants in RPO. Link only guarded
@@ -2303,8 +2475,11 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
                     }
                 }
                 SsaOp.CheckedAdd { lhs, rhs, signed, .. } => {
-                    if !no_wrap0 && optp_checked_add_ok(ty0, lhs, rhs, signed, ranges) {
-                        proved = true
+                    if !no_wrap0 {
+                        proved = optp_checked_add_ok(ty0, lhs, rhs, signed, ranges)
+                        if !proved && !signed && ty0 == SsaTy.U64 {
+                            proved = optp_guarded_add(lhs, rhs, bi, tree, guards, nearest, ranges)
+                        }
                     }
                 }
                 SsaOp.CheckedSub { lhs, rhs, signed, .. } => {
@@ -2344,7 +2519,6 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
     if !pre_opted || sroa_n > 0 {
         let _ = ssa_promote_slots(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)
-        let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)

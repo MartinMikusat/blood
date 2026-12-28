@@ -579,6 +579,123 @@ priv fn fuse_rotates(mut f: MirFunc, writes: Vec<u64>, mut uses: Vec<u64>, mut s
     }
 }
 
+priv fn mir_opt_zext_for_imm(imm: u64) -> u8 {
+    if imm <= 0xff { 8u8 } else if imm <= 0xffff { 16u8 } else if imm <= 0xffffffff { 32u8 } else { 0u8 }
+}
+
+priv fn mir_opt_get_bits(bits: Vec<u8>, r: MReg) -> u8 {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < bits.len() { return bits[k] }
+    }
+    0u8
+}
+
+priv fn mir_opt_set_bits(mut bits: Vec<u8>, r: MReg, v: u8) {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < bits.len() { bits[k] = v }
+    }
+}
+
+priv fn mir_opt_pget_bits(bits: Vec<u8>, r: MReg) -> u8 {
+    if r is MReg.Phys { id } {
+        if id < 33 { return bits[id.to_u64()] }
+    }
+    0u8
+}
+
+priv fn mir_opt_pset_bits(mut bits: Vec<u8>, r: MReg, v: u8) {
+    if r is MReg.Phys { id } {
+        if id < 33 { bits[id.to_u64()] = v }
+    }
+}
+
+// Recover the narrow width a value is already known to fit in so a matching
+// unsigned extend becomes a copy (and a repeated signed extend collapses too).
+priv fn fold_redundant_extends(mut f: MirFunc, mut stats: MirOptStats) {
+    let nv = f.next_vreg.to_u64()
+    for b in 0..f.blocks.len() {
+        let zext: Vec<u8> = Vec.filled(nv, 0u8)
+        let sext: Vec<u8> = Vec.filled(nv, 0u8)
+        for i in 0..f.blocks[b].insts.len() {
+            match f.blocks[b].insts[i] {
+                MInst.Unary { op, dst, src } => {
+                    let signed = op == MUnaryOp.Sxtb || op == MUnaryOp.Sxth || op == MUnaryOp.Sxtw
+                    let bits: u8 = match op {
+                        MUnaryOp.Uxtb | MUnaryOp.Sxtb => 8u8,
+                        MUnaryOp.Uxth | MUnaryOp.Sxth => 16u8,
+                        MUnaryOp.Uxtw | MUnaryOp.Sxtw => 32u8,
+                        _ => 0u8,
+                    }
+                    if bits == 0 {
+                        mir_opt_set_bits(mut zext, dst, 0u8)
+                        mir_opt_set_bits(mut sext, dst, 0u8)
+                        continue
+                    }
+                    let known = if signed { mir_opt_get_bits(sext, src) } else { mir_opt_get_bits(zext, src) }
+                    if known != 0 && known <= bits {
+                        let z = mir_opt_get_bits(zext, src)
+                        let s = mir_opt_get_bits(sext, src)
+                        f.blocks[b].insts[i] = MInst.Mov { dst: dst, src: src }
+                        mir_opt_set_bits(mut zext, dst, z)
+                        mir_opt_set_bits(mut sext, dst, s)
+                        stats.extend_removed += 1
+                        continue
+                    }
+                    if signed {
+                        mir_opt_set_bits(mut zext, dst, 0u8)
+                        mir_opt_set_bits(mut sext, dst, bits)
+                    } else {
+                        mir_opt_set_bits(mut zext, dst, bits)
+                        mir_opt_set_bits(mut sext, dst, 0u8)
+                    }
+                }
+                MInst.Load { width, dst, .. } | MInst.LoadSlot { width, dst, .. } => {
+                    let z: u8 = match width {
+                        MWidth.B1 => 8u8,
+                        MWidth.B2 => 16u8,
+                        MWidth.B4 => 32u8,
+                        MWidth.B8 => 0u8,
+                    }
+                    mir_opt_set_bits(mut zext, dst, z)
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
+                MInst.MovImm { dst, imm } => {
+                    mir_opt_set_bits(mut zext, dst, mir_opt_zext_for_imm(imm))
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
+                MInst.AluRI { op, dst, imm, .. } => {
+                    let z: u8 = if op == MAluOp.And { mir_opt_zext_for_imm(imm) } else { 0u8 }
+                    mir_opt_set_bits(mut zext, dst, z)
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
+                MInst.CSet { dst, .. } => {
+                    mir_opt_set_bits(mut zext, dst, 8u8)
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
+                MInst.VMovemask { dst, .. } => {
+                    mir_opt_set_bits(mut zext, dst, 16u8)
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
+                MInst.Mov { dst, src } => {
+                    let z = mir_opt_get_bits(zext, src)
+                    let s = mir_opt_get_bits(sext, src)
+                    mir_opt_set_bits(mut zext, dst, z)
+                    mir_opt_set_bits(mut sext, dst, s)
+                }
+                MInst.AluRR { dst, .. } | MInst.MSub { dst, .. } | MInst.CSel { dst, .. } |
+                MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } |
+                MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } | MInst.VReduceAdd { dst, .. } => {
+                    mir_opt_set_bits(mut zext, dst, 0u8)
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
 /// Fold single-definition constants across blocks, propagate single-definition
 /// copies, remove dead pure instructions, and branch directly on comparison
 /// flags when the boolean has no other use.
@@ -610,6 +727,8 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
             }
         }
     }
+
+    fold_redundant_extends(mut f, mut stats)
 
     for b in 0..nb {
         let cleaned = std.mem.take(mut f.blocks[b].insts)
@@ -759,9 +878,96 @@ priv fn mir_opt_extend_rank(op: MUnaryOp) -> u64 {
     }
 }
 
+priv fn fold_redundant_extends_allocated(mut insts: Vec<MInst>, mut stats: MirOptStats) {
+    let zext: Vec<u8> = Vec.filled(33, 0u8)
+    let sext: Vec<u8> = Vec.filled(33, 0u8)
+    for i in 0..insts.len() {
+        match insts[i] {
+            MInst.Unary { op, dst, src } => {
+                let signed = op == MUnaryOp.Sxtb || op == MUnaryOp.Sxth || op == MUnaryOp.Sxtw
+                let bits: u8 = match op {
+                    MUnaryOp.Uxtb | MUnaryOp.Sxtb => 8u8,
+                    MUnaryOp.Uxth | MUnaryOp.Sxth => 16u8,
+                    MUnaryOp.Uxtw | MUnaryOp.Sxtw => 32u8,
+                    _ => 0u8,
+                }
+                if bits == 0 {
+                    mir_opt_pset_bits(mut zext, dst, 0u8)
+                    mir_opt_pset_bits(mut sext, dst, 0u8)
+                    continue
+                }
+                let known = if signed { mir_opt_pget_bits(sext, src) } else { mir_opt_pget_bits(zext, src) }
+                if known != 0 && known <= bits {
+                    let z = mir_opt_pget_bits(zext, src)
+                    let s = mir_opt_pget_bits(sext, src)
+                    insts[i] = MInst.Mov { dst: dst, src: src }
+                    mir_opt_pset_bits(mut zext, dst, z)
+                    mir_opt_pset_bits(mut sext, dst, s)
+                    stats.extend_removed += 1
+                    continue
+                }
+                if signed {
+                    mir_opt_pset_bits(mut zext, dst, 0u8)
+                    mir_opt_pset_bits(mut sext, dst, bits)
+                } else {
+                    mir_opt_pset_bits(mut zext, dst, bits)
+                    mir_opt_pset_bits(mut sext, dst, 0u8)
+                }
+            }
+            MInst.Load { width, dst, .. } | MInst.LoadSlot { width, dst, .. } => {
+                let z: u8 = match width {
+                    MWidth.B1 => 8u8,
+                    MWidth.B2 => 16u8,
+                    MWidth.B4 => 32u8,
+                    MWidth.B8 => 0u8,
+                }
+                mir_opt_pset_bits(mut zext, dst, z)
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
+            MInst.MovImm { dst, imm } => {
+                mir_opt_pset_bits(mut zext, dst, mir_opt_zext_for_imm(imm))
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
+            MInst.AluRI { op, dst, imm, .. } => {
+                let z: u8 = if op == MAluOp.And { mir_opt_zext_for_imm(imm) } else { 0u8 }
+                mir_opt_pset_bits(mut zext, dst, z)
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
+            MInst.CSet { dst, .. } => {
+                mir_opt_pset_bits(mut zext, dst, 8u8)
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
+            MInst.VMovemask { dst, .. } => {
+                mir_opt_pset_bits(mut zext, dst, 16u8)
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
+            MInst.Mov { dst, src } => {
+                let z = mir_opt_pget_bits(zext, src)
+                let s = mir_opt_pget_bits(sext, src)
+                mir_opt_pset_bits(mut zext, dst, z)
+                mir_opt_pset_bits(mut sext, dst, s)
+            }
+            MInst.CallDirect { .. } | MInst.CallIndirect { .. } | MInst.TlvAddr { .. } => {
+                for p in 0u64..33u64 {
+                    zext[p] = 0u8
+                    sext[p] = 0u8
+                }
+            }
+            MInst.AluRR { dst, .. } | MInst.MSub { dst, .. } | MInst.CSel { dst, .. } |
+            MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
+            MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } | MInst.VReduceAdd { dst, .. } => {
+                mir_opt_pset_bits(mut zext, dst, 0u8)
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
+            _ => ()
+        }
+    }
+}
+
 // Compact moves before forwarding so newly adjacent slot accesses are visible.
 // Moves created by forwarding must not participate in the first pass.
 priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
+    fold_redundant_extends_allocated(mut insts, mut stats)
     let kept = 0u64
     for i in 0..insts.len() {
         if insts[i] is MInst.Unary { op, dst, src } {
