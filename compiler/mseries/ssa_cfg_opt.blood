@@ -597,81 +597,139 @@ priv fn cfg_thread_round(mut f: SsaFunc, indices: Vec<u64>) -> u64 {
 
 /// Edge counts into every block (each jump/branch/switch edge counts once).
 priv fn cfg_pred_edge_counts(f: SsaFunc, indices: Vec<u64>) -> Vec<u64> {
-    let counts: Vec<u64> = Vec.filled(f.blocks.len(), 0)
-    let bi: u64 = 0
-    while bi < f.blocks.len() {
-        for s in cfg_term_succs(indices, f.blocks.len(), f.blocks[bi].term) {
-            counts[s] += 1
+    let n = f.blocks.len()
+    let counts: Vec<u64> = Vec.filled(n, 0)
+    for bi in 0..n {
+        match f.blocks[bi].term {
+            .Jump { target, .. } => {
+                let ti = optp_block_index(indices, target, n)
+                if ti < n { counts[ti] += 1 }
+            }
+            .Branch { then_bb, else_bb, .. } => {
+                let ti = optp_block_index(indices, then_bb, n)
+                if ti < n { counts[ti] += 1 }
+                let ei = optp_block_index(indices, else_bb, n)
+                if ei < n { counts[ei] += 1 }
+            }
+            .Switch { cases, default_bb, .. } => {
+                let di = optp_block_index(indices, default_bb, n)
+                if di < n { counts[di] += 1 }
+                for c in cases {
+                    let ci = optp_block_index(indices, c.1, n)
+                    if ci < n { counts[ci] += 1 }
+                }
+            }
+            .Return | .Trap => ()
         }
-        bi += 1
     }
     counts
 }
 
-/// Merges one single-predecessor block into its jumping predecessor, if any.
-priv fn cfg_merge_one(mut f: SsaFunc, indices: Vec<u64>) -> bool {
+/// Merges all single-predecessor jump chains in one O(B) pass and compacts dead blocks once.
+priv fn cfg_merge_blocks(mut f: SsaFunc, indices: Vec<u64>) -> u64 {
     let n = f.blocks.len()
+    if n <= 1 { return 0 }
     let counts = cfg_pred_edge_counts(f, indices)
+    let dead: Vec<bool> = Vec.filled(n, false)
+    let merged: u64 = 0
     for ai in 0..n {
-        let bi = match f.blocks[ai].term {
-            .Jump { target, .. } => optp_block_index(indices, target, n)
-            _ => continue
-        }
-        if bi >= n || bi == 0 || bi == ai || counts[bi] != 1 { continue }
-        // Snapshot only the selected jump's arguments before substitution.
-        let args = match f.blocks[ai].term {
-            .Jump { args: incoming, .. } => {
-                if incoming.len() != f.blocks[bi].params.len() { continue }
-                let self_arg = false
-                for k in 0..incoming.len() {
-                    if incoming[k] == f.blocks[bi].params[k].val { self_arg = true }
-                }
-                if self_arg { continue }
-                incoming.clone()
+        if dead[ai] { continue }
+        loop {
+            let bi = match f.blocks[ai].term {
+                .Jump { target, .. } => optp_block_index(indices, target, n)
+                _ => break
             }
-            _ => continue
+            if bi >= n || bi == 0 || bi == ai || dead[bi] || counts[bi] != 1 { break }
+            let param_count = f.blocks[bi].params.len()
+            let ok = true
+            let args: Vec<SsaVal> = []
+            match f.blocks[ai].term {
+                .Jump { args: incoming, .. } => {
+                    if incoming.len() != param_count {
+                        ok = false
+                    } else if param_count > 0 {
+                        for k in 0..param_count {
+                            if incoming[k] == f.blocks[bi].params[k].val { ok = false; break }
+                        }
+                        if ok { args = incoming.clone() }
+                    }
+                }
+                _ => ok = false
+            }
+            if !ok { break }
+            if param_count > 0 {
+                for k in 0..param_count {
+                    let from = f.blocks[bi].params[k].val
+                    cfg_subst_all(mut f, from, args[k])
+                }
+            }
+            let insts = std.mem.take(mut f.blocks[bi].insts)
+            let term = std.mem.replace(mut f.blocks[bi].term, SsaTerm.Trap { kind: 0, site: 0 })
+            f.blocks[bi].params = []
+            f.blocks[ai].insts.append_move(move insts)
+            f.blocks[ai].term = term
+            dead[bi] = true
+            counts[bi] = 0
+            merged += 1
         }
-        for k in 0..args.len() {
-            let from = f.blocks[bi].params[k].val
-            cfg_subst_all(mut f, from, args[k])
-        }
-        let block = f.blocks.remove(bi) ?? return false
-        let SsaBlock { insts, term, .. } = move block
-        let dest = if bi < ai { ai - 1 } else { ai }
-        f.blocks[dest].insts.append_move(move insts)
-        f.blocks[dest].term = term
-        return true
     }
-    false
+    if merged > 0 {
+        let old_blocks = std.mem.take(mut f.blocks)
+        let kept: Vec<SsaBlock> = Vec.with_capacity(n - merged)
+        let fi: u64 = 0
+        for blk in move old_blocks {
+            if !dead[fi] { kept.push(move blk) }
+            fi += 1
+        }
+        f.blocks = kept
+    }
+    merged
 }
 
 /// Drops blocks unreachable from block 0; returns blocks dropped.
 priv fn cfg_drop_unreachable(mut f: SsaFunc, indices: Vec<u64>) -> u64 {
-    if f.blocks.is_empty() { return 0 }
-    let reachable: Vec<bool> = Vec.filled(f.blocks.len(), false)
-    let work: Vec<u64> = [0]
+    let n = f.blocks.len()
+    if n == 0 { return 0 }
+    let reachable: Vec<bool> = Vec.filled(n, false)
+    let work: Vec<u64> = Vec.with_capacity(n)
+    work.push(0)
     reachable[0] = true
     let at: u64 = 0
     while at < work.len() {
         let cur = work[at]
         at += 1
-        for s in cfg_term_succs(indices, f.blocks.len(), f.blocks[cur].term) {
-            if !reachable[s] {
-                reachable[s] = true
-                work.push(s)
+        match f.blocks[cur].term {
+            .Jump { target, .. } => {
+                let s = optp_block_index(indices, target, n)
+                if s < n && !reachable[s] { reachable[s] = true; work.push(s) }
             }
+            .Branch { then_bb, else_bb, .. } => {
+                let s1 = optp_block_index(indices, then_bb, n)
+                if s1 < n && !reachable[s1] { reachable[s1] = true; work.push(s1) }
+                let s2 = optp_block_index(indices, else_bb, n)
+                if s2 < n && !reachable[s2] { reachable[s2] = true; work.push(s2) }
+            }
+            .Switch { cases, default_bb, .. } => {
+                let sd = optp_block_index(indices, default_bb, n)
+                if sd < n && !reachable[sd] { reachable[sd] = true; work.push(sd) }
+                for c in cases {
+                    let sc = optp_block_index(indices, c.1, n)
+                    if sc < n && !reachable[sc] { reachable[sc] = true; work.push(sc) }
+                }
+            }
+            .Return | .Trap => ()
         }
     }
-    let dropped = f.blocks.len() - work.len()
+    let dropped = n - work.len()
     if dropped == 0 { return 0 }
-    let write: u64 = 0
-    for i in 0..reachable.len() {
-        if reachable[i] {
-            if i != write { f.blocks.swap(write, i) }
-            write += 1
-        }
+    let old_blocks = std.mem.take(mut f.blocks)
+    let kept: Vec<SsaBlock> = Vec.with_capacity(work.len())
+    let fi: u64 = 0
+    for blk in move old_blocks {
+        if reachable[fi] { kept.push(move blk) }
+        fi += 1
     }
-    f.blocks.truncate(write)
+    f.blocks = kept
     dropped
 }
 
@@ -684,9 +742,10 @@ priv fn cfg_simplify_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         if n == 0 { break }
         changed += n
     }
-    while cfg_merge_one(mut f, indices) {
-        changed += 1
-        stats.copy_propagated += 1
+    let merged = cfg_merge_blocks(mut f, indices)
+    if merged > 0 {
+        changed += merged
+        stats.copy_propagated += merged
         indices = cfg_block_indices(f)
     }
     changed += cfg_drop_unreachable(mut f, indices)

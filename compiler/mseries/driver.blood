@@ -148,17 +148,30 @@ priv fn ms_optimize_module_funcs(
     entry_sym: str,
     optimize: bool,
     mut stats: SsaOptStats,
-) -> Vec<SsaFunc> {
+) -> (Vec<SsaFunc>, Vec<bool>) {
     let live0 = ms_live_mask(funcs, entry_sym)
     let stage1 = ms_keep_live(move funcs, live0)
-    if !optimize { return move stage1 }
+    if !optimize {
+        let pre_opted = Vec.filled(stage1.len(), false)
+        return (move stage1, pre_opted)
+    }
     let folded = ms_pre_inline_pass(move stage1, true, mut stats)
     let live1 = ms_live_mask(folded, entry_sym)
     let stage2 = ms_keep_live(move folded, live1)
     let prepared = ms_pre_inline_pass(move stage2, false, mut stats)
-    let _ = ssa_inline_module(mut prepared, mut stats)
+    let inlined = ssa_inline_module_tracked(mut prepared, mut stats)
     let live2 = ms_live_mask(prepared, entry_sym)
-    ms_keep_live(move prepared, live2)
+    let out: Vec<SsaFunc> = Vec.with_capacity(prepared.len())
+    let pre_opted: Vec<bool> = Vec.with_capacity(prepared.len())
+    let fi: u64 = 0
+    for f in move prepared {
+        if live2[fi] {
+            out.push(move f)
+            pre_opted.push(!inlined[fi])
+        }
+        fi += 1
+    }
+    (out, pre_opted)
 }
 
 priv enum MsEmitSlot {
@@ -169,12 +182,13 @@ priv enum MsEmitSlot {
 
 priv struct MsEmitJob {
     priv func: SsaFunc
+    priv pre_opted: bool = false
     priv output: MsEmitSlot = MsEmitSlot.Empty
 }
 
-priv fn ms_emit_func(mut f: SsaFunc, optimize: bool, defined: Map<str, bool>) -> MsEmitSlot {
+priv fn ms_emit_func(mut f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>) -> MsEmitSlot {
     let stats = SsaOptStats {}
-    ssa_run_opt_pipeline(mut f, optimize, mut stats)
+    ssa_run_opt_pipeline_post(mut f, optimize, pre_opted, mut stats)
     let calls: Vec<str> = []
     for b in f.blocks {
         for inst in b.insts {
@@ -201,16 +215,20 @@ priv fn ms_emit_func(mut f: SsaFunc, optimize: bool, defined: Map<str, bool>) ->
 
 priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, bool>) {
     for j in 0..part.len() {
-        let output = ms_emit_func(mut part[j].func, optimize, defined)
+        let output = ms_emit_func(mut part[j].func, optimize, part[j].pre_opted, defined)
         part[j].output = output
     }
 }
 
-priv fn ms_emit_module(move funcs: Vec<SsaFunc>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
+priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
     mut stats: SsaOptStats, mut call_syms: Vec<str>) -> Vec<MachoFunc> fails { MSeriesBuildError } {
     let chunk = ms_chunk_size(funcs.len())
     let jobs: Vec<MsEmitJob> = Vec.with_capacity(funcs.len())
-    for f in move funcs { jobs.push(MsEmitJob { func: f }) }
+    let fi: u64 = 0
+    for f in move funcs {
+        jobs.push(MsEmitJob { func: f, pre_opted: pre_opted[fi] })
+        fi += 1
+    }
     let all: [MsEmitJob] = jobs.view_of_mut()
     if chunk > 0 {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
@@ -270,8 +288,8 @@ pub fn compile_ssa_module_to_exe(
     for f in funcs_in { defined_names.insert(f.name.clone(), true) }
     let call_syms: Vec<str> = []
     let stats = SsaOptStats {}
-    let funcs_opt = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, mut stats)
-    let macho_funcs = ms_emit_module(move funcs_opt, entry_sym, optimize, defined_names, mut stats, mut call_syms)?
+    let (funcs_opt, pre_opted) = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, mut stats)
+    let macho_funcs = ms_emit_module(move funcs_opt, pre_opted, entry_sym, optimize, defined_names, mut stats, mut call_syms)?
     let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
     let (h_funcs, h_bss, h_imports) = try { mseries_rt_helper_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
     let (e_funcs, e_imports) = try { mseries_rt_extra_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
@@ -385,10 +403,53 @@ priv fn ms_build_refs(
     out
 }
 
+priv enum MsDecodeSlot {
+    Empty,
+    Ok {
+        func: compiler.BirFunction,
+        refs: Vec<Option<blood.link.DefRef>>,
+        abi: blood.link.CalleeAbi,
+        failure: Option<blood.link.FailureSet>,
+    },
+    Err { msg: str },
+}
+
+priv struct MsDecodedUnit {
+    priv func: compiler.BirFunction
+    priv refs: Vec<Option<blood.link.DefRef>>
+}
+
+priv fn ms_decode_chunk(lo: u64, mut part: [MsDecodeSlot], prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>) {
+    for j in 0..part.len() {
+        let cu = prog.units[lo + j]
+        let refs = ms_build_refs(cu, prog, const_by_hash)
+        let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
+            _ => {
+                part[j] = MsDecodeSlot.Err { msg: "failed to decode unit body" }
+                continue
+            }
+        }
+        let abi = try { blood.link.callee_abi_of(cu.id, f, refs, cu.unit.unit.types)? } catch {
+            compiler.BodyGap { reason } => {
+                part[j] = MsDecodeSlot.Err { msg: reason }
+                continue
+            }
+        }
+        let fs = try { blood.link.failure_set_of(f, refs, cu.unit.unit.types)? } catch {
+            compiler.BodyGap { reason } => {
+                part[j] = MsDecodeSlot.Err { msg: reason }
+                continue
+            }
+        }
+        part[j] = MsDecodeSlot.Ok { func: f, refs: refs, abi: abi, failure: fs }
+    }
+}
+
 priv fn ms_build_env(
     prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
-) -> (blood.link.DirectEmitEnv, Vec<compiler.UnitRtDecl>) fails { MSeriesBuildError } {
+) -> (blood.link.DirectEmitEnv, Vec<compiler.UnitRtDecl>, Vec<MsDecodedUnit>) fails { MSeriesBuildError } {
     let target = match compiler.target_from_triple(prog.target) {
         Option.Some(t) => t,
         Option.None => fail ms_build_fail("unknown target triple ${prog.target}"),
@@ -396,22 +457,41 @@ priv fn ms_build_env(
     let rt_table = compiler.runtime_decls_for_target(prog.rt_mode, target)
     let (rt_index, rt_type_deps) = blood.link.direct_env_build_rt_index(rt_table)
     let nominal_by_id = prog.nominals.clone()
-    let const_by_id = Map.new<blood.link.UnitId, blood.link.UnitConstSlice>()
+    let const_by_id = Map.with_capacity<blood.link.UnitId, blood.link.UnitConstSlice>(prog.consts.len())
     for i in 0..prog.consts.len() { const_by_id.insert(prog.consts[i].id, prog.consts[i].slice.clone()) }
-    let callee_by_id = Map.new<blood.link.UnitId, blood.link.CalleeAbi>()
-    let failure_by_id = Map.new<blood.link.UnitId, blood.link.FailureSet>()
-    for cu in prog.units {
-        let refs = ms_build_refs(cu, prog, const_by_hash)
-        let f = try { blood.link.decode_unit_body(cu.unit)? } catch { _ => fail ms_build_fail("failed to decode unit body") }
-        let abi = try { blood.link.callee_abi_of(cu.id, f, refs, cu.unit.unit.types)? } catch { compiler.BodyGap { reason } => fail ms_build_fail(reason) }
-        callee_by_id.insert(cu.id, abi)
-        let fs = try { blood.link.failure_set_of(f, refs, cu.unit.unit.types)? } catch { compiler.BodyGap { reason } => fail ms_build_fail(reason) }
-        if fs is Option.Some(fsval) {
-            blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fsval)
-            failure_by_id.insert(cu.id, fsval)
+    let callee_by_id = Map.with_capacity<blood.link.UnitId, blood.link.CalleeAbi>(prog.units.len())
+    let failure_by_id = Map.with_capacity<blood.link.UnitId, blood.link.FailureSet>(prog.units.len())
+    let chunk = ms_chunk_size(prog.units.len())
+    let slots = Vec.filled(prog.units.len(), MsDecodeSlot.Empty)
+    let all: [MsDecodeSlot] = slots.view_of_mut()
+    if chunk > 0 {
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_for_chunks_mut<MsDecodeSlot>(mut all, chunk, |c: u64, mut part: [MsDecodeSlot]| -> () {
+                ms_decode_chunk(c * chunk, mut part, prog, const_by_hash)
+            })
         }
+    } else {
+        ms_decode_chunk(0, mut all, prog, const_by_hash)
     }
-    let label_by_id = Map.new<blood.link.UnitId, str>()
+    let decoded: Vec<MsDecodedUnit> = Vec.with_capacity(prog.units.len())
+    let ui: u64 = 0
+    for slot in move slots {
+        match move slot {
+            .Ok { func, refs, abi, failure } => {
+                let uid = prog.units[ui].id
+                callee_by_id.insert(uid, abi)
+                if failure is Option.Some(fsval) {
+                    blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fsval)
+                    failure_by_id.insert(uid, fsval)
+                }
+                decoded.push(MsDecodedUnit { func: func, refs: refs })
+            }
+            .Err { msg } => fail MSeriesBuildError { msg }
+            .Empty => fail ms_build_fail("missing unit decode result")
+        }
+        ui += 1
+    }
+    let label_by_id = Map.with_capacity<blood.link.UnitId, str>(prog.units.len())
     for cu in prog.units {
         if cu.unit.symbol is Option.Some(sym) && !(sym is compiler.SymbolName.Lifted) {
             let lbl = compiler.symbol_fn_label(sym)
@@ -433,19 +513,7 @@ priv fn ms_build_env(
         nominal_hash_by_id,
         switch_arm_inline_ids: Set.new(),
     }
-    (env, rt_table)
-}
-
-priv fn ms_decode_unit(
-    cu: blood.query.FinalUnit,
-    prog: blood.query.ClosedBundle,
-    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
-    env: blood.link.DirectEmitEnv,
-) -> blood.link.DecodedClosed fails { MSeriesBuildError } {
-    let refs = ms_build_refs(cu, prog, const_by_hash)
-    let f = try { blood.link.decode_unit_body(cu.unit)? } catch { _ => fail ms_build_fail("failed to decode unit body") }
-    let const_u8 = blood.link.rt_refs_const_u8_slices(refs.view_of(), env.const_by_id)
-    try { blood.link.finish_decoded_consts(move f, cu.unit.unit.types.clone(), move refs, prog.rt_by_name, const_u8.view_of())? } catch { _ => fail ms_build_fail("failed to rewrite runtime markers") }
+    (env, rt_table, decoded)
 }
 
 // MachoData has no pointer relocations. Keep the baked bytes immutable and
@@ -522,12 +590,13 @@ priv fn ms_scope_data(ui: u64, mut data: Vec<SsaData>, mut f: SsaFunc) {
 }
 
 priv fn ms_lower_unit(ui: u64, cu: blood.query.FinalUnit, prog: blood.query.ClosedBundle,
-    const_by_hash: Map<blood.Hash, blood.link.UnitId>, env: blood.link.DirectEmitEnv,
-    rt_table: Vec<compiler.UnitRtDecl>, opts: blood.link.UnitDirectOptions, rows: MsConstRows,
-    is_entry: bool) -> MsLowerSlot {
-    let dec = try { ms_decode_unit(cu, prog, const_by_hash, env)? } catch {
-        MSeriesBuildError { msg } => return MsLowerSlot.Err { msg }
-    }
+    env: blood.link.DirectEmitEnv, rt_table: Vec<compiler.UnitRtDecl>,
+    opts: blood.link.UnitDirectOptions, rows: MsConstRows, is_entry: bool,
+    move f: compiler.BirFunction, move refs: Vec<Option<blood.link.DefRef>>) -> MsLowerSlot {
+    let const_u8 = blood.link.rt_refs_const_u8_slices(refs.view_of(), env.const_by_id)
+    let dec = try {
+        blood.link.finish_decoded_consts(move f, cu.unit.unit.types.clone(), move refs, prog.rt_by_name, const_u8.view_of())?
+    } catch { _ => return MsLowerSlot.Err { msg: "failed to rewrite runtime markers" } }
     let steps = blood.link.step_count_flag(dec, false)
     let defs = try {
         blood.link.direct_unit_input_with_env(cu.id, dec.function, dec.refs, dec.types, steps, opts, rt_table, env)?
@@ -545,13 +614,35 @@ priv fn ms_lower_unit(ui: u64, cu: blood.query.FinalUnit, prog: blood.query.Clos
     MsLowerSlot.Ok { func: sf, data, entry_sym: fn_name, ret_u8, is_entry }
 }
 
-priv fn ms_lower_chunk(lo: u64, mut part: [MsLowerSlot], prog: blood.query.ClosedBundle,
-    const_by_hash: Map<blood.Hash, blood.link.UnitId>, env: blood.link.DirectEmitEnv,
-    rt_table: Vec<compiler.UnitRtDecl>, opts: blood.link.UnitDirectOptions, rows: MsConstRows,
-    entry_unit: blood.link.UnitId) {
+priv struct MsLowerJob {
+    priv func: Option<compiler.BirFunction> = Option.None
+    priv refs: Option<Vec<Option<blood.link.DefRef>>> = Option.None
+    priv output: MsLowerSlot = MsLowerSlot.Empty
+}
+
+priv fn ms_lower_chunk(lo: u64, mut part: [MsLowerJob], prog: blood.query.ClosedBundle,
+    env: blood.link.DirectEmitEnv, rt_table: Vec<compiler.UnitRtDecl>,
+    opts: blood.link.UnitDirectOptions, rows: MsConstRows, entry_unit: blood.link.UnitId) {
     for j in 0..part.len() {
         let ui = lo + j
-        part[j] = ms_lower_unit(ui, prog.units[ui], prog, const_by_hash, env, rt_table, opts, rows, prog.units[ui].id == entry_unit)
+        let cu = prog.units[ui]
+        let func_opt = std.mem.replace(mut part[j].func, Option.None)
+        let refs_opt = std.mem.replace(mut part[j].refs, Option.None)
+        let f = match move func_opt {
+            Option.Some(v) => v,
+            Option.None => {
+                part[j].output = MsLowerSlot.Err { msg: "missing decoded unit body" }
+                continue
+            }
+        }
+        let refs = match move refs_opt {
+            Option.Some(v) => v,
+            Option.None => {
+                part[j].output = MsLowerSlot.Err { msg: "missing decoded unit refs" }
+                continue
+            }
+        }
+        part[j].output = ms_lower_unit(ui, cu, prog, env, rt_table, opts, rows, cu.id == entry_unit, move f, move refs)
     }
 }
 
@@ -566,9 +657,9 @@ pub fn build_closed_bundle_mseries(
     }
     if entry_idx >= prog.units.len() { fail ms_build_fail("entry unit index out of range") }
     let entry_unit = prog.units[entry_idx].id
-    let const_by_hash = Map.new<blood.Hash, blood.link.UnitId>()
+    let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
     for i in 0..prog.consts.len() { const_by_hash.insert(prog.consts[i].baked.def, prog.consts[i].id) }
-    let (env, rt_table) = ms_build_env(prog, const_by_hash)?
+    let (env, rt_table, decoded) = ms_build_env(prog, const_by_hash)?
     let funcs: Vec<SsaFunc> = Vec.with_capacity(prog.units.len())
     let data: Vec<SsaData> = []
     let rows = MsConstRows {}
@@ -604,21 +695,24 @@ pub fn build_closed_bundle_mseries(
         target_attrs: compiler.TargetCpuAttrs {},
     }
     let chunk = ms_chunk_size(prog.units.len())
-    let slots = Vec.filled(prog.units.len(), MsLowerSlot.Empty)
-    let all: [MsLowerSlot] = slots.view_of_mut()
+    let jobs: Vec<MsLowerJob> = Vec.with_capacity(decoded.len())
+    for d in move decoded {
+        jobs.push(MsLowerJob { func: Option.Some(d.func), refs: Option.Some(d.refs) })
+    }
+    let all: [MsLowerJob] = jobs.view_of_mut()
     if chunk > 0 {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_for_chunks_mut<MsLowerSlot>(mut all, chunk, |c: u64, mut part: [MsLowerSlot]| -> () {
-                ms_lower_chunk(c * chunk, mut part, prog, const_by_hash, env, rt_table, opts, rows, entry_unit)
+            std.tasks.par_for_chunks_mut<MsLowerJob>(mut all, chunk, |c: u64, mut part: [MsLowerJob]| -> () {
+                ms_lower_chunk(c * chunk, mut part, prog, env, rt_table, opts, rows, entry_unit)
             })
         }
     } else {
-        ms_lower_chunk(0, mut all, prog, const_by_hash, env, rt_table, opts, rows, entry_unit)
+        ms_lower_chunk(0, mut all, prog, env, rt_table, opts, rows, entry_unit)
     }
     let entry_sym = ""
     let ret_u8 = false
-    for slot in move slots {
-        match move slot {
+    for job in move jobs {
+        match move job.output {
             .Ok { func, data: literals, entry_sym: name, ret_u8: returns_value, is_entry } => {
                 if is_entry {
                     entry_sym = move name

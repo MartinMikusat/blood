@@ -272,37 +272,42 @@ pub fn ssa_op_is_semantic(op: SsaOp) -> bool {
     }
 }
 
-priv struct SsaDefLoc {
-    priv val: SsaVal
-    priv block: Option<u64>
-    priv inst: Option<u64>
+priv struct SsaDefs {
+    // 0 undefined, 1 function parameter, 2 block parameter, 3 instruction.
+    priv def_kind: Vec<u8>
+    priv def_block: Vec<u64>
+    priv def_inst: Vec<u64>
 }
 
 priv fn ssa_verify_fail(func: str, msg: str) fails { SsaVerifyError } {
     fail SsaVerifyError { func: func.clone(), msg: msg.clone() }
 }
 
-priv fn ssa_has_def(defs: Vec<SsaDefLoc>, val: SsaVal) -> bool {
-    for d in defs {
-        if d.val == val { return true }
-    }
-    false
+priv fn ssa_record_def(func: str, mut defs: SsaDefs, val: SsaVal, kind: u8, block: u64, inst: u64) fails { SsaVerifyError } {
+    let i = val.id.to_u64()
+    if defs.def_kind[i] != 0 { ssa_verify_fail(func, "duplicate SSA value definition")? }
+    defs.def_kind[i] = kind
+    defs.def_block[i] = block
+    defs.def_inst[i] = inst
 }
 
-priv fn ssa_target_index(func: str, blocks: Vec<SsaBlock>, id: SsaBlockId) -> u64 fails { SsaVerifyError } {
-    let i: u64 = 0
-    while i < blocks.len() {
-        if blocks[i].id == id { return i }
-        i += 1
-    }
+priv fn ssa_target_index(func: str, block_idx: Vec<u64>, n: u64, id: SsaBlockId) -> u64 fails { SsaVerifyError } {
+    let i = optp_block_index(block_idx, id, n)
+    if i < n { return i }
     fail SsaVerifyError { func: func.clone(), msg: "branch target block does not exist" }
 }
 
-priv fn ssa_check_slot(func: str, slots: Vec<SsaSlot>, id: SsaSlotId) fails { SsaVerifyError } {
+priv fn ssa_slot_table_size(slots: Vec<SsaSlot>) -> u64 {
+    let size: u64 = 0
     for slot in slots {
-        if slot.id == id { return }
+        size = std.num.max(size, slot.id.id.to_u64() + 1)
     }
-    ssa_verify_fail(func, "slot id does not exist")?
+    size
+}
+
+priv fn ssa_check_slot(func: str, slot_exists: Vec<bool>, id: SsaSlotId) fails { SsaVerifyError } {
+    let i = id.id.to_u64()
+    if i >= slot_exists.len() || !slot_exists[i] { ssa_verify_fail(func, "slot id does not exist")? }
 }
 
 priv fn ssa_check_use(
@@ -310,33 +315,24 @@ priv fn ssa_check_use(
     val: SsaVal,
     use_block: u64,
     use_inst: u64,
-    defs: Vec<SsaDefLoc>,
-    dom: Vec<Vec<bool>>,
+    defs: SsaDefs,
+    dom: SsaDomTree,
 ) fails { SsaVerifyError } {
-    let found = false
-    for d in defs {
-        if d.val == val {
-            found = true
-            match d.block {
-                Option.None => return
-                Option.Some(db) => {
-                    if db == use_block {
-                        match d.inst {
-                            Option.None => return
-                            Option.Some(di) => {
-                                if di < use_inst { return }
-                                ssa_verify_fail(func, "SSA value used before its definition")?
-                            }
-                        }
-                    } else {
-                        if dom[use_block][db] { return }
-                        ssa_verify_fail(func, "SSA value definition does not dominate its use")?
-                    }
-                }
-            }
-        }
+    let i = val.id.to_u64()
+    if i >= defs.def_kind.len() || defs.def_kind[i] == 0 {
+        ssa_verify_fail(func, "use of undefined SSA value")?
+        return
     }
-    if !found { ssa_verify_fail(func, "use of undefined SSA value")? }
+    let kind = defs.def_kind[i]
+    if kind == 1 { return }
+    let db = defs.def_block[i]
+    if db == use_block {
+        if kind == 3 && defs.def_inst[i] >= use_inst {
+            ssa_verify_fail(func, "SSA value used before its definition")?
+        }
+    } else if !ssa_dominates(dom, db, use_block) {
+        ssa_verify_fail(func, "SSA value definition does not dominate its use")?
+    }
 }
 
 priv fn ssa_verify_op(
@@ -344,9 +340,9 @@ priv fn ssa_verify_op(
     node: SsaOp,
     use_block: u64,
     use_inst: u64,
-    defs: Vec<SsaDefLoc>,
-    dom: Vec<Vec<bool>>,
-    slots: Vec<SsaSlot>,
+    defs: SsaDefs,
+    dom: SsaDomTree,
+    slot_exists: Vec<bool>,
 ) fails { SsaVerifyError } {
     match node {
         SsaOp.ConstInt { .. } => ()
@@ -364,10 +360,10 @@ priv fn ssa_verify_op(
             ssa_check_use(func, then_v, use_block, use_inst, defs, dom)?
             ssa_check_use(func, else_v, use_block, use_inst, defs, dom)?
         }
-        SsaOp.SlotAddr { slot } => ssa_check_slot(func, slots, slot)?
-        SsaOp.SlotLoad { slot, .. } => ssa_check_slot(func, slots, slot)?
+        SsaOp.SlotAddr { slot } => ssa_check_slot(func, slot_exists, slot)?
+        SsaOp.SlotLoad { slot, .. } => ssa_check_slot(func, slot_exists, slot)?
         SsaOp.SlotStore { slot, val, .. } => {
-            ssa_check_slot(func, slots, slot)?
+            ssa_check_slot(func, slot_exists, slot)?
             ssa_check_use(func, val, use_block, use_inst, defs, dom)?
         }
         SsaOp.Load { ptr, .. } => ssa_check_use(func, ptr, use_block, use_inst, defs, dom)?
@@ -413,145 +409,90 @@ priv fn ssa_verify_op(
     }
 }
 
-priv fn ssa_compute_dom(n: u64, succs: Vec<Vec<u64>>, preds: Vec<Vec<u64>>) -> Vec<Vec<bool>> {
-    let reachable: Vec<bool> = Vec.filled(n, false)
-    let work: Vec<u64> = [0]
-    reachable[0] = true
-    let at: u64 = 0
-    while at < work.len() {
-        let b = work[at]
-        at += 1
-        for s in succs[b] {
-            if !reachable[s] {
-                reachable[s] = true
-                work.push(s)
-            }
-        }
-    }
-    let dom: Vec<Vec<bool>> = []
-    let i: u64 = 0
-    while i < n {
-        let row: Vec<bool> = Vec.filled(n, false)
-        if i == 0 {
-            row[0] = true
-        } else if reachable[i] {
-            let j: u64 = 0
-            while j < n {
-                row[j] = true
-                j += 1
-            }
-        } else {
-            row[i] = true
-        }
-        dom.push(row)
-        i += 1
-    }
-    let changed = true
-    while changed {
-        changed = false
-        let b: u64 = 1
-        while b < n {
-            if reachable[b] {
-                let new_row: Vec<bool> = Vec.filled(n, true)
-                let first = true
-                for p in preds[b] {
-                    if reachable[p] {
-                        let j: u64 = 0
-                        while j < n {
-                            if first {
-                                new_row[j] = dom[p][j]
-                            } else {
-                                new_row[j] = new_row[j] && dom[p][j]
-                            }
-                            j += 1
-                        }
-                        first = false
-                    }
-                }
-                new_row[b] = true
-                let j: u64 = 0
-                while j < n {
-                    if dom[b][j] != new_row[j] {
-                        dom[b][j] = new_row[j]
-                        changed = true
-                    }
-                    j += 1
-                }
-            }
-            b += 1
-        }
-    }
-    dom
+priv struct SsaDomTree {
+    priv n: u64
+    priv idom: Vec<u64>
+    priv tin: Vec<u64>
+    priv tout: Vec<u64>
+    priv reachable: Vec<bool>
+}
+
+// Reuse the optimizer's Cooper-Harvey-Kennedy traversal and release its
+// reverse postorder before verifying operands.
+priv fn ssa_compute_dom(n: u64, succs: Vec<Vec<u64>>, preds: Vec<Vec<u64>>) -> SsaDomTree {
+    let tree = optp_dom(n, succs, preds)
+    let OptpDomTree { idom, tin, tout, reachable, .. } = move tree
+    SsaDomTree { n: n, idom: idom, tin: tin, tout: tout, reachable: reachable }
+}
+
+priv fn ssa_dominates(tree: SsaDomTree, def_b: u64, use_b: u64) -> bool {
+    // Unreachable blocks dominate only themselves.
+    def_b == use_b || (tree.reachable[def_b] && tree.reachable[use_b] &&
+        tree.tin[def_b] <= tree.tin[use_b] && tree.tout[use_b] <= tree.tout[def_b])
 }
 
 pub fn verify_ssa_func(f: SsaFunc, allow_semantic: bool) fails { SsaVerifyError } {
-    if f.blocks.len() == 0 { ssa_verify_fail(f.name, "function has no blocks")? }
-    let blocks = f.blocks.clone()
-    let block_ids: Vec<SsaBlockId> = []
-    for b in blocks {
-        for seen in block_ids {
-            if seen == b.id { ssa_verify_fail(f.name, "duplicate block id")? }
-        }
-        block_ids.push(b.id)
+    let n = f.blocks.len()
+    if n == 0 { ssa_verify_fail(f.name, "function has no blocks")? }
+    let block_idx = optp_block_indices(f)
+    // A duplicate overwrites the first block's index.
+    for i in 0..n {
+        if block_idx[f.blocks[i].id.id.to_u64()] != i { ssa_verify_fail(f.name, "duplicate block id")? }
     }
-    let defs: Vec<SsaDefLoc> = []
-    for p in f.params {
-        if ssa_has_def(defs, p.val) { ssa_verify_fail(f.name, "duplicate SSA value definition")? }
-        defs.push(SsaDefLoc { val: p.val, block: Option.None, inst: Option.None })
+    let size = optp_table_size(f)
+    let defs = SsaDefs {
+        def_kind: Vec.filled(size, 0),
+        def_block: Vec.filled(size, 0),
+        def_inst: Vec.filled(size, 0)
     }
-    let bi: u64 = 0
-    while bi < blocks.len() {
-        for p in blocks[bi].params {
-            if ssa_has_def(defs, p.val) { ssa_verify_fail(f.name, "duplicate SSA value definition")? }
-            defs.push(SsaDefLoc { val: p.val, block: Option.Some(bi), inst: Option.None })
-        }
-        let ii: u64 = 0
-        while ii < blocks[bi].insts.len() {
-            let dst = blocks[bi].insts[ii].dst
-            if dst is Option.Some(v) {
-                if ssa_has_def(defs, v) { ssa_verify_fail(f.name, "duplicate SSA value definition")? }
-                defs.push(SsaDefLoc { val: v, block: Option.Some(bi), inst: Option.Some(ii) })
+    for p in f.params { ssa_record_def(f.name, mut defs, p.val, 1, 0, 0)? }
+    for b in 0..n {
+        for p in f.blocks[b].params { ssa_record_def(f.name, mut defs, p.val, 2, b, 0)? }
+        for ii in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[ii].dst is .Some(v) {
+                ssa_record_def(f.name, mut defs, v, 3, b, ii)?
             }
-            ii += 1
         }
-        bi += 1
     }
-    let succs: Vec<Vec<u64>> = []
-    let preds: Vec<Vec<u64>> = []
-    let i: u64 = 0
-    while i < blocks.len() {
+    let slot_exists: Vec<bool> = Vec.filled(ssa_slot_table_size(f.slots), false)
+    for slot in f.slots {
+        let i = slot.id.id.to_u64()
+        if slot_exists[i] { ssa_verify_fail(f.name, "duplicate slot id")? }
+        slot_exists[i] = true
+    }
+    let succs: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let preds: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for i in 0..n {
         succs.push([])
         preds.push([])
-        i += 1
     }
-    bi = 0
-    while bi < blocks.len() {
-        match blocks[bi].term.clone() {
+    for bi in 0..n {
+        match f.blocks[bi].term {
             SsaTerm.Jump { target, args } => {
-                let ti = ssa_target_index(f.name, blocks, target)?
-                if args.len() != blocks[ti].params.len() { ssa_verify_fail(f.name, "jump argument count does not match block params")? }
+                let ti = ssa_target_index(f.name, block_idx, n, target)?
+                if args.len() != f.blocks[ti].params.len() { ssa_verify_fail(f.name, "jump argument count does not match block params")? }
                 succs[bi].push(ti)
                 preds[ti].push(bi)
             }
             SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
-                let ti = ssa_target_index(f.name, blocks, then_bb)?
-                if then_args.len() != blocks[ti].params.len() { ssa_verify_fail(f.name, "branch argument count does not match block params")? }
+                let ti = ssa_target_index(f.name, block_idx, n, then_bb)?
+                if then_args.len() != f.blocks[ti].params.len() { ssa_verify_fail(f.name, "branch argument count does not match block params")? }
                 succs[bi].push(ti)
                 preds[ti].push(bi)
-                let ei = ssa_target_index(f.name, blocks, else_bb)?
-                if else_args.len() != blocks[ei].params.len() { ssa_verify_fail(f.name, "branch argument count does not match block params")? }
+                let ei = ssa_target_index(f.name, block_idx, n, else_bb)?
+                if else_args.len() != f.blocks[ei].params.len() { ssa_verify_fail(f.name, "branch argument count does not match block params")? }
                 succs[bi].push(ei)
                 preds[ei].push(bi)
             }
             SsaTerm.Switch { cases, default_bb, .. } => {
-                let di = ssa_target_index(f.name, blocks, default_bb)?
-                if blocks[di].params.len() != 0 { ssa_verify_fail(f.name, "switch target cannot take block params")? }
+                let di = ssa_target_index(f.name, block_idx, n, default_bb)?
+                if f.blocks[di].params.len() != 0 { ssa_verify_fail(f.name, "switch target cannot take block params")? }
                 succs[bi].push(di)
                 preds[di].push(bi)
                 for case in cases {
                     let target = case.1
-                    let ti = ssa_target_index(f.name, blocks, target)?
-                    if blocks[ti].params.len() != 0 { ssa_verify_fail(f.name, "switch target cannot take block params")? }
+                    let ti = ssa_target_index(f.name, block_idx, n, target)?
+                    if f.blocks[ti].params.len() != 0 { ssa_verify_fail(f.name, "switch target cannot take block params")? }
                     succs[bi].push(ti)
                     preds[ti].push(bi)
                 }
@@ -559,22 +500,19 @@ pub fn verify_ssa_func(f: SsaFunc, allow_semantic: bool) fails { SsaVerifyError 
             SsaTerm.Return { .. } => ()
             SsaTerm.Trap { .. } => ()
         }
-        bi += 1
     }
-    let dom = ssa_compute_dom(blocks.len(), succs, preds)
-    bi = 0
-    while bi < blocks.len() {
+    let dom = ssa_compute_dom(n, succs, preds)
+    for bi in 0..n {
         let ii: u64 = 0
-        while ii < blocks[bi].insts.len() {
-            let inst = blocks[bi].insts[ii].clone()
-            if !allow_semantic && ssa_op_is_semantic(inst.op.clone()) {
+        while ii < f.blocks[bi].insts.len() {
+            if !allow_semantic && ssa_op_is_semantic(f.blocks[bi].insts[ii].op) {
                 ssa_verify_fail(f.name, "semantic op remains when allow_semantic is false")?
             }
-            ssa_verify_op(f.name, inst.op, bi, ii, defs, dom, f.slots)?
+            ssa_verify_op(f.name, f.blocks[bi].insts[ii].op, bi, ii, defs, dom, slot_exists)?
             ii += 1
         }
-        let term_use = blocks[bi].insts.len()
-        match blocks[bi].term.clone() {
+        let term_use = f.blocks[bi].insts.len()
+        match f.blocks[bi].term {
             SsaTerm.Jump { args, .. } => {
                 for a in args { ssa_check_use(f.name, a, bi, term_use, defs, dom)? }
             }
@@ -589,13 +527,12 @@ pub fn verify_ssa_func(f: SsaFunc, allow_semantic: bool) fails { SsaVerifyError 
             }
             SsaTerm.Trap { .. } => ()
         }
-        bi += 1
     }
 }
 
 pub fn verify_ssa_module(m: SsaModule, allow_semantic: bool) fails { SsaVerifyError } {
     for f in m.funcs {
-        verify_ssa_func(f.clone(), allow_semantic)?
+        verify_ssa_func(f, allow_semantic)?
     }
 }
 

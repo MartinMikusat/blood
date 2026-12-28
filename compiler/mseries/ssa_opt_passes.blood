@@ -266,149 +266,440 @@ priv fn optp_zero_op(ty: SsaTy) -> SsaOp {
     }
 }
 
-priv fn optp_append_edge_args(mut f: SsaFunc, bi: u64, cur: SsaVal, needs_param: Vec<bool>, id_to_idx: Vec<u64>) {
-    let term = f.blocks[bi].term.clone()
-    match term {
-        SsaTerm.Jump { target, args } => {
-            let ti = optp_block_index(id_to_idx, target, needs_param.len())
-            let new_args = args.clone()
-            if ti < needs_param.len() && needs_param[ti] { new_args.push(cur) }
-            f.blocks[bi].term = SsaTerm.Jump { target: target, args: new_args }
-        }
-        SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
-            let ti = optp_block_index(id_to_idx, then_bb, needs_param.len())
-            let ei = optp_block_index(id_to_idx, else_bb, needs_param.len())
-            let new_then = then_args.clone()
-            if ti < needs_param.len() && needs_param[ti] { new_then.push(cur) }
-            let new_else = else_args.clone()
-            if ei < needs_param.len() && needs_param[ei] { new_else.push(cur) }
-            f.blocks[bi].term = SsaTerm.Branch {
-                cond: cond,
-                then_bb: then_bb,
-                then_args: new_then,
-                else_bb: else_bb,
-                else_args: new_else,
-                cold_else: cold_else
-            }
-        }
-        _ => ()
-    }
-}
-
-/// Promotes one eligible slot across the whole function.
-/// Callers split `Switch` edges first (`optp_split_switch_edges`), so every
-/// edge into a would-be parameter block is a `Jump`/`Branch` that can carry
-/// the incoming value; `Switch` blocks themselves never need to append args.
-priv fn optp_promote_one(
+/// Batched multi-slot Cytron mem2reg: promotes up to `batch.len()` slots in
+/// one phi-placement sweep and one dominator-tree rename DFS, instead of one
+/// full-function pass per slot. Block params are appended in deterministic
+/// `k = 0..count` order per block, and edge args follow the same order.
+priv fn optp_promote_multi_slots(
     mut f: SsaFunc,
-    sid: SsaSlotId,
-    ty: SsaTy,
+    batch: Vec<SsaSlot>,
+    max_sid: u64,
     tree: OptpDomTree,
     df: Vec<Vec<u64>>,
     id_to_idx: Vec<u64>,
 ) {
     let n = tree.n
-    // Stores seed the iterated frontier. Each new parameter is itself a
-    // definition, and each defining block needs processing only once.
-    let work: Vec<u64> = []
-    let queued: Vec<bool> = Vec.filled(n, false)
+    let count = batch.len()
+    if count == 0 || n == 0 { return }
+    let slot_to_k: Vec<u64> = Vec.filled(max_sid, count)
+    let slot_tys: Vec<SsaTy> = Vec.filled(count, SsaTy.U64)
+    let k0: u64 = 0
+    while k0 < count {
+        let s = batch[k0]
+        let sidk = s.id.id.to_u64()
+        if sidk < max_sid { slot_to_k[sidk] = k0 }
+        slot_tys[k0] = s.ty
+        k0 += 1
+    }
+    // One scan finds every slot's defining blocks (reachable stores only).
+    let def_blocks: Vec<Vec<u64>> = []
+    let dk: u64 = 0
+    while dk < count {
+        def_blocks.push([])
+        dk += 1
+    }
+    let bi_scan: u64 = 0
+    while bi_scan < n {
+        if tree.reachable[bi_scan] {
+            for inst in f.blocks[bi_scan].insts {
+                if inst.op is SsaOp.SlotStore { slot, offset, .. } {
+                    if offset == 0 {
+                        let sk = slot.id.to_u64()
+                        if sk < max_sid {
+                            let k = slot_to_k[sk]
+                            if k < count && (def_blocks[k].len() == 0 || def_blocks[k][def_blocks[k].len() - 1] != bi_scan) {
+                                def_blocks[k].push(bi_scan)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        bi_scan += 1
+    }
+    // Phi placement per slot over the dominance frontiers; the `k` outer
+    // loop appends each block's new params in `k` order.
+    let has_phi: Vec<bool> = Vec.filled(n * count, false)
+    let phi_val: Vec<SsaVal> = Vec.filled(n * count, SsaVal { id: 0 })
+    let kk: u64 = 0
+    while kk < count {
+        let work: Vec<u64> = def_blocks[kk].clone()
+        let queued: Vec<bool> = Vec.filled(n, false)
+        let wi: u64 = 0
+        while wi < work.len() {
+            queued[work[wi]] = true
+            wi += 1
+        }
+        let at: u64 = 0
+        while at < work.len() {
+            let b = work[at]
+            at += 1
+            for join in df[b] {
+                let idx = join * count + kk
+                if has_phi[idx] { continue }
+                let v = SsaVal { id: f.next_val }
+                f.next_val += 1
+                phi_val[idx] = v
+                has_phi[idx] = true
+                f.blocks[join].params.push(SsaBlockParam { val: v, ty: slot_tys[kk] })
+                if !queued[join] {
+                    queued[join] = true
+                    work.push(join)
+                }
+            }
+        }
+        kk += 1
+    }
+    let block_has_any_phi: Vec<bool> = Vec.filled(n, false)
+    for b0 in 0..n {
+        for k0 in 0..count {
+            if has_phi[b0 * count + k0] {
+                block_has_any_phi[b0] = true
+                break
+            }
+        }
+    }
+    // Dominator-tree children, built once for the rename DFS.
+    let children: Vec<Vec<u64>> = []
+    let ci: u64 = 0
+    while ci < n {
+        children.push([])
+        ci += 1
+    }
     for b in tree.rpo {
-        for inst in f.blocks[b].insts {
-            if inst.op is SsaOp.SlotStore { slot, offset, .. } {
-                if slot == sid && offset == 0 {
-                    work.push(b)
-                    queued[b] = true
-                    break
+        if b != 0 && tree.idom[b] < n { children[tree.idom[b]].push(b) }
+    }
+    let stacks: Vec<Vec<SsaVal>> = []
+    let si: u64 = 0
+    while si < count {
+        stacks.push([])
+        si += 1
+    }
+    let pushed: Vec<u64> = Vec.filled(n * count, 0)
+    // Iterative dominator-tree DFS: explicit heap stack with enter/exit
+    // frames, so deep dominator trees never recurse. `pushed[bi*count+k]`
+    // records exactly what block `bi` pushed onto slot `k`'s stack.
+    let dfs_blk: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let dfs_exit: Vec<bool> = Vec.filled(2 * n + 1, false)
+    let dfs_sp: u64 = 1
+    while dfs_sp > 0 {
+        dfs_sp -= 1
+        let bi = dfs_blk[dfs_sp]
+        let exiting = dfs_exit[dfs_sp]
+        if exiting {
+            let pk: u64 = 0
+            while pk < count {
+                let pc: u64 = 0
+                while pc < pushed[bi * count + pk] {
+                    try { let _ = stacks[pk].pop()? } catch { _ => () }
+                    pc += 1
                 }
+                pk += 1
             }
-        }
-    }
-    let needs_param: Vec<bool> = Vec.filled(n, false)
-    let param_val: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
-    let at: u64 = 0
-    while at < work.len() {
-        let b = work[at]
-        at += 1
-        for join in df[b] {
-            if needs_param[join] { continue }
-            let v = SsaVal { id: f.next_val }
-            f.next_val += 1
-            param_val[join] = v
-            needs_param[join] = true
-            f.blocks[join].params.push(SsaBlockParam { val: v, ty: ty })
-            if !queued[join] {
-                queued[join] = true
-                work.push(join)
-            }
-        }
-    }
-    let end_val: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
-    for bi in tree.rpo {
-        let entry_zero = bi == 0 && !needs_param[bi]
-        let cur0 = if needs_param[bi] {
-            param_val[bi]
-        } else if entry_zero {
-            let z = SsaVal { id: f.next_val }
-            f.next_val += 1
-            z
         } else {
-            end_val[tree.idom[bi]]
-        }
-        let new_insts: Vec<SsaInst> = []
-        if entry_zero {
-            new_insts.push(SsaInst {
-                dst: Option.Some(cur0),
-                ty: ty,
-                op: optp_zero_op(ty),
-                facts: SsaFacts {}
-            })
-        }
-        let cur = cur0
-        for inst in f.blocks[bi].insts.clone() {
-            match inst.op.clone() {
-                SsaOp.SlotStore { slot, offset, val } => {
-                    if slot == sid && offset == 0 {
-                        cur = val
-                    } else {
-                        new_insts.push(inst.clone())
+            let touched = false
+            let zero_val: Vec<SsaVal> = Vec.filled(count, SsaVal { id: 0 })
+            let zero_has: Vec<bool> = Vec.filled(count, false)
+            let pending_zero: Vec<SsaInst> = []
+            let new_insts: Vec<SsaInst> = []
+            if block_has_any_phi[bi] {
+                let pk2: u64 = 0
+                while pk2 < count {
+                    let idx = bi * count + pk2
+                    if has_phi[idx] {
+                        stacks[pk2].push(phi_val[idx])
+                        pushed[idx] += 1
+                    }
+                    pk2 += 1
+                }
+            }
+            for inst in f.blocks[bi].insts {
+                match inst.op {
+                    SsaOp.SlotLoad { slot, offset } => {
+                        if offset == 0 && slot.id.to_u64() < max_sid && slot_to_k[slot.id.to_u64()] < count { touched = true; break }
+                    }
+                    SsaOp.SlotStore { slot, offset, .. } => {
+                        if offset == 0 && slot.id.to_u64() < max_sid && slot_to_k[slot.id.to_u64()] < count { touched = true; break }
+                    }
+                    _ => ()
+                }
+            }
+            if touched {
+                let old_insts = std.mem.take(mut f.blocks[bi].insts)
+                new_insts = Vec.with_capacity(old_insts.len())
+                for inst in move old_insts {
+                    match inst.op {
+                        SsaOp.SlotStore { slot, offset, val } => {
+                            let k = if offset == 0 && slot.id.to_u64() < max_sid { slot_to_k[slot.id.to_u64()] } else { count }
+                            if k < count {
+                                stacks[k].push(val)
+                                pushed[bi * count + k] += 1
+                            } else {
+                                new_insts.push(move inst)
+                            }
+                        }
+                        SsaOp.SlotLoad { slot, offset } => {
+                            let k = if offset == 0 && slot.id.to_u64() < max_sid { slot_to_k[slot.id.to_u64()] } else { count }
+                            if k < count {
+                                let src = if stacks[k].len() > 0 {
+                                    stacks[k][stacks[k].len() - 1]
+                                } else if zero_has[k] {
+                                    zero_val[k]
+                                } else {
+                                    let z = SsaVal { id: f.next_val }
+                                    f.next_val += 1
+                                    zero_has[k] = true
+                                    zero_val[k] = z
+                                    new_insts.push(SsaInst {
+                                        dst: Option.Some(z),
+                                        ty: slot_tys[k],
+                                        op: optp_zero_op(slot_tys[k]),
+                                        facts: SsaFacts {}
+                                    })
+                                    z
+                                }
+                                new_insts.push(SsaInst {
+                                    dst: inst.dst,
+                                    ty: inst.ty,
+                                    op: SsaOp.Copy { src: src },
+                                    facts: inst.facts
+                                })
+                            } else {
+                                new_insts.push(move inst)
+                            }
+                        }
+                        _ => new_insts.push(move inst)
                     }
                 }
-                SsaOp.SlotLoad { slot, offset } => {
-                    if slot == sid && offset == 0 {
-                        new_insts.push(SsaInst {
-                            dst: inst.dst,
-                            ty: inst.ty,
-                            op: SsaOp.Copy { src: cur },
-                            facts: inst.facts
-                        })
-                    } else {
-                        new_insts.push(inst.clone())
+            }
+            // Edge args in the same `k` order the successor's params were
+            // appended. `Switch` targets were split into trampolines by the
+            // caller, so only `Jump`/`Branch` carry these args here.
+            let need_edge_update = match f.blocks[bi].term {
+                SsaTerm.Jump { target, .. } => {
+                    let ti = optp_block_index(id_to_idx, target, n)
+                    ti < n && block_has_any_phi[ti]
+                }
+                SsaTerm.Branch { then_bb, else_bb, .. } => {
+                    let ti = optp_block_index(id_to_idx, then_bb, n)
+                    let ei = optp_block_index(id_to_idx, else_bb, n)
+                    (ti < n && block_has_any_phi[ti]) || (ei < n && block_has_any_phi[ei])
+                }
+                _ => false
+            }
+            if need_edge_update {
+            let term = f.blocks[bi].term.clone()
+            match term {
+                SsaTerm.Jump { target, args } => {
+                    let ti = optp_block_index(id_to_idx, target, n)
+                    let new_args = args.clone()
+                    if ti < n {
+                        let ek: u64 = 0
+                        while ek < count {
+                            if has_phi[ti * count + ek] {
+                                let cur = if stacks[ek].len() > 0 {
+                                    stacks[ek][stacks[ek].len() - 1]
+                                } else if zero_has[ek] {
+                                    zero_val[ek]
+                                } else {
+                                    let z = SsaVal { id: f.next_val }
+                                    f.next_val += 1
+                                    zero_has[ek] = true
+                                    zero_val[ek] = z
+                                    pending_zero.push(SsaInst {
+                                        dst: Option.Some(z),
+                                        ty: slot_tys[ek],
+                                        op: optp_zero_op(slot_tys[ek]),
+                                        facts: SsaFacts {}
+                                    })
+                                    z
+                                }
+                                new_args.push(cur)
+                            }
+                            ek += 1
+                        }
+                    }
+                    f.blocks[bi].term = SsaTerm.Jump { target: target, args: new_args }
+                }
+                SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                    let ti = optp_block_index(id_to_idx, then_bb, n)
+                    let ei = optp_block_index(id_to_idx, else_bb, n)
+                    let new_then = then_args.clone()
+                    if ti < n {
+                        let ek: u64 = 0
+                        while ek < count {
+                            if has_phi[ti * count + ek] {
+                                let cur = if stacks[ek].len() > 0 {
+                                    stacks[ek][stacks[ek].len() - 1]
+                                } else if zero_has[ek] {
+                                    zero_val[ek]
+                                } else {
+                                    let z = SsaVal { id: f.next_val }
+                                    f.next_val += 1
+                                    zero_has[ek] = true
+                                    zero_val[ek] = z
+                                    pending_zero.push(SsaInst {
+                                        dst: Option.Some(z),
+                                        ty: slot_tys[ek],
+                                        op: optp_zero_op(slot_tys[ek]),
+                                        facts: SsaFacts {}
+                                    })
+                                    z
+                                }
+                                new_then.push(cur)
+                            }
+                            ek += 1
+                        }
+                    }
+                    let new_else = else_args.clone()
+                    if ei < n {
+                        let ek: u64 = 0
+                        while ek < count {
+                            if has_phi[ei * count + ek] {
+                                let cur = if stacks[ek].len() > 0 {
+                                    stacks[ek][stacks[ek].len() - 1]
+                                } else if zero_has[ek] {
+                                    zero_val[ek]
+                                } else {
+                                    let z = SsaVal { id: f.next_val }
+                                    f.next_val += 1
+                                    zero_has[ek] = true
+                                    zero_val[ek] = z
+                                    pending_zero.push(SsaInst {
+                                        dst: Option.Some(z),
+                                        ty: slot_tys[ek],
+                                        op: optp_zero_op(slot_tys[ek]),
+                                        facts: SsaFacts {}
+                                    })
+                                    z
+                                }
+                                new_else.push(cur)
+                            }
+                            ek += 1
+                        }
+                    }
+                    f.blocks[bi].term = SsaTerm.Branch {
+                        cond: cond,
+                        then_bb: then_bb,
+                        then_args: new_then,
+                        else_bb: else_bb,
+                        else_args: new_else,
+                        cold_else: cold_else
                     }
                 }
-                _ => new_insts.push(inst.clone())
+                _ => ()
+            }
+            }
+            if touched {
+                new_insts.append_move(move pending_zero)
+                f.blocks[bi].insts = new_insts
+            } else if pending_zero.len() > 0 {
+                f.blocks[bi].insts.append_move(move pending_zero)
+            }
+            dfs_blk[dfs_sp] = bi
+            dfs_exit[dfs_sp] = true
+            dfs_sp += 1
+            let cj: u64 = children[bi].len()
+            while cj > 0 {
+                cj -= 1
+                dfs_blk[dfs_sp] = children[bi][cj]
+                dfs_exit[dfs_sp] = false
+                dfs_sp += 1
             }
         }
-        f.blocks[bi].insts = new_insts
-        end_val[bi] = cur
-        optp_append_edge_args(mut f, bi, cur, needs_param, id_to_idx)
     }
-    let bi: u64 = 0
-    while bi < n {
-        if !tree.reachable[bi] {
-            let z = SsaVal { id: f.next_val }
-            f.next_val += 1
-            let new_insts: Vec<SsaInst> = [SsaInst {
-                dst: Option.Some(z),
-                ty: ty,
-                op: optp_zero_op(ty),
-                facts: SsaFacts {}
-            }]
-            for inst in f.blocks[bi].insts.clone() { new_insts.push(inst.clone()) }
-            f.blocks[bi].insts = new_insts
-            end_val[bi] = z
-            optp_append_edge_args(mut f, bi, z, needs_param, id_to_idx)
+    // Unreachable blocks never enter the rename DFS: seed one zero per slot
+    // (as the per-slot pass did), rewrite loads to it, drop stores, and
+    // carry it along any edge into a block that gained a param.
+    let ubi: u64 = 0
+    while ubi < n {
+        if !tree.reachable[ubi] {
+            let zero_val: Vec<SsaVal> = Vec.filled(count, SsaVal { id: 0 })
+            let seeded: Vec<SsaInst> = []
+            let uk: u64 = 0
+            while uk < count {
+                let z = SsaVal { id: f.next_val }
+                f.next_val += 1
+                zero_val[uk] = z
+                seeded.push(SsaInst {
+                    dst: Option.Some(z),
+                    ty: slot_tys[uk],
+                    op: optp_zero_op(slot_tys[uk]),
+                    facts: SsaFacts {}
+                })
+                uk += 1
+            }
+            let new_insts: Vec<SsaInst> = seeded
+            for inst in f.blocks[ubi].insts.clone() {
+                match inst.op.clone() {
+                    SsaOp.SlotStore { slot, offset, .. } => {
+                        let k = if offset == 0 && slot.id.to_u64() < max_sid { slot_to_k[slot.id.to_u64()] } else { count }
+                        if k >= count { new_insts.push(inst.clone()) }
+                    }
+                    SsaOp.SlotLoad { slot, offset } => {
+                        let k = if offset == 0 && slot.id.to_u64() < max_sid { slot_to_k[slot.id.to_u64()] } else { count }
+                        if k < count {
+                            new_insts.push(SsaInst {
+                                dst: inst.dst,
+                                ty: inst.ty,
+                                op: SsaOp.Copy { src: zero_val[k] },
+                                facts: inst.facts
+                            })
+                        } else {
+                            new_insts.push(inst.clone())
+                        }
+                    }
+                    _ => new_insts.push(inst.clone())
+                }
+            }
+            f.blocks[ubi].insts = new_insts
+            let uterm = f.blocks[ubi].term.clone()
+            match uterm {
+                SsaTerm.Jump { target, args } => {
+                    let ti = optp_block_index(id_to_idx, target, n)
+                    let new_args = args.clone()
+                    if ti < n {
+                        let ek: u64 = 0
+                        while ek < count {
+                            if has_phi[ti * count + ek] { new_args.push(zero_val[ek]) }
+                            ek += 1
+                        }
+                    }
+                    f.blocks[ubi].term = SsaTerm.Jump { target: target, args: new_args }
+                }
+                SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                    let ti = optp_block_index(id_to_idx, then_bb, n)
+                    let ei = optp_block_index(id_to_idx, else_bb, n)
+                    let new_then = then_args.clone()
+                    if ti < n {
+                        let ek: u64 = 0
+                        while ek < count {
+                            if has_phi[ti * count + ek] { new_then.push(zero_val[ek]) }
+                            ek += 1
+                        }
+                    }
+                    let new_else = else_args.clone()
+                    if ei < n {
+                        let ek: u64 = 0
+                        while ek < count {
+                            if has_phi[ei * count + ek] { new_else.push(zero_val[ek]) }
+                            ek += 1
+                        }
+                    }
+                    f.blocks[ubi].term = SsaTerm.Branch {
+                        cond: cond,
+                        then_bb: then_bb,
+                        then_args: new_then,
+                        else_bb: else_bb,
+                        else_args: new_else,
+                        cold_else: cold_else
+                    }
+                }
+                _ => ()
+            }
+            let _ = zero_val
         }
-        bi += 1
+        ubi += 1
     }
 }
 
@@ -1116,13 +1407,18 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         let tree = optp_dom(n, succs, preds)
         let df = optp_frontiers(tree, preds)
         optp_refresh_next_val(mut f)
-        for slot in multi_slots {
-            if multi_promoted >= 32 { break }
-            optp_promote_one(mut f, slot.id, slot.ty, tree, df, id_to_idx)
-            promoted += 1
-            multi_promoted += 1
-            promoted_ids.push(slot.id)
+        let batch_count = if multi_slots.len() > 128 { 128 } else { multi_slots.len() }
+        let batch: Vec<SsaSlot> = []
+        let bi0: u64 = 0
+        while bi0 < batch_count {
+            let s = multi_slots[bi0]
+            batch.push(s)
+            promoted_ids.push(s.id)
+            bi0 += 1
         }
+        optp_promote_multi_slots(mut f, batch, max_sid, tree, df, id_to_idx)
+        promoted += batch_count
+        multi_promoted = batch_count
     }
     if promoted_ids.len() > 0 {
         let kept: Vec<SsaSlot> = []
@@ -1900,23 +2196,33 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
 
 /// Runs the full Stage 2 optimization pipeline when `optimize` is set.
 pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
-    if optimize {
-        let _ = ssa_sroa(mut f, mut stats)
+    ssa_run_opt_pipeline_post(mut f, optimize, false, mut stats)
+}
+
+/// Gated pipeline entrypoint: when `pre_opted` is set and SROA changed
+/// nothing, the mem2reg/prove/optimize round is skipped entirely.
+pub fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: bool, mut stats: SsaOptStats) {
+    if !optimize {
+        ssa_optimize(mut f, false, mut stats)
+        return
+    }
+    let sroa_n = ssa_sroa(mut f, mut stats)
+    if !pre_opted || sroa_n > 0 {
         let _ = ssa_promote_slots(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)
-        let _ = ssa_strength_reduce(mut f, mut stats)
-        let _ = ssa_local_cse(mut f, mut stats)
-        let _ = ssa_licm(mut f, mut stats)
+    }
+    let sr = ssa_strength_reduce(mut f, mut stats)
+    let cse = ssa_local_cse(mut f, mut stats)
+    let licm = ssa_licm(mut f, mut stats)
+    if sr + cse + licm > 0 {
         let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
-        ssa_order_blocks_for_loops(mut f)
-    } else {
-        ssa_optimize(mut f, false, mut stats)
     }
+    ssa_order_blocks_for_loops(mut f)
 }
