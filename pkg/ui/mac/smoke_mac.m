@@ -746,141 +746,33 @@ static void *font_race_worker(void *raw) {
 }
 
 static bool verify_metal_trace(void) {
-    const char *prev_env = getenv("BLOOD_UI_METAL_TRACE");
-    char saved_env[64] = { 0 };
-    bool had_env = prev_env != NULL;
-    if (had_env) snprintf(saved_env, sizeof(saved_env), "%s", prev_env);
-
-    static const char text[] = "SECRET_PIIOVERLAY_PII";
+    static const char text[] = "trace-hook-smoke";
     TextRun runs[2] = {
         run(4, 4, 152, 18, 0, 10, 10, 0),
-        run(4, 24, 152, 18, 10, 11, 10, 0),
+        run(4, 24, 152, 18, 10, 6, 10, 0),
     };
     runs[1].align = 0x80u;
-    uint8_t mid[120], big[220];
-    memset(mid, 'a', sizeof(mid));
-    memset(big, 'b', sizeof(big));
-    uint8_t px_off[160 * 48 * 4] = { 0 }, px_on[160 * 48 * 4] = { 0 };
-    char log_off[4096] = { 0 }, log_on[4096] = { 0 };
-    bool ok = true;
-
-    for (int mode = 0; mode < 2 && ok; mode++) {
-        FILE *cap = tmpfile();
-        if (!cap) { ok = false; break; }
-        fflush(stderr);
-        int saved_fd = dup(STDERR_FILENO);
-        if (saved_fd < 0 || dup2(fileno(cap), STDERR_FILENO) < 0) {
-            if (saved_fd >= 0) close(saved_fd);
-            fclose(cap);
-            ok = false;
-            break;
-        }
-        if (mode == 0) {
-            unsetenv("BLOOD_UI_METAL_TRACE");
-            UiMetal *m = ui_metal_create(NULL, 160, 48, 1.0f, true);
-            ok = m && !ui_metal_trace_enabled(m);
-            for (int f = 0; f < 2 && ok; f++) {
-                ui_metal_render(m, NULL, 0, runs, 2, (const uint8_t *)text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0);
-                ok = ui_metal_dropped_frames(m) == 0;
-            }
-            if (ok) ok = ui_metal_read_pixels(m, px_off, sizeof(px_off)) == sizeof(px_off);
-            ui_metal_destroy(m);
-            setenv("BLOOD_UI_METAL_TRACE", "0", 1);
-            UiMetal *mz = ui_metal_create(NULL, 64, 32, 1.0f, true);
-            ok = ok && mz && !ui_metal_trace_enabled(mz);
-            ui_metal_destroy(mz);
-        } else {
-            setenv("BLOOD_UI_METAL_TRACE", "2", 1);
-            UiMetal *m = ui_metal_create(NULL, 160, 48, 1.0f, true);
-            ok = m && ui_metal_trace_enabled(m);
-            if (ok) {
-                float w = 0.0f;
-                const uint8_t s[] = "abc", fam[] = "Menlo";
-                ok = !ui_metal_measure_text_cached(m, s, 3, 12.0f, 0, &w);
-                (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, NULL, 0);
-                ok = ok && ui_metal_measure_text_cached(m, s, 3, 12.0f, 0, &w);
-                (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, NULL, 0);
-                (void)ui_metal_measure_text_cached(m, mid, sizeof(mid), 12.0f, 0, &w);
-                (void)ui_metal_measure_text(m, mid, sizeof(mid), 12.0f, 0, NULL, 0);
-                (void)ui_metal_measure_text(m, big, sizeof(big), 12.0f, 0, NULL, 0);
-                (void)ui_metal_measure_text(m, s, 3, 12.0f, 0, fam, sizeof(fam) - 1);
-                ui_metal_render(m, NULL, 0, runs, 2, (const uint8_t *)text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0);
-                ui_metal_trace_sync_tx(m, 1u | 16u, true, 12000uLL);
-                ui_metal_render(m, NULL, 0, runs, 2, (const uint8_t *)text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0);
-                ok = ok && ui_metal_dropped_frames(m) == 0 &&
-                     ui_metal_read_pixels(m, px_on, sizeof(px_on)) == sizeof(px_on);
-            }
-            ui_metal_destroy(m);
-        }
-        fflush(stderr);
-        dup2(saved_fd, STDERR_FILENO);
-        close(saved_fd);
-        rewind(cap);
-        char *dst = mode == 0 ? log_off : log_on;
-        size_t got = fread(dst, 1, 4095, cap);
-        dst[got] = '\0';
-        fclose(cap);
-    }
-
-    if (had_env) setenv("BLOOD_UI_METAL_TRACE", saved_env, 1);
-    else unsetenv("BLOOD_UI_METAL_TRACE");
-
-    ok = ok && memcmp(px_off, px_on, sizeof(px_off)) == 0 &&
-         strstr(log_off, "ui metal trace:") == NULL &&
-         strstr(log_on, "ui metal trace:") != NULL &&
-         strstr(log_on, "offscreen=1 n=2 drops=0 ") != NULL &&
-         strstr(log_on, "present_us=") != NULL &&
-         strstr(log_on, "permit_us=") != NULL &&
-         strstr(log_on, "upload_us=") != NULL &&
-         strstr(log_on, "icon_us=") != NULL &&
-         strstr(log_on, "glyph_us=") != NULL &&
-         strstr(log_on, "drawable_us=") != NULL &&
-         strstr(log_on, "encode_commit_us=") != NULL &&
-         strstr(log_on, "offscreen_us=") != NULL &&
-         strstr(log_on, "base_cand=2 overlay_cand=2 base_runs=2 overlay_runs=2 ") != NULL &&
-         strstr(log_on, "emitted_glyphs=0 ") == NULL &&
-         strstr(log_on, "line_builds=2 frame_builds=0 ") != NULL &&
-         strstr(log_on, "sync_tx=1 sync_flush=1 sync_reasons=1/0/0/0/1 sync_tx_us=12/12/12/12 ") != NULL &&
-         strstr(log_on, "width_hit=2 width_miss=1 width_bypass_len_97_192=1 width_bypass_len_193_plus=1 width_bypass_family=1") != NULL &&
-         strstr(log_on, "SECRET_PII") == NULL &&
-         strstr(log_on, "OVERLAY_PII") == NULL &&
-         strstr(log_on, "Menlo") == NULL;
+    uint8_t px[160 * 48 * 4] = { 0 };
+    uint32_t site = ui_trace_intern_cstr("ui.metal.frame", "ui.metal");
+    uint64_t fid = ui_trace_next_flow_id();
+    bool ok = (site == 0u && fid == 0uLL);
+    UiMetal *m = ui_metal_create(NULL, 160, 48, 1.0f, true);
+    ok = ok && m != NULL;
     if (ok) {
-        char log_cap[4096] = { 0 };
-        FILE *cap = tmpfile();
-        if (!cap) return false;
-        fflush(stderr);
-        int saved_fd = dup(STDERR_FILENO);
-        if (saved_fd < 0 || dup2(fileno(cap), STDERR_FILENO) < 0) {
-            if (saved_fd >= 0) close(saved_fd);
-            fclose(cap);
-            return false;
+        for (int f = 0; f < 2; f++) {
+            ui_metal_render(m, NULL, 0, runs, 2, (const uint8_t *)text, sizeof(text) - 1, NULL, 0, NULL, 0, false, 0);
         }
-        setenv("BLOOD_UI_METAL_TRACE", "256", 1);
-        UiMetal *m = ui_metal_create(NULL, 32, 32, 1.0f, true);
-        if (m) {
-            for (uint32_t f = 0; f < 256u; f++) {
-                bool last = (f == 255u);
-                ui_metal_render(m, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0, last, 0);
-                if (last) ui_metal_trace_sync_tx(m, 8u, true, 5000uLL);
-            }
-            ui_metal_destroy(m);
-        }
-        fflush(stderr);
-        dup2(saved_fd, STDERR_FILENO);
-        close(saved_fd);
-        rewind(cap);
-        size_t got = fread(log_cap, 1, sizeof(log_cap) - 1, cap);
-        log_cap[got] = '\0';
-        fclose(cap);
-        if (had_env) setenv("BLOOD_UI_METAL_TRACE", saved_env, 1);
-        else unsetenv("BLOOD_UI_METAL_TRACE");
-        ok = strstr(log_cap, "offscreen=1 n=256 drops=0 ") != NULL &&
-             strstr(log_cap, "sync_tx=1 sync_flush=1 sync_reasons=0/0/0/1/0 ") != NULL &&
-             strstr(log_cap, "n=0 drops=0 ") == NULL;
+        uint64_t begin_ns = ui_trace_begin(site, fid, 1uLL, 2uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE);
+        ok = ok && ui_metal_dropped_frames(m) == 0;
+        ui_trace_event(site, (uint8_t)BLOOD_TRACE_REC_FLOW_STEP, fid, 3uLL, 4uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_interval(site, 1000uLL, 2000uLL, fid, 5uLL, 6uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+        ui_trace_end(site, begin_ns, fid, 1uLL, 2uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+        ok = ok && ui_metal_read_pixels(m, px, sizeof(px)) == sizeof(px);
     }
+    ui_metal_destroy(m);
     return ok;
 }
+
 
 static bool icon_ink_span(UiMetal *m, uint32_t fb_w, uint32_t fb_h, float slot_w, float slot_h, uint32_t *out_w, uint32_t *out_h) {
     const uint8_t name[] = "star.fill";

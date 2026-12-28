@@ -149,7 +149,6 @@ typedef struct MacShell {
     bool               glass_was_active;
     GlassKnobs         glass;
     UiMetal         *metal;
-    bool               metal_trace;
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
@@ -2748,7 +2747,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 free(s);
                 return 0;
             }
-            s->metal_trace = ui_metal_trace_enabled(s->metal);
             s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
             return handle;
@@ -2892,7 +2890,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             return 0;
         }
 
-        s->metal_trace = ui_metal_trace_enabled(s->metal);
         s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
@@ -3916,11 +3913,9 @@ uint64_t blood_ui_present_frame(
         }
     }
 
-    const bool trace_on = __builtin_expect(s->metal_trace, 0);
     bool programmatic_sync = false;
     bool sync_tx = false;
     bool modal_cb = false;
-    uint32_t sync_reason = 0u;
     if (!offscreen_only && on_main) {
         bool pre_show_sync = !s->headless && !ui_shell_core_is_visible(&s->core);
         bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;
@@ -3931,11 +3926,6 @@ uint64_t blood_ui_present_frame(
         bool want_sync = next_sync || pre_show_sync || caller_sync_tx || ov_toggled;
         programmatic_sync = !appkit_resize_tx && want_sync;
         sync_tx = appkit_resize_tx || want_sync;
-        if (trace_on && sync_tx) {
-            sync_reason = (appkit_resize_tx ? 1u : 0u) | (next_sync ? 2u : 0u) |
-                          (pre_show_sync ? 4u : 0u) | (caller_sync_tx ? 8u : 0u) |
-                          (ov_toggled ? 16u : 0u);
-        }
         s->sync_next_present = false;
     }
 
@@ -3961,21 +3951,13 @@ uint64_t blood_ui_present_frame(
         frame_flags
     );
 
-    uint64_t sync_flush_ns = 0uLL;
-    bool sync_flushed = false;
     if (!offscreen_only && !s->headless && on_main) {
         @autoreleasepool {
             if (programmatic_sync) {
-                uint64_t ft0 = trace_on ? shell_now_ns(s) : 0uLL;
                 // Flush the implicit CATransaction containing both the programmatic window/layer
                 // resize (disableActions = YES) and the presentsWithTransaction Metal drawable so
                 // WindowServer composites both atomically on the exact same vsync.
                 [CATransaction flush];
-                if (trace_on) {
-                    uint64_t ft1 = shell_now_ns(s);
-                    sync_flush_ns = ft1 >= ft0 ? (ft1 - ft0) : 0uLL;
-                }
-                sync_flushed = true;
             }
             if (s->shadow_dirty && !any_active && !s->in_live_resize && s->window) {
                 s->shadow_dirty = false;
@@ -3983,10 +3965,6 @@ uint64_t blood_ui_present_frame(
             }
         }
     }
-    if (trace_on && sync_tx) {
-        ui_metal_trace_sync_tx(s->metal, sync_reason, sync_flushed, sync_flush_ns);
-    }
-
     if (s->headless) {
         s->last_quads = qn;
         s->last_tris = tn;

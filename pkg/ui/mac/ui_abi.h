@@ -2,6 +2,7 @@
 // MacUnsafeHost native texture binding, optional Metal post-pass hook, a11y_mac.m, and metal_mac.m.
 #pragma once
 #include "../ui_host_abi.h"
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -125,8 +126,76 @@ bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint6
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
-bool     ui_metal_trace_enabled(const UiMetal *m);
-void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);
+#define BLOOD_TRACE_REC_INSTANT        3u
+#define BLOOD_TRACE_REC_FLOW_START     4u
+#define BLOOD_TRACE_REC_FLOW_STEP      5u
+#define BLOOD_TRACE_REC_FLOW_END       6u
+#define BLOOD_TRACE_REC_ASYNC_INTERVAL 7u
+#define BLOOD_TRACE_FLAG_NONE          0u
+#define BLOOD_TRACE_FLAG_DEADLINE      1u
+#define BLOOD_TRACE_FLAG_HITCH         2u
+#define BLOOD_TRACE_FLAG_GPU           8u
+#if defined(__APPLE__)
+extern uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_next_flow_id(void) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) __attribute__((visibility("hidden")));
+extern void     blood_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern void     blood_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern void     blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern void     blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+#endif
+static inline uint32_t ui_trace_intern_cstr(const char *name, const char *cat) {
+#if defined(__APPLE__)
+    if (!name) return 0u;
+    uint64_t name_len = (uint64_t)strlen(name);
+    uint64_t cat_len = cat ? (uint64_t)strlen(cat) : 0uLL;
+    return blood_trace_intern((uint64_t)(uintptr_t)name, name_len, (uint64_t)(uintptr_t)(cat ? cat : ""), cat_len);
+#else
+    (void)name; (void)cat; return 0u;
+#endif
+}
+static inline uint64_t ui_trace_next_flow_id(void) {
+#if defined(__APPLE__)
+    return blood_trace_next_flow_id();
+#else
+    return 0uLL;
+#endif
+}
+static inline uint64_t ui_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+#if defined(__APPLE__)
+    return site_id != 0u ? blood_trace_begin(site_id, flow_id, arg0, arg1, flags) : 0uLL;
+#else
+    (void)site_id; (void)flow_id; (void)arg0; (void)arg1; (void)flags; return 0uLL;
+#endif
+}
+static inline void ui_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_end(site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)start_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_event_at(site_id, kind, ts_ns, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)kind; (void)ts_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
 bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);

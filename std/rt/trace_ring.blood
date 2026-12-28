@@ -15,6 +15,8 @@ pub const TRACE_FLAG_DEADLINE: u8 = 1u8;
 pub const TRACE_FLAG_HITCH: u8 = 2u8;
 pub const TRACE_FLAG_UNWOUND: u8 = 4u8;
 pub const TRACE_FLAG_GPU: u8 = 8u8;
+pub const TRACE_HEADER_FLAG_CRASH: u32 = 1u32;
+pub const TRACE_HEADER_FLAG_HITCH: u32 = 2u32;
 pub const TRACE_CLOCK_UNKNOWN: u32 = 0u32;
 pub const TRACE_CLOCK_UPTIME_RAW: u32 = 1u32;
 pub const TRACE_CLOCK_MONOTONIC: u32 = 2u32;
@@ -41,6 +43,12 @@ priv const TG_RETIRED_OVERFLOW: u64 = 2192
 priv const TG_DROPPED_THREADS: u64 = 2200
 priv const TG_REGISTRY: u64 = 2208
 priv const TG_LOSS: u64 = 2216
+priv const TG_HITCH_DUMP_NS: u64 = 2248
+priv const TG_HITCH_COOLDOWN_NS: u64 = 2256
+priv const TG_LAST_HITCH_DUMP_NS: u64 = 2264
+priv const TG_HITCH_WARNINGS: u64 = 2272
+priv const TG_HITCH_DUMPS: u64 = 2280
+priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
 priv const TG_PATH: u64 = 4096
 priv const TG_SITES: u64 = 8192
 priv const MAX_MANUAL_SITES: u64 = 1024
@@ -171,7 +179,20 @@ priv fn trace_clock() -> u32 {
     else { TRACE_CLOCK_UNKNOWN }
 }
 
-priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64) -> u64 {
+priv fn trace_hitch_ns(p: u64) -> u64 {
+    if p == 0 || rt_load_u8(p, 0) == 0 { return DEFAULT_HITCH_DUMP_NS }
+    let limit = std.u64.MAX / 1_000_000
+    loop (i: u64 = 0, ms: u64 = 0) {
+        let b = rt_load_u8(p, i)
+        if b == 0 { break ms * 1_000_000 }
+        if b < '0' || b > '9' { break DEFAULT_HITCH_DUMP_NS }
+        let next = ms * 10 + (b - '0').to_u64()
+        if next > limit { break DEFAULT_HITCH_DUMP_NS }
+        continue(i + 1, next)
+    }
+}
+
+priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump_ns: u64) -> u64 {
     if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
     let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
     if g == 0 { return 1 }
@@ -193,6 +214,11 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64) -> u64 {
     rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())
     rt_store_u64(g, TG_FREQ, 1_000_000_000)
     rt_store_u64(g, TG_MIN, threshold)
+    trace_store(g + TG_HITCH_DUMP_NS, hitch_dump_ns)
+    trace_store(g + TG_HITCH_COOLDOWN_NS, 30_000_000_000)
+    trace_store(g + TG_LAST_HITCH_DUMP_NS, 0)
+    trace_store(g + TG_HITCH_WARNINGS, 0)
+    trace_store(g + TG_HITCH_DUMPS, 0)
     trace_store(g + TG_OFF, 0)
     g
 }
@@ -203,7 +229,8 @@ priv fn trace_from_env() -> u64 {
     if path == 0 { return 1 }
     let n = 0u64
     while n < 4096 && rt_load_u8(path, n) != 0 { n = n + 1 }
-    trace_configure(0, path, n, 100_000)
+    let hitch = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_HITCH_MS\0")) }
+    trace_configure(0, path, n, 100_000, trace_hitch_ns(hitch))
 }
 
 // Mapped globals are page aligned. Publish the PID and busy tag in one CAS.
@@ -393,12 +420,29 @@ pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
     let prev = trace_load(at)
     let tag = trace_init_tag()
     trace_store(at, tag)
-    let g = trace_configure(prev, p, n, min_auto_dur_ns)
+    let g = trace_configure(prev, p, n, min_auto_dur_ns, DEFAULT_HITCH_DUMP_NS)
     if tag != trace_init_tag() {
         trace_store(at, 1)
         return false
     }
     trace_claim(at, tag, g) && trace_ready(g)
+}
+
+/// Change the active test capture's thresholds without resetting its counters.
+pub fn rt_trace_test_set_hitch(dump_ns: u64, cooldown_ns: u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return () }
+    trace_store(g + TG_HITCH_DUMP_NS, dump_ns)
+    trace_store(g + TG_HITCH_COOLDOWN_NS, cooldown_ns)
+}
+
+/// Deadline misses and automatic dump attempts in the current capture.
+pub fn rt_trace_hitch_stats() -> (u64, u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return (0, 0) }
+    let warnings = std.rt.atomic_load_at<u64>(g + TG_HITCH_WARNINGS, .Relaxed)
+    let dumps = std.rt.atomic_load_at<u64>(g + TG_HITCH_DUMPS, .Relaxed)
+    (warnings, dumps)
 }
 
 pub fn rt_trace_is_active() -> bool {
@@ -522,6 +566,18 @@ pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, f
     monotonic_ns()
 }
 
+priv fn trace_hitch_dump(g: u64, now: u64, elapsed: u64) {
+    let threshold = trace_load(g + TG_HITCH_DUMP_NS)
+    if threshold == 0 || elapsed < threshold { return () }
+    let at = g + TG_LAST_HITCH_DUMP_NS
+    let prev = std.rt.atomic_load_at<u64>(at, .Acquire)
+    if prev != 0 && (now < prev || now - prev < trace_load(g + TG_HITCH_COOLDOWN_NS)) { return () }
+    if std.rt.atomic_cas_at<u64>(at, prev, now, .AcqRel, .Acquire).1 {
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_DUMPS, 1, .Relaxed)
+        let _ = trace_flush_with_flags(g, TRACE_HEADER_FLAG_HITCH)
+    }
+}
+
 priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
     if site == 0 || kind == TRACE_REC_AUTO_SPAN || !trace_guard() { return () }
     defer trace_leave()
@@ -531,16 +587,25 @@ priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u6
     if t == 0 { return () }
     let ts = start
     let elapsed = dur
+    let out_flags = flags
+    let hitch = false
     if kind == TRACE_REC_MANUAL_SPAN {
         let now = monotonic_ns()
         if now >= start { elapsed = now - start }
-    } else if kind != TRACE_REC_ASYNC_INTERVAL {
+        if (flags & TRACE_FLAG_DEADLINE) != 0u8 && meta > 0 && elapsed > meta {
+            hitch = true
+            out_flags = flags | TRACE_FLAG_HITCH
+            let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
+        }
+    } else if kind != TRACE_REC_ASYNC_INTERVAL && start == 0 {
         ts = monotonic_ns()
     }
-    trace_publish(t, ts, elapsed, site, kind, flags, tls_get(TLS_TRACE_DEPTH), flow, a, b, meta)
+    trace_publish(t, ts, elapsed, site, kind, out_flags, tls_get(TLS_TRACE_DEPTH), flow, a, b, meta)
+    if hitch { trace_hitch_dump(g, start + elapsed, elapsed) }
 }
 
 pub fn rt_trace_manual_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if false { trace_root_c_hooks() }
     if start_ns != 0 {
         trace_manual(site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
     }
@@ -548,6 +613,10 @@ pub fn rt_trace_manual_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64,
 
 pub fn rt_trace_manual_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
     trace_manual(site_id, kind, 0, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+pub fn rt_trace_manual_event_at(site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    trace_manual(site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
 }
 
 pub fn rt_trace_manual_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
@@ -841,10 +910,15 @@ priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
     false
 }
 
-priv fn trace_flush(flags: u64, init: bool) -> bool {
+priv fn trace_flush(flags: u32, init: bool) -> bool {
     if !trace_guard() { return false }
     defer trace_leave()
     let g = if init { trace_global() } else { trace_load(root_at(ROOT_TRACE_STATE)) }
+    trace_flush_with_flags(g, flags)
+}
+
+// The caller holds the TLS guard, including when a span triggers the snapshot.
+priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
     if !trace_ready(g) || trace_load(g + TG_OFF) != 0 || !trace_claim(g + TG_BUSY, 0, 1) { return false }
     defer trace_store(g + TG_BUSY, 0)
     let tmp = ProfOutBuf { bytes: [0u8; 4096] }
@@ -857,12 +931,12 @@ priv fn trace_flush(flags: u64, init: bool) -> bool {
     prof_w_u64(mut path, rt_load_u64(g, TG_PID))
     prof_w_byte(mut path, 0)
     if !path.ok || !trace_claim(g + TG_REGISTRY, 0, 1) { return false }
-    trace_write(g, base, flags, false)
+    trace_write(g, base, flags.to_u64(), false)
 }
 
 pub fn rt_trace_flush_now() -> bool { trace_flush(0, true) }
 
-pub fn rt_trace_flush_exit() { let _ = trace_flush(1, false) }
+pub fn rt_trace_flush_exit() { let _ = trace_flush(TRACE_HEADER_FLAG_CRASH, false) }
 
 @c_fn("blood_rt_trace_exit")
 pub fn blood_rt_trace_exit() { let _ = trace_flush(0, false) }
@@ -873,13 +947,16 @@ pub fn rt_trace_flush_crash() {
     if !trace_ready(g) || trace_load(g + TG_OFF) != 0 || !trace_claim(g + TG_BUSY, 0, 1) { return () }
     defer trace_store(g + TG_BUSY, 0)
     if !trace_claim(g + TG_REGISTRY, 0, 1) { return () }
-    let _ = trace_write(g, g + TG_PATH, 1, true)
+    let _ = trace_write(g, g + TG_PATH, TRACE_HEADER_FLAG_CRASH.to_u64(), true)
 }
 
 @c_fn("blood_rt_trace_crash_flush")
 pub fn blood_rt_trace_crash_flush() { rt_trace_flush_crash() }
 
 // === Section: Linked instrumentation (blood_trace) ===
+
+@c_fn("blood_trace_hitch_count")
+pub fn blood_trace_hitch_count() -> u64 { rt_trace_hitch_stats().0 }
 
 @c_fn("blood_trace_intern")
 pub fn blood_trace_intern(name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u64) -> u32 {
@@ -904,6 +981,11 @@ pub fn blood_trace_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: 
     rt_trace_manual_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta)
 }
 
+@c_fn("blood_trace_event_at")
+pub fn blood_trace_event_at(site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event_at(site_id, kind, ts_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
 @c_fn("blood_trace_interval")
 pub fn blood_trace_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
     rt_trace_manual_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
@@ -912,4 +994,17 @@ pub fn blood_trace_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u
 @c_fn("blood_trace_flush")
 pub fn blood_trace_flush() -> u32 {
     if rt_trace_flush_now() { 1u32 } else { 0u32 }
+}
+
+priv fn trace_root_c_hooks() {
+    let _ = blood_trace_hitch_count()
+    let _ = blood_trace_intern(0, 0, 0, 0)
+    let _ = blood_trace_next_flow_id()
+    let _ = blood_trace_begin(0u32, 0, 0, 0, 0u8)
+    blood_trace_end(0u32, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_event(0u32, 0u8, 0, 0, 0, 0u8, 0)
+    blood_trace_event_at(0u32, 0u8, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_interval(0u32, 0, 0, 0, 0, 0, 0u8, 0)
+    let _ = blood_trace_flush()
+    blood_rt_trace_crash_flush()
 }
