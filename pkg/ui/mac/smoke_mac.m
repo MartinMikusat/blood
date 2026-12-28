@@ -5581,6 +5581,39 @@ static ChromeClick chrome_click(uint64_t host, NSWindow *w, double x, double y, 
     return got;
 }
 
+typedef struct {
+    ChromeClick blood;
+    uint32_t appkit_downs; // Left downs the poll loop forwarded through -[NSApplication sendEvent:].
+} ChromeRoute;
+
+// Posts a triple click and reports who owned it. The monitor records and swallows forwarded events, so
+// AppKit never starts a modal resize, move or traffic-light press. A triple click keeps a misrouted
+// press from starting a native window drag that synthetic events cannot finish.
+static ChromeRoute chrome_route(uint64_t host, NSWindow *w, double x, double y) {
+    __block uint32_t downs = 0u;
+    const NSInteger number = w.windowNumber;
+    const NSEventMask mask = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseDragged | NSEventMaskLeftMouseUp;
+    id monitor = [NSEvent addLocalMonitorForEventsMatchingMask:mask handler:^NSEvent *(NSEvent *e) {
+        if (e.windowNumber != number) return e;
+        if (e.type == NSEventTypeLeftMouseDown) downs++;
+        return nil;
+    }];
+    ChromeRoute got = { .blood = chrome_click(host, w, x, y, 3), .appkit_downs = 0u };
+    if (monitor) [NSEvent removeMonitor:monitor];
+    got.appkit_downs = downs;
+    return got;
+}
+
+// The custom titlebar latched the gesture: neither AppKit nor Blood saw any of it.
+static bool chrome_route_titlebar(ChromeRoute r) {
+    return r.appkit_downs == 0u && r.blood.downs == 0u && r.blood.drags == 0u && r.blood.ups == 0u;
+}
+
+// The custom titlebar declined the press: AppKit got the down and Blood got the release.
+static bool chrome_route_native(ChromeRoute r) {
+    return r.appkit_downs == 1u && r.blood.ups == 1u;
+}
+
 static bool chrome_same_frame(NSRect a, NSRect b) {
     return fabs(a.origin.x - b.origin.x) <= 1.0 && fabs(a.origin.y - b.origin.y) <= 1.0
         && fabs(a.size.width - b.size.width) <= 1.0 && fabs(a.size.height - b.size.height) <= 1.0;
@@ -5665,6 +5698,33 @@ static bool verify_mac_chrome(void) {
     CHROME_CHECK(blood_mac_window_zoom(host) == 1uLL);
     chrome_pump(0.1);
     CHROME_CHECK(chrome_same_frame(w.frame, start));
+
+    // A triple click in the bar latches the gesture but never zooms.
+    CHROME_CHECK(blood_mac_set_titlebar(host, 32.0f, tb_flags, NULL, 0uLL) == 1uLL);
+    const NSRect before_triple = w.frame;
+    ChromeClick triple = chrome_click(host, w, 120.0, 20.0, 3);
+    chrome_pump(0.1);
+    CHROME_CHECK(triple.downs == 0u && triple.drags == 0u && triple.ups == 0u);
+    CHROME_CHECK(!w.zoomed && chrome_same_frame(w.frame, before_triple));
+
+    // The top 4 pt stay with AppKit for window resizing. The bar starts right below them.
+    CHROME_CHECK(chrome_route_native(chrome_route(host, w, 120.0, 2.0)));
+    CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 120.0, 6.0)));
+
+    // Test the side borders at y = 46, below the traffic-light band that would also decline the press.
+    CHROME_CHECK(blood_mac_set_titlebar(host, 56.0f, tb_flags, NULL, 0uLL) == 1uLL);
+    const double content_w = NSWidth(w.contentView.bounds);
+    CHROME_CHECK(chrome_route_native(chrome_route(host, w, 2.0, 46.0)));
+    CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 6.0, 46.0)));
+    CHROME_CHECK(chrome_route_native(chrome_route(host, w, content_w - 3.5, 46.0)));
+
+    // The traffic-light band is x < 78 and y < 36 only. (74, 8) lies clear of the buttons themselves,
+    // so it tests the band and not the per-button bounds check.
+    CHROME_CHECK(chrome_route_native(chrome_route(host, w, 30.0, 16.0)));
+    CHROME_CHECK(chrome_route_native(chrome_route(host, w, 74.0, 8.0)));
+    CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 82.0, 8.0)));
+    CHROME_CHECK(chrome_route_titlebar(chrome_route(host, w, 30.0, 46.0)));
+    CHROME_CHECK(!w.zoomed && !w.miniaturized && chrome_same_frame(w.frame, before_triple));
 
     // A zero height clears the bar, so the same point belongs to Blood again.
     CHROME_CHECK(blood_mac_set_titlebar(host, 0.0f, 0u, NULL, 0uLL) == 1uLL);
