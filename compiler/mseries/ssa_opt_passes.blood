@@ -44,25 +44,32 @@ priv fn optp_table_size(f: SsaFunc) -> u64 {
     size
 }
 
-priv fn optp_block_index(blocks: Vec<SsaBlock>, id: SsaBlockId) -> u64 {
-    let i: u64 = 0
-    while i < blocks.len() {
-        if blocks[i].id == id { return i }
-        i += 1
+priv fn optp_block_indices(f: SsaFunc) -> Vec<u64> {
+    let n = f.blocks.len()
+    let size: u64 = 0
+    for b in f.blocks {
+        let end = b.id.id.to_u64() + 1
+        if end > size { size = end }
     }
-    blocks.len()
+    let id_to_idx: Vec<u64> = Vec.filled(size, n)
+    for i in 0..n { id_to_idx[f.blocks[i].id.id.to_u64()] = i }
+    id_to_idx
 }
 
-priv fn optp_push_succ(mut succs: Vec<Vec<u64>>, bi: u64, ti: u64, n: u64) {
-    if ti >= n { return }
-    for s in succs[bi] {
-        if s == ti { return }
-    }
+priv fn optp_block_index(id_to_idx: Vec<u64>, id: SsaBlockId, n: u64) -> u64 {
+    let k = id.id.to_u64()
+    if k < id_to_idx.len() { id_to_idx[k] } else { n }
+}
+
+priv fn optp_push_succ(mut succs: Vec<Vec<u64>>, mut seen: Vec<u64>, bi: u64, ti: u64, n: u64) {
+    if ti >= n || seen[ti] == bi { return }
+    seen[ti] = bi
     succs[bi].push(ti)
 }
 
-priv fn optp_succs(f: SsaFunc) -> Vec<Vec<u64>> {
+priv fn optp_succs(f: SsaFunc, id_to_idx: Vec<u64>) -> Vec<Vec<u64>> {
     let n = f.blocks.len()
+    let seen: Vec<u64> = Vec.filled(n, n)
     let succs: Vec<Vec<u64>> = []
     let i: u64 = 0
     while i < n {
@@ -73,21 +80,21 @@ priv fn optp_succs(f: SsaFunc) -> Vec<Vec<u64>> {
     while bi < n {
         match f.blocks[bi].term.clone() {
             SsaTerm.Jump { target, .. } => {
-                let ti = optp_block_index(f.blocks, target)
-                optp_push_succ(mut succs, bi, ti, n)
+                let ti = optp_block_index(id_to_idx, target, n)
+                optp_push_succ(mut succs, mut seen, bi, ti, n)
             }
             SsaTerm.Branch { then_bb, else_bb, .. } => {
-                let ti = optp_block_index(f.blocks, then_bb)
-                optp_push_succ(mut succs, bi, ti, n)
-                let ei = optp_block_index(f.blocks, else_bb)
-                optp_push_succ(mut succs, bi, ei, n)
+                let ti = optp_block_index(id_to_idx, then_bb, n)
+                optp_push_succ(mut succs, mut seen, bi, ti, n)
+                let ei = optp_block_index(id_to_idx, else_bb, n)
+                optp_push_succ(mut succs, mut seen, bi, ei, n)
             }
             SsaTerm.Switch { cases, default_bb, .. } => {
-                let di = optp_block_index(f.blocks, default_bb)
-                optp_push_succ(mut succs, bi, di, n)
+                let di = optp_block_index(id_to_idx, default_bb, n)
+                optp_push_succ(mut succs, mut seen, bi, di, n)
                 for c in cases {
-                    let ci = optp_block_index(f.blocks, c.1)
-                    optp_push_succ(mut succs, bi, ci, n)
+                    let ci = optp_block_index(id_to_idx, c.1, n)
+                    optp_push_succ(mut succs, mut seen, bi, ci, n)
                 }
             }
             _ => ()
@@ -112,18 +119,15 @@ priv fn optp_preds_from(n: u64, succs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
     preds
 }
 
-/// Breadth-first order from entry; single-predecessor blocks follow their pred.
-priv fn optp_reachable_order(n: u64, succs: Vec<Vec<u64>>) -> (Vec<u64>, Vec<bool>) {
+priv fn optp_reachable(n: u64, succs: Vec<Vec<u64>>) -> Vec<bool> {
     let visited: Vec<bool> = Vec.filled(n, false)
-    let order: Vec<u64> = []
-    if n == 0 { return (order, visited) }
+    if n == 0 { return visited }
     let work: Vec<u64> = [0]
     visited[0] = true
     let at: u64 = 0
     while at < work.len() {
         let b = work[at]
         at += 1
-        order.push(b)
         for s in succs[b] {
             if !visited[s] {
                 visited[s] = true
@@ -131,7 +135,7 @@ priv fn optp_reachable_order(n: u64, succs: Vec<Vec<u64>>) -> (Vec<u64>, Vec<boo
             }
         }
     }
-    (order, visited)
+    visited
 }
 
 priv fn optp_has_switch(f: SsaFunc) -> bool {
@@ -145,16 +149,13 @@ priv fn optp_has_switch(f: SsaFunc) -> bool {
 /// single-predecessor trampoline block ending in `Jump { target, args: [] }`,
 /// so multi-block mem2reg can append edge args on the trampoline's `Jump`
 /// instead of the arg-less `Switch`. A target with a single predecessor
-/// never gains a block param in `optp_promote_one` (it only sets
-/// `needs_param[b]` when `preds[b].len() > 1`), so edges to such targets
+/// never gains a block param in the dominance frontier, so these edges
 /// keep pointing straight at the target and get no trampoline. Cases of one
 /// switch sharing a target share its trampoline; trampolines are appended
 /// after the original blocks, so original indices stay put.
 /// `ssa_simplify_cfg` threads any trampoline left with no args.
-priv fn optp_split_switch_edges(mut f: SsaFunc) {
-    if !optp_has_switch(f) { return }
+priv fn optp_split_switch_edges(mut f: SsaFunc, id_to_idx: Vec<u64>, orig_preds: Vec<Vec<u64>>) {
     let orig_n = f.blocks.len()
-    let orig_preds = optp_preds_from(orig_n, optp_succs(f))
     let next_id: u32 = 0
     let bi: u64 = 0
     while bi < orig_n {
@@ -170,7 +171,7 @@ priv fn optp_split_switch_edges(mut f: SsaFunc) {
         if term is SsaTerm.Switch { discr, cases, default_bb } {
             let new_cases: Vec<(u64, SsaBlockId)> = []
             for case in cases {
-                let ti = optp_block_index(f.blocks, case.1)
+                let ti = optp_block_index(id_to_idx, case.1, orig_n)
                 let dest = if ti < orig_n && orig_preds[ti].len() > 1 {
                     optp_switch_tramp(mut links, mut fresh, mut next_id, bi, case.1)
                 } else {
@@ -178,7 +179,7 @@ priv fn optp_split_switch_edges(mut f: SsaFunc) {
                 }
                 new_cases.push((case.0, dest))
             }
-            let di = optp_block_index(f.blocks, default_bb)
+            let di = optp_block_index(id_to_idx, default_bb, orig_n)
             let tramp_default = if di < orig_n && orig_preds[di].len() > 1 {
                 optp_switch_tramp(mut links, mut fresh, mut next_id, bi, default_bb)
             } else {
@@ -265,18 +266,18 @@ priv fn optp_zero_op(ty: SsaTy) -> SsaOp {
     }
 }
 
-priv fn optp_append_edge_args(mut f: SsaFunc, bi: u64, cur: SsaVal, needs_param: Vec<bool>) {
+priv fn optp_append_edge_args(mut f: SsaFunc, bi: u64, cur: SsaVal, needs_param: Vec<bool>, id_to_idx: Vec<u64>) {
     let term = f.blocks[bi].term.clone()
     match term {
         SsaTerm.Jump { target, args } => {
-            let ti = optp_block_index(f.blocks, target)
+            let ti = optp_block_index(id_to_idx, target, needs_param.len())
             let new_args = args.clone()
             if ti < needs_param.len() && needs_param[ti] { new_args.push(cur) }
             f.blocks[bi].term = SsaTerm.Jump { target: target, args: new_args }
         }
         SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
-            let ti = optp_block_index(f.blocks, then_bb)
-            let ei = optp_block_index(f.blocks, else_bb)
+            let ti = optp_block_index(id_to_idx, then_bb, needs_param.len())
+            let ei = optp_block_index(id_to_idx, else_bb, needs_param.len())
             let new_then = then_args.clone()
             if ti < needs_param.len() && needs_param[ti] { new_then.push(cur) }
             let new_else = else_args.clone()
@@ -302,27 +303,47 @@ priv fn optp_promote_one(
     mut f: SsaFunc,
     sid: SsaSlotId,
     ty: SsaTy,
-    preds: Vec<Vec<u64>>,
-    order: Vec<u64>,
-    reachable: Vec<bool>,
-    n: u64,
+    tree: OptpDomTree,
+    df: Vec<Vec<u64>>,
+    id_to_idx: Vec<u64>,
 ) {
-    optp_refresh_next_val(mut f)
+    let n = tree.n
+    // Stores seed the iterated frontier. Each new parameter is itself a
+    // definition, and each defining block needs processing only once.
+    let work: Vec<u64> = []
+    let queued: Vec<bool> = Vec.filled(n, false)
+    for b in tree.rpo {
+        for inst in f.blocks[b].insts {
+            if inst.op is SsaOp.SlotStore { slot, offset, .. } {
+                if slot == sid && offset == 0 {
+                    work.push(b)
+                    queued[b] = true
+                    break
+                }
+            }
+        }
+    }
     let needs_param: Vec<bool> = Vec.filled(n, false)
     let param_val: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
-    let i: u64 = 0
-    while i < n {
-        if preds[i].len() > 1 {
+    let at: u64 = 0
+    while at < work.len() {
+        let b = work[at]
+        at += 1
+        for join in df[b] {
+            if needs_param[join] { continue }
             let v = SsaVal { id: f.next_val }
             f.next_val += 1
-            param_val[i] = v
-            needs_param[i] = true
-            f.blocks[i].params.push(SsaBlockParam { val: v, ty: ty })
+            param_val[join] = v
+            needs_param[join] = true
+            f.blocks[join].params.push(SsaBlockParam { val: v, ty: ty })
+            if !queued[join] {
+                queued[join] = true
+                work.push(join)
+            }
         }
-        i += 1
     }
     let end_val: Vec<SsaVal> = Vec.filled(n, SsaVal { id: 0 })
-    for bi in order {
+    for bi in tree.rpo {
         let entry_zero = bi == 0 && !needs_param[bi]
         let cur0 = if needs_param[bi] {
             param_val[bi]
@@ -331,7 +352,7 @@ priv fn optp_promote_one(
             f.next_val += 1
             z
         } else {
-            end_val[preds[bi][0]]
+            end_val[tree.idom[bi]]
         }
         let new_insts: Vec<SsaInst> = []
         if entry_zero {
@@ -369,11 +390,11 @@ priv fn optp_promote_one(
         }
         f.blocks[bi].insts = new_insts
         end_val[bi] = cur
-        optp_append_edge_args(mut f, bi, cur, needs_param)
+        optp_append_edge_args(mut f, bi, cur, needs_param, id_to_idx)
     }
     let bi: u64 = 0
     while bi < n {
-        if !reachable[bi] {
+        if !tree.reachable[bi] {
             let z = SsaVal { id: f.next_val }
             f.next_val += 1
             let new_insts: Vec<SsaInst> = [SsaInst {
@@ -385,7 +406,7 @@ priv fn optp_promote_one(
             for inst in f.blocks[bi].insts.clone() { new_insts.push(inst.clone()) }
             f.blocks[bi].insts = new_insts
             end_val[bi] = z
-            optp_append_edge_args(mut f, bi, z, needs_param)
+            optp_append_edge_args(mut f, bi, z, needs_param, id_to_idx)
         }
         bi += 1
     }
@@ -412,78 +433,128 @@ priv fn optp_def_block(f: SsaFunc, v: SsaVal) -> Option<u64> {
     Option.None
 }
 
-priv fn optp_dom(n: u64, succs: Vec<Vec<u64>>, preds: Vec<Vec<u64>>) -> Vec<Vec<bool>> {
-    let reachable: Vec<bool> = Vec.filled(n, false)
-    let work: Vec<u64> = []
-    if n > 0 {
-        work.push(0)
-        reachable[0] = true
-    }
-    let at: u64 = 0
-    while at < work.len() {
-        let b = work[at]
-        at += 1
-        for s in succs[b] {
-            if !reachable[s] {
-                reachable[s] = true
-                work.push(s)
-            }
-        }
-    }
-    let dom: Vec<Vec<bool>> = []
-    let i: u64 = 0
-    while i < n {
-        let row: Vec<bool> = Vec.filled(n, false)
-        if i == 0 {
-            row[0] = true
-        } else if reachable[i] {
-            let j: u64 = 0
-            while j < n {
-                row[j] = true
-                j += 1
+priv struct OptpDomTree {
+    priv n: u64
+    priv idom: Vec<u64>
+    priv tin: Vec<u64>
+    priv tout: Vec<u64>
+    priv reachable: Vec<bool>
+    priv rpo: Vec<u64>
+}
+
+/// Each suspended block resumes at its next outgoing edge. Zero means unseen.
+priv fn optp_dfs(edges: Vec<Vec<u64>>, mut tin: Vec<u64>, mut tout: Vec<u64>, mut post: Vec<u64>) {
+    let n = edges.len()
+    if n == 0 { return }
+    let stack: Vec<u64> = Vec.filled(n, 0)
+    let next: Vec<u64> = Vec.filled(n, 0)
+    let depth: u64 = 1
+    let time: u64 = 1
+    tin[0] = time
+    while depth > 0 {
+        let b = stack[depth - 1]
+        if next[b] < edges[b].len() {
+            let child = edges[b][next[b]]
+            next[b] += 1
+            if tin[child] == 0 {
+                time += 1
+                tin[child] = time
+                stack[depth] = child
+                depth += 1
             }
         } else {
-            row[i] = true
+            time += 1
+            tout[b] = time
+            post.push(b)
+            depth -= 1
         }
-        dom.push(row)
-        i += 1
     }
+}
+
+priv fn optp_intersect(idom: Vec<u64>, rpo_num: Vec<u64>, b1_in: u64, b2_in: u64) -> u64 {
+    let f1 = b1_in
+    let f2 = b2_in
+    while f1 != f2 {
+        while rpo_num[f1] > rpo_num[f2] { f1 = idom[f1] }
+        while rpo_num[f2] > rpo_num[f1] { f2 = idom[f2] }
+    }
+    f1
+}
+
+/// Cooper-Harvey-Kennedy immediate dominators. Only predecessors already
+/// connected to the entry tree participate in each intersection.
+priv fn optp_dom(n: u64, succs: Vec<Vec<u64>>, preds: Vec<Vec<u64>>) -> OptpDomTree {
+    let tin: Vec<u64> = Vec.filled(n, 0)
+    let tout: Vec<u64> = Vec.filled(n, 0)
+    let post: Vec<u64> = []
+    optp_dfs(succs, mut tin, mut tout, mut post)
+    let rpo: Vec<u64> = []
+    let rpo_num: Vec<u64> = Vec.filled(n, n)
+    let reachable: Vec<bool> = Vec.filled(n, false)
+    let i = post.len()
+    while i > 0 {
+        i -= 1
+        let b = post[i]
+        reachable[b] = true
+        rpo_num[b] = rpo.len()
+        rpo.push(b)
+        tin[b] = 0
+    }
+    let idom: Vec<u64> = Vec.filled(n, n)
+    if n > 0 { idom[0] = 0 }
     let changed = true
     while changed {
         changed = false
-        let b: u64 = 1
-        while b < n {
-            if reachable[b] {
-                let new_row: Vec<bool> = Vec.filled(n, true)
-                let first = true
-                for p in preds[b] {
-                    if reachable[p] {
-                        let j: u64 = 0
-                        while j < n {
-                            if first {
-                                new_row[j] = dom[p][j]
-                            } else {
-                                new_row[j] = new_row[j] && dom[p][j]
-                            }
-                            j += 1
-                        }
-                        first = false
-                    }
-                }
-                new_row[b] = true
-                let j: u64 = 0
-                while j < n {
-                    if dom[b][j] != new_row[j] {
-                        dom[b][j] = new_row[j]
-                        changed = true
-                    }
-                    j += 1
-                }
+        let ri: u64 = 1
+        while ri < rpo.len() {
+            let b = rpo[ri]
+            let parent = n
+            for p in preds[b] {
+                if idom[p] == n { continue }
+                if parent == n { parent = p }
+                else { parent = optp_intersect(idom, rpo_num, parent, p) }
             }
-            b += 1
+            if parent != idom[b] {
+                idom[b] = parent
+                changed = true
+            }
+            ri += 1
         }
     }
-    dom
+    let children: Vec<Vec<u64>> = []
+    for i in 0..n { children.push([]) }
+    for b in rpo {
+        if b != 0 && idom[b] < n { children[idom[b]].push(b) }
+    }
+    post.clear()
+    optp_dfs(children, mut tin, mut tout, mut post)
+    OptpDomTree { n: n, idom: idom, tin: tin, tout: tout, reachable: reachable, rpo: rpo }
+}
+
+priv fn optp_dominates(t: OptpDomTree, d: u64, b: u64) -> bool {
+    t.reachable[d] && t.reachable[b] && t.tin[d] <= t.tin[b] && t.tout[b] <= t.tout[d]
+}
+
+priv fn optp_frontiers(tree: OptpDomTree, preds: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let df: Vec<Vec<u64>> = []
+    for i in 0..tree.n { df.push([]) }
+    let seen: Vec<u64> = Vec.filled(tree.n, tree.n)
+    for b in tree.rpo {
+        if preds[b].len() < 2 { continue }
+        for p in preds[b] {
+            if !tree.reachable[p] { continue }
+            let runner = p
+            while runner < tree.n && runner != tree.idom[b] {
+                // A previous predecessor already covered the remaining path.
+                if seen[runner] == b { break }
+                seen[runner] = b
+                df[runner].push(b)
+                if tree.idom[runner] == runner { break }
+                runner = tree.idom[runner]
+            }
+        }
+    }
+    df
 }
 
 priv fn optp_rep_val(v: SsaVal, from: SsaVal, to: SsaVal, mut changed: bool) -> SsaVal {
@@ -705,8 +776,8 @@ priv fn optp_remove_param_arg(mut f: SsaFunc, target_bi: u64, param_i: u64) {
 priv fn optp_elim_trivial_params(mut f: SsaFunc) {
     let n = f.blocks.len()
     if n == 0 { return }
-    let succs = optp_succs(f)
-    let preds = optp_preds_from(n, succs.clone())
+    let succs = optp_succs(f, optp_block_indices(f))
+    let preds = optp_preds_from(n, succs)
     let dom = optp_dom(n, succs, preds)
     let changed = true
     while changed {
@@ -718,8 +789,7 @@ priv fn optp_elim_trivial_params(mut f: SsaFunc) {
                 let p = f.blocks[bi].params[pi]
                 let target_id = f.blocks[bi].id
                 let args: Vec<SsaVal> = []
-                let bj: u64 = 0
-                while bj < n {
+                for bj in preds[bi] {
                     match f.blocks[bj].term.clone() {
                         SsaTerm.Jump { target, args: a } => {
                             if target == target_id && pi < a.len() { args.push(a[pi]) }
@@ -730,7 +800,6 @@ priv fn optp_elim_trivial_params(mut f: SsaFunc) {
                         }
                         _ => ()
                     }
-                    bj += 1
                 }
                 let common: Option<SsaVal> = Option.None
                 let ok = true
@@ -746,7 +815,7 @@ priv fn optp_elim_trivial_params(mut f: SsaFunc) {
                     let dominates = true
                     match optp_def_block(f, v) {
                         Option.None => ()
-                        Option.Some(db) => if db == bi || !dom[bi][db] { dominates = false }
+                        Option.Some(db) => if db == bi || !optp_dominates(dom, db, bi) { dominates = false }
                     }
                     if dominates {
                         let kept_params: Vec<SsaBlockParam> = []
@@ -825,15 +894,12 @@ priv fn optp_drop_write_only_slot(mut f: SsaFunc, sid: SsaSlotId) {
 /// Scalar slot promotion (mem2reg). Returns the number of promoted slots.
 pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
-    // `Switch` edges are split lazily below, only when an eligible
-    // multi-block slot actually needs a parameter edge. Splitting up front
-    // inflated the block count fed into the O(B^2) dominator passes on
-    // match-heavy functions with no multi-block slots to promote.
     let n = f.blocks.len()
-    let succs = optp_succs(f)
-    let preds = optp_preds_from(n, succs.clone())
+    let id_to_idx = optp_block_indices(f)
+    let succs = optp_succs(f, id_to_idx)
+    let preds = optp_preds_from(n, succs)
     if preds[0].len() > 0 { return 0 }
-    let (order, reachable) = optp_reachable_order(n, succs)
+    let reachable = optp_reachable(n, succs)
     // Pre-scan slot usage in ONE linear pass over the function:
     // track eligible, read_count, block_count, and single touching block index.
     let max_sid: u64 = 0
@@ -906,22 +972,27 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     // Only split `Switch` edges when a multi-block slot is actually going
     // to be promoted, then rebuild the CFG facts on the split graph
     // (trampolines carry no slot ops, so the scan above stays valid).
-    if multi_slots.len() > 0 && optp_has_switch(f) {
-        optp_split_switch_edges(mut f)
-        n = f.blocks.len()
-        let succs2 = optp_succs(f)
-        preds = optp_preds_from(n, succs2.clone())
-        let ord2 = optp_reachable_order(n, succs2)
-        order = ord2.0
-        reachable = ord2.1
-    }
     let multi_promoted: u64 = 0
-    for slot in multi_slots {
-        if multi_promoted >= 32 { continue }
-        optp_promote_one(mut f, slot.id, slot.ty, preds.clone(), order.clone(), reachable.clone(), n)
-        promoted += 1
-        multi_promoted += 1
-        promoted_ids.push(slot.id)
+    if multi_slots.len() > 0 {
+        if optp_has_switch(f) {
+            optp_split_switch_edges(mut f, id_to_idx, preds)
+            if n != f.blocks.len() {
+                n = f.blocks.len()
+                id_to_idx = optp_block_indices(f)
+                succs = optp_succs(f, id_to_idx)
+                preds = optp_preds_from(n, succs)
+            }
+        }
+        let tree = optp_dom(n, succs, preds)
+        let df = optp_frontiers(tree, preds)
+        optp_refresh_next_val(mut f)
+        for slot in multi_slots {
+            if multi_promoted >= 32 { break }
+            optp_promote_one(mut f, slot.id, slot.ty, tree, df, id_to_idx)
+            promoted += 1
+            multi_promoted += 1
+            promoted_ids.push(slot.id)
+        }
     }
     if promoted_ids.len() > 0 {
         let kept: Vec<SsaSlot> = []
@@ -1509,11 +1580,18 @@ priv fn optp_checked_sub_ok(
 priv fn optp_bounds_proved(
     idx: SsaVal,
     len: SsaVal,
-    guards: Vec<(SsaVal, SsaVal)>,
+    bi: u64,
+    tree: OptpDomTree,
+    guards: Vec<Option<(SsaVal, SsaVal)>>,
+    nearest: Vec<u64>,
     ranges: Vec<OptpRange>,
 ) -> bool {
-    for g in guards {
-        if g.0 == idx && g.1 == len { return true }
+    let cur = nearest[bi]
+    while cur < tree.n {
+        if guards[cur] is Option.Some(g) {
+            if g.0 == idx && g.1 == len { return true }
+        }
+        cur = nearest[tree.idom[cur]]
     }
     let ir = optp_range_of(ranges, idx)
     let lr = optp_range_of(ranges, len)
@@ -1525,8 +1603,6 @@ priv fn optp_bounds_proved(
 pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let _ = stats
     if f.blocks.len() == 0 { return 0 }
-    // With no checkable ops the O(B^2) dominator/guard work below cannot
-    // prove anything, so skip it.
     let has_checkable = false
     for b in f.blocks {
         for inst in b.insts {
@@ -1540,9 +1616,10 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
     }
     if !has_checkable { return 0 }
     let n = f.blocks.len()
-    let succs = optp_succs(f)
+    let id_to_idx = optp_block_indices(f)
+    let succs = optp_succs(f, id_to_idx)
     let preds = optp_preds_from(n, succs)
-    let dom = optp_dom(n, succs, preds)
+    let tree = optp_dom(n, succs, preds)
     let size = optp_table_size(f)
     let ranges: Vec<OptpRange> = Vec.filled(size, OptpRange { lo: 0, hi: 0, valid: false })
     let changed = true
@@ -1565,9 +1642,7 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
             bi += 1
         }
     }
-    // One def index (val id -> binop code/lhs/rhs) built once, so guard
-    // collection below is O(blocks^2) over the dominator matrix instead of
-    // rescanning every block for every branch condition.
+    // Index comparison operands once for all branch conditions.
     let def_code: Vec<u64> = Vec.filled(size, 0)
     let def_lhs: Vec<SsaVal> = Vec.filled(size, SsaVal { id: 0 })
     let def_rhs: Vec<SsaVal> = Vec.filled(size, SsaVal { id: 0 })
@@ -1587,41 +1662,38 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
     }
     let ltu_code = optp_bin_code(SsaBinOp.LtU)
     let geu_code = optp_bin_code(SsaBinOp.GeU)
+    // Only a distinct, single-predecessor successor implies the edge fact.
+    // Entry also has an implicit incoming edge from the caller.
+    let guards: Vec<Option<(SsaVal, SsaVal)>> = Vec.filled(n, Option.None)
+    for d in tree.rpo {
+        if f.blocks[d].term is SsaTerm.Branch { cond, then_bb, else_bb, .. } {
+            let ci = cond.id.to_u64()
+            if then_bb == else_bb || ci >= size || !def_valid[ci] { continue }
+            let target = n
+            if def_code[ci] == ltu_code {
+                target = optp_block_index(id_to_idx, then_bb, n)
+            } else if def_code[ci] == geu_code {
+                target = optp_block_index(id_to_idx, else_bb, n)
+            }
+            if target != 0 && target < n && preds[target].len() == 1 && preds[target][0] == d {
+                guards[target] = Option.Some((def_lhs[ci], def_rhs[ci]))
+            }
+        }
+    }
+    // Dominators precede their descendants in RPO. Link only guarded
+    // ancestors so deep unguarded paths cost nothing per bounds check.
+    let nearest: Vec<u64> = Vec.filled(n, n)
+    for b in tree.rpo {
+        if guards[b] is Option.Some(_) {
+            nearest[b] = b
+        } else if b != 0 {
+            let inherited = nearest[tree.idom[b]]
+            nearest[b] = inherited
+        }
+    }
     let count: u64 = 0
     let bi: u64 = 0
     while bi < n {
-        let guards: Vec<(SsaVal, SsaVal)> = []
-        let d: u64 = 0
-        while d < n {
-            if dom[bi][d] {
-                match f.blocks[d].term.clone() {
-                    SsaTerm.Branch { cond, then_bb, else_bb, .. } => {
-                        let ci = cond.id.to_u64()
-                        if ci < size && def_valid[ci] {
-                            // On the then edge LtU(lhs, rhs) holds; on the
-                            // else edge of GeU(lhs, rhs) it holds too. The
-                            // fact may only flow into blocks dominated by
-                            // that edge target when the target's ONLY
-                            // predecessor is this branch block, so merged
-                            // or loop-back-edge blocks never inherit it.
-                            if then_bb != else_bb && def_code[ci] == ltu_code {
-                                let ti = optp_block_index(f.blocks, then_bb)
-                                if ti < n && preds[ti].len() == 1 && preds[ti][0] == d && dom[bi][ti] {
-                                    guards.push((def_lhs[ci], def_rhs[ci]))
-                                }
-                            } else if then_bb != else_bb && def_code[ci] == geu_code {
-                                let ei = optp_block_index(f.blocks, else_bb)
-                                if ei < n && preds[ei].len() == 1 && preds[ei][0] == d && dom[bi][ei] {
-                                    guards.push((def_lhs[ci], def_rhs[ci]))
-                                }
-                            }
-                        }
-                    }
-                    _ => ()
-                }
-            }
-            d += 1
-        }
         let ii: u64 = 0
         while ii < f.blocks[bi].insts.len() {
             let inst = f.blocks[bi].insts[ii].clone()
@@ -1629,7 +1701,7 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
             let proved = false
             match inst.op.clone() {
                 SsaOp.BoundsCheck { idx, len, .. } => {
-                    if !inst.facts.proved_bounds && optp_bounds_proved(idx, len, guards, ranges) {
+                    if !inst.facts.proved_bounds && optp_bounds_proved(idx, len, bi, tree, guards, nearest, ranges) {
                         mut_facts.proved_bounds = true
                         proved = true
                     }

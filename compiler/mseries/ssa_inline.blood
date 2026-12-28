@@ -46,8 +46,29 @@ priv fn inl_refresh_next_val(mut f: SsaFunc) {
     f.next_val = next
 }
 
+/// `O(1)` block-id to block-index lookup: `map[blocks[i].id.id] == i`, with
+/// `blocks.len()` as the not-found sentinel. Faster than linear scans in loops.
+priv fn inl_id_map(blocks: Vec<SsaBlock>) -> Vec<u64> {
+    let n = blocks.len()
+    let max_id: u64 = 0
+    let bi: u64 = 0
+    while bi < n {
+        let bid = blocks[bi].id.id.to_u64()
+        if bid >= max_id { max_id = bid + 1 }
+        bi += 1
+    }
+    let map: Vec<u64> = Vec.filled(max_id, n)
+    let bi2: u64 = 0
+    while bi2 < n {
+        map[blocks[bi2].id.id.to_u64()] = bi2
+        bi2 += 1
+    }
+    map
+}
+
 priv fn inl_succs(f: SsaFunc) -> Vec<Vec<u64>> {
     let n = f.blocks.len()
+    let id_map = inl_id_map(f.blocks)
     let succs: Vec<Vec<u64>> = []
     let i: u64 = 0
     while i < n {
@@ -58,20 +79,25 @@ priv fn inl_succs(f: SsaFunc) -> Vec<Vec<u64>> {
     while bi < n {
         match f.blocks[bi].term.clone() {
             SsaTerm.Jump { target, .. } => {
-                let ti = inl_block_index(f.blocks, target)
+                let tid = target.id.to_u64()
+                let ti = if tid < id_map.len() { id_map[tid] } else { n }
                 if ti < n { succs[bi].push(ti) }
             }
             SsaTerm.Branch { then_bb, else_bb, .. } => {
-                let ti = inl_block_index(f.blocks, then_bb)
+                let tid = then_bb.id.to_u64()
+                let ti = if tid < id_map.len() { id_map[tid] } else { n }
                 if ti < n { succs[bi].push(ti) }
-                let ei = inl_block_index(f.blocks, else_bb)
+                let eid = else_bb.id.to_u64()
+                let ei = if eid < id_map.len() { id_map[eid] } else { n }
                 if ei < n { succs[bi].push(ei) }
             }
             SsaTerm.Switch { cases, default_bb, .. } => {
-                let di = inl_block_index(f.blocks, default_bb)
+                let did = default_bb.id.to_u64()
+                let di = if did < id_map.len() { id_map[did] } else { n }
                 if di < n { succs[bi].push(di) }
                 for c in cases {
-                    let ci = inl_block_index(f.blocks, c.1)
+                    let cid = c.1.id.to_u64()
+                    let ci = if cid < id_map.len() { id_map[cid] } else { n }
                     if ci < n { succs[bi].push(ci) }
                 }
             }
@@ -97,79 +123,206 @@ priv fn inl_preds_from(n: u64, succs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
     preds
 }
 
-/// Dominator matrix: `dom[b][d]` is true iff block index `d` dominates `b`.
-priv fn inl_dom(n: u64, succs: Vec<Vec<u64>>, preds: Vec<Vec<u64>>) -> Vec<Vec<bool>> {
-    let reachable: Vec<bool> = Vec.filled(n, false)
-    let work: Vec<u64> = []
-    if n > 0 {
-        work.push(0)
-        reachable[0] = true
-    }
-    let at: u64 = 0
-    while at < work.len() {
-        let b = work[at]
-        at += 1
-        for s in succs[b] {
-            if !reachable[s] {
-                reachable[s] = true
-                work.push(s)
-            }
-        }
-    }
-    let dom: Vec<Vec<bool>> = []
-    let i: u64 = 0
-    while i < n {
-        let row: Vec<bool> = Vec.filled(n, false)
-        if i == 0 {
-            row[0] = true
-        } else if reachable[i] {
-            let j: u64 = 0
-            while j < n {
-                row[j] = true
-                j += 1
-            }
+/// Reverse postorder (entry first) of the blocks reachable from block 0,
+/// via iterative DFS with explicit exit markers (never deep recursion).
+priv fn inl_rpo(n: u64, succs: Vec<Vec<u64>>) -> Vec<u64> {
+    let post: Vec<u64> = []
+    if n == 0 { return post }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let exiting: Vec<bool> = Vec.filled(2 * n + 1, false)
+    let sp: u64 = 0
+    stack[sp] = 0
+    exiting[sp] = false
+    sp += 1
+    visited[0] = true
+    while sp > 0 {
+        sp -= 1
+        let b = stack[sp]
+        let is_exit = exiting[sp]
+        if is_exit {
+            post.push(b)
         } else {
-            row[i] = true
+            stack[sp] = b
+            exiting[sp] = true
+            sp += 1
+            for s in succs[b] {
+                if !visited[s] {
+                    visited[s] = true
+                    stack[sp] = s
+                    exiting[sp] = false
+                    sp += 1
+                }
+            }
         }
-        dom.push(row)
+    }
+    let rpo: Vec<u64> = Vec.filled(post.len(), 0)
+    let i: u64 = 0
+    while i < post.len() {
+        rpo[post.len() - 1 - i] = post[i]
         i += 1
     }
+    rpo
+}
+
+/// Position of each block in `rpo`; `n` for unreachable blocks.
+priv fn inl_rpo_num(n: u64, rpo: Vec<u64>) -> Vec<u64> {
+    let rpo_num: Vec<u64> = Vec.filled(n, n)
+    let i: u64 = 0
+    while i < rpo.len() {
+        rpo_num[rpo[i]] = i
+        i += 1
+    }
+    rpo_num
+}
+
+/// True iff some reachable edge `u -> v` goes backward in RPO
+/// (`rpo_num[v] <= rpo_num[u]`, covering 1-block self-loops). A cheap
+/// `O(E)` loop-existence test that lets `ssa_licm` skip dominators entirely
+/// for the (majority) loop-free functions.
+priv fn inl_has_back_edge(n: u64, succs: Vec<Vec<u64>>, rpo_num: Vec<u64>) -> bool {
+    let u: u64 = 0
+    while u < n {
+        if rpo_num[u] < n {
+            for v in succs[u] {
+                if rpo_num[v] < n && rpo_num[v] <= rpo_num[u] { return true }
+            }
+        }
+        u += 1
+    }
+    false
+}
+
+/// Cooper-Harvey-Kennedy immediate-dominator tree plus Euler DFS timestamps
+/// over that tree, so `d` dominates `b` is an `O(1)` interval test.
+priv struct InlDomTree {
+    priv n: u64
+    priv idom: Vec<u64>
+    priv tin: Vec<u64>
+    priv tout: Vec<u64>
+    priv reachable: Vec<bool>
+}
+
+priv fn inl_ch_intersect(
+    a0: u64,
+    b0: u64,
+    idom: Vec<u64>,
+    rpo_num: Vec<u64>,
+) -> u64 {
+    let a: u64 = a0
+    let b: u64 = b0
+    while a != b && a < idom.len() && b < idom.len() {
+        while rpo_num[a] > rpo_num[b] {
+            a = idom[a]
+            if a >= idom.len() { return a }
+        }
+        while rpo_num[b] > rpo_num[a] {
+            b = idom[b]
+            if b >= idom.len() { return b }
+        }
+    }
+    a
+}
+
+/// Builds the `InlDomTree` for `rpo`/`preds` in `O(B + E)` expected time.
+/// `idom[b] == n` means "not yet assigned" during the fixpoint.
+priv fn inl_dom_tree(
+    n: u64,
+    preds: Vec<Vec<u64>>,
+    rpo: Vec<u64>,
+    rpo_num: Vec<u64>,
+) -> InlDomTree {
+    let idom: Vec<u64> = Vec.filled(n, n)
+    let reachable: Vec<bool> = Vec.filled(n, false)
+    let ri: u64 = 0
+    while ri < n {
+        reachable[ri] = rpo_num[ri] < n
+        ri += 1
+    }
+    if rpo.len() > 0 { idom[0] = 0 }
     let changed = true
     while changed {
         changed = false
-        let b: u64 = 1
-        while b < n {
-            if reachable[b] {
-                let new_row: Vec<bool> = Vec.filled(n, true)
-                let first = true
-                for p in preds[b] {
-                    if reachable[p] {
-                        let j: u64 = 0
-                        while j < n {
-                            if first {
-                                new_row[j] = dom[p][j]
-                            } else {
-                                new_row[j] = new_row[j] && dom[p][j]
-                            }
-                            j += 1
-                        }
-                        first = false
+        let i: u64 = 1
+        while i < rpo.len() {
+            let b = rpo[i]
+            let new_idom: u64 = n
+            for p in preds[b] {
+                if reachable[p] && idom[p] < n {
+                    if new_idom == n {
+                        new_idom = p
+                    } else {
+                        new_idom = inl_ch_intersect(new_idom, p, idom.clone(), rpo_num.clone())
                     }
-                }
-                new_row[b] = true
-                let j: u64 = 0
-                while j < n {
-                    if dom[b][j] != new_row[j] {
-                        dom[b][j] = new_row[j]
-                        changed = true
-                    }
-                    j += 1
                 }
             }
-            b += 1
+            if new_idom < n && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
+            }
+            i += 1
         }
     }
-    dom
+    if rpo.len() > 0 { idom[0] = 0 }
+    // Children of the idom tree (reachable blocks only).
+    let children: Vec<Vec<u64>> = []
+    let ci: u64 = 0
+    while ci < n {
+        children.push([])
+        ci += 1
+    }
+    let i2: u64 = 0
+    while i2 < rpo.len() {
+        let b = rpo[i2]
+        if b != 0 && idom[b] < n { children[idom[b]].push(b) }
+        i2 += 1
+    }
+    // Iterative Euler tour: `tin` on entry, `tout` on exit, one counter so
+    // ancestors enclose descendants (`tin[d] <= tin[b]`, `tout[b] <= tout[d]`).
+    let tin: Vec<u64> = Vec.filled(n, 0)
+    let tout: Vec<u64> = Vec.filled(n, 0)
+    if rpo.len() > 0 {
+        let stack: Vec<u64> = Vec.filled(2 * n + 1, 0)
+        let exiting: Vec<bool> = Vec.filled(2 * n + 1, false)
+        let sp: u64 = 0
+        let timer: u64 = 0
+        stack[sp] = 0
+        exiting[sp] = false
+        sp += 1
+        while sp > 0 {
+            sp -= 1
+            let b = stack[sp]
+            let is_exit = exiting[sp]
+            if is_exit {
+                tout[b] = timer
+                timer += 1
+            } else {
+                tin[b] = timer
+                timer += 1
+                stack[sp] = b
+                exiting[sp] = true
+                sp += 1
+                for c in children[b] {
+                    stack[sp] = c
+                    exiting[sp] = false
+                    sp += 1
+                }
+            }
+        }
+    }
+    InlDomTree {
+        n: n,
+        idom: idom,
+        tin: tin,
+        tout: tout,
+        reachable: reachable
+    }
+}
+
+/// True iff block index `d` dominates block index `b` (both reachable).
+priv fn inl_dominates(t: InlDomTree, d: u64, b: u64) -> bool {
+    d < t.n && b < t.n && t.reachable[d] && t.reachable[b] && t.tin[d] <= t.tin[b]
+        && t.tout[b] <= t.tout[d]
 }
 
 // ---------- inlining ----------
@@ -192,24 +345,6 @@ priv fn inl_callee_calls_name(callee: SsaFunc, name: str) -> bool {
         }
     }
     false
-}
-
-/// Number of non-C-ABI call sites naming `sym` across the whole module.
-priv fn inl_callsite_count(funcs: Vec<SsaFunc>, sym: str) -> u64 {
-    let n: u64 = 0
-    for f in funcs {
-        for b in f.blocks {
-            for inst in b.insts {
-                match inst.op {
-                    SsaOp.Call { sym: s, is_c_abi, .. } => {
-                        if !is_c_abi && s == sym { n += 1 }
-                    }
-                    _ => ()
-                }
-            }
-        }
-    }
-    n
 }
 
 priv fn inl_find_func(funcs: Vec<SsaFunc>, name: str) -> u64 {
@@ -826,14 +961,18 @@ priv fn licm_redirect_edges(mut f: SsaFunc, in_loop: Vec<bool>, header_id: SsaBl
 /// Hoists invariant instructions for one loop (identified by header block
 /// index) into its preheader. Returns the number hoisted.
 priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
+    // Cheap `O(B + E)` dominator tree per loop (recomputed because a prior
+    // loop may have appended a preheader block to `f`).
     let succs = inl_succs(f)
     let preds = inl_preds_from(f.blocks.len(), succs.clone())
-    let dom = inl_dom(f.blocks.len(), succs.clone(), preds.clone())
+    let rpo = inl_rpo(f.blocks.len(), succs.clone())
+    let rpo_num = inl_rpo_num(f.blocks.len(), rpo.clone())
+    let dom = inl_dom_tree(f.blocks.len(), preds.clone(), rpo, rpo_num)
     // Find a back-edge tail dominated by the header; collect the loop body.
     let tail_found = false
     let tail_idx: u64 = 0
     for p in preds[header_idx].clone() {
-        if dom[p][header_idx] {
+        if inl_dominates(dom.clone(), header_idx, p) {
             tail_found = true
             tail_idx = p
         }
@@ -951,12 +1090,16 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
     // Fixed point: each round picks up instructions whose operands are all
     // outside the loop or already picked in an earlier round, so the
     // hoist list stays in dominance (definition-before-use) order.
-    let picked: Vec<Vec<bool>> = []
+    // Flat picked mask: `picked[picked_off[b] + ii]`, `O(total insts)` total.
+    let picked_off: Vec<u64> = Vec.filled(n, 0)
+    let picked_total: u64 = 0
     let bo: u64 = 0
     while bo < n {
-        picked.push(Vec.filled(f.blocks[bo].insts.len(), false))
+        picked_off[bo] = picked_total
+        picked_total += f.blocks[bo].insts.len()
         bo += 1
     }
+    let picked: Vec<bool> = Vec.filled(picked_total, false)
     let hoist_order: Vec<(u64, u64)> = []
     let changed = true
     while changed {
@@ -966,12 +1109,12 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
             if b < in_loop.len() && in_loop[b] && b != pre_idx {
                 let ii: u64 = 0
                 while ii < f.blocks[b].insts.len() {
-                    if !picked[b][ii] {
+                    if !picked[picked_off[b] + ii] {
                         let inst = f.blocks[b].insts[ii].clone()
                         if licm_hoistable(inst.op)
                             && !licm_copies_cheap(inst.op, cheap)
                             && licm_operands_invariant(inst.op, def_block, in_loop, invariant) {
-                            picked[b][ii] = true
+                            picked[picked_off[b] + ii] = true
                             hoist_order.push((b, ii))
                             changed = true
                             if inst.dst is Option.Some(d) {
@@ -1018,7 +1161,7 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
             let kept: Vec<SsaInst> = []
             let ii2: u64 = 0
             while ii2 < f.blocks[b2].insts.len() {
-                if !picked[b2][ii2] {
+                if !picked[picked_off[b2] + ii2] {
                     kept.push(f.blocks[b2].insts[ii2].clone())
                 }
                 ii2 += 1
@@ -1035,28 +1178,39 @@ priv fn licm_one_loop(mut f: SsaFunc, header_idx: u64) -> u64 {
 pub fn ssa_licm(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let total: u64 = 0
     if f.blocks.len() == 0 { return 0 }
-    // Collect loop headers from the initial dominator matrix: a header is
-    // any block with a predecessor it dominates (a back-edge source).
+    let n = f.blocks.len()
+    // Fast early-out: one `O(E)` RPO pass. No backward edge (self-loops
+    // included) means no natural loop exists, so skip dominators entirely.
     let succs = inl_succs(f)
-    let preds = inl_preds_from(f.blocks.len(), succs.clone())
-    let dom = inl_dom(f.blocks.len(), succs.clone(), preds.clone())
+    let rpo = inl_rpo(n, succs.clone())
+    if rpo.len() == 0 { return 0 }
+    let rpo_num = inl_rpo_num(n, rpo.clone())
+    if !inl_has_back_edge(n, succs.clone(), rpo_num.clone()) { return 0 }
+    // Collect loop headers from the idom tree: a header is any block with a
+    // predecessor it dominates (a back-edge source).
+    let preds = inl_preds_from(n, succs.clone())
+    let dom = inl_dom_tree(n, preds.clone(), rpo, rpo_num)
     let headers: Vec<u64> = []
     let h: u64 = 0
-    while h < f.blocks.len() {
+    while h < n {
         let is_header = false
         for p in preds[h].clone() {
-            if dom[p][h] { is_header = true }
+            if inl_dominates(dom.clone(), h, p) { is_header = true }
         }
         if is_header { headers.push(h) }
         h += 1
     }
-    // Process by block id so appended preheaders cannot skew indices.
+    // Process by block id so appended preheaders cannot skew indices. The
+    // id map stays valid because LICM only appends blocks (indices of the
+    // original blocks never move).
+    let id_map = inl_id_map(f.blocks)
     let header_ids: Vec<SsaBlockId> = []
     for hidx in headers.clone() {
         header_ids.push(f.blocks[hidx].id)
     }
     for hid in header_ids.clone() {
-        let hidx = inl_block_index(f.blocks, hid)
+        let hid_u = hid.id.to_u64()
+        let hidx = if hid_u < id_map.len() { id_map[hid_u] } else { n }
         if hidx < f.blocks.len() {
             total += licm_one_loop(mut f, hidx)
         }

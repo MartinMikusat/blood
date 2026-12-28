@@ -17,82 +17,153 @@ priv fn ms_build_fail(msg: str) -> MSeriesBuildError {
     MSeriesBuildError { msg: msg.clone() }
 }
 
-pub fn compile_ssa_module_to_exe(
-    m: SsaModule,
-    ret_u8: bool,
-    optimize: bool,
-) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
-    let entry_sym = m.entry_sym.clone()
-    let funcs_in = m.funcs.clone()
-    let data_in = m.data
-    let imports_in = m.imports
-    let defined_names: Vec<str> = [f.name.clone() for f in funcs_in]
-    let call_syms: Vec<str> = []
-    let stats = SsaOptStats {}
-    let mir_stats = MirOptStats {}
-    if optimize {
-        let fi: u64 = 0
-        while fi < funcs_in.len() {
-            let f_pre = funcs_in[fi].clone()
-            let _ = ssa_promote_slots(mut f_pre, mut stats)
-            let _ = ssa_prune_block_params(mut f_pre, mut stats)
-            let _ = ssa_prove_bounds_and_ranges(mut f_pre, mut stats)
-            ssa_optimize(mut f_pre, true, mut stats)
-            let _ = ssa_simplify_cfg(mut f_pre, mut stats)
-            funcs_in[fi] = f_pre
-            fi += 1
-        }
-        let _ = ssa_inline_module(mut funcs_in, mut stats)
+/// Whole-program reachability mask from `entry_sym`, following Call and ConstSymAddr references.
+priv fn ms_live_mask(funcs: Vec<SsaFunc>, entry_sym: str) -> Vec<bool> {
+    let name_to_idx = Map.with_capacity<str, u64>(funcs.len())
+    let fi: u64 = 0
+    while fi < funcs.len() {
+        name_to_idx.insert(funcs[fi].name.clone(), fi)
+        fi += 1
     }
-    let funcs_opt: Vec<SsaFunc> = Vec.with_capacity(funcs_in.len())
-    for f0 in funcs_in {
-        let f = f0.clone()
-        ssa_run_opt_pipeline(mut f, optimize, mut stats)
-        funcs_opt.push(f)
-    }
-    // Whole-program reachability BFS from `entry_sym` (following surviving Call and ConstSymAddr
-    // references after constant-branch folding and inlining). Prunes dead target-OS functions
-    // (e.g. Windows/Linux runtime branches) and fully-inlined helpers before MIR/linking.
-    let name_to_idx = Map.with_capacity<str, u64>(funcs_opt.len())
-    for fi in 0..funcs_opt.len() { name_to_idx.insert(funcs_opt[fi].name.clone(), fi) }
-    let live: Vec<bool> = Vec.filled(funcs_opt.len(), false)
+    let live: Vec<bool> = Vec.filled(funcs.len(), false)
     let work: Vec<u64> = []
     if name_to_idx.lookup_str(entry_sym) is Option.Some(ei) {
         live[ei] = true
         work.push(ei)
     } else {
-        for fi in 0..funcs_opt.len() { live[fi] = true; work.push(fi) }
+        for i in 0..funcs.len() { live[i] = true; work.push(i) }
     }
     let wi: u64 = 0
     while wi < work.len() {
         let cur = work[wi]
         wi += 1
-        for b in funcs_opt[cur].blocks {
+        for b in funcs[cur].blocks {
             for inst in b.insts {
-                let ref_sym: Option<str> = match inst.op {
-                    SsaOp.Call { sym, .. } => Option.Some(sym.clone()),
-                    SsaOp.ConstSymAddr { sym } => Option.Some(sym.clone()),
-                    _ => Option.None,
-                }
-                if ref_sym is Option.Some(rs) {
-                    if name_to_idx.lookup_str(rs) is Option.Some(ti) {
-                        if !live[ti] {
-                            live[ti] = true
-                            work.push(ti)
+                match inst.op {
+                    SsaOp.Call { sym, .. } => {
+                        if name_to_idx.lookup_str(sym) is Option.Some(ti) {
+                            if !live[ti] {
+                                live[ti] = true
+                                work.push(ti)
+                            }
                         }
                     }
+                    SsaOp.ConstSymAddr { sym } => {
+                        if name_to_idx.lookup_str(sym) is Option.Some(ti) {
+                            if !live[ti] {
+                                live[ti] = true
+                                work.push(ti)
+                            }
+                        }
+                    }
+                    _ => ()
                 }
             }
         }
     }
+    live
+}
+
+priv fn ms_keep_live(move funcs: Vec<SsaFunc>, live: Vec<bool>) -> Vec<SsaFunc> {
+    let out: Vec<SsaFunc> = Vec.with_capacity(funcs.len())
+    let fi: u64 = 0
+    for f in move funcs {
+        if live[fi] { out.push(move f) }
+        fi += 1
+    }
+    out
+}
+
+priv fn ms_has_semantic_op(f: SsaFunc) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if ssa_op_is_semantic(inst.op.clone()) { return true }
+        }
+    }
+    false
+}
+
+priv fn ms_run_pipeline_and_prune(
+    move funcs: Vec<SsaFunc>,
+    entry_sym: str,
+    optimize: bool,
+    mut stats: SsaOptStats,
+) -> Vec<SsaFunc> {
+    let fi: u64 = 0
+    while fi < funcs.len() {
+        ssa_run_opt_pipeline(mut funcs[fi], optimize, mut stats)
+        fi += 1
+    }
+    let live = ms_live_mask(funcs, entry_sym)
+    ms_keep_live(move funcs, live)
+}
+
+/// Prunes unreachable functions before each heavy optimization stage so dead target-OS branches
+/// and fully-inlined helpers never pay for bounds proving, inlining, or the full opt pipeline.
+priv fn ms_optimize_module_funcs(
+    move funcs: Vec<SsaFunc>,
+    entry_sym: str,
+    optimize: bool,
+    mut stats: SsaOptStats,
+) -> Vec<SsaFunc> {
+    let live0 = ms_live_mask(funcs, entry_sym)
+    let stage1 = ms_keep_live(move funcs, live0)
+    if optimize {
+        // Cheap constant fold + CFG cleanup on live functions only; skip functions carrying
+        // semantic checks so bounds proving still sees them in the expensive pass below.
+        let fi: u64 = 0
+        while fi < stage1.len() {
+            if !ms_has_semantic_op(stage1[fi]) {
+                ssa_optimize(mut stage1[fi], true, mut stats)
+                let _ = ssa_simplify_cfg(mut stage1[fi], mut stats)
+            }
+            fi += 1
+        }
+        let live1 = ms_live_mask(stage1, entry_sym)
+        let stage2 = ms_keep_live(move stage1, live1)
+        let fi2: u64 = 0
+        while fi2 < stage2.len() {
+            let _ = ssa_promote_slots(mut stage2[fi2], mut stats)
+            let _ = ssa_prune_block_params(mut stage2[fi2], mut stats)
+            let _ = ssa_prove_bounds_and_ranges(mut stage2[fi2], mut stats)
+            ssa_optimize(mut stage2[fi2], true, mut stats)
+            let _ = ssa_simplify_cfg(mut stage2[fi2], mut stats)
+            fi2 += 1
+        }
+        let _ = ssa_inline_module(mut stage2, mut stats)
+        let live2 = ms_live_mask(stage2, entry_sym)
+        let stage3 = ms_keep_live(move stage2, live2)
+        return ms_run_pipeline_and_prune(move stage3, entry_sym, optimize, mut stats)
+    } else {
+        return ms_run_pipeline_and_prune(move stage1, entry_sym, optimize, mut stats)
+    }
+}
+
+pub fn compile_ssa_module_to_exe(
+    move m: SsaModule,
+    ret_u8: bool,
+    optimize: bool,
+) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
+    let entry_sym = m.entry_sym
+    let funcs_in = m.funcs
+    let data_in = m.data
+    let imports_in = m.imports
+    let defined_names = Map.with_capacity<str, bool>(funcs_in.len())
+    for f in funcs_in { defined_names.insert(f.name.clone(), true) }
+    let call_syms: Vec<str> = []
+    let call_syms_seen = Map.with_capacity<str, bool>(funcs_in.len())
+    let stats = SsaOptStats {}
+    let mir_stats = MirOptStats {}
+    let funcs_opt = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, mut stats)
     let macho_funcs: Vec<MachoFunc> = []
-    for fi in 0..funcs_opt.len() {
-        if !live[fi] { continue }
-        let f = funcs_opt[fi].clone()
+    for f in move funcs_opt {
         for b in f.blocks {
             for inst in b.insts {
-                if inst.op is SsaOp.Call { sym, .. } && !call_syms.contains(sym) && !defined_names.contains(sym) {
-                    call_syms.push(sym.clone())
+                if inst.op is SsaOp.Call { sym, .. } {
+                    if call_syms_seen.lookup_str(sym) is Option.None && defined_names.lookup_str(sym) is Option.None {
+                        call_syms_seen.insert(sym.clone(), true)
+                        call_syms.push(sym.clone())
+                    }
                 }
             }
         }
@@ -107,18 +178,21 @@ pub fn compile_ssa_module_to_exe(
     let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
     let (h_funcs, h_bss, h_imports) = try { mseries_rt_helper_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
     let (e_funcs, e_imports) = try { mseries_rt_extra_funcs()? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
-    let rb_names: Vec<str> = [f.name.clone() for f in rb.funcs]
-    for f in rb.funcs { macho_funcs.push(f.clone()) }
-    for f in h_funcs {
-        if !rb_names.contains(f.name) && !defined_names.contains(f.name) {
-            rb_names.push(f.name.clone())
-            macho_funcs.push(f.clone())
+    let rb_names = Map.with_capacity<str, bool>(rb.funcs.len() + h_funcs.len() + e_funcs.len())
+    for f in rb.funcs {
+        rb_names.insert(f.name.clone(), true)
+        macho_funcs.push(f.clone())
+    }
+    for f in move h_funcs {
+        if rb_names.lookup_str(f.name) is Option.None && defined_names.lookup_str(f.name) is Option.None {
+            rb_names.insert(f.name.clone(), true)
+            macho_funcs.push(move f)
         }
     }
-    for f in e_funcs {
-        if !rb_names.contains(f.name) && !defined_names.contains(f.name) {
-            rb_names.push(f.name.clone())
-            macho_funcs.push(f.clone())
+    for f in move e_funcs {
+        if rb_names.lookup_str(f.name) is Option.None && defined_names.lookup_str(f.name) is Option.None {
+            rb_names.insert(f.name.clone(), true)
+            macho_funcs.push(move f)
         }
     }
     let macho_data: Vec<MachoData> = []
@@ -127,47 +201,47 @@ pub fn compile_ssa_module_to_exe(
     }
     for d in rb.data { macho_data.push(d.clone()) }
     let macho_bss: Vec<MachoBss> = []
-    let bss_names: Vec<str> = []
+    let bss_names = Map.with_capacity<str, bool>(rb.bss.len() + h_bss.len())
     for b in rb.bss {
-        bss_names.push(b.name.clone())
+        bss_names.insert(b.name.clone(), true)
         macho_bss.push(b.clone())
     }
-    for b in h_bss {
-        if !bss_names.contains(b.name) {
-            bss_names.push(b.name.clone())
-            macho_bss.push(b.clone())
+    for b in move h_bss {
+        if bss_names.lookup_str(b.name) is Option.None {
+            bss_names.insert(b.name.clone(), true)
+            macho_bss.push(move b)
         }
     }
     let imports: Vec<MachoImport> = []
-    let import_names: Vec<str> = []
-    for name in imports_in {
-        if !defined_names.contains(name) && !rb_names.contains(name) && !import_names.contains(name) {
+    let import_names = Map.with_capacity<str, bool>(imports_in.len() + call_syms.len())
+    for name in move imports_in {
+        if defined_names.lookup_str(name) is Option.None && rb_names.lookup_str(name) is Option.None && import_names.lookup_str(name) is Option.None {
             imports.push(MachoImport { dylib_index: 1, name: name.clone() })
-            import_names.push(name.clone())
+            import_names.insert(name, true)
         }
     }
-    for sym in call_syms {
-        if !defined_names.contains(sym) && !rb_names.contains(sym) && !import_names.contains(sym) {
+    for sym in move call_syms {
+        if defined_names.lookup_str(sym) is Option.None && rb_names.lookup_str(sym) is Option.None && import_names.lookup_str(sym) is Option.None {
             imports.push(MachoImport { dylib_index: 1, name: sym.clone() })
-            import_names.push(sym.clone())
+            import_names.insert(sym, true)
         }
     }
     for imp in rb.imports {
-        if !import_names.contains(imp.name) {
+        if import_names.lookup_str(imp.name) is Option.None {
             imports.push(imp.clone())
-            import_names.push(imp.name.clone())
+            import_names.insert(imp.name.clone(), true)
         }
     }
-    for imp in h_imports {
-        if !import_names.contains(imp.name) {
-            imports.push(imp.clone())
-            import_names.push(imp.name.clone())
+    for imp in move h_imports {
+        if import_names.lookup_str(imp.name) is Option.None {
+            import_names.insert(imp.name.clone(), true)
+            imports.push(move imp)
         }
     }
-    for imp in e_imports {
-        if !import_names.contains(imp.name) {
-            imports.push(imp.clone())
-            import_names.push(imp.name.clone())
+    for imp in move e_imports {
+        if import_names.lookup_str(imp.name) is Option.None {
+            import_names.insert(imp.name.clone(), true)
+            imports.push(move imp)
         }
     }
     let inp = MachoLinkInput {
@@ -366,7 +440,6 @@ pub fn build_closed_bundle_mseries(
         }
         ms_const_row(mut rows, mut data, root, packed.bytes, root, packed.ptrs)
     }
-    let call_syms: Vec<str> = []
     let entry_sym = ""
     let ret_u8 = false
     for ui in 0..prog.units.len() {
@@ -397,16 +470,11 @@ pub fn build_closed_bundle_mseries(
         }
         let sf = try { lower_unit_input_to_ssa(input, fn_name, is_entry, mut data)? } catch { BirLowerError { unit, msg } => fail ms_build_fail("$unit: $msg") }
         ms_resolve_consts(mut sf, rows, is_entry)
-        for b in sf.blocks {
-            for inst in b.insts {
-                if inst.op is SsaOp.Call { sym, .. } && !call_syms.contains(sym) { call_syms.push(sym.clone()) }
-            }
-        }
         funcs.push(sf)
     }
     let fn_count = funcs.len()
     let module = SsaModule { entry_sym, funcs, data, imports: [] }
-    let (linked, stats) = compile_ssa_module_to_exe(module, ret_u8, optimize)?
+    let (linked, stats) = compile_ssa_module_to_exe(move module, ret_u8, optimize)?
     let staged = try { std.sys.AtomicFile.create(out_path, 0o755u32)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to create output executable") }
     try { std.sys.AtomicFile.write_all(staged, linked.bytes.view_of())? } catch { std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move staged); fail ms_build_fail("failed to write output executable") } }
     try { std.sys.AtomicFile.commit(move staged)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to commit output executable") }

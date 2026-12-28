@@ -80,6 +80,16 @@ priv fn c_name(name: str) -> str {
 /// Whether two spellings name the same symbol, with or without `_`.
 priv fn eq_name(a: str, b: str) -> bool { a == b || c_name(a) == c_name(b) }
 
+/// The canonical bucket key [[eq_name]] compares by: `norm_sym(a) == norm_sym(b)` holds
+/// exactly when `eq_name(a, b)` does, so every spelling of one symbol lands in one `Map`
+/// entry and a symbol lookup never scans the tables.
+priv fn norm_sym(name: str) -> str {
+    let bytes: [u8] = name
+    if bytes.len == 0 || bytes[0] != 95u8 { return name.clone() }
+    if bytes.len == 1 { return "" }
+    std.text.from_utf8_lossy(bytes[1..bytes.len])
+}
+
 /// The label under the trie root's shared `_` edge for one symbol.
 priv fn label_of(name: str) -> str {
     let c = c_name(name)
@@ -248,41 +258,25 @@ priv fn adrp_word(rd: u64, pc: u64, target: u64) -> u32 {
     0x9000_0000u32 | shl(imm21 & 3, 29).to_u32() | shl((imm21 >> 2) & 0x7_FFFF, 5).to_u32() | rd.to_u32()
 }
 
-/// The VM address a relocation names: a defined symbol, a stub target for
-/// a branch to an import, a GOT slot for a page reference to an import,
-/// or a TLV descriptor for a TLV page reference.
-priv fn resolve_target(funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, imports: Vec<MachoImport>, stub_off: u64, got_off: u64, symbol: str, kind: MachoRelocKind) -> Option<u64> {
-    let i: u64 = 0
-    while i < funcs.len() {
-        if eq_name(funcs[i].name, symbol) { return .Some(BASE_VM + func_offs[i]) }
-        i += 1
+/// The VM address a relocation names, resolved against the three symbol tables
+/// [[emit_macho_body]] builds once — `func_addr`, then `imp_idx`, then `other_addr` (data,
+/// bss, tlvs, then `HEADER_NAME`, the same priority the linear scan used): a defined
+/// symbol, a stub target for a branch to an import, a GOT slot for a page reference to an
+/// import, or a TLV descriptor for a TLV page reference. Keying by [[norm_sym]] makes each
+/// lookup `O(1)`, so emitting `R` relocations costs `O(R)` probes over `O(N)` tables.
+priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, symbol: str, kind: MachoRelocKind) -> Option<u64> {
+    let key: str = norm_sym(symbol)
+    match func_addr.lookup_str(key) {
+        Option.Some(addr) => Option.Some(addr),
+        Option.None => match imp_idx.lookup_str(key) {
+            Option.Some(idx) => {
+                let page_branch: bool = kind == .Branch26 || kind == .AdrpPage21 || kind == .AddPageOff12
+                let slot: u64 = if page_branch { stub_off + 12 * idx } else { got_off + 8 * idx }
+                Option.Some(BASE_VM + slot)
+            },
+            Option.None => other_addr.lookup_str(key),
+        },
     }
-    i = 0
-    while i < imports.len() {
-        if eq_name(imports[i].name, symbol) {
-            if kind == .LdrPageOff12 { return .Some(BASE_VM + got_off + 8 * i) }
-            if kind == .Branch26 || kind == .AdrpPage21 || kind == .AddPageOff12 { return .Some(BASE_VM + stub_off + 12 * i) }
-            return .Some(BASE_VM + got_off + 8 * i)
-        }
-        i += 1
-    }
-    i = 0
-    while i < data.len() {
-        if eq_name(data[i].name, symbol) { return .Some(BASE_VM + data_offs[i]) }
-        i += 1
-    }
-    i = 0
-    while i < bss.len() {
-        if eq_name(bss[i].name, symbol) { return .Some(BASE_VM + bss_offs[i]) }
-        i += 1
-    }
-    i = 0
-    while i < tlvs.len() {
-        if eq_name(tlvs[i].name, symbol) { return .Some(BASE_VM + tlv_offs[i]) }
-        i += 1
-    }
-    if eq_name(symbol, HEADER_NAME) { return .Some(BASE_VM) }
-    .None
 }
 
 /// Links a standalone ARM64 `MH_EXECUTE`. Names are sorted before any
@@ -787,6 +781,40 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
         b.put_u32_le(indirect_off + 4 * i, (undef_start + i).to_u32())
         i += 1
     }
+    // One pass over the symbols in reverse so the earliest entry of a duplicated
+    // `norm_sym` key wins, exactly as the old forward linear scans did: `func_addr` first,
+    // then `imp_idx`, then `other_addr` filling tlvs, bss and data in that order and finally
+    // `HEADER_NAME` only when no object already claims its label.
+    let func_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(funcs.len())
+    let func_k: u64 = funcs.len()
+    while func_k > 0 {
+        func_k -= 1
+        func_addr.insert(norm_sym(funcs[func_k].name), BASE_VM + func_offs[func_k])
+    }
+    let imp_idx: std.Map<str, u64> = std.Map.with_capacity<str, u64>(nimp)
+    let imp_k: u64 = nimp
+    while imp_k > 0 {
+        imp_k -= 1
+        imp_idx.insert(norm_sym(eff_imports[imp_k].name), imp_k)
+    }
+    let other_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(data.len() + bss.len() + tlvs.len() + 1)
+    let addr_k: u64 = tlvs.len()
+    while addr_k > 0 {
+        addr_k -= 1
+        other_addr.insert(norm_sym(tlvs[addr_k].name), BASE_VM + tlv_offs[addr_k])
+    }
+    addr_k = bss.len()
+    while addr_k > 0 {
+        addr_k -= 1
+        other_addr.insert(norm_sym(bss[addr_k].name), BASE_VM + bss_offs[addr_k])
+    }
+    addr_k = data.len()
+    while addr_k > 0 {
+        addr_k -= 1
+        other_addr.insert(norm_sym(data[addr_k].name), BASE_VM + data_offs[addr_k])
+    }
+    let header_key: str = norm_sym(HEADER_NAME)
+    if !other_addr.contains_str(header_key) { other_addr.insert(header_key.clone(), BASE_VM) }
     i = 0
     while i < funcs.len() {
         let reloc_scan: u64 = 0
@@ -794,7 +822,7 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
             let r: MachoReloc = funcs[i].relocs[reloc_scan]
             if r.offset % 4 != 0 || r.offset + 4 > funcs[i].code.len() { fail bad("relocation outside function code") }
             let at_off: u64 = func_offs[i] + r.offset
-            let base_target: u64 = resolve_target(funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, eff_imports, stub_off, got_off, r.symbol, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
+            let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, r.symbol, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
             let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
             let pc_vm: u64 = BASE_VM + at_off
             let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)
