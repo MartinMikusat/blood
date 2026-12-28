@@ -34,6 +34,22 @@ typedef void (*UiMetalPostPassFn)(void *ctx, void *mtl_device, void *mtl_cmd_buf
 void *blood_mac_nswindow(uint64_t host);
 void  blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx);
 
+// Safe macOS window-chrome sidecar (extern service MacChromeHost in pkg/ui/host/abi.blood).
+#define BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM   0x1u
+#define BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS 0x2u
+#define BLOOD_MAC_TITLEBAR_MAX_RECTS           256u
+#define BLOOD_MAC_WIN_STATE_ZOOMED             0x1uLL
+#define BLOOD_MAC_WIN_STATE_MINIATURIZED       0x2uLL
+#define BLOOD_MAC_WIN_STATE_FULLSCREEN         0x4uLL
+#define BLOOD_MAC_WIN_STATE_KEY                0x8uLL
+uint64_t blood_mac_window_zoom(uint64_t host);
+uint64_t blood_mac_window_minimize(uint64_t host);
+uint64_t blood_mac_window_restore(uint64_t host);
+uint64_t blood_mac_window_begin_move(uint64_t host);
+uint64_t blood_mac_window_state(uint64_t host);
+double   blood_mac_window_titlebar_inset(uint64_t host);
+uint64_t blood_mac_set_titlebar(uint64_t host, float height_pt, uint32_t flags, const float *rects_xywh, uint64_t rect_floats);
+
 // Default NSNotificationCenter names posted by UiWinDelegate when AppKit reports a failed
 // full-screen transition via windowDidFailToEnterFullScreen: or windowDidFailToExitFullScreen:
 // (AppKit defines no public NSWindow notification constants for those two delegate callbacks).

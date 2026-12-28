@@ -131,6 +131,12 @@ typedef struct MacShell {
     uint32_t           overlay_hits_len;
     uint32_t           overlay_hits_blocking;
     bool               overlay_hits_explicit;
+    // Guarded by s->mu: optional custom macOS titlebar drag/zoom region (blood_mac_set_titlebar).
+    bool               has_titlebar_cfg;
+    float              titlebar_h_pt;
+    uint32_t           titlebar_flags;
+    uint32_t           titlebar_rect_count;
+    float              titlebar_rects[BLOOD_MAC_TITLEBAR_MAX_RECTS][4];
     // Main-thread-only: true while pointer hover last routed to a hosted sibling (latches one leave event).
     bool               pointer_on_sibling;
     // Drag owner latched at Left/Right/OtherMouseDown (main thread only): 0 none, 1 Blood, 2 hosted sibling.
@@ -3437,8 +3443,12 @@ static uint64_t blood_ui_poll_impl(
                             }
                             // Forward standard-window motion to AppKit (matching mouseDown/Up) so
                             // native resize-edge tracking, titlebar hover, and cursor rects stay live
-                            // without leaking through an active overlay.
-                            if (!dst->is_panel && !over_overlay && !sibling_drag) {
+                            // without leaking through an active overlay. Skip forwarding mid-content
+                            // button drags once a custom titlebar region owns titlebar drags so
+                            // AppKit never emits "Window move completed without beginning".
+                            bool skip_custom_drag_fwd = is_btn_drag && !dst->in_live_resize
+                                && dst->left_drag_owner == 1u && dst->has_titlebar_cfg;
+                            if (!dst->is_panel && !over_overlay && !sibling_drag && !skip_custom_drag_fwd) {
                                 end_shell_borrow(dst);
                                 dst = NULL;
                                 tl_live_poll.in_appkit_send = true;
@@ -3480,23 +3490,76 @@ static uint64_t blood_ui_poll_impl(
                                 tl_live_poll.in_appkit_send = false;
                             }
                         } else {
-                            NSView *sib_root = has_sibling ? hosted_sibling_root(dst, hit_v) : nil;
-                            bool hit_sibling = sib_root != nil;
-                            *owner_ptr = hit_sibling ? 2u : 1u;
-                            *sib_ptr = sib_root;
-                            // Standard windows push EV_DOWN inside -[UiMetalView mouseDown:]/-rightMouseDown:/-otherMouseDown:
-                            // so resize-edge drags and traffic-light clicks (which AppKit tracks modally without calling
-                            // mouseDown:) never leave an unmatched phantom EV_DOWN in the inbox.
-                            if (dst->is_panel && !hit_sibling && dst->metal_view) {
-                                dst->pointer_on_sibling = false;
-                                NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
-                                inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                            // Custom titlebar drag / double-click zoom (blood_mac_set_titlebar):
+                            // run performWindowDragWithEvent: synchronously on the genuine
+                            // NSEventTypeLeftMouseDown so AppKit tracks begin->end with zero
+                            // flicker and zero "Window move completed without beginning" warnings.
+                            bool handled_titlebar = false;
+                            bool tb_dbl_zoom = false;
+                            NSWindow *tb_win = nil;
+                            if (!dst->is_panel && btn == UI_BUTTON_LEFT && !has_sibling && dst->metal_view && dst->window) {
+                                NSPoint tb_pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                float lx = (float)(tb_pt.x * inv_ui);
+                                float ly = (float)(tb_pt.y * inv_ui);
+                                pthread_mutex_lock(&dst->mu);
+                                if (dst->has_titlebar_cfg && ly >= 0.0f && ly < dst->titlebar_h_pt && lx >= 0.0f) {
+                                    bool excluded = false;
+                                    if ((dst->titlebar_flags & BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS) != 0u && lx < 78.0f) {
+                                        excluded = true;
+                                    }
+                                    if (!excluded) {
+                                        for (uint32_t ri = 0u; ri < dst->titlebar_rect_count; ri++) {
+                                            float rx = dst->titlebar_rects[ri][0];
+                                            float ry = dst->titlebar_rects[ri][1];
+                                            float rw = dst->titlebar_rects[ri][2];
+                                            float rh = dst->titlebar_rects[ri][3];
+                                            if (lx >= rx && lx < rx + rw && ly >= ry && ly < ry + rh) {
+                                                excluded = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (!excluded) {
+                                        handled_titlebar = true;
+                                        tb_dbl_zoom = ((dst->titlebar_flags & BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM) != 0u) && e.clickCount >= 2;
+                                        tb_win = dst->window;
+                                    }
+                                }
+                                pthread_mutex_unlock(&dst->mu);
                             }
-                            end_shell_borrow(dst);
-                            dst = NULL;
-                            tl_live_poll.in_appkit_send = true;
-                            [NSApp sendEvent:e];
-                            tl_live_poll.in_appkit_send = false;
+                            if (handled_titlebar && tb_win) {
+                                *owner_ptr = 0u;
+                                *sib_ptr = nil;
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                tl_live_poll.in_appkit_send = true;
+                                if (tb_dbl_zoom) {
+                                    if ((tb_win.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+                                        [tb_win performZoom:nil];
+                                    }
+                                } else if ((tb_win.styleMask & NSWindowStyleMaskFullScreen) == 0) {
+                                    [tb_win performWindowDragWithEvent:e];
+                                }
+                                tl_live_poll.in_appkit_send = false;
+                            } else {
+                                NSView *sib_root = has_sibling ? hosted_sibling_root(dst, hit_v) : nil;
+                                bool hit_sibling = sib_root != nil;
+                                *owner_ptr = hit_sibling ? 2u : 1u;
+                                *sib_ptr = sib_root;
+                                // Standard windows push EV_DOWN inside -[UiMetalView mouseDown:]/-rightMouseDown:/-otherMouseDown:
+                                // so resize-edge drags and traffic-light clicks (which AppKit tracks modally without calling
+                                // mouseDown:) never leave an unmatched phantom EV_DOWN in the inbox.
+                                if (dst->is_panel && !hit_sibling && dst->metal_view) {
+                                    dst->pointer_on_sibling = false;
+                                    NSPoint pt = [dst->metal_view convertPoint:e.locationInWindow fromView:nil];
+                                    inbox_push(dst, (HostEvent){ .kind = 4u, .mods = translate_mods(e.modifierFlags) | (btn << UI_BUTTON_SHIFT), .a = (int32_t)lround(pt.x * inv_ui * 16.0), .b = (int32_t)lround(pt.y * inv_ui * 16.0), .t_ns = ts });
+                                }
+                                end_shell_borrow(dst);
+                                dst = NULL;
+                                tl_live_poll.in_appkit_send = true;
+                                [NSApp sendEvent:e];
+                                tl_live_poll.in_appkit_send = false;
+                            }
                         }
                     } else if (is_btn_up) {
                         uint32_t btn = (t == NSEventTypeLeftMouseUp) ? UI_BUTTON_LEFT
@@ -5299,6 +5362,128 @@ void *blood_mac_nswindow(uint64_t host) {
     // Retain-autorelease while borrowed so the returned pointer stays valid for the
     // caller's enclosing autorelease pool even if host closes concurrently.
     return (void *)CFAutorelease(CFBridgingRetain(s->window));
+}
+
+uint64_t blood_mac_window_zoom(uint64_t host) {
+    if (![NSThread isMainThread]) return 0uLL;
+    NSWindow *w = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || s->is_panel) return 0uLL;
+        w = s->window;
+    }
+    if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0uLL;
+    @autoreleasepool { [w performZoom:nil]; }
+    return 1uLL;
+}
+
+uint64_t blood_mac_window_minimize(uint64_t host) {
+    if (![NSThread isMainThread]) return 0uLL;
+    NSWindow *w = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || s->is_panel) return 0uLL;
+        w = s->window;
+    }
+    if (w.miniaturized) return 1uLL;
+    @autoreleasepool { [w performMiniaturize:nil]; }
+    return 1uLL;
+}
+
+uint64_t blood_mac_window_restore(uint64_t host) {
+    if (![NSThread isMainThread]) return 0uLL;
+    NSWindow *w = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window) return 0uLL;
+        w = s->window;
+    }
+    @autoreleasepool {
+        if (w.miniaturized) [w deminiaturize:nil];
+        [w makeKeyAndOrderFront:nil];
+    }
+    return 1uLL;
+}
+
+uint64_t blood_mac_window_begin_move(uint64_t host) {
+    if (![NSThread isMainThread]) return 0uLL;
+    NSWindow *w = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window) return 0uLL;
+        w = s->window;
+    }
+    if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) return 0uLL;
+    NSEvent *ev = [NSApp currentEvent];
+    // Strictly guard against non-leftMouseDown events so AppKit never emits
+    // "Warning: Window move completed without beginning".
+    if (!ev || ev.type != NSEventTypeLeftMouseDown) return 0uLL;
+    @autoreleasepool { [w performWindowDragWithEvent:ev]; }
+    return 1uLL;
+}
+
+uint64_t blood_mac_window_state(uint64_t host) {
+    if (![NSThread isMainThread]) return 0uLL;
+    NSWindow *w = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window) return 0uLL;
+        w = s->window;
+    }
+    uint64_t bits = 0uLL;
+    if (w.zoomed) bits |= BLOOD_MAC_WIN_STATE_ZOOMED;
+    if (w.miniaturized) bits |= BLOOD_MAC_WIN_STATE_MINIATURIZED;
+    if ((w.styleMask & NSWindowStyleMaskFullScreen) != 0) bits |= BLOOD_MAC_WIN_STATE_FULLSCREEN;
+    if (w.keyWindow) bits |= BLOOD_MAC_WIN_STATE_KEY;
+    return bits;
+}
+
+double blood_mac_window_titlebar_inset(uint64_t host) {
+    if (![NSThread isMainThread]) return 0.0;
+    NSWindow *w = nil;
+    {
+        BORROW_SHELL(s, host);
+        if (!s || s->headless || !s->window || s->is_panel) return 0.0;
+        w = s->window;
+    }
+    double inset = (double)(w.frame.size.height - w.contentLayoutRect.size.height);
+    return (isfinite(inset) && inset > 0.0) ? inset : 0.0;
+}
+
+uint64_t blood_mac_set_titlebar(
+    uint64_t host, float height_pt, uint32_t flags,
+    const float *rects_xywh, uint64_t rect_floats
+) {
+    if (!isfinite(height_pt) || height_pt < 0.0f || height_pt > 16384.0f) return 0uLL;
+    if ((rect_floats % 4uLL) != 0uLL) return 0uLL;
+    uint64_t rect_count = rect_floats / 4uLL;
+    if (rect_count > BLOOD_MAC_TITLEBAR_MAX_RECTS) return 0uLL;
+    if (rect_count > 0uLL && !rects_xywh) return 0uLL;
+    for (uint64_t i = 0uLL; i < rect_floats; i++) {
+        if (!isfinite(rects_xywh[i])) return 0uLL;
+    }
+    BORROW_SHELL(s, host);
+    if (!s || s->is_panel) return 0uLL;
+    pthread_mutex_lock(&s->mu);
+    if (height_pt == 0.0f) {
+        s->has_titlebar_cfg = false;
+        s->titlebar_h_pt = 0.0f;
+        s->titlebar_flags = 0u;
+        s->titlebar_rect_count = 0u;
+    } else {
+        s->has_titlebar_cfg = true;
+        s->titlebar_h_pt = height_pt;
+        s->titlebar_flags = flags;
+        s->titlebar_rect_count = (uint32_t)rect_count;
+        for (uint64_t i = 0uLL; i < rect_count; i++) {
+            s->titlebar_rects[i][0] = rects_xywh[i * 4uLL + 0uLL];
+            s->titlebar_rects[i][1] = rects_xywh[i * 4uLL + 1uLL];
+            s->titlebar_rects[i][2] = rects_xywh[i * 4uLL + 2uLL];
+            s->titlebar_rects[i][3] = rects_xywh[i * 4uLL + 3uLL];
+        }
+    }
+    pthread_mutex_unlock(&s->mu);
+    return 1uLL;
 }
 
 void blood_mac_set_post_pass(uint64_t host, UiMetalPostPassFn fn, void *ctx) {

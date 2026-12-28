@@ -5231,6 +5231,32 @@ static bool verify_hooks_headless(const char *png, int frames_arg) {
         // BGRA8: cyan is B>200, G>200, R<40.
         ok = ok && mread == sizeof(mpx) && mpx[center_off + 0] > 200 && mpx[center_off + 1] > 200 && mpx[center_off + 2] < 40;
         ok = ok && blood_mac_register_material(hmat, 1u, NULL, 0uLL, NULL, 0uLL) == 1u;
+        // Exercise MacChromeHost contracts: invalid/headless handles return 0 safely,
+        // and set_titlebar enforces bounds/finiteness/alignment while accepting valid configs.
+        ok = ok && blood_mac_window_zoom(0uLL) == 0uLL;
+        ok = ok && blood_mac_window_minimize(0uLL) == 0uLL;
+        ok = ok && blood_mac_window_restore(0uLL) == 0uLL;
+        ok = ok && blood_mac_window_begin_move(0uLL) == 0uLL;
+        ok = ok && blood_mac_window_state(0uLL) == 0uLL;
+        ok = ok && blood_mac_window_titlebar_inset(0uLL) == 0.0;
+        ok = ok && blood_mac_window_zoom(hmat) == 0uLL;
+        ok = ok && blood_mac_window_minimize(hmat) == 0uLL;
+        ok = ok && blood_mac_window_restore(hmat) == 0uLL;
+        ok = ok && blood_mac_window_begin_move(hmat) == 0uLL;
+        ok = ok && blood_mac_window_state(hmat) == 0uLL;
+        ok = ok && blood_mac_window_titlebar_inset(hmat) == 0.0;
+        float tb_rect[4] = { 10.0f, 4.0f, 80.0f, 28.0f };
+        float tb_nan[4] = { NAN, 0.0f, 10.0f, 10.0f };
+        ok = ok && blood_mac_set_titlebar(0uLL, 40.0f, BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM, NULL, 0uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, -1.0f, 0u, NULL, 0uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, NAN, 0u, NULL, 0uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 20000.0f, 0u, NULL, 0uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_rect, 3uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, NULL, 4uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_nan, 4uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, 0u, tb_rect, (BLOOD_MAC_TITLEBAR_MAX_RECTS + 1uLL) * 4uLL) == 0uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 40.0f, BLOOD_MAC_TITLEBAR_DOUBLE_CLICK_ZOOM | BLOOD_MAC_TITLEBAR_SKIP_TRAFFIC_LIGHTS, tb_rect, 4uLL) == 1uLL;
+        ok = ok && blood_mac_set_titlebar(hmat, 0.0f, 0u, NULL, 0uLL) == 1uLL;
     } else {
         ok = false;
     }
