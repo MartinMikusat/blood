@@ -1,0 +1,248 @@
+/// End-to-end Apple Silicon driver: ClosedBundle/SsaModule to a native Mach-O executable.
+namespace blood.mseries
+
+pub struct MSeriesBuildError {
+    pub msg: str
+}
+
+pub struct MSeriesBuildReport {
+    pub out_path: str
+    pub file_bytes: u64
+    pub text_bytes: u64
+    pub fn_count: u64
+    pub stats: SsaOptStats
+}
+
+priv fn ms_build_fail(msg: str) -> MSeriesBuildError {
+    MSeriesBuildError { msg: msg.clone() }
+}
+
+pub fn compile_ssa_module_to_exe(
+    m: SsaModule,
+    ret_u8: bool,
+    optimize: bool,
+) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
+    let entry_sym = m.entry_sym.clone()
+    let funcs_in = m.funcs
+    let data_in = m.data
+    let imports_in = m.imports
+    let defined_names: Vec<str> = [f.name.clone() for f in funcs_in]
+    let call_syms: Vec<str> = []
+    let stats = SsaOptStats {}
+    let macho_funcs: Vec<MachoFunc> = []
+    for f0 in funcs_in {
+        for b in f0.blocks {
+            for inst in b.insts {
+                if inst.op is SsaOp.Call { sym, .. } && !call_syms.contains(sym) && !defined_names.contains(sym) {
+                    call_syms.push(sym.clone())
+                }
+            }
+        }
+        let f = f0.clone()
+        ssa_optimize(mut f, optimize, mut stats)
+        let mir = try { ssa_lower_to_mir(f)? } catch { SsaVerifyError { msg, .. } => fail MSeriesBuildError { msg: msg.clone() } }
+        mir_regalloc_linear(mut mir)
+        try { verify_mir(mir, true)? } catch { MirVerifyError { func: _, msg } => fail MSeriesBuildError { msg: msg.clone() } }
+        let mf = try { mir_emit_func(mir)? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
+        macho_funcs.push(mf)
+    }
+    let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg: msg.clone() } }
+    let rb_names: Vec<str> = [f.name.clone() for f in rb.funcs]
+    for f in rb.funcs { macho_funcs.push(f.clone()) }
+    let macho_data: Vec<MachoData> = []
+    for d in data_in {
+        macho_data.push(MachoData { name: d.name.clone(), bytes: d.bytes.clone(), align: d.align, writable: d.writable })
+    }
+    for d in rb.data { macho_data.push(d.clone()) }
+    let imports: Vec<MachoImport> = []
+    let import_names: Vec<str> = []
+    for name in imports_in {
+        if !import_names.contains(name) {
+            imports.push(MachoImport { dylib_index: 1, name: name.clone() })
+            import_names.push(name.clone())
+        }
+    }
+    for sym in call_syms {
+        if !defined_names.contains(sym) && !rb_names.contains(sym) && !import_names.contains(sym) {
+            imports.push(MachoImport { dylib_index: 1, name: sym.clone() })
+            import_names.push(sym.clone())
+        }
+    }
+    for imp in rb.imports { imports.push(imp.clone()) }
+    let inp = MachoLinkInput {
+        entry_sym: "main",
+        dylibs: ["/usr/lib/libSystem.B.dylib"],
+        imports,
+        funcs: macho_funcs,
+        data: macho_data,
+        bss: rb.bss,
+        tlvs: rb.tlvs,
+        min_macos_major: 15u16,
+        min_macos_minor: 0u16,
+    }
+    let linked = try { link_macho64_exe(inp)? } catch { MachoError { msg } => fail MSeriesBuildError { msg: msg.clone() } }
+    (linked, stats)
+}
+
+priv fn ms_build_refs(
+    cu: blood.query.FinalUnit,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+) -> Vec<Option<blood.link.DefRef>> {
+    let lu = cu.unit
+    let out: Vec<Option<blood.link.DefRef>> = Vec.with_capacity(lu.refs.len())
+    for i in 0..lu.refs.len() {
+        match lu.refs[i] {
+            Option.None => out.push(Option.None),
+            Option.Some(h) => {
+                if i < lu.unit.refs.len() && lu.unit.refs[i] is blood.UnitRef.QuoteDef {
+                    out.push(blood.link.quote_def_ref(h))
+                    continue
+                }
+                match prog.unit_by_hash.lookup(h) {
+                    Option.Some(idx) => out.push(Option.Some(blood.link.DefRef.Unit { id: prog.units[idx].id })),
+                    Option.None => match const_by_hash.lookup(h) {
+                        Option.Some(cid) => out.push(Option.Some(blood.link.DefRef.Unit { id: cid })),
+                        Option.None => out.push(Option.Some(blood.link.DefRef.Layout { id: blood.link.layout_id_content(h) })),
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn ms_build_env(
+    prog: blood.query.ClosedBundle,
+) -> (blood.link.DirectEmitEnv, Vec<compiler.UnitRtDecl>) fails { MSeriesBuildError } {
+    let target = match compiler.target_from_triple(prog.target) {
+        Option.Some(t) => t,
+        Option.None => fail ms_build_fail("unknown target triple ${prog.target}"),
+    }
+    let rt_table = compiler.runtime_decls_for_target(prog.rt_mode, target)
+    let (rt_index, rt_type_deps) = blood.link.direct_env_build_rt_index(rt_table.clone())
+    let const_by_hash = Map.new<blood.Hash, blood.link.UnitId>()
+    for i in 0..prog.consts.len() { const_by_hash.insert(prog.consts[i].baked.def, prog.consts[i].id) }
+    let nominal_by_id = prog.nominals.clone()
+    let const_by_id = Map.new<blood.link.UnitId, blood.link.UnitConstSlice>()
+    for i in 0..prog.consts.len() { const_by_id.insert(prog.consts[i].id, prog.consts[i].slice.clone()) }
+    let callee_by_id = Map.new<blood.link.UnitId, blood.link.CalleeAbi>()
+    let failure_by_id = Map.new<blood.link.UnitId, blood.link.FailureSet>()
+    for ui in 0..prog.units.len() {
+        let cu = prog.units[ui]
+        let refs = ms_build_refs(cu, prog, const_by_hash.clone())
+        let f = try { blood.link.decode_unit_body(cu.unit)? } catch { _ => fail ms_build_fail("failed to decode unit body") }
+        let types = cu.unit.unit.types.clone()
+        let abi = try { blood.link.callee_abi_of(cu.id, f, refs.clone(), types.clone())? } catch { compiler.BodyGap { reason } => fail ms_build_fail(reason.clone()) }
+        callee_by_id.insert(cu.id, abi)
+        let fs = try { blood.link.failure_set_of(f, refs, types)? } catch { compiler.BodyGap { reason } => fail ms_build_fail(reason.clone()) }
+        if fs is Option.Some(fsval) {
+            blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fsval)
+            failure_by_id.insert(cu.id, fsval)
+        }
+    }
+    let label_by_id = Map.new<blood.link.UnitId, str>()
+    for ui in 0..prog.units.len() {
+        let cu = prog.units[ui]
+        if cu.unit.symbol is Option.Some(sym) && !(sym is compiler.SymbolName.Lifted) {
+            let lbl = compiler.symbol_fn_label(sym)
+            if lbl.len > 0 { label_by_id.insert(cu.id, lbl) }
+        }
+    }
+    let nominal_hash_by_id = blood.link.direct_env_build_nominal_hashes(nominal_by_id)
+    let env = blood.link.DirectEmitEnv {
+        callee_by_id,
+        failure_by_id,
+        nominal_by_id,
+        const_by_id,
+        rt_by_name: prog.rt_by_name.clone(),
+        rt_index,
+        rt_type_deps,
+        label_by_id,
+        blame_by_id: Map.new(),
+        nominal_label_by_id: Map.new(),
+        nominal_hash_by_id,
+        switch_arm_inline_ids: Set.new(),
+    }
+    (env, rt_table)
+}
+
+priv fn ms_decode_unit(
+    cu: blood.query.FinalUnit,
+    prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
+    env: blood.link.DirectEmitEnv,
+) -> blood.link.DecodedClosed fails { MSeriesBuildError } {
+    let refs = ms_build_refs(cu, prog, const_by_hash)
+    let f = try { blood.link.decode_unit_body(cu.unit)? } catch { _ => fail ms_build_fail("failed to decode unit body") }
+    let const_u8 = blood.link.rt_refs_const_u8_slices(refs.view_of(), env.const_by_id)
+    try { blood.link.finish_decoded_consts(move f, cu.unit.unit.types.clone(), move refs, prog.rt_by_name.clone(), const_u8.view_of())? } catch { _ => fail ms_build_fail("failed to rewrite runtime markers") }
+}
+
+pub fn build_closed_bundle_mseries(
+    prog: blood.query.ClosedBundle,
+    optimize: bool,
+    out_path: str,
+) -> MSeriesBuildReport needs { std.sys.Fs } fails { MSeriesBuildError } {
+    let entry_idx: u64 = match prog.entry {
+        blood.query.BundleEntry.Main { entry_unit, .. } => entry_unit,
+        _ => fail ms_build_fail("mseries backend requires a Main entry"),
+    }
+    if entry_idx >= prog.units.len() { fail ms_build_fail("entry unit index out of range") }
+    let entry_unit = prog.units[entry_idx].id
+    let (env, rt_table) = ms_build_env(prog.clone())?
+    let const_by_hash = Map.new<blood.Hash, blood.link.UnitId>()
+    for i in 0..prog.consts.len() { const_by_hash.insert(prog.consts[i].baked.def, prog.consts[i].id) }
+    let funcs: Vec<SsaFunc> = []
+    let data: Vec<SsaData> = []
+    let call_syms: Vec<str> = []
+    let entry_sym = ""
+    let ret_u8 = false
+    for ui in 0..prog.units.len() {
+        let cu = prog.units[ui]
+        let dec = ms_decode_unit(cu, prog.clone(), const_by_hash.clone(), env.clone())?
+        let steps = blood.link.step_count_flag(dec, false)
+        let opts = blood.link.UnitDirectOptions {
+            target: prog.target.clone(),
+            located: false,
+            unchecked_bounds: false,
+            recoverable_handles: false,
+            apple_objc: false,
+            simd_isa: compiler.SimdIsa.Generic,
+            rt_mode: prog.rt_mode,
+            target_attrs: compiler.TargetCpuAttrs {},
+        }
+        let defs = try { blood.link.direct_unit_input_with_env(cu.id, dec.function, dec.refs, dec.types, steps, opts, rt_table.clone(), env.clone())? } catch { _ => fail ms_build_fail("failed to prepare unit input") }
+        let input = defs.input
+        let fn_name = compiler.unit_sym_text(input.self_sym.fn_sym)
+        let is_entry = cu.id == entry_unit
+        if is_entry {
+            entry_sym = fn_name.clone()
+            let ret_ty_idx = input.function.return_type.to_u64()
+            if ret_ty_idx < input.types.len() {
+                let node = input.types[ret_ty_idx]
+                ret_u8 = !(node is compiler.BirTypeNode.Unit)
+            }
+        }
+        let sf = try { lower_unit_input_to_ssa(input, fn_name, is_entry, mut data)? } catch { BirLowerError { unit, msg } => fail ms_build_fail("$unit: $msg") }
+        for b in sf.blocks {
+            for inst in b.insts {
+                if inst.op is SsaOp.Call { sym, .. } && !call_syms.contains(sym) { call_syms.push(sym.clone()) }
+            }
+        }
+        funcs.push(sf)
+    }
+    let fn_count = funcs.len()
+    let module = SsaModule { entry_sym, funcs, data, imports: call_syms }
+    let (linked, stats) = compile_ssa_module_to_exe(module, ret_u8, optimize)?
+    let staged = try { std.sys.AtomicFile.create(out_path, 0o755u32)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to create output executable") }
+    try { std.sys.AtomicFile.write_all(staged, linked.bytes.view_of())? } catch { std.sys.IoError { .. } => { std.sys.AtomicFile.abort(move staged); fail ms_build_fail("failed to write output executable") } }
+    try { std.sys.AtomicFile.commit(move staged)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to commit output executable") }
+    MSeriesBuildReport {
+        out_path: out_path.clone(),
+        file_bytes: linked.bytes.len(),
+        text_bytes: linked.text_bytes,
+        fn_count,
+        stats,
+    }
+}

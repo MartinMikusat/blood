@@ -1,0 +1,374 @@
+// Role: Lower allocated MIR to ARM64 code and Mach-O relocations.
+// Wiring: Both MIR and runtime stubs use finish_func to resolve local branches.
+namespace blood.mseries
+
+priv fn reloc_kind(kind: A64RelocKind) -> MachoRelocKind {
+    match kind {
+        .Branch26 => .Branch26
+        .AdrpPage21 => .AdrpPage21
+        .AddPageOff12 => .AddPageOff12
+        .LdrPageOff12 => .LdrPageOff12
+        .TlvPage21 => .TlvPage21
+        .TlvPageOff12 => .TlvPageOff12
+    }
+}
+
+priv fn finish_func(move b: A64Buf, name: str, exported: bool) -> MachoFunc fails { A64Error } {
+    a64_finish(mut b)?
+    let relocs: Vec<MachoReloc> = Vec.with_capacity(b.relocs.len())
+    for r in b.relocs {
+        relocs.push(MachoReloc {
+            offset: r.offset, kind: reloc_kind(r.kind), symbol: r.symbol.clone(), addend: r.addend,
+        })
+    }
+    MachoFunc { name: name.clone(), code: std.mem.take(mut b.code), relocs: relocs, exported: exported }
+}
+
+priv fn emit_address(mut b: A64Buf, dst: Gpr, sym: str) {
+    a64_adrp_sym(mut b, dst, sym, 0)
+    a64_add_pageoff_sym(mut b, dst, dst, sym, 0)
+}
+
+priv fn physical(r: MReg) -> Gpr fails { A64Error } {
+    let MReg.Phys { id } = r else { fail A64Error { msg: "Virtual GPR in allocated MIR" } }
+    if id == 31 { return .Sp }
+    if id == 32 { return .Xzr }
+    if id > 30 || id == 18 { fail A64Error { msg: "Invalid Apple GPR $id" } }
+    gpr_from_u32(id)
+}
+
+priv fn float_reg(r: MFReg) -> Fpr fails { A64Error } {
+    let MFReg.Phys { id } = r else { fail A64Error { msg: "Virtual FPR in allocated MIR" } }
+    if id >= 32 { fail A64Error { msg: "Invalid FPR $id" } }
+    fpr_from_u32(id)
+}
+
+priv fn condition(c: MCond) -> Cond {
+    match c {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Hs => .Hs
+        .Lo => .Lo
+        .Ge => .Ge
+        .Lt => .Lt
+        .Gt => .Gt
+        .Le => .Le
+        .Hi => .Hi
+        .Ls => .Ls
+    }
+}
+
+priv fn emit_alu(mut b: A64Buf, op: MAluOp, d: Gpr, l: Gpr, r: Gpr) {
+    match op {
+        .Add => a64_add_x(mut b, d, l, r)
+        .Sub => a64_sub_x(mut b, d, l, r)
+        .Mul => a64_mul_x(mut b, d, l, r)
+        .UDiv => a64_udiv_x(mut b, d, l, r)
+        .SDiv => a64_sdiv_x(mut b, d, l, r)
+        .And => a64_and_x(mut b, d, l, r)
+        .Or => a64_orr_x(mut b, d, l, r)
+        .Xor => a64_eor_x(mut b, d, l, r)
+        .Lsl => a64_lslv_x(mut b, d, l, r)
+        .Lsr => a64_lsrv_x(mut b, d, l, r)
+        .Asr => a64_asrv_x(mut b, d, l, r)
+    }
+}
+
+priv fn immediate_reg(mut b: A64Buf, lhs: Gpr, imm: u64) -> Gpr {
+    let tmp: Gpr = if lhs is .X16 { .X17 } else { .X16 }
+    a64_mov_u64(mut b, tmp, imm)
+    tmp
+}
+
+priv fn emit_immediate(mut b: A64Buf, op: MAluOp, d: Gpr, l: Gpr, imm: u64) {
+    match op {
+        .Add if imm < 4096 && l != Gpr.Xzr && d != Gpr.Xzr => a64_add_imm_x(mut b, d, l, imm.to_u32())
+        .Sub if imm < 4096 && l != Gpr.Xzr && d != Gpr.Xzr => a64_sub_imm_x(mut b, d, l, imm.to_u32())
+        .Lsl => a64_lsl_imm_x(mut b, d, l, (imm & 63).to_u32())
+        .Lsr => a64_lsr_imm_x(mut b, d, l, (imm & 63).to_u32())
+        .Asr => a64_asr_imm_x(mut b, d, l, (imm & 63).to_u32())
+        _ => {
+            if op is .And && d != Gpr.Xzr && a64_and_imm_x(mut b, d, l, imm) { return }
+            let r = immediate_reg(mut b, l, imm)
+            emit_alu(mut b, op, d, l, r)
+        }
+    }
+}
+
+priv fn emit_unary(mut b: A64Buf, op: MUnaryOp, d: Gpr, s: Gpr) {
+    match op {
+        .Neg => a64_neg_x(mut b, d, s)
+        .Not => a64_mvn_x(mut b, d, s)
+        .Clz => a64_clz_x(mut b, d, s)
+        .Bswap => a64_rev_x(mut b, d, s)
+        .Sxtb => a64_sxtb_x(mut b, d, s)
+        .Sxth => a64_sxth_x(mut b, d, s)
+        .Sxtw => a64_sxtw_x(mut b, d, s)
+        .Uxtb => a64_uxtb_x(mut b, d, s)
+        .Uxth => a64_uxth_x(mut b, d, s)
+        .Uxtw => a64_uxtw_x(mut b, d, s)
+    }
+}
+
+// X16 and X17 may both be live for a spilled store. LR is already in the frame record.
+priv fn offset_address(mut b: A64Buf, dst: Gpr, base: Gpr, offset: i64) {
+    if offset >= 0 && offset < 4096 {
+        a64_add_imm_x(mut b, dst, base, offset.to_u32())
+    } else if offset < 0 && offset > -4096 {
+        a64_sub_imm_x(mut b, dst, base, (-offset).to_u32())
+    } else {
+        let tmp: Gpr = if dst == base { .X30 } else { dst }
+        a64_mov_u64(mut b, tmp, offset.to_u64())
+        a64_add_x(mut b, dst, base, tmp)
+    }
+}
+
+priv fn memory_base(mut b: A64Buf, base: Gpr, offset: i64, scale: i64, keep: Gpr) -> (Gpr, u32) {
+    if offset >= 0 && offset < 4096 * scale && offset % scale == 0 {
+        return (base, offset.to_u32())
+    }
+    let tmp: Gpr = if keep is .X16 || (base is .X16 && keep != Gpr.X17) { .X17 } else { .X16 }
+    offset_address(mut b, tmp, base, offset)
+    (tmp, 0)
+}
+
+priv fn emit_memory(mut b: A64Buf, w: MWidth, r: Gpr, base: Gpr, offset: i64, store: bool) {
+    if offset >= -256 && offset <= 255 {
+        let n = offset.to_i32()
+        match w {
+            .B1 => if store { a64_sturb(mut b, r, base, n) } else { a64_ldurb(mut b, r, base, n) }
+            .B2 => if store { a64_sturh(mut b, r, base, n) } else { a64_ldurh(mut b, r, base, n) }
+            .B4 => if store { a64_stur_w(mut b, r, base, n) } else { a64_ldur_w(mut b, r, base, n) }
+            .B8 => if store { a64_stur_x(mut b, r, base, n) } else { a64_ldur_x(mut b, r, base, n) }
+        }
+        return
+    }
+    let scale: i64 = match w { .B1 => 1, .B2 => 2, .B4 => 4, .B8 => 8 }
+    // A reload into X17 can follow a reload into X16 for the same instruction.
+    let keep: Gpr = if store { r } else if r is .X17 { .X16 } else { .Xzr }
+    let (addr, n) = memory_base(mut b, base, offset, scale, keep)
+    match w {
+        .B1 => if store { a64_strb_imm(mut b, r, addr, n) } else { a64_ldrb_imm(mut b, r, addr, n) }
+        .B2 => if store { a64_strh_imm(mut b, r, addr, n) } else { a64_ldrh_imm(mut b, r, addr, n) }
+        .B4 => if store { a64_str_w_imm(mut b, r, addr, n) } else { a64_ldr_w_imm(mut b, r, addr, n) }
+        .B8 => if store { a64_str_x_imm(mut b, r, addr, n) } else { a64_ldr_x_imm(mut b, r, addr, n) }
+    }
+}
+
+priv fn emit_float_memory(mut b: A64Buf, r: Fpr, base: Gpr, offset: i64, single: bool, store: bool) {
+    if !single && offset >= -256 && offset <= 255 {
+        if store { a64_stur_d(mut b, r, base, offset.to_i32()) }
+        else { a64_ldur_d(mut b, r, base, offset.to_i32()) }
+        return
+    }
+    let scale: i64 = if single { 4 } else { 8 }
+    let (addr, n) = memory_base(mut b, base, offset, scale, .Xzr)
+    if single {
+        if store { a64_str_s_imm(mut b, r, addr, n) } else { a64_ldr_s_imm(mut b, r, addr, n) }
+    } else {
+        if store { a64_str_d_imm(mut b, r, addr, n) } else { a64_ldr_d_imm(mut b, r, addr, n) }
+    }
+}
+
+priv fn emit_float_alu(mut b: A64Buf, op: MFAluOp, d: Fpr, l: Fpr, r: Fpr, single: bool) {
+    match op {
+        .FAdd => if single { a64_fadd_s(mut b, d, l, r) } else { a64_fadd_d(mut b, d, l, r) }
+        .FSub => if single { a64_fsub_s(mut b, d, l, r) } else { a64_fsub_d(mut b, d, l, r) }
+        .FMul => if single { a64_fmul_s(mut b, d, l, r) } else { a64_fmul_d(mut b, d, l, r) }
+        .FDiv => if single { a64_fdiv_s(mut b, d, l, r) } else { a64_fdiv_d(mut b, d, l, r) }
+    }
+}
+
+priv fn emit_float_unary(mut b: A64Buf, op: MFUnaryOp, d: Fpr, s: Fpr, single: bool) {
+    match op {
+        .FNeg => a64_fneg_d(mut b, d, s)
+        .FAbs => a64_fabs_d(mut b, d, s)
+        .FSqrt => a64_fsqrt_d(mut b, d, s)
+        .FFloor => a64_frintm_d(mut b, d, s)
+        .FCeil => a64_frintp_d(mut b, d, s)
+        .FTrunc => a64_frintz_d(mut b, d, s)
+        .FRound => a64_frinta_d(mut b, d, s)
+    }
+    // Scalar S and D unary encodings differ only in bit 22 of the little-endian word.
+    if single {
+        let i = a64_pos(b) - 2
+        b.code[i] = b.code[i] & 0xBF
+    }
+}
+
+priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>) fails { A64Error } {
+    match inst {
+        .MovImm { dst, imm } => a64_mov_u64(mut b, physical(dst)?, imm)
+        .Mov { dst, src } => a64_mov_x(mut b, physical(dst)?, physical(src)?)
+        .AluRR { op, dst, lhs, rhs } => emit_alu(mut b, op, physical(dst)?, physical(lhs)?, physical(rhs)?)
+        .AluRI { op, dst, lhs, imm } => emit_immediate(mut b, op, physical(dst)?, physical(lhs)?, imm)
+        .Unary { op, dst, src } => emit_unary(mut b, op, physical(dst)?, physical(src)?)
+        .CmpRR { lhs, rhs } => a64_cmp_x(mut b, physical(lhs)?, physical(rhs)?)
+        .CmpRI { lhs, imm } => {
+            let l = physical(lhs)?
+            if imm < 4096 && l != Gpr.Xzr {
+                a64_cmp_imm_x(mut b, l, imm.to_u32())
+            } else {
+                let r = immediate_reg(mut b, l, imm)
+                a64_cmp_x(mut b, l, r)
+            }
+        }
+        .CSet { dst, cond } => a64_cset_x(mut b, physical(dst)?, condition(cond))
+        .CSel { dst, cond, lhs, rhs } => a64_csel_x(mut b, physical(dst)?, physical(lhs)?, physical(rhs)?, condition(cond))
+        .Load { width, dst, base, offset } => emit_memory(mut b, width, physical(dst)?, physical(base)?, offset, false)
+        .Store { width, src, base, offset } => emit_memory(mut b, width, physical(src)?, physical(base)?, offset, true)
+        .LoadSlot { width, dst, slot, offset } => {
+            emit_memory(mut b, width, physical(dst)?, .X29, slots[slot.to_u64()].offset + offset, false)
+        }
+        .StoreSlot { width, src, slot, offset } => {
+            emit_memory(mut b, width, physical(src)?, .X29, slots[slot.to_u64()].offset + offset, true)
+        }
+        .AddrSlot { dst, slot, offset } => {
+            offset_address(mut b, physical(dst)?, .X29, slots[slot.to_u64()].offset + offset)
+        }
+        .AddrSym { dst, sym } => emit_address(mut b, physical(dst)?, sym)
+        .TlvAddr { dst, sym } => {
+            a64_tlv_adrp_sym(mut b, .X0, sym, 0)
+            a64_tlv_ldr_pageoff_sym(mut b, .X0, .X0, sym, 0)
+            a64_ldr_x_imm(mut b, .X16, .X0, 0)
+            a64_blr(mut b, .X16)
+            a64_mov_x(mut b, physical(dst)?, .X0)
+        }
+        .CallDirect { sym, .. } => a64_bl_sym(mut b, sym, 0)
+        .CallIndirect { target, .. } => a64_blr(mut b, physical(target)?)
+        .FMovFromGpr { dst, src, is_f32 } => {
+            if is_f32 { a64_fmov_s_w(mut b, float_reg(dst)?, physical(src)?) }
+            else { a64_fmov_d_x(mut b, float_reg(dst)?, physical(src)?) }
+        }
+        .FMovToGpr { dst, src, is_f32 } => {
+            if is_f32 { a64_fmov_w_s(mut b, physical(dst)?, float_reg(src)?) }
+            else { a64_fmov_x_d(mut b, physical(dst)?, float_reg(src)?) }
+        }
+        .FAlu { op, dst, lhs, rhs, is_f32 } => {
+            emit_float_alu(mut b, op, float_reg(dst)?, float_reg(lhs)?, float_reg(rhs)?, is_f32)
+        }
+        .FUnary { op, dst, src, is_f32 } => emit_float_unary(mut b, op, float_reg(dst)?, float_reg(src)?, is_f32)
+        .FCmp { lhs, rhs, is_f32 } => {
+            if is_f32 { a64_fcmp_s(mut b, float_reg(lhs)?, float_reg(rhs)?) }
+            else { a64_fcmp_d(mut b, float_reg(lhs)?, float_reg(rhs)?) }
+        }
+        .SCvtF { dst, src, is_signed } => {
+            if is_signed { a64_scvtf_d_x(mut b, float_reg(dst)?, physical(src)?) }
+            else { a64_ucvtf_d_x(mut b, float_reg(dst)?, physical(src)?) }
+        }
+        .FCvtToInt { dst, src, is_signed, round_away } => {
+            let d = physical(dst)?
+            let s = float_reg(src)?
+            if round_away { a64_fcvtas_x_d(mut b, d, s) }
+            else if is_signed { a64_fcvtzs_x_d(mut b, d, s) }
+            else { a64_fcvtzu_x_d(mut b, d, s) }
+        }
+        .FLoad { dst, base, offset, is_f32 } => emit_float_memory(mut b, float_reg(dst)?, physical(base)?, offset, is_f32, false)
+        .FStore { src, base, offset, is_f32 } => emit_float_memory(mut b, float_reg(src)?, physical(base)?, offset, is_f32, true)
+        .Nop => a64_nop(mut b)
+    }
+}
+
+// MIR records only the saved GPRs. Preserve the low halves of written V8..V15
+// below all MIR slots, without changing any FP-relative address.
+priv fn saved_doubles(f: MirFunc) -> Vec<Fpr> fails { A64Error } {
+    let saved: Vec<Fpr> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            let reg = match inst {
+                .FMovFromGpr { dst, .. } | .FAlu { dst, .. } | .FUnary { dst, .. }
+                | .SCvtF { dst, .. } | .FLoad { dst, .. } => float_reg(dst)?
+                _ => continue
+            }
+            let n = fpr_num(reg)
+            if n >= 8 && n <= 15 && !saved.contains(reg) { saved.push(reg) }
+        }
+    }
+    saved
+}
+
+priv fn emit_saves(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, restore: bool) {
+    for i in 0..f.saved_gprs.len() {
+        let reg = gpr_from_u32(f.saved_gprs[i])
+        let offset = -(((i + 1) * 8).to_i32())
+        if restore { a64_ldur_x(mut b, reg, .X29, offset) }
+        else { a64_stur_x(mut b, reg, .X29, offset) }
+    }
+    for i in 0..doubles.len() {
+        let offset = (i * 8).to_u32()
+        if restore { a64_ldr_d_imm(mut b, doubles[i], .Sp, offset) }
+        else { a64_str_d_imm(mut b, doubles[i], .Sp, offset) }
+    }
+}
+
+priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    // The layout counts the frame record in negative slot distances. The actual
+    // Darwin record starts at FP, so reserve the full distance below it for slots.
+    let depth = if f.slots.is_empty() { f.frame_size - 16 } else { f.frame_size }
+    let bytes = depth + ((doubles.len() + 1) / 2) * 16
+    if f.frame_size > 16384 || bytes > 16384 {
+        a64_mov_u64(mut b, .X16, bytes)
+        a64_bl_sym(mut b, "___chkstk_darwin", 0)
+        a64_mov_u64(mut b, .X16, bytes)
+        a64_sub_x(mut b, .Sp, .Sp, .X16)
+    } else {
+        let left = bytes
+        while left > 0 {
+            let step = std.num.min(left, 4080)
+            a64_sub_imm_x(mut b, .Sp, .Sp, step.to_u32())
+            left -= step
+        }
+    }
+    emit_saves(mut b, f, doubles, false)
+}
+
+priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, labels: Vec<A64Label>) fails { A64Error } {
+    match term {
+        .Br { target } => a64_b(mut b, labels[target.to_u64()])
+        .BrCond { cond, then_bb, else_bb } => {
+            a64_b_cond(mut b, condition(cond), labels[then_bb.to_u64()])
+            a64_b(mut b, labels[else_bb.to_u64()])
+        }
+        .Cbz { reg, then_bb, else_bb } => {
+            a64_cbz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+            a64_b(mut b, labels[else_bb.to_u64()])
+        }
+        .Cbnz { reg, then_bb, else_bb } => {
+            a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+            a64_b(mut b, labels[else_bb.to_u64()])
+        }
+        .Ret => {
+            emit_saves(mut b, f, doubles, true)
+            a64_mov_sp(mut b, .Sp, .X29)
+            a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+            a64_ret(mut b)
+        }
+        .Trap { kind, site } => {
+            a64_mov_u64(mut b, .X0, kind.to_u64())
+            a64_mov_u64(mut b, .X1, site)
+            a64_bl_sym(mut b, "__blood_rt_trap", 0)
+            a64_brk(mut b, 1)
+        }
+    }
+}
+
+/// Encode one allocated function in block order, resolving local branches before linking.
+pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
+    if f.frame_size < 16 || f.frame_size % 16 != 0 {
+        fail A64Error { msg: "Invalid MIR frame size" }
+    }
+    let b = a64_new()
+    let doubles = saved_doubles(f)?
+    emit_prologue(mut b, f, doubles)
+    let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
+    for _block in f.blocks { labels.push(a64_label(mut b)) }
+    for block in f.blocks {
+        if block.id.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
+        a64_bind(mut b, labels[block.id.to_u64()])?
+        for inst in block.insts { emit_inst(mut b, inst, f.slots)? }
+        emit_term(mut b, block.term, f, doubles, labels)?
+    }
+    finish_func(move b, f.name, f.exported)?
+}
