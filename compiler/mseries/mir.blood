@@ -213,18 +213,183 @@ priv const CALLEE_FPRS: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
 
 priv fn align_up(v: u64, a: u64) -> u64 { if a > 1 { (v + a - 1) / a * a } else { v } }
 
+priv const MAX_PHYS_REGS: u64 = 33
+
 priv struct SlotLife {
     priv seen: bool = false
     priv addr_taken: bool = false
+    priv escaped: bool = false
     priv lo: u32 = std.u32.MAX
     priv hi: u32 = 0
+}
+
+@derive(Copy, Eq)
+priv struct OriginSet {
+    priv s0: u32 = NO_SLOT
+    priv s1: u32 = NO_SLOT
+    priv s2: u32 = NO_SLOT
+    priv s3: u32 = NO_SLOT
+    priv len: u8 = 0
+    priv poisoned: bool = false
+    priv offset_dirty: bool = false
+}
+
+@derive(Copy, Eq)
+priv struct BlockSpan {
+    priv bb: u32
+    priv lo: u32
+    priv hi: u32
+}
+
+@derive(Copy, Eq)
+priv struct SlotEvent {
+    priv slot: u32
+    priv pos: u32
+    priv is_kill: bool
 }
 
 priv struct SlotPool {
     priv offset: i64
     priv size: u64
-    priv align: u64
-    priv end_pos: u32
+    priv spans: Vec<BlockSpan>
+}
+
+@derive(Copy, Eq)
+priv struct SlotOrder {
+    priv idx: u64
+    priv size: u64
+    priv first_bb: u32
+}
+
+priv struct SlotScan {
+    priv lives: Vec<SlotLife>
+    priv events: Vec<Vec<SlotEvent>>
+    priv has_event: Vec<bool>
+    priv succs: Vec<Vec<u32>>
+    priv bb_len: Vec<u32>
+}
+
+priv fn origin_empty() -> OriginSet {
+    OriginSet {}
+}
+
+priv fn origin_escape_all(o: OriginSet, mut escaped: Vec<bool>) {
+    if o.len >= 1 { escaped[o.s0.to_u64()] = true }
+    if o.len >= 2 { escaped[o.s1.to_u64()] = true }
+    if o.len >= 3 { escaped[o.s2.to_u64()] = true }
+    if o.len >= 4 { escaped[o.s3.to_u64()] = true }
+}
+
+priv fn origin_poison(mut o: OriginSet, mut escaped: Vec<bool>) -> bool {
+    if o.poisoned { return false }
+    origin_escape_all(o, mut escaped)
+    o.s0 = NO_SLOT
+    o.s1 = NO_SLOT
+    o.s2 = NO_SLOT
+    o.s3 = NO_SLOT
+    o.len = 0
+    o.poisoned = true
+    true
+}
+
+priv fn origin_contains(o: OriginSet, slot: u32) -> bool {
+    if o.len >= 1 && o.s0 == slot { return true }
+    if o.len >= 2 && o.s1 == slot { return true }
+    if o.len >= 3 && o.s2 == slot { return true }
+    if o.len >= 4 && o.s3 == slot { return true }
+    false
+}
+
+priv fn origin_add(mut o: OriginSet, slot: u32, mut escaped: Vec<bool>) -> bool {
+    if slot.to_u64() >= escaped.len() { return false }
+    if o.poisoned {
+        escaped[slot.to_u64()] = true
+        return false
+    }
+    if origin_contains(o, slot) { return false }
+    if o.len == 0 {
+        o.s0 = slot
+        o.len = 1
+        return true
+    } else if o.len == 1 {
+        o.s1 = slot
+        o.len = 2
+        return true
+    } else if o.len == 2 {
+        o.s2 = slot
+        o.len = 3
+        return true
+    } else if o.len == 3 {
+        o.s3 = slot
+        o.len = 4
+        return true
+    }
+    let changed = origin_poison(mut o, mut escaped)
+    escaped[slot.to_u64()] = true
+    changed
+}
+
+priv fn origin_merge(mut dst: OriginSet, src: OriginSet, mut escaped: Vec<bool>) -> bool {
+    if src.poisoned {
+        return origin_poison(mut dst, mut escaped)
+    }
+    if src.len == 0 { return false }
+    if dst.poisoned {
+        origin_escape_all(src, mut escaped)
+        return false
+    }
+    let changed = false
+    if src.offset_dirty && !dst.offset_dirty {
+        dst.offset_dirty = true
+        changed = true
+    }
+    if src.len >= 1 && origin_add(mut dst, src.s0, mut escaped) { changed = true }
+    if src.len >= 2 && origin_add(mut dst, src.s1, mut escaped) { changed = true }
+    if src.len >= 3 && origin_add(mut dst, src.s2, mut escaped) { changed = true }
+    if src.len >= 4 && origin_add(mut dst, src.s3, mut escaped) { changed = true }
+    changed
+}
+
+priv fn origin_exact_slot(o: OriginSet) -> Option<u32> {
+    if !o.poisoned && o.len == 1 && !o.offset_dirty { Option.Some(o.s0) } else { Option.None }
+}
+
+priv fn width_bytes(w: MWidth) -> u64 {
+    match w {
+        MWidth.B1 => 1,
+        MWidth.B2 => 2,
+        MWidth.B4 => 4,
+        MWidth.B8 => 8,
+    }
+}
+
+priv fn push_slot_event(mut evs: Vec<SlotEvent>, mut has_event: Vec<bool>, slot: u32, pos: u32, is_kill: bool) {
+    let i = slot.to_u64()
+    if i >= has_event.len() { return }
+    has_event[i] = true
+    evs.push(SlotEvent { slot, pos, is_kill })
+}
+
+priv fn origin_emit_events(o: OriginSet, mut evs: Vec<SlotEvent>, mut has_event: Vec<bool>, pos: u32, is_kill: bool) {
+    if o.len >= 1 { push_slot_event(mut evs, mut has_event, o.s0, pos, is_kill) }
+    if o.len >= 2 { push_slot_event(mut evs, mut has_event, o.s1, pos, is_kill) }
+    if o.len >= 3 { push_slot_event(mut evs, mut has_event, o.s2, pos, is_kill) }
+    if o.len >= 4 { push_slot_event(mut evs, mut has_event, o.s3, pos, is_kill) }
+}
+
+priv fn origin_touch_all(o: OriginSet, mut lives: Vec<SlotLife>, pos: u32) {
+    if o.len >= 1 { note_slot_use(mut lives, o.s0, pos, false) }
+    if o.len >= 2 { note_slot_use(mut lives, o.s1, pos, false) }
+    if o.len >= 3 { note_slot_use(mut lives, o.s2, pos, false) }
+    if o.len >= 4 { note_slot_use(mut lives, o.s3, pos, false) }
+}
+
+priv fn is_non_escaping_mem_call(sym: str, arg_count: u32) -> bool {
+    arg_count <= 3 && (sym == "memcpy" || sym == "memmove" || sym == "memset" || sym == "memcmp")
+}
+
+priv fn mem_call_returns_arg0(sym: str) -> bool {
+    sym == "memcpy" || sym == "memmove" || sym == "memset"
 }
 
 priv fn note_slot_use(mut lives: Vec<SlotLife>, slot: u32, pos: u32, is_addr: bool) {
@@ -238,21 +403,1088 @@ priv fn note_slot_use(mut lives: Vec<SlotLife>, slot: u32, pos: u32, is_addr: bo
     lives[i] = l
 }
 
-priv fn note_slot_back(mut backs: Vec<(u32, u32)>, bb_start: Vec<u32>, bb_end: Vec<u32>, cur_bb: u64, target: u32) {
-    let t = target.to_u64()
-    if t <= cur_bb && t < bb_start.len() && cur_bb < bb_end.len() {
-        backs.push((bb_start[t], bb_end[cur_bb]))
+priv fn read_reg_origin(r: MReg, vorig: Vec<OriginSet>, porig: Vec<OriginSet>) -> OriginSet {
+    match r {
+        MReg.Virt { id } => {
+            let i = id.to_u64()
+            if i < vorig.len() { vorig[i] } else { origin_empty() }
+        }
+        MReg.Phys { id } => {
+            let i = id.to_u64()
+            if i < porig.len() { porig[i] } else { origin_empty() }
+        }
     }
+}
+
+priv fn write_reg_origin(r: MReg, src: OriginSet, mut vorig: Vec<OriginSet>, mut porig: Vec<OriginSet>, mut escaped: Vec<bool>) -> bool {
+    match r {
+        MReg.Virt { id } => {
+            let i = id.to_u64()
+            if i < vorig.len() {
+                let cur = vorig[i]
+                let changed = origin_merge(mut cur, src, mut escaped)
+                vorig[i] = cur
+                changed
+            } else {
+                false
+            }
+        }
+        MReg.Phys { id } => {
+            let i = id.to_u64()
+            if i < porig.len() {
+                porig[i] = src
+            }
+            false
+        }
+    }
+}
+
+priv fn clear_phys_origin(r: MReg, mut porig: Vec<OriginSet>) {
+    if r is MReg.Phys { id } {
+        let i = id.to_u64()
+        if i < porig.len() { porig[i] = origin_empty() }
+    }
+}
+
+priv fn clear_phys_ret_flag(r: MReg, mut p_from_mem: Vec<bool>) {
+    if r is MReg.Phys { id } {
+        let i = id.to_u64()
+        if i < p_from_mem.len() { p_from_mem[i] = false }
+    }
+}
+
+priv fn mark_phys_livein(r: MReg, written: Vec<bool>, mut livein: Vec<bool>) {
+    if r is MReg.Phys { id } {
+        let i = id.to_u64()
+        if i < written.len() && !written[i] { livein[i] = true }
+    }
+}
+
+priv fn mark_phys_written(r: MReg, mut written: Vec<bool>) {
+    if r is MReg.Phys { id } {
+        let i = id.to_u64()
+        if i < written.len() { written[i] = true }
+    }
+}
+
+/// Computes which physical registers are read before definition in any non-entry block.
+/// If a physical register is never live-in to a non-entry block, an unread `X0` returned
+/// by `memcpy`/`memmove`/`memset` at a branch terminator cannot escape.
+priv fn find_livein_phys(f: MirFunc) -> Vec<bool> {
+    let livein: Vec<bool> = Vec.filled(MAX_PHYS_REGS, false)
+    if f.blocks.len() <= 1 { return livein }
+    for b in 1..f.blocks.len() {
+        let written: Vec<bool> = Vec.filled(MAX_PHYS_REGS, false)
+        let insts = f.blocks[b].insts
+        for k in 0..insts.len() {
+            match insts[k] {
+                MInst.MovImm { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.Mov { dst, src } => {
+                    mark_phys_livein(src, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.AluRR { dst, lhs, rhs, .. } => {
+                    mark_phys_livein(lhs, written, mut livein)
+                    mark_phys_livein(rhs, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+                    mark_phys_livein(mul_l, written, mut livein)
+                    mark_phys_livein(mul_r, written, mut livein)
+                    mark_phys_livein(sub_from, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.AluRI { dst, lhs, .. } => {
+                    mark_phys_livein(lhs, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.Unary { dst, src, .. } => {
+                    mark_phys_livein(src, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.CmpRR { lhs, rhs } => {
+                    mark_phys_livein(lhs, written, mut livein)
+                    mark_phys_livein(rhs, written, mut livein)
+                }
+                MInst.CmpRI { lhs, .. } => mark_phys_livein(lhs, written, mut livein),
+                MInst.CSet { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.CSel { dst, lhs, rhs, .. } => {
+                    mark_phys_livein(lhs, written, mut livein)
+                    mark_phys_livein(rhs, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.Load { dst, base, .. } => {
+                    mark_phys_livein(base, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.Store { src, base, .. } => {
+                    mark_phys_livein(src, written, mut livein)
+                    mark_phys_livein(base, written, mut livein)
+                }
+                MInst.LoadSlot { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.StoreSlot { src, .. } => mark_phys_livein(src, written, mut livein),
+                MInst.AddrSlot { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.AddrSym { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.TlvAddr { dst, .. } => {
+                    for p in 0u64..18u64 { written[p] = true }
+                    mark_phys_written(dst, mut written)
+                }
+                MInst.CallDirect { arg_count, .. } => {
+                    let argc = if arg_count < 8 { arg_count.to_u64() } else { 8 }
+                    for p in 0..argc { if !written[p] { livein[p] = true } }
+                    for p in 0u64..18u64 { written[p] = true }
+                }
+                MInst.CallIndirect { target, arg_count, .. } => {
+                    mark_phys_livein(target, written, mut livein)
+                    let argc = if arg_count < 8 { arg_count.to_u64() } else { 8 }
+                    for p in 0..argc { if !written[p] { livein[p] = true } }
+                    for p in 0u64..18u64 { written[p] = true }
+                }
+                MInst.FMovFromGpr { src, .. } => mark_phys_livein(src, written, mut livein),
+                MInst.FMovToGpr { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.SCvtF { src, .. } => mark_phys_livein(src, written, mut livein),
+                MInst.FCvtToInt { dst, .. } => mark_phys_written(dst, mut written),
+                MInst.FLoad { base, .. } => mark_phys_livein(base, written, mut livein),
+                MInst.FStore { base, .. } => mark_phys_livein(base, written, mut livein),
+                MInst.FAlu { .. } | MInst.FMAdd { .. } | MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.Nop => (),
+            }
+        }
+        match f.blocks[b].term {
+            MTerm.Cbz { reg, .. } | MTerm.Cbnz { reg, .. } => mark_phys_livein(reg, written, mut livein),
+            MTerm.Ret => { if !written[0] { livein[0] = true } }
+            MTerm.Br { .. } | MTerm.BrCond { .. } | MTerm.Trap { .. } => (),
+        }
+    }
+    livein
+}
+
+priv fn note_spill_op_gpr(r: MReg, has_gm: bool, gm: RegMap, mut lives: Vec<SlotLife>, pos: u32) {
+    if !has_gm { return }
+    if r is MReg.Virt { id } {
+        let i = id.to_u64()
+        if i < gm.slot.len() && gm.slot[i] != NO_SLOT {
+            note_slot_use(mut lives, gm.slot[i], pos, false)
+        }
+    }
+}
+
+priv fn note_spill_op_fpr(r: MFReg, has_fm: bool, fm: RegMap, mut lives: Vec<SlotLife>, pos: u32) {
+    if !has_fm { return }
+    if r is MFReg.Virt { id } {
+        let i = id.to_u64()
+        if i < fm.slot.len() && fm.slot[i] != NO_SLOT {
+            note_slot_use(mut lives, fm.slot[i], pos, false)
+        }
+    }
+}
+
+priv fn step_origin_inst(
+    inst: MInst,
+    mut vorig: Vec<OriginSet>,
+    mut porig: Vec<OriginSet>,
+    mut p_from_mem: Vec<bool>,
+    mut escaped: Vec<bool>,
+) -> bool {
+    let changed = false
+    match inst {
+        MInst.AddrSlot { dst, slot, offset } => {
+            let src = origin_empty()
+            src.offset_dirty = offset != 0
+            let _ = origin_add(mut src, slot, mut escaped)
+            if write_reg_origin(dst, src, mut vorig, mut porig, mut escaped) { changed = true }
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.Mov { dst, src } => {
+            let o = read_reg_origin(src, vorig, porig)
+            if write_reg_origin(dst, o, mut vorig, mut porig, mut escaped) { changed = true }
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.AluRI { op, dst, lhs, imm } => {
+            let o = read_reg_origin(lhs, vorig, porig)
+            if op == MAluOp.Add || op == MAluOp.Sub {
+                if imm != 0 { o.offset_dirty = true }
+                if write_reg_origin(dst, o, mut vorig, mut porig, mut escaped) { changed = true }
+            } else {
+                origin_escape_all(o, mut escaped)
+                clear_phys_origin(dst, mut porig)
+            }
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.AluRR { op, dst, lhs, rhs } => {
+            let ol = read_reg_origin(lhs, vorig, porig)
+            let or_ = read_reg_origin(rhs, vorig, porig)
+            if op == MAluOp.Add || op == MAluOp.Sub {
+                let merged = ol
+                let _ = origin_merge(mut merged, or_, mut escaped)
+                merged.offset_dirty = true
+                if write_reg_origin(dst, merged, mut vorig, mut porig, mut escaped) { changed = true }
+            } else {
+                origin_escape_all(ol, mut escaped)
+                origin_escape_all(or_, mut escaped)
+                clear_phys_origin(dst, mut porig)
+            }
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.CSel { dst, lhs, rhs, .. } => {
+            let merged = read_reg_origin(lhs, vorig, porig)
+            let _ = origin_merge(mut merged, read_reg_origin(rhs, vorig, porig), mut escaped)
+            if write_reg_origin(dst, merged, mut vorig, mut porig, mut escaped) { changed = true }
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.MovImm { dst, .. } | MInst.CSet { dst, .. } | MInst.Load { dst, .. } |
+        MInst.LoadSlot { dst, .. } | MInst.AddrSym { dst, .. } | MInst.FMovToGpr { dst, .. } |
+        MInst.FCvtToInt { dst, .. } => {
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.TlvAddr { dst, .. } => {
+            for p in 0u64..18u64 {
+                porig[p] = origin_empty()
+                p_from_mem[p] = false
+            }
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.Unary { dst, src, .. } => {
+            origin_escape_all(read_reg_origin(src, vorig, porig), mut escaped)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+            origin_escape_all(read_reg_origin(mul_l, vorig, porig), mut escaped)
+            origin_escape_all(read_reg_origin(mul_r, vorig, porig), mut escaped)
+            origin_escape_all(read_reg_origin(sub_from, vorig, porig), mut escaped)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        MInst.Store { src, .. } | MInst.StoreSlot { src, .. } => {
+            origin_escape_all(read_reg_origin(src, vorig, porig), mut escaped)
+        }
+        MInst.FMovFromGpr { src, .. } | MInst.SCvtF { src, .. } => {
+            origin_escape_all(read_reg_origin(src, vorig, porig), mut escaped)
+        }
+        MInst.CallDirect { sym, arg_count, .. } => {
+            if is_non_escaping_mem_call(sym, arg_count) {
+                let keep0 = mem_call_returns_arg0(sym)
+                let saved0 = if keep0 { porig[0] } else { origin_empty() }
+                for p in 0u64..18u64 {
+                    porig[p] = origin_empty()
+                    p_from_mem[p] = false
+                }
+                if keep0 {
+                    porig[0] = saved0
+                    p_from_mem[0] = true
+                }
+            } else {
+                let argc = if arg_count < 8 { arg_count.to_u64() } else { 8 }
+                for p in 0..argc { origin_escape_all(porig[p], mut escaped) }
+                for p in 0u64..18u64 {
+                    porig[p] = origin_empty()
+                    p_from_mem[p] = false
+                }
+            }
+        }
+        MInst.CallIndirect { target, arg_count, .. } => {
+            origin_escape_all(read_reg_origin(target, vorig, porig), mut escaped)
+            let argc = if arg_count < 8 { arg_count.to_u64() } else { 8 }
+            for p in 0..argc { origin_escape_all(porig[p], mut escaped) }
+            for p in 0u64..18u64 {
+                porig[p] = origin_empty()
+                p_from_mem[p] = false
+            }
+        }
+        MInst.CmpRR { .. } | MInst.CmpRI { .. } | MInst.FAlu { .. } | MInst.FMAdd { .. } |
+        MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.FLoad { .. } | MInst.FStore { .. } |
+        MInst.Nop => (),
+    }
+    changed
+}
+
+priv fn find_single_def_consts(f: MirFunc) -> (Vec<bool>, Vec<u64>) {
+    let nv = f.next_vreg.to_u64()
+    let defs: Vec<u32> = Vec.filled(nv, 0u32)
+    let has_c: Vec<bool> = Vec.filled(nv, false)
+    let vals: Vec<u64> = Vec.filled(nv, 0u64)
+    for b in 0..f.blocks.len() {
+        let insts = f.blocks[b].insts
+        for k in 0..insts.len() {
+            match insts[k] {
+                MInst.MovImm { dst, imm } => {
+                    if dst is MReg.Virt { id } {
+                        let i = id.to_u64()
+                        if i < nv { defs[i] += 1; has_c[i] = true; vals[i] = imm }
+                    }
+                }
+                MInst.Mov { dst, .. } | MInst.AluRI { dst, .. } | MInst.AluRR { dst, .. } |
+                MInst.MSub { dst, .. } | MInst.Unary { dst, .. } | MInst.CSet { dst, .. } |
+                MInst.CSel { dst, .. } | MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } |
+                MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } |
+                MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } => {
+                    if dst is MReg.Virt { id } {
+                        let i = id.to_u64()
+                        if i < nv { defs[i] += 1 }
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+    for i in 0..nv {
+        if defs[i] != 1 { has_c[i] = false }
+    }
+    (has_c, vals)
+}
+
+priv fn clear_phys_const(r: MReg, mut p_has_c: Vec<bool>) {
+    if r is MReg.Phys { id } {
+        let i = id.to_u64()
+        if i < p_has_c.len() { p_has_c[i] = false }
+    }
+}
+
+priv fn finalize_origin_inst(
+    inst: MInst,
+    slots: Vec<MSlot>,
+    vorig: Vec<OriginSet>,
+    v_has_c: Vec<bool>,
+    v_vals: Vec<u64>,
+    mut porig: Vec<OriginSet>,
+    mut p_from_mem: Vec<bool>,
+    mut p_has_c: Vec<bool>,
+    mut p_vals: Vec<u64>,
+    mut escaped: Vec<bool>,
+    mut lives: Vec<SlotLife>,
+    mut evs: Vec<SlotEvent>,
+    mut has_event: Vec<bool>,
+    pos: u32,
+    has_gm: bool,
+    gm: RegMap,
+    has_fm: bool,
+    fm: RegMap,
+) {
+    match inst {
+        MInst.AddrSlot { dst, slot, offset } => {
+            note_slot_use(mut lives, slot, pos, true)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            if dst is MReg.Phys { id } {
+                let i = id.to_u64()
+                if i < porig.len() {
+                    let s = origin_empty()
+                    s.offset_dirty = offset != 0
+                    let _ = origin_add(mut s, slot, mut escaped)
+                    porig[i] = s
+                    p_from_mem[i] = false
+                    p_has_c[i] = false
+                }
+            }
+        }
+        MInst.LoadSlot { dst, slot, .. } => {
+            note_slot_use(mut lives, slot, pos, false)
+            push_slot_event(mut evs, mut has_event, slot, pos, false)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.StoreSlot { width, src, slot, offset } => {
+            note_slot_use(mut lives, slot, pos, false)
+            let is_kill = offset == 0 && slot.to_u64() < slots.len() && width_bytes(width) >= slots[slot.to_u64()].size
+            push_slot_event(mut evs, mut has_event, slot, pos, is_kill)
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            let o = read_reg_origin(src, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            origin_escape_all(o, mut escaped)
+        }
+        MInst.Mov { dst, src } => {
+            let o = read_reg_origin(src, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            if dst is MReg.Phys { id } {
+                let i = id.to_u64()
+                if i < porig.len() {
+                    porig[i] = o
+                    p_from_mem[i] = false
+                    match src {
+                        MReg.Virt { id: sid } => {
+                            let si = sid.to_u64()
+                            if si < v_has_c.len() && v_has_c[si] {
+                                p_has_c[i] = true
+                                p_vals[i] = v_vals[si]
+                            } else {
+                                p_has_c[i] = false
+                            }
+                        }
+                        MReg.Phys { id: sid } => {
+                            let si = sid.to_u64()
+                            if si < p_has_c.len() && p_has_c[si] {
+                                p_has_c[i] = true
+                                p_vals[i] = p_vals[si]
+                            } else {
+                                p_has_c[i] = false
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        MInst.AluRI { op, dst, lhs, imm } => {
+            let o = read_reg_origin(lhs, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            note_spill_op_gpr(lhs, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_const(dst, mut p_has_c)
+            if op == MAluOp.Add || op == MAluOp.Sub {
+                if dst is MReg.Phys { id } {
+                    let i = id.to_u64()
+                    if i < porig.len() {
+                        if imm != 0 { o.offset_dirty = true }
+                        porig[i] = o
+                        p_from_mem[i] = false
+                    }
+                }
+            } else {
+                origin_escape_all(o, mut escaped)
+                clear_phys_origin(dst, mut porig)
+                clear_phys_ret_flag(dst, mut p_from_mem)
+            }
+        }
+        MInst.AluRR { op, dst, lhs, rhs } => {
+            let ol = read_reg_origin(lhs, vorig, porig)
+            let or_ = read_reg_origin(rhs, vorig, porig)
+            origin_touch_all(ol, mut lives, pos)
+            origin_touch_all(or_, mut lives, pos)
+            note_spill_op_gpr(lhs, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(rhs, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_const(dst, mut p_has_c)
+            if op == MAluOp.Add || op == MAluOp.Sub {
+                if dst is MReg.Phys { id } {
+                    let i = id.to_u64()
+                    if i < porig.len() {
+                        let merged = ol
+                        let _ = origin_merge(mut merged, or_, mut escaped)
+                        merged.offset_dirty = true
+                        porig[i] = merged
+                        p_from_mem[i] = false
+                    }
+                }
+            } else {
+                origin_escape_all(ol, mut escaped)
+                origin_escape_all(or_, mut escaped)
+                clear_phys_origin(dst, mut porig)
+                clear_phys_ret_flag(dst, mut p_from_mem)
+            }
+        }
+        MInst.CSel { dst, lhs, rhs, .. } => {
+            let ol = read_reg_origin(lhs, vorig, porig)
+            let or_ = read_reg_origin(rhs, vorig, porig)
+            origin_touch_all(ol, mut lives, pos)
+            origin_touch_all(or_, mut lives, pos)
+            note_spill_op_gpr(lhs, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(rhs, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_const(dst, mut p_has_c)
+            if dst is MReg.Phys { id } {
+                let i = id.to_u64()
+                if i < porig.len() {
+                    let merged = ol
+                    let _ = origin_merge(mut merged, or_, mut escaped)
+                    porig[i] = merged
+                    p_from_mem[i] = false
+                }
+            }
+        }
+        MInst.Load { dst, base, .. } => {
+            let ob = read_reg_origin(base, vorig, porig)
+            origin_touch_all(ob, mut lives, pos)
+            origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            note_spill_op_gpr(base, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.Store { width, src, base, offset } => {
+            let os = read_reg_origin(src, vorig, porig)
+            let ob = read_reg_origin(base, vorig, porig)
+            origin_touch_all(os, mut lives, pos)
+            origin_touch_all(ob, mut lives, pos)
+            origin_escape_all(os, mut escaped)
+            let kill_slot = origin_exact_slot(ob)
+            if kill_slot is Option.Some(ks) {
+                let is_kill = offset == 0 && ks.to_u64() < slots.len() && width_bytes(width) >= slots[ks.to_u64()].size
+                push_slot_event(mut evs, mut has_event, ks, pos, is_kill)
+            } else {
+                origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            }
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(base, has_gm, gm, mut lives, pos)
+        }
+        MInst.FLoad { dst, base, .. } => {
+            let ob = read_reg_origin(base, vorig, porig)
+            origin_touch_all(ob, mut lives, pos)
+            origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            note_spill_op_gpr(base, has_gm, gm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.FStore { src, base, .. } => {
+            let ob = read_reg_origin(base, vorig, porig)
+            origin_touch_all(ob, mut lives, pos)
+            origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_gpr(base, has_gm, gm, mut lives, pos)
+        }
+        MInst.CmpRR { lhs, rhs } => {
+            let ol = read_reg_origin(lhs, vorig, porig)
+            let or_ = read_reg_origin(rhs, vorig, porig)
+            origin_touch_all(ol, mut lives, pos)
+            origin_touch_all(or_, mut lives, pos)
+            origin_emit_events(ol, mut evs, mut has_event, pos, false)
+            origin_emit_events(or_, mut evs, mut has_event, pos, false)
+            note_spill_op_gpr(lhs, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(rhs, has_gm, gm, mut lives, pos)
+        }
+        MInst.CmpRI { lhs, .. } => {
+            let ol = read_reg_origin(lhs, vorig, porig)
+            origin_touch_all(ol, mut lives, pos)
+            origin_emit_events(ol, mut evs, mut has_event, pos, false)
+            note_spill_op_gpr(lhs, has_gm, gm, mut lives, pos)
+        }
+        MInst.Unary { dst, src, .. } => {
+            let o = read_reg_origin(src, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            origin_escape_all(o, mut escaped)
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.MSub { dst, mul_l, mul_r, sub_from } => {
+            let ol = read_reg_origin(mul_l, vorig, porig)
+            let or_ = read_reg_origin(mul_r, vorig, porig)
+            let os = read_reg_origin(sub_from, vorig, porig)
+            origin_touch_all(ol, mut lives, pos)
+            origin_touch_all(or_, mut lives, pos)
+            origin_touch_all(os, mut lives, pos)
+            origin_escape_all(ol, mut escaped)
+            origin_escape_all(or_, mut escaped)
+            origin_escape_all(os, mut escaped)
+            note_spill_op_gpr(mul_l, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(mul_r, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(sub_from, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.MovImm { dst, imm } => {
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            if dst is MReg.Phys { id } {
+                let i = id.to_u64()
+                if i < p_has_c.len() { p_has_c[i] = true; p_vals[i] = imm }
+            }
+        }
+        MInst.CSet { dst, .. } | MInst.AddrSym { dst, .. } => {
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.TlvAddr { dst, .. } => {
+            for p in 0u64..18u64 {
+                porig[p] = origin_empty()
+                p_from_mem[p] = false
+                p_has_c[p] = false
+            }
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.CallDirect { sym, arg_count, .. } => {
+            let argc = if arg_count < 8 { arg_count.to_u64() } else { 8 }
+            for p in 0..argc { origin_touch_all(porig[p], mut lives, pos) }
+            if is_non_escaping_mem_call(sym, arg_count) {
+                if sym == "memcmp" {
+                    if argc >= 1 { origin_emit_events(porig[0], mut evs, mut has_event, pos, false) }
+                    if argc >= 2 { origin_emit_events(porig[1], mut evs, mut has_event, pos, false) }
+                } else {
+                    // Emit source read BEFORE destination kill so self-copy stays live-in.
+                    if sym != "memset" && argc >= 2 {
+                        origin_emit_events(porig[1], mut evs, mut has_event, pos, false)
+                    }
+                    let is_full_kill = false
+                    let exact_dst = origin_exact_slot(porig[0])
+                    if exact_dst is Option.Some(ds) && arg_count == 3 && p_has_c[2] && ds.to_u64() < slots.len() {
+                        let not_self = sym == "memset" || !origin_contains(porig[1], ds)
+                        if not_self && p_vals[2] >= slots[ds.to_u64()].size {
+                            push_slot_event(mut evs, mut has_event, ds, pos, true)
+                            is_full_kill = true
+                        }
+                    }
+                    if !is_full_kill {
+                        origin_emit_events(porig[0], mut evs, mut has_event, pos, false)
+                    }
+                }
+                let keep0 = mem_call_returns_arg0(sym)
+                let saved0 = if keep0 { porig[0] } else { origin_empty() }
+                for p in 0u64..18u64 {
+                    porig[p] = origin_empty()
+                    p_from_mem[p] = false
+                    p_has_c[p] = false
+                }
+                if keep0 {
+                    porig[0] = saved0
+                    p_from_mem[0] = true
+                }
+            } else {
+                for p in 0..argc { origin_escape_all(porig[p], mut escaped) }
+                for p in 0u64..18u64 {
+                    porig[p] = origin_empty()
+                    p_from_mem[p] = false
+                    p_has_c[p] = false
+                }
+            }
+        }
+        MInst.CallIndirect { target, arg_count, .. } => {
+            let ot = read_reg_origin(target, vorig, porig)
+            origin_touch_all(ot, mut lives, pos)
+            origin_escape_all(ot, mut escaped)
+            note_spill_op_gpr(target, has_gm, gm, mut lives, pos)
+            let argc = if arg_count < 8 { arg_count.to_u64() } else { 8 }
+            for p in 0..argc {
+                origin_touch_all(porig[p], mut lives, pos)
+                origin_escape_all(porig[p], mut escaped)
+            }
+            for p in 0u64..18u64 {
+                porig[p] = origin_empty()
+                p_from_mem[p] = false
+                p_has_c[p] = false
+            }
+        }
+        MInst.FMovFromGpr { dst, src, .. } => {
+            let o = read_reg_origin(src, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            origin_escape_all(o, mut escaped)
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.FMovToGpr { dst, src, .. } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.FAlu { dst, lhs, rhs, .. } => {
+            note_spill_op_fpr(lhs, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(rhs, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.FMAdd { dst, mul_l, mul_r, add, .. } => {
+            note_spill_op_fpr(mul_l, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(mul_r, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(add, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.FUnary { dst, src, .. } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.FCmp { lhs, rhs, .. } => {
+            note_spill_op_fpr(lhs, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(rhs, has_fm, fm, mut lives, pos)
+        }
+        MInst.SCvtF { dst, src, .. } => {
+            let o = read_reg_origin(src, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            origin_escape_all(o, mut escaped)
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.FCvtToInt { dst, src, .. } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        MInst.Nop => (),
+    }
+}
+
+priv fn add_succ(mut s: Vec<u32>, nb: u64, target: u32) {
+    if target.to_u64() >= nb { return }
+    for i in 0..s.len() {
+        if s[i] == target { return }
+    }
+    s.push(target)
+}
+
+priv fn analyze_slot_lives(f: MirFunc, has_gm: bool, gm: RegMap, has_fm: bool, fm: RegMap) -> SlotScan {
+    let nslots = f.slots.len()
+    let nb = f.blocks.len()
+    let lives: Vec<SlotLife> = Vec.filled(nslots, SlotLife {})
+    let escaped: Vec<bool> = Vec.filled(nslots, false)
+    let has_event: Vec<bool> = Vec.filled(nslots, false)
+    let nv = f.next_vreg.to_u64()
+    let vorig: Vec<OriginSet> = Vec.filled(nv, origin_empty())
+    let has_addr = false
+    for b in 0..nb {
+        for k in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[k] is MInst.AddrSlot { .. } {
+                has_addr = true
+                break
+            }
+        }
+        if has_addr { break }
+    }
+    if has_addr {
+        let changed = true
+        while changed {
+            changed = false
+            for b in 0..nb {
+                let porig: Vec<OriginSet> = Vec.filled(MAX_PHYS_REGS, origin_empty())
+                let p_from_mem: Vec<bool> = Vec.filled(MAX_PHYS_REGS, false)
+                let insts = f.blocks[b].insts
+                for k in 0..insts.len() {
+                    if step_origin_inst(insts[k], mut vorig, mut porig, mut p_from_mem, mut escaped) {
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let livein_phys = if has_addr { find_livein_phys(f) } else { Vec.filled(MAX_PHYS_REGS, false) }
+    let empty_hc: Vec<bool> = []
+    let empty_vv: Vec<u64> = []
+    let (v_has_c, v_vals) = if has_addr { find_single_def_consts(f) } else { (empty_hc, empty_vv) }
+    let events: Vec<Vec<SlotEvent>> = Vec.with_capacity(nb)
+    let succs: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    let bb_len: Vec<u32> = Vec.with_capacity(nb)
+    for b in 0..nb {
+        let evs: Vec<SlotEvent> = []
+        let porig: Vec<OriginSet> = Vec.filled(MAX_PHYS_REGS, origin_empty())
+        let p_from_mem: Vec<bool> = Vec.filled(MAX_PHYS_REGS, false)
+        let p_has_c: Vec<bool> = Vec.filled(MAX_PHYS_REGS, false)
+        let p_vals: Vec<u64> = Vec.filled(MAX_PHYS_REGS, 0u64)
+        let insts = f.blocks[b].insts
+        for k in 0..insts.len() {
+            finalize_origin_inst(
+                insts[k], f.slots, vorig, v_has_c, v_vals, mut porig, mut p_from_mem,
+                mut p_has_c, mut p_vals, mut escaped, mut lives, mut evs, mut has_event,
+                k.to_u32(), has_gm, gm, has_fm, fm,
+            )
+        }
+        let term_pos = insts.len().to_u32()
+        let bs: Vec<u32> = []
+        match f.blocks[b].term {
+            MTerm.Cbz { reg, then_bb, else_bb } | MTerm.Cbnz { reg, then_bb, else_bb } => {
+                let o = read_reg_origin(reg, vorig, porig)
+                origin_touch_all(o, mut lives, term_pos)
+                origin_emit_events(o, mut evs, mut has_event, term_pos, false)
+                note_spill_op_gpr(reg, has_gm, gm, mut lives, term_pos)
+                for p in 0..MAX_PHYS_REGS {
+                    if p == 0 && p_from_mem[0] && !livein_phys[0] { continue }
+                    origin_escape_all(porig[p], mut escaped)
+                }
+                add_succ(mut bs, nb, then_bb)
+                add_succ(mut bs, nb, else_bb)
+            }
+            MTerm.Ret => {
+                for p in 0..MAX_PHYS_REGS {
+                    origin_escape_all(porig[p], mut escaped)
+                }
+            }
+            MTerm.Br { target } => {
+                for p in 0..MAX_PHYS_REGS {
+                    if p == 0 && p_from_mem[0] && !livein_phys[0] { continue }
+                    origin_escape_all(porig[p], mut escaped)
+                }
+                add_succ(mut bs, nb, target)
+            }
+            MTerm.BrCond { then_bb, else_bb, .. } => {
+                for p in 0..MAX_PHYS_REGS {
+                    if p == 0 && p_from_mem[0] && !livein_phys[0] { continue }
+                    origin_escape_all(porig[p], mut escaped)
+                }
+                add_succ(mut bs, nb, then_bb)
+                add_succ(mut bs, nb, else_bb)
+            }
+            MTerm.Trap { .. } => (),
+        }
+        events.push(evs)
+        succs.push(bs)
+        bb_len.push(term_pos)
+    }
+    for s in 0..nslots {
+        if escaped[s] {
+            let l = lives[s]
+            l.escaped = true
+            lives[s] = l
+        }
+    }
+    SlotScan { lives, events, has_event, succs, bb_len }
+}
+
+priv fn slot_order_out_of_order(a: SlotOrder, b: SlotOrder) -> bool {
+    if a.size != b.size { a.size < b.size }
+    else if a.first_bb != b.first_bb { a.first_bb > b.first_bb }
+    else { a.idx > b.idx }
+}
+
+priv fn sort_slot_orders(mut v: Vec<SlotOrder>) {
+    let n = v.len()
+    if n < 2 { return }
+    let tmp: Vec<SlotOrder> = Vec.filled(n, v[0])
+    let width: u64 = 1
+    while width < n {
+        let base: u64 = 0
+        while base < n {
+            let mid = if base + width < n { base + width } else { n }
+            let end = if base + 2 * width < n { base + 2 * width } else { n }
+            let li = base
+            let ri = mid
+            let oi = base
+            while li < mid && ri < end {
+                if slot_order_out_of_order(v[li], v[ri]) {
+                    tmp[oi] = v[ri]
+                    ri += 1
+                } else {
+                    tmp[oi] = v[li]
+                    li += 1
+                }
+                oi += 1
+            }
+            while li < mid {
+                tmp[oi] = v[li]
+                li += 1
+                oi += 1
+            }
+            while ri < end {
+                tmp[oi] = v[ri]
+                ri += 1
+                oi += 1
+            }
+            base += 2 * width
+        }
+        std.mem.swap(mut v, mut tmp)
+        width *= 2
+    }
+}
+
+/// Checks sorted per-block span lists for any overlap using a linear merge walk.
+priv fn pool_spans_free(a: Vec<BlockSpan>, b: Vec<BlockSpan>) -> bool {
+    let i: u64 = 0
+    let j: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while i < na && j < nb {
+        if a[i].bb < b[j].bb {
+            i += 1
+        } else if a[i].bb > b[j].bb {
+            j += 1
+        } else {
+            if a[i].lo <= b[j].hi && b[j].lo <= a[i].hi { return false }
+            if a[i].hi < b[j].hi { i += 1 } else { j += 1 }
+        }
+    }
+    true
+}
+
+priv fn insert_pool_spans(mut dst: Vec<BlockSpan>, src: Vec<BlockSpan>) {
+    if src.is_empty() { return }
+    let out: Vec<BlockSpan> = Vec.with_capacity(dst.len() + src.len())
+    let i: u64 = 0
+    let j: u64 = 0
+    let nd = dst.len()
+    let ns = src.len()
+    while i < nd && j < ns {
+        let take_dst = if dst[i].bb != src[j].bb { dst[i].bb < src[j].bb } else { dst[i].lo <= src[j].lo }
+        if take_dst {
+            out.push(dst[i])
+            i += 1
+        } else {
+            out.push(src[j])
+            j += 1
+        }
+    }
+    while i < nd { out.push(dst[i]); i += 1 }
+    while j < ns { out.push(src[j]); j += 1 }
+    dst = out
+}
+
+priv fn layout_frame_with_scan(mut f: MirFunc, scan: SlotScan) {
+    let cur = 16 + align_up(f.saved_gprs.len() * 8, 16)
+    let lives = scan.lives
+    let nslots = f.slots.len()
+    let nb = f.blocks.len()
+    let preds: Vec<Vec<u32>> = Vec.with_capacity(nb)
+    for _ in 0..nb { preds.push([]) }
+    for b in 0..nb {
+        let ss = scan.succs[b]
+        for si in 0..ss.len() {
+            preds[ss[si].to_u64()].push(b.to_u32())
+        }
+    }
+    let colorable: Vec<SlotOrder> = []
+    for i in 0..nslots {
+        let l = lives[i]
+        if !l.seen {
+            f.slots[i].offset = 0
+            continue
+        }
+        let sz = f.slots[i].size
+        let al = f.slots[i].align
+        if !l.escaped && sz > 0 && scan.has_event[i] {
+            colorable.push(SlotOrder { idx: i, size: sz, first_bb: 0 })
+        } else {
+            let end = align_up(cur + sz, al)
+            f.slots[i].offset = -(end.to_i64())
+            cur = end
+        }
+    }
+    sort_slot_orders(mut colorable)
+    let pool: Vec<SlotPool> = []
+    let batch_bit: Vec<u8> = Vec.filled(nslots, 255u8)
+    let nc = colorable.len()
+    let b_start: u64 = 0
+    while b_start < nc {
+        let b_end = if b_start + 64 < nc { b_start + 64 } else { nc }
+        let b_cnt = b_end - b_start
+        for k in 0..b_cnt {
+            batch_bit[colorable[b_start + k].idx] = k.to_u8()
+        }
+        let use_b: Vec<u64> = Vec.filled(nb, 0u64)
+        let kill_b: Vec<u64> = Vec.filled(nb, 0u64)
+        let ev_lo: Vec<Vec<u32>> = Vec.with_capacity(nb)
+        let ev_hi: Vec<Vec<u32>> = Vec.with_capacity(nb)
+        let has_ev_b: Vec<u64> = Vec.filled(nb, 0u64)
+        for b in 0..nb {
+            let evs = scan.events[b]
+            let seen_in_b: u64 = 0
+            let lo_arr: Vec<u32> = Vec.filled(b_cnt, std.u32.MAX)
+            let hi_arr: Vec<u32> = Vec.filled(b_cnt, 0u32)
+            for ei in 0..evs.len() {
+                let ev = evs[ei]
+                let bit = batch_bit[ev.slot.to_u64()]
+                if bit == 255 { continue }
+                let bi = bit.to_u64()
+                let mask = 1u64 << bi
+                if (seen_in_b & mask) == 0 {
+                    seen_in_b = seen_in_b | mask
+                    if ev.is_kill {
+                        kill_b[b] = kill_b[b] | mask
+                    } else {
+                        use_b[b] = use_b[b] | mask
+                    }
+                }
+                if ev.pos < lo_arr[bi] { lo_arr[bi] = ev.pos }
+                if ev.pos > hi_arr[bi] { hi_arr[bi] = ev.pos }
+            }
+            has_ev_b[b] = seen_in_b
+            ev_lo.push(lo_arr)
+            ev_hi.push(hi_arr)
+        }
+        let live_in: Vec<u64> = Vec.filled(nb, 0u64)
+        let live_out: Vec<u64> = Vec.filled(nb, 0u64)
+        let changed = true
+        while changed {
+            changed = false
+            for back in 0..nb {
+                let b = nb - 1 - back
+                let lo_val: u64 = 0
+                let ss = scan.succs[b]
+                for si in 0..ss.len() {
+                    lo_val = lo_val | live_in[ss[si].to_u64()]
+                }
+                let li_val = use_b[b] | (lo_val & (kill_b[b] ^ std.u64.MAX))
+                if lo_val != live_out[b] || li_val != live_in[b] {
+                    live_out[b] = lo_val
+                    live_in[b] = li_val
+                    changed = true
+                }
+            }
+        }
+        let def_in: Vec<u64> = Vec.filled(nb, 0u64)
+        let def_out: Vec<u64> = Vec.filled(nb, 0u64)
+        let d_changed = true
+        while d_changed {
+            d_changed = false
+            for b in 0..nb {
+                let di_val: u64 = 0
+                let ps = preds[b]
+                for pi in 0..ps.len() {
+                    di_val = di_val | def_out[ps[pi].to_u64()]
+                }
+                let do_val = has_ev_b[b] | di_val
+                if di_val != def_in[b] || do_val != def_out[b] {
+                    def_in[b] = di_val
+                    def_out[b] = do_val
+                    d_changed = true
+                }
+            }
+        }
+        let spans_batch: Vec<Vec<BlockSpan>> = Vec.with_capacity(b_cnt)
+        for _ in 0..b_cnt { spans_batch.push([]) }
+        for b in 0..nb {
+            let real_in = live_in[b] & def_in[b]
+            let real_out = live_out[b] & def_out[b]
+            let any = has_ev_b[b] | (real_in & real_out)
+            if any == 0 { continue }
+            for k in 0..b_cnt {
+                let mask = 1u64 << k
+                if (any & mask) == 0 { continue }
+                let lo = if (real_in & mask) != 0 { 0u32 } else { ev_lo[b][k] }
+                let hi = if (real_out & mask) != 0 { scan.bb_len[b] } else { ev_hi[b][k] }
+                spans_batch[k].push(BlockSpan { bb: b.to_u32(), lo, hi })
+            }
+        }
+        for k in 0..b_cnt {
+            let i = colorable[b_start + k].idx
+            batch_bit[i] = 255
+            let sz = f.slots[i].size
+            let al = f.slots[i].align
+            let sp = std.mem.take(mut spans_batch[k])
+            let best_p: u64 = pool.len()
+            let best_sz: u64 = std.u64.MAX
+            for p in 0..pool.len() {
+                if pool[p].size < sz || pool[p].size >= best_sz { continue }
+                if al > 1 && (-pool[p].offset).to_u64() % al != 0 { continue }
+                if pool_spans_free(pool[p].spans, sp) {
+                    best_p = p
+                    best_sz = pool[p].size
+                    if best_sz == sz { break }
+                }
+            }
+            if best_p < pool.len() {
+                f.slots[i].offset = pool[best_p].offset
+                insert_pool_spans(mut pool[best_p].spans, sp)
+            } else {
+                let end = align_up(cur + sz, al)
+                let off = -(end.to_i64())
+                f.slots[i].offset = off
+                cur = end
+                pool.push(SlotPool { offset: off, size: sz, spans: sp })
+            }
+        }
+        b_start = b_end
+    }
+    f.frame_size = align_up(cur, 16)
 }
 
 /// Lays the frame out: 16 bytes for `x29`/`x30`, `8 * saved_gprs.len()` rounded to 16, then every
 /// live slot aligned to its own `align`, with `frame_size` 16-byte aligned. Slot offsets are
 /// negative distances from `FP`, so a slot is `[fp + offset, fp + offset + size)`.
-/// When `f.blocks` is non-empty, dead slots take 0 bytes and non-address-taken slots with
+/// When `f.blocks` is non-empty, dead slots take 0 bytes and slots with provably non-escaping,
 /// disjoint live intervals reuse frame space.
 pub fn mir_layout_frame(mut f: MirFunc) {
-    let cur = 16 + align_up(f.saved_gprs.len() * 8, 16)
     if f.blocks.is_empty() {
+        let cur = 16 + align_up(f.saved_gprs.len() * 8, 16)
         for i in 0..f.slots.len() {
             let end = align_up(cur + f.slots[i].size, f.slots[i].align)
             f.slots[i].offset = -(end.to_i64())
@@ -261,102 +1493,9 @@ pub fn mir_layout_frame(mut f: MirFunc) {
         f.frame_size = align_up(cur, 16)
         return
     }
-    let lives: Vec<SlotLife> = Vec.filled(f.slots.len(), SlotLife {})
-    let bb_start: Vec<u32> = Vec.with_capacity(f.blocks.len())
-    let bb_end: Vec<u32> = Vec.with_capacity(f.blocks.len())
-    let pos: u32 = 0
-    for b in 0..f.blocks.len() {
-        bb_start.push(pos)
-        let insts = f.blocks[b].insts
-        for k in 0..insts.len() {
-            match insts[k] {
-                MInst.LoadSlot { slot, .. } => note_slot_use(mut lives, slot, pos, false),
-                MInst.StoreSlot { slot, .. } => note_slot_use(mut lives, slot, pos, false),
-                MInst.AddrSlot { slot, .. } => note_slot_use(mut lives, slot, pos, true),
-                _ => (),
-            }
-            pos += 1
-        }
-        bb_end.push(pos)
-        pos += 1
-    }
-    let backs: Vec<(u32, u32)> = []
-    for b in 0..f.blocks.len() {
-        match f.blocks[b].term {
-            MTerm.Br { target } => note_slot_back(mut backs, bb_start, bb_end, b, target),
-            MTerm.BrCond { then_bb, else_bb, .. } => {
-                note_slot_back(mut backs, bb_start, bb_end, b, then_bb)
-                note_slot_back(mut backs, bb_start, bb_end, b, else_bb)
-            }
-            MTerm.Cbz { then_bb, else_bb, .. } => {
-                note_slot_back(mut backs, bb_start, bb_end, b, then_bb)
-                note_slot_back(mut backs, bb_start, bb_end, b, else_bb)
-            }
-            MTerm.Cbnz { then_bb, else_bb, .. } => {
-                note_slot_back(mut backs, bb_start, bb_end, b, then_bb)
-                note_slot_back(mut backs, bb_start, bb_end, b, else_bb)
-            }
-            MTerm.Ret | MTerm.Trap { .. } => (),
-        }
-    }
-    if !backs.is_empty() {
-        let changed = true
-        let rounds: u32 = 0
-        while changed && rounds < 8 {
-            changed = false
-            rounds += 1
-            for s in 0..lives.len() {
-                if !lives[s].seen || lives[s].addr_taken { continue }
-                let lo = lives[s].lo
-                let hi = lives[s].hi
-                for bi in 0..backs.len() {
-                    let (bs, be) = backs[bi]
-                    if lo <= be && hi >= bs {
-                        if bs < lo { lo = bs; changed = true }
-                        if be > hi { hi = be; changed = true }
-                    }
-                }
-                if changed {
-                    let l = lives[s]
-                    l.lo = lo
-                    l.hi = hi
-                    lives[s] = l
-                }
-            }
-        }
-    }
-    let pool: Vec<SlotPool> = []
-    for i in 0..f.slots.len() {
-        let l = lives[i]
-        if !l.seen {
-            f.slots[i].offset = 0
-            continue
-        }
-        let sz = f.slots[i].size
-        let al = f.slots[i].align
-        if !l.addr_taken {
-            let reused = false
-            for p in 0..pool.len() {
-                if pool[p].end_pos < l.lo && pool[p].size >= sz && pool[p].align >= al {
-                    f.slots[i].offset = pool[p].offset
-                    pool[p].end_pos = l.hi
-                    reused = true
-                    break
-                }
-            }
-            if reused { continue }
-            let end = align_up(cur + sz, al)
-            let off = -(end.to_i64())
-            f.slots[i].offset = off
-            cur = end
-            pool.push(SlotPool { offset: off, size: sz, align: al, end_pos: l.hi })
-        } else {
-            let end = align_up(cur + sz, al)
-            f.slots[i].offset = -(end.to_i64())
-            cur = end
-        }
-    }
-    f.frame_size = align_up(cur, 16)
+    let empty_map = RegMap {}
+    let scan = analyze_slot_lives(f, false, empty_map, false, empty_map)
+    layout_frame_with_scan(mut f, scan)
 }
 
 /// One live interval of one virtual register, in instruction positions (`start <= end`).
@@ -1182,10 +2321,11 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
     f.has_calls = s.real_calls > 0
     let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots)
     let fm = build_map(fdone, f.next_vfreg.to_u64(), mut f.slots)
+    let scan = analyze_slot_lives(f, true, gm, true, fm)
     for b in 0..f.blocks.len() {
         rewrite_block(mut f, b, gm, fm)
     }
-    mir_layout_frame(mut f)
+    layout_frame_with_scan(mut f, scan)
 }
 
 priv fn verify_bad(f: MirFunc, move msg: str) -> MirVerifyError {

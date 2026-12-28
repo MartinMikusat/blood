@@ -216,3 +216,200 @@ test "call-crossing intervals spill rather than taking caller-saved registers" {
         }
     }
 }
+
+test "disjoint slots reuse frame space even when declared out of program order" {
+    let f = fixture("unordered_slots")
+    f.next_vreg = 2
+    // Slot 0 is used after slot 1; slot 2 is smaller than slot 0 and disjoint.
+    f.slots.push(MSlot { id: 0, size: 64, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 128, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 32, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 1, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Virt { id: 0 }, slot: 1, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 0 }, slot: 2, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Virt { id: 1 }, slot: 2, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset == f.slots[1].offset
+    assert f.slots[2].offset == f.slots[1].offset
+    assert f.frame_size == 144
+}
+
+test "disjoint non-escaping AddrSlot slots used for load/store and memcpy reuse space" {
+    let f = fixture("addr_slot_reuse")
+    f.next_vreg = 6
+    f.slots.push(MSlot { id: 0, size: 4096, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 4096, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 4096, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        // Slot 0: pure local AddrSlot + Store + Load.
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.Store { width: MWidth.B8, src: MReg.Phys { id: 0 }, base: MReg.Virt { id: 0 }, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: 1 }, base: MReg.Virt { id: 0 }, offset: 0 },
+        // Slot 1: passed to memcpy with ignored return value.
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 1, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+        MInst.Mov { dst: MReg.Phys { id: 1 }, src: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memcpy", arg_count: 3, has_ret: true },
+        // Slot 2: passed to memcpy in a second block after branch.
+        MInst.AddrSlot { dst: MReg.Virt { id: 3 }, slot: 2, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 3 } },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 2, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset == f.slots[1].offset
+    assert f.slots[1].offset == f.slots[2].offset
+    assert f.frame_size <= 4144
+}
+
+test "escaping AddrSlot slots never alias each other" {
+    let f = fixture("addr_slot_escape")
+    f.next_vreg = 4
+    f.slots.push(MSlot { id: 0, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 3, size: 1024, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        // Slot 0 escapes via unknown CallDirect.
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } },
+        MInst.CallDirect { sym: "unknown_capture", arg_count: 1, has_ret: false },
+        // Slot 1 escapes via StoreSlot into memory.
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 1 }, slot: 2, offset: 0 },
+        // Slot 3 escapes because memcpy's returned X0 is read and passed to unknown_capture.
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 3, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 1024 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+        MInst.Mov { dst: MReg.Virt { id: 3 }, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 3 } },
+        MInst.CallDirect { sym: "unknown_capture", arg_count: 1, has_ret: false },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.slots[0].offset != f.slots[2].offset
+    assert f.slots[0].offset != f.slots[3].offset
+    assert f.slots[1].offset != f.slots[2].offset
+    assert f.slots[1].offset != f.slots[3].offset
+    assert f.slots[2].offset != f.slots[3].offset
+    assert f.frame_size >= 16 + 4 * 1024
+}
+
+test "loop back-edges prevent aliasing slots live across the loop" {
+    let f = fixture("slot_loop_backedge")
+    f.next_vreg = 3
+    f.slots.push(MSlot { id: 0, size: 256, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 256, align: 8, offset: 0 })
+    // Block 0 takes addr of slot 0; block 1 accesses slot 0 and slot 1 inside a loop.
+    f.blocks.push(mk_block(0, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: 2 }, base: MReg.Virt { id: 1 }, offset: 0 },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 2 }, base: MReg.Virt { id: 0 }, offset: 0 },
+    ], MTerm.Cbnz { reg: MReg.Virt { id: 2 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 0 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.frame_size >= 16 + 512
+}
+
+test "slot origin overflow poisons merged slots so they never alias" {
+    let f = fixture("origin_overflow")
+    f.next_vreg = 6
+    for i in 0u32..5u32 {
+        f.slots.push(MSlot { id: i, size: 128, align: 8, offset: 0 })
+    }
+    f.blocks.push(mk_block(0, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 2, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 3 }, slot: 3, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 4 }, slot: 4, offset: 0 },
+        // Merge 5 distinct slot addresses into v5 (exceeds OriginSet cap of 4).
+        MInst.Mov { dst: MReg.Virt { id: 5 }, src: MReg.Virt { id: 0 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Eq, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 1 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Ne, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 2 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Lt, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 3 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Gt, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 4 } },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 5 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            assert f.slots[i].offset != f.slots[j].offset
+        }
+    }
+    assert f.frame_size >= 16 + 5 * 128
+}
+
+test "deep chained back-edges converge without cutting off at 8 rounds" {
+    let f = fixture("deep_backedges")
+    f.next_vreg = 2
+    f.slots.push(MSlot { id: 0, size: 64, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 64, align: 8, offset: 0 })
+    // 10 overlapping chained back-edges; slot 0 is touched in bb 10 and bb 11,
+    // slot 1 is touched only in bb 0 (must still be kept separate from slot 0!).
+    f.blocks.push(mk_block(0, [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 1, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    for b in 1u32..11u32 {
+        let insts: Vec<MInst> = if b == 10 {
+            [MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 0, offset: 0 }]
+        } else {
+            []
+        }
+        f.blocks.push(mk_block(b, insts, MTerm.Cbnz { reg: MReg.Phys { id: 0 }, then_bb: b - 1, else_bb: b + 1 }))
+    }
+    f.blocks.push(mk_block(11, [
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.frame_size >= 16 + 128
+}
+
+test "trampoline blocks appended at function end do not prevent disjoint slot reuse" {
+    let f = fixture("trampoline_reuse")
+    f.next_vreg = 4
+    f.slots.push(MSlot { id: 0, size: 4096, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 4096, align: 8, offset: 0 })
+    // bb0 branches to bb3 (a trampoline at the end) which jumps back to bb1.
+    // bb1 and bb2 each hold a disjoint 4096-byte memcpy buffer.
+    f.blocks.push(mk_block(0, [], MTerm.BrCond { cond: MCond.Eq, then_bb: 3, else_bb: 2 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 0 }, offset: 0 },
+    ], MTerm.Ret))
+    f.blocks.push(mk_block(2, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 1 }, offset: 0 },
+    ], MTerm.Ret))
+    f.blocks.push(mk_block(3, [
+        MInst.MovImm { dst: MReg.Virt { id: 2 }, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset == f.slots[1].offset
+    assert f.frame_size <= 4144
+}
