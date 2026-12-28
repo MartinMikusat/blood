@@ -5549,6 +5549,7 @@ typedef struct {
     uint32_t drags; // Moves that land exactly on the posted drag point.
     int32_t down_a, down_b; // Last reported down and up points, in 1/16 pt.
     int32_t up_a, up_b;
+    bool ordered; // True iff reported gesture events arrived strictly in down -> drag -> up order.
 } ChromeClick;
 
 // Discards everything already queued in AppKit and in the host inbox.
@@ -5563,9 +5564,9 @@ static int32_t chrome_fixed(double pt) {
 
 // Posts a left down, drag (3 pt right) and up at content point (x, y), top-left origin, and counts
 // what blood_ui_poll reports. A gesture the custom titlebar owns must report none of the three.
-static ChromeClick chrome_click(uint64_t host, NSWindow *w, double x, double y, NSInteger clicks) {
+static ChromeClick chrome_click_ex(uint64_t host, NSWindow *w, double x, double y, NSInteger clicks, bool drain_first) {
     HostEvent ev[32];
-    chrome_drain(host);
+    if (drain_first) chrome_drain(host);
     const double h = NSHeight(w.contentView.bounds);
     const NSEventType types[3] = { NSEventTypeLeftMouseDown, NSEventTypeLeftMouseDragged, NSEventTypeLeftMouseUp };
     for (int i = 0; i < 3; i++) {
@@ -5581,19 +5582,27 @@ static ChromeClick chrome_click(uint64_t host, NSWindow *w, double x, double y, 
         [NSApp postEvent:e atStart:NO];
     }
     ChromeClick got = { 0 };
+    got.ordered = true;
+    uint32_t stage = 0u;
     for (int i = 0; i < 16; i++) {
         uint64_t n = blood_ui_poll(host, 0uLL, ev, 32uLL);
         if (n == 0uLL) break;
         for (uint64_t k = 0; k < n; k++) {
             if (ev[k].kind == 4u) {
+                if (stage != 0u) got.ordered = false;
+                stage = 1u;
                 got.downs++;
                 got.down_a = ev[k].a;
                 got.down_b = ev[k].b;
             } else if (ev[k].kind == 5u) {
+                if (stage != 2u) got.ordered = false;
+                stage = 3u;
                 got.ups++;
                 got.up_a = ev[k].a;
                 got.up_b = ev[k].b;
             } else if (ev[k].kind == 3u && ev[k].a == chrome_fixed(x + 3.0) && ev[k].b == chrome_fixed(y)) {
+                if (stage != 1u) got.ordered = false;
+                stage = 2u;
                 got.drags++;
             }
         }
@@ -5601,9 +5610,13 @@ static ChromeClick chrome_click(uint64_t host, NSWindow *w, double x, double y, 
     return got;
 }
 
-// Blood owned the whole gesture: one down at (x, y), one drag, and one up at the drag point.
+static ChromeClick chrome_click(uint64_t host, NSWindow *w, double x, double y, NSInteger clicks) {
+    return chrome_click_ex(host, w, x, y, clicks, true);
+}
+
+// Blood owned the whole gesture: one down at (x, y), then one drag, then one up at the drag point.
 static bool chrome_click_blood(ChromeClick c, double x, double y) {
-    return c.downs == 1u && c.drags == 1u && c.ups == 1u
+    return c.ordered && c.downs == 1u && c.drags == 1u && c.ups == 1u
         && c.down_a == chrome_fixed(x) && c.down_b == chrome_fixed(y)
         && c.up_a == chrome_fixed(x + 3.0) && c.up_b == chrome_fixed(y);
 }
@@ -5639,7 +5652,7 @@ static ChromeRoute chrome_route(uint64_t host, NSWindow *w, double x, double y, 
         return got;
     }
     @try {
-        got.blood = chrome_click(host, w, x, y, clicks);
+        got.blood = chrome_click_ex(host, w, x, y, clicks, false);
     } @finally {
         [NSEvent removeMonitor:monitor];
     }
