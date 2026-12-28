@@ -1365,7 +1365,9 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     }
     let slots = f.slots.clone()
     let promoted: u64 = 0
-    let promoted_ids: Vec<SsaSlotId> = []
+    // O(1) promotion membership: one flag per slot id instead of a linear
+    // scan over `promoted_ids` for every slot in the final filter.
+    let promote_mask: Vec<bool> = Vec.filled(max_sid, false)
     // First pass: classify write-only and single-block slots, then apply
     // each category in ONE batched pass over the blocks (not one pass per
     // slot). Neither category touches CFG edges, so neither needs `Switch`
@@ -1387,14 +1389,14 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             drop_wo[k] = true
             any_drop_wo = true
             promoted += 1
-            promoted_ids.push(sid)
+            promote_mask[k] = true
         } else if !multi_blk[k] && only_blk[k] < n {
             sb_slot[k] = true
             sb_ty[k] = slot.ty
             sb_blk_has[only_blk[k]] = true
             any_sb = true
             promoted += 1
-            promoted_ids.push(sid)
+            promote_mask[k] = true
         } else {
             multi_slots.push(slot)
         }
@@ -1418,26 +1420,38 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         let tree = optp_dom(n, succs, preds)
         let df = optp_frontiers(tree, preds)
         optp_refresh_next_val(mut f)
-        let batch_count = if multi_slots.len() > 32 { 32 } else { multi_slots.len() }
-        let batch: Vec<SsaSlot> = []
+        // Promote EVERY promotable multi-block slot, in batches of 256 to keep
+        // the per-batch liveness/phi temporaries bounded (there is no 32-slot
+        // ceiling: large hot loop bodies promote all their scalar locals).
+        let chunk: u64 = 256
         let bi0: u64 = 0
-        while bi0 < batch_count {
-            let s = multi_slots[bi0]
-            batch.push(s)
-            promoted_ids.push(s.id)
-            bi0 += 1
+        while bi0 < multi_slots.len() {
+            let end = if bi0 + chunk > multi_slots.len() { multi_slots.len() } else { bi0 + chunk }
+            let batch: Vec<SsaSlot> = []
+            while bi0 < end {
+                let s = multi_slots[bi0]
+                let k = s.id.id.to_u64()
+                if k < max_sid { promote_mask[k] = true }
+                batch.push(s)
+                bi0 += 1
+            }
+            let added = batch.len()
+            optp_promote_multi_slots(mut f, batch, max_sid, tree, df, id_to_idx)
+            promoted += added
         }
-        optp_promote_multi_slots(mut f, batch, max_sid, tree, df, id_to_idx)
-        promoted += batch_count
-        multi_promoted = batch_count
+        multi_promoted = multi_slots.len()
     }
-    if promoted_ids.len() > 0 {
+    let any_promoted = false
+    let si: u64 = 0
+    while si < promote_mask.len() {
+        if promote_mask[si] { any_promoted = true }
+        si += 1
+    }
+    if any_promoted {
         let kept: Vec<SsaSlot> = []
         for s in f.slots {
-            let drop_slot = false
-            for pid in promoted_ids {
-                if pid == s.id { drop_slot = true }
-            }
+            let k = s.id.id.to_u64()
+            let drop_slot = k < promote_mask.len() && promote_mask[k]
             if !drop_slot { kept.push(s) }
         }
         f.slots = kept
@@ -1852,40 +1866,110 @@ priv fn optp_cse_eq(x: OptpCseEntry, y: OptpCseEntry) -> bool {
     x.tag == y.tag && x.sub == y.sub && x.ty == y.ty && x.a == y.a && x.b == y.b
 }
 
-/// Local common-subexpression elimination within each basic block.
+/// Smallest power-of-two table size that keeps the CSE table below 50% full,
+/// which bounds open-addressing probe chains to O(1).
+priv fn optp_cse_cap(n: u64) -> u64 {
+    let target = n * 2
+    let cap: u64 = 16
+    while cap < target { cap = cap * 2 }
+    cap
+}
+
+/// Ordinal for `SsaTy` used only to spread hash bits (`Agg` folds its shape in).
+priv fn optp_ty_ord(ty: SsaTy) -> u64 {
+    match ty {
+        SsaTy.Unit => 0
+        SsaTy.Bool => 1
+        SsaTy.I8 => 2
+        SsaTy.I16 => 3
+        SsaTy.I32 => 4
+        SsaTy.I64 => 5
+        SsaTy.U8 => 6
+        SsaTy.U16 => 7
+        SsaTy.U32 => 8
+        SsaTy.U64 => 9
+        SsaTy.F32 => 10
+        SsaTy.F64 => 11
+        SsaTy.Ptr => 12
+        SsaTy.Pair => 13
+        SsaTy.Agg { size, align } => 14 + (size ^ (align << 8))
+    }
+}
+
+/// Allocation-free xor/shift hash of a CSE key (no multiplies, no traps).
+priv fn optp_cse_hash(e: OptpCseEntry) -> u64 {
+    let h = e.sub ^ (e.tag.to_u64() << 56) ^ (optp_ty_ord(e.ty) << 48)
+    h = h ^ (e.a.id.to_u64() << 17) ^ (e.b.id.to_u64() << 33)
+    h = h ^ (h >> 33)
+    h = h ^ (h << 15)
+    h ^ (h >> 29)
+}
+
+/// Local common-subexpression elimination within each basic block, using an
+/// open-addressed hash table keyed by the expression (tags/subs/tys/a/b slot
+/// vectors) so lookup is O(1) instead of a linear scan of the block prefix.
 pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
     let count: u64 = 0
     let bi: u64 = 0
     while bi < f.blocks.len() {
-        let table: Vec<OptpCseEntry> = []
-        let ii: u64 = 0
-        while ii < f.blocks[bi].insts.len() {
-            let dst0 = f.blocks[bi].insts[ii].dst
-            let ty0 = f.blocks[bi].insts[ii].ty
-            if dst0 is Option.Some(dv) {
-                if optp_cse_entry(f.blocks[bi].insts[ii].op, ty0) is Option.Some(entry) {
-                    let found: Option<SsaVal> = Option.None
-                    for e in table {
-                        if optp_cse_eq(e, entry) { found = Option.Some(e.val) }
-                    }
-                    if found is Option.Some(existing) {
-                        f.blocks[bi].insts[ii].op = SsaOp.Copy { src: existing }
-                        stats.copy_propagated += 1
-                        count += 1
-                    } else {
-                        table.push(OptpCseEntry {
-                            tag: entry.tag,
-                            sub: entry.sub,
-                            ty: entry.ty,
-                            a: entry.a,
-                            b: entry.b,
-                            val: dv
-                        })
+        let n_inst = f.blocks[bi].insts.len()
+        if n_inst > 0 {
+            let cap = optp_cse_cap(n_inst)
+            let mask = cap - 1
+            let used: Vec<bool> = Vec.filled(cap, false)
+            let tags: Vec<u8> = Vec.filled(cap, 0)
+            let subs: Vec<u64> = Vec.filled(cap, 0u64)
+            let tys: Vec<SsaTy> = Vec.filled(cap, SsaTy.Unit)
+            let av: Vec<u32> = Vec.filled(cap, 0)
+            let bv: Vec<u32> = Vec.filled(cap, 0)
+            let vals: Vec<u32> = Vec.filled(cap, 0)
+            let ii: u64 = 0
+            while ii < n_inst {
+                let dst0 = f.blocks[bi].insts[ii].dst
+                let ty0 = f.blocks[bi].insts[ii].ty
+                if dst0 is Option.Some(dv) {
+                    if optp_cse_entry(f.blocks[bi].insts[ii].op, ty0) is Option.Some(entry) {
+                        let slot = optp_cse_hash(entry) & mask
+                        let probing = true
+                        let hit = cap
+                        while probing {
+                            if !used[slot] {
+                                probing = false
+                            } else {
+                                let probe = OptpCseEntry {
+                                    tag: tags[slot],
+                                    sub: subs[slot],
+                                    ty: tys[slot],
+                                    a: SsaVal { id: av[slot] },
+                                    b: SsaVal { id: bv[slot] },
+                                    val: SsaVal { id: vals[slot] }
+                                }
+                                if optp_cse_eq(probe, entry) {
+                                    hit = slot
+                                    probing = false
+                                } else {
+                                    slot = (slot + 1) & mask
+                                }
+                            }
+                        }
+                        if hit < cap {
+                            f.blocks[bi].insts[ii].op = SsaOp.Copy { src: SsaVal { id: vals[hit] } }
+                            stats.copy_propagated += 1
+                            count += 1
+                        } else {
+                            used[slot] = true
+                            tags[slot] = entry.tag
+                            subs[slot] = entry.sub
+                            tys[slot] = entry.ty
+                            av[slot] = entry.a.id
+                            bv[slot] = entry.b.id
+                            vals[slot] = dv.id
+                        }
                     }
                 }
+                ii += 1
             }
-            ii += 1
         }
         bi += 1
     }

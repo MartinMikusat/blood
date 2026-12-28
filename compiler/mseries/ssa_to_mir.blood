@@ -280,7 +280,7 @@ priv fn lmir_take_call_result(mut insts: Vec<MInst>, mut st: LmirState, dst: Opt
             insts.push(MInst.FMovToGpr { dst: tmp, src: MFReg.Phys { id: 0 }, is_f32: ty == SsaTy.F32 })
             insts.push(MInst.FMovFromGpr { dst: MFReg.Virt { id: v.id }, src: tmp, is_f32: ty == SsaTy.F32 })
         } else {
-            insts.push(MInst.Mov { dst: MReg.Virt { id: v.id }, src: MReg.Phys { id: 0 } })
+            lmir_define_gpr(mut insts, ty, MReg.Virt { id: v.id }, MReg.Phys { id: 0 })
         }
     }
 }
@@ -312,11 +312,16 @@ priv fn emit_small_memcpy(mut insts: Vec<MInst>, mut st: LmirState, dst: SsaVal,
 priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst) {
     let ty = inst.ty
     let is_f32 = ty == SsaTy.F32
-    let dstv: Option<SsaVal> = inst.dst
+    // Keep a single definition for each SSA register. Only the temporary may
+    // contain high bits outside the declared width, even on checked paths.
+    let dstv = inst.dst
+    if inst.dst is .Some && lmir_needs_extension(inst) {
+        dstv = .Some(SsaVal { id: lmir_fresh_gpr_id(mut st, .I64) })
+    }
     match inst.op {
         SsaOp.ConstInt { val } => {
             if dstv is Option.Some(d) {
-                insts.push(MInst.MovImm { dst: MReg.Virt { id: d.id }, imm: val })
+                insts.push(MInst.MovImm { dst: MReg.Virt { id: d.id }, imm: lmir_constant(ty, val) })
             }
         }
         SsaOp.ConstFloat { bits } => {
@@ -565,21 +570,52 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
             insts.push(MInst.Nop)
         }
     }
+    if inst.dst is .Some(d) && dstv is .Some(raw) && raw.id != d.id {
+        lmir_define_gpr(mut insts, ty, MReg.Virt { id: d.id }, MReg.Virt { id: raw.id })
+    }
 }
 
-/// Sign-extends narrow signed integer values (`I8`/`I16`/`I32`) before 64-bit
-/// signed comparisons, divisions, remainders, or arithmetic right shifts, because
-/// narrow loads zero-extend into 64-bit GPRs.
-priv fn lmir_sext_narrow(mut insts: Vec<MInst>, mut st: LmirState, v: SsaVal) -> MReg {
-    let vt = lmir_ty_of(st, v)
-    let op = match vt {
-        SsaTy.I8 => MUnaryOp.Sxtb,
-        SsaTy.I16 => MUnaryOp.Sxth,
-        SsaTy.I32 => MUnaryOp.Sxtw,
-        _ => return MReg.Virt { id: v.id },
+priv fn lmir_narrow(ty: SsaTy) -> bool {
+    ssa_ty_is_int(ty) && ssa_ty_size(ty) < 8
+}
+
+priv fn lmir_constant(ty: SsaTy, value: u64) -> u64 {
+    if !lmir_narrow(ty) { return value }
+    let mask = optp_unsigned_max(ty)
+    let low = value & mask
+    if !optp_ty_is_unsigned(ty) && low > (mask >> 1) { low | (std.u64.MAX ^ mask) } else { low }
+}
+
+priv fn lmir_needs_extension(inst: SsaInst) -> bool {
+    if !lmir_narrow(inst.ty) { return false }
+    let unsigned = optp_ty_is_unsigned(inst.ty)
+    match inst.op {
+        .Load | .SlotLoad => !unsigned
+        .Bin { op, .. } => match op {
+            // Signed MIN / -1 overflows even though the 64-bit divide succeeds.
+            .Add | .Sub | .Mul | .Shl | .DivS => true
+            .ShrS | .RemS => unsigned
+            .ShrU | .DivU | .RemU => !unsigned
+            _ => false
+        }
+        .Un { op, .. } => op is .Neg | .BitNot
+        .Cast { op, .. } => match op {
+            .FptosiSat | .FptouiSat => true
+            .Bitcast => true
+            _ => false
+        }
+        _ => false
     }
-    let tmp = lmir_fresh_gpr(mut st, SsaTy.I64)
-    insts.push(MInst.Unary { op: op, dst: tmp, src: MReg.Virt { id: v.id } })
+}
+
+// Most operands already have the requested interpretation. Explicit signed
+// and unsigned operations can also reinterpret a value of the opposite type.
+priv fn lmir_operand(mut insts: Vec<MInst>, mut st: LmirState, v: SsaVal, signed: bool) -> MReg {
+    let ty = lmir_ty_of(st, v)
+    let src = MReg.Virt { id: v.id }
+    if !lmir_narrow(ty) || signed != optp_ty_is_unsigned(ty) { return src }
+    let tmp = lmir_fresh_gpr(mut st, .I64)
+    lmir_lower_extend(mut insts, signed, ty, tmp, src)
     tmp
 }
 
@@ -591,79 +627,52 @@ priv fn lmir_lower_bin(mut insts: Vec<MInst>, mut st: LmirState, op: SsaBinOp, l
     let lg = MReg.Virt { id: lhs.id }
     let rg = MReg.Virt { id: rhs.id }
     let is_f32 = ty == SsaTy.F32
+    let signed = op is .DivS | .RemS | .ShrS | .LtS | .LeS | .GtS | .GeS
+    if signed || op is .DivU | .RemU | .ShrU | .LtU | .LeU | .GtU | .GeU {
+        lg = lmir_operand(mut insts, mut st, lhs, signed)
+        if op != SsaBinOp.ShrS && op != SsaBinOp.ShrU {
+            rg = lmir_operand(mut insts, mut st, rhs, signed)
+        }
+    }
     match op {
         SsaBinOp.Add => insts.push(MInst.AluRR { op: MAluOp.Add, dst: dg, lhs: lg, rhs: rg })
         SsaBinOp.Sub => insts.push(MInst.AluRR { op: MAluOp.Sub, dst: dg, lhs: lg, rhs: rg })
         SsaBinOp.Mul => insts.push(MInst.AluRR { op: MAluOp.Mul, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.DivS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.AluRR { op: MAluOp.SDiv, dst: dg, lhs: sl, rhs: sr })
+        .DivS => insts.push(MInst.AluRR { op: .SDiv, dst: dg, lhs: lg, rhs: rg })
+        .DivU => insts.push(MInst.AluRR { op: .UDiv, dst: dg, lhs: lg, rhs: rg })
+        .And => insts.push(MInst.AluRR { op: .And, dst: dg, lhs: lg, rhs: rg })
+        .Or => insts.push(MInst.AluRR { op: .Or, dst: dg, lhs: lg, rhs: rg })
+        .Xor => insts.push(MInst.AluRR { op: .Xor, dst: dg, lhs: lg, rhs: rg })
+        .Shl | .ShrU | .ShrS => {
+            let shift: MAluOp = if op is .Shl { .Lsl } else if signed { .Asr } else { .Lsr }
+            if lmir_narrow(ty) {
+                // AArch64 variable shifts mask to six bits for X registers.
+                let mask = optp_bits(ty) - 1
+                if st.const_int[rhs.id.to_u64()] is .Some(count) {
+                    insts.push(MInst.AluRI { op: shift, dst: dg, lhs: lg, imm: count & mask })
+                    return
+                }
+                let count = lmir_fresh_gpr(mut st, .U64)
+                insts.push(MInst.AluRI { op: .And, dst: count, lhs: rg, imm: mask })
+                rg = count
+            }
+            insts.push(MInst.AluRR { op: shift, dst: dg, lhs: lg, rhs: rg })
         }
-        SsaBinOp.DivU => insts.push(MInst.AluRR { op: MAluOp.UDiv, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.And => insts.push(MInst.AluRR { op: MAluOp.And, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.Or => insts.push(MInst.AluRR { op: MAluOp.Or, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.Xor => insts.push(MInst.AluRR { op: MAluOp.Xor, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.Shl => insts.push(MInst.AluRR { op: MAluOp.Lsl, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.ShrU => insts.push(MInst.AluRR { op: MAluOp.Lsr, dst: dg, lhs: lg, rhs: rg })
-        SsaBinOp.ShrS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            insts.push(MInst.AluRR { op: MAluOp.Asr, dst: dg, lhs: sl, rhs: rg })
-        }
-        SsaBinOp.RemS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            let q = lmir_fresh_gpr(mut st, ty)
-            let p = lmir_fresh_gpr(mut st, ty)
-            insts.push(MInst.AluRR { op: MAluOp.SDiv, dst: q, lhs: sl, rhs: sr })
-            insts.push(MInst.AluRR { op: MAluOp.Mul, dst: p, lhs: q, rhs: sr })
-            insts.push(MInst.AluRR { op: MAluOp.Sub, dst: dg, lhs: sl, rhs: p })
-        }
-        SsaBinOp.RemU => lmir_lower_rem(mut insts, mut st, false, lhs, rhs, dst)
+        .RemS | .RemU => lmir_lower_rem(mut insts, mut st, signed, lg, rg, dg)
         SsaBinOp.FAdd => insts.push(MInst.FAlu { op: MFAluOp.FAdd, dst: MFReg.Virt { id: dst.id }, lhs: MFReg.Virt { id: lhs.id }, rhs: MFReg.Virt { id: rhs.id }, is_f32: is_f32 })
         SsaBinOp.FSub => insts.push(MInst.FAlu { op: MFAluOp.FSub, dst: MFReg.Virt { id: dst.id }, lhs: MFReg.Virt { id: lhs.id }, rhs: MFReg.Virt { id: rhs.id }, is_f32: is_f32 })
         SsaBinOp.FMul => insts.push(MInst.FAlu { op: MFAluOp.FMul, dst: MFReg.Virt { id: dst.id }, lhs: MFReg.Virt { id: lhs.id }, rhs: MFReg.Virt { id: rhs.id }, is_f32: is_f32 })
         SsaBinOp.FDiv => insts.push(MInst.FAlu { op: MFAluOp.FDiv, dst: MFReg.Virt { id: dst.id }, lhs: MFReg.Virt { id: lhs.id }, rhs: MFReg.Virt { id: rhs.id }, is_f32: is_f32 })
-        SsaBinOp.Eq => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.CmpRR { lhs: sl, rhs: sr })
-            insts.push(MInst.CSet { dst: dg, cond: MCond.Eq })
-        }
-        SsaBinOp.Ne => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.CmpRR { lhs: sl, rhs: sr })
-            insts.push(MInst.CSet { dst: dg, cond: MCond.Ne })
-        }
-        SsaBinOp.LtS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.CmpRR { lhs: sl, rhs: sr })
-            insts.push(MInst.CSet { dst: dg, cond: MCond.Lt })
-        }
-        SsaBinOp.LeS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.CmpRR { lhs: sl, rhs: sr })
-            insts.push(MInst.CSet { dst: dg, cond: MCond.Le })
-        }
-        SsaBinOp.GtS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.CmpRR { lhs: sl, rhs: sr })
-            insts.push(MInst.CSet { dst: dg, cond: MCond.Gt })
-        }
-        SsaBinOp.GeS => {
-            let sl = lmir_sext_narrow(mut insts, mut st, lhs)
-            let sr = lmir_sext_narrow(mut insts, mut st, rhs)
-            insts.push(MInst.CmpRR { lhs: sl, rhs: sr })
-            insts.push(MInst.CSet { dst: dg, cond: MCond.Ge })
-        }
-        SsaBinOp.LtU => lmir_lower_cmp(mut insts, lhs, rhs, dst, MCond.Lo)
-        SsaBinOp.LeU => lmir_lower_cmp(mut insts, lhs, rhs, dst, MCond.Ls)
-        SsaBinOp.GtU => lmir_lower_cmp(mut insts, lhs, rhs, dst, MCond.Hi)
-        SsaBinOp.GeU => lmir_lower_cmp(mut insts, lhs, rhs, dst, MCond.Hs)
+        .Eq => lmir_lower_cmp(mut insts, lg, rg, dg, .Eq)
+        .Ne => lmir_lower_cmp(mut insts, lg, rg, dg, .Ne)
+        .LtS => lmir_lower_cmp(mut insts, lg, rg, dg, .Lt)
+        .LeS => lmir_lower_cmp(mut insts, lg, rg, dg, .Le)
+        .GtS => lmir_lower_cmp(mut insts, lg, rg, dg, .Gt)
+        .GeS => lmir_lower_cmp(mut insts, lg, rg, dg, .Ge)
+        .LtU => lmir_lower_cmp(mut insts, lg, rg, dg, .Lo)
+        .LeU => lmir_lower_cmp(mut insts, lg, rg, dg, .Ls)
+        .GtU => lmir_lower_cmp(mut insts, lg, rg, dg, .Hi)
+        .GeU => lmir_lower_cmp(mut insts, lg, rg, dg, .Hs)
         SsaBinOp.FEq => lmir_lower_fcmp(mut insts, lhs, rhs, dst, MCond.Eq, lmir_ty_of(st, lhs) == SsaTy.F32)
         SsaBinOp.FNe => lmir_lower_fcmp(mut insts, lhs, rhs, dst, MCond.Ne, lmir_ty_of(st, lhs) == SsaTy.F32)
         SsaBinOp.FLt => lmir_lower_fcmp(mut insts, lhs, rhs, dst, MCond.Lo, lmir_ty_of(st, lhs) == SsaTy.F32)
@@ -673,18 +682,18 @@ priv fn lmir_lower_bin(mut insts: Vec<MInst>, mut st: LmirState, op: SsaBinOp, l
     }
 }
 
-priv fn lmir_lower_rem(mut insts: Vec<MInst>, mut st: LmirState, signed: bool, lhs: SsaVal, rhs: SsaVal, dst: SsaVal) {
+priv fn lmir_lower_rem(mut insts: Vec<MInst>, mut st: LmirState, signed: bool, lhs: MReg, rhs: MReg, dst: MReg) {
     let q = lmir_fresh_gpr(mut st, SsaTy.I64)
     let prod = lmir_fresh_gpr(mut st, SsaTy.I64)
     let div_op = if signed { MAluOp.SDiv } else { MAluOp.UDiv }
-    insts.push(MInst.AluRR { op: div_op, dst: q, lhs: MReg.Virt { id: lhs.id }, rhs: MReg.Virt { id: rhs.id } })
-    insts.push(MInst.AluRR { op: MAluOp.Mul, dst: prod, lhs: q, rhs: MReg.Virt { id: rhs.id } })
-    insts.push(MInst.AluRR { op: MAluOp.Sub, dst: MReg.Virt { id: dst.id }, lhs: MReg.Virt { id: lhs.id }, rhs: prod })
+    insts.push(MInst.AluRR { op: div_op, dst: q, lhs, rhs })
+    insts.push(MInst.AluRR { op: .Mul, dst: prod, lhs: q, rhs })
+    insts.push(MInst.AluRR { op: .Sub, dst, lhs, rhs: prod })
 }
 
-priv fn lmir_lower_cmp(mut insts: Vec<MInst>, lhs: SsaVal, rhs: SsaVal, dst: SsaVal, cond: MCond) {
-    insts.push(MInst.CmpRR { lhs: MReg.Virt { id: lhs.id }, rhs: MReg.Virt { id: rhs.id } })
-    insts.push(MInst.CSet { dst: MReg.Virt { id: dst.id }, cond: cond })
+priv fn lmir_lower_cmp(mut insts: Vec<MInst>, lhs: MReg, rhs: MReg, dst: MReg, cond: MCond) {
+    insts.push(MInst.CmpRR { lhs, rhs })
+    insts.push(MInst.CSet { dst, cond })
 }
 
 priv fn lmir_lower_fcmp(mut insts: Vec<MInst>, lhs: SsaVal, rhs: SsaVal, dst: SsaVal, cond: MCond, is_f32: bool) {
@@ -727,19 +736,15 @@ priv fn lmir_lower_cast(mut insts: Vec<MInst>, mut st: LmirState, op: SsaCastOp,
     let sf = MFReg.Virt { id: src.id }
     let src_ty = lmir_ty_of(st, src)
     match op {
-        SsaCastOp.Sext => lmir_lower_extend(mut insts, true, src_ty, dg, sg)
-        SsaCastOp.Zext => lmir_lower_extend(mut insts, false, src_ty, dg, sg)
-        SsaCastOp.Trunc => {
-            match ty {
-                SsaTy.Bool | SsaTy.U8 => insts.push(MInst.Unary { op: MUnaryOp.Uxtb, dst: dg, src: sg })
-                SsaTy.U16 => insts.push(MInst.Unary { op: MUnaryOp.Uxth, dst: dg, src: sg })
-                SsaTy.U32 => insts.push(MInst.Unary { op: MUnaryOp.Uxtw, dst: dg, src: sg })
-                SsaTy.I8 => insts.push(MInst.Unary { op: MUnaryOp.Sxtb, dst: dg, src: sg })
-                SsaTy.I16 => insts.push(MInst.Unary { op: MUnaryOp.Sxth, dst: dg, src: sg })
-                SsaTy.I32 => insts.push(MInst.Unary { op: MUnaryOp.Sxtw, dst: dg, src: sg })
-                _ => insts.push(MInst.Mov { dst: dg, src: sg })
+        .Sext | .Zext => {
+            let value = lmir_operand(mut insts, mut st, src, op is .Sext)
+            if lmir_narrow(ty) && (ssa_ty_size(ty) <= ssa_ty_size(src_ty) || (op is .Sext && optp_ty_is_unsigned(ty))) {
+                lmir_define_gpr(mut insts, ty, dg, value)
+            } else {
+                insts.push(MInst.Mov { dst: dg, src: value })
             }
         }
+        .Trunc => lmir_define_gpr(mut insts, ty, dg, sg)
         SsaCastOp.Sitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: true, is_f32: ty == SsaTy.F32 })
         SsaCastOp.Uitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: false, is_f32: ty == SsaTy.F32 })
         SsaCastOp.FptosiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: true, round_away: false, is_f32: src_ty == SsaTy.F32 })
@@ -762,6 +767,10 @@ priv fn lmir_lower_cast(mut insts: Vec<MInst>, mut st: LmirState, op: SsaCastOp,
             }
         }
     }
+}
+
+priv fn lmir_define_gpr(mut insts: Vec<MInst>, ty: SsaTy, dst: MReg, src: MReg) {
+    lmir_lower_extend(mut insts, !optp_ty_is_unsigned(ty), ty, dst, src)
 }
 
 priv fn lmir_lower_extend(mut insts: Vec<MInst>, signed: bool, src_ty: SsaTy, dst: MReg, src: MReg) {
@@ -870,12 +879,13 @@ priv fn lmir_lower_switch(mut insts: Vec<MInst>, mut st: LmirState, mut tramps: 
         st.next_tramp += 1
         c += 1
     }
-    insts.push(MInst.CmpRI { lhs: MReg.Virt { id: discr.id }, imm: cases[0].0 })
+    let ty = lmir_ty_of(st, discr)
+    insts.push(MInst.CmpRI { lhs: MReg.Virt { id: discr.id }, imm: lmir_constant(ty, cases[0].0) })
     let first_else = if cases.len() > 1 { tramp_ids[0] } else { default_idx }
     let term = MTerm.BrCond { cond: MCond.Eq, then_bb: block_idx_by_id[cases[0].1.id.to_u64()].to_u32(), else_bb: first_else }
     let i: u64 = 1
     while i < cases.len() {
-        let tinsts: Vec<MInst> = [MInst.CmpRI { lhs: MReg.Virt { id: discr.id }, imm: cases[i].0 }]
+        let tinsts: Vec<MInst> = [MInst.CmpRI { lhs: MReg.Virt { id: discr.id }, imm: lmir_constant(ty, cases[i].0) }]
         let else_bb = if i + 1 < cases.len() { tramp_ids[i] } else { default_idx }
         tramps.push(MBlock {
             id: tramp_ids[i - 1],
@@ -893,11 +903,20 @@ priv fn lmir_entry_prologue(mut insts: Vec<MInst>, mut st: LmirState, f: SsaFunc
     let fp = MReg.Phys { id: 29 }
     for p in f.params {
         if argument_register(mut layout, p.ty) is .Some(reg) {
-            lmir_emit_copy(mut insts, mut st, lmir_reg_of(st, p.val), reg)
+            if reg is .GP { id } && lmir_narrow(p.ty) {
+                lmir_define_gpr(mut insts, p.ty, MReg.Virt { id: p.val.id }, MReg.Phys { id })
+            } else {
+                lmir_emit_copy(mut insts, mut st, lmir_reg_of(st, p.val), reg)
+            }
         } else {
             let off = 16 + next_stack_offset(mut layout)
             if ssa_ty_is_float(p.ty) {
                 insts.push(MInst.FLoad { dst: MFReg.Virt { id: p.val.id }, base: fp, offset: off, is_f32: p.ty == SsaTy.F32 })
+            } else if lmir_narrow(p.ty) {
+                let dst = MReg.Virt { id: p.val.id }
+                let raw = if optp_ty_is_unsigned(p.ty) { dst } else { lmir_fresh_gpr(mut st, .I64) }
+                insts.push(MInst.Load { width: lmir_width(p.ty), dst: raw, base: fp, offset: off })
+                if raw != dst { lmir_define_gpr(mut insts, p.ty, dst, raw) }
             } else {
                 insts.push(MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: p.val.id }, base: fp, offset: off })
             }
@@ -944,7 +963,7 @@ pub fn ssa_lower_to_mir(f: SsaFunc) -> MirFunc fails { SsaVerifyError } {
                 if v.id.to_u64() < st.tys.len() {
                     st.tys[v.id.to_u64()] = inst.ty
                     if inst.op is SsaOp.ConstInt { val } {
-                        st.const_int[v.id.to_u64()] = Option.Some(val)
+                        st.const_int[v.id.to_u64()] = .Some(lmir_constant(inst.ty, val))
                     }
                 }
             }

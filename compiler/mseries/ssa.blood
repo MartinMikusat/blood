@@ -686,14 +686,13 @@ priv fn ssa_next_block_id(f: SsaFunc) -> u32 {
     next
 }
 
-priv fn ssa_suffix(insts: Vec<SsaInst>, from: u64) -> Vec<SsaInst> {
-    let out: Vec<SsaInst> = []
-    let i = from
+priv fn ssa_block_has_semantic(insts: Vec<SsaInst>) -> bool {
+    let i: u64 = 0
     while i < insts.len() {
-        out.push(insts[i].clone())
+        if ssa_op_is_semantic(insts[i].op) { return true }
         i += 1
     }
-    out
+    false
 }
 
 priv fn ssa_emit(
@@ -814,31 +813,38 @@ priv fn ssa_overflow_safe(
     ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, lhs, lhs)
 }
 
-priv fn ssa_lower_bounds_inst(
+/// `SsaBinOp` lowered from a `Checked{Add,Sub,Mul}` semantic op kind.
+priv fn ssa_checked_bin_op(kind: u8) -> SsaBinOp {
+    if kind == 2 {
+        SsaBinOp.Add
+    } else if kind == 3 {
+        SsaBinOp.Sub
+    } else {
+        SsaBinOp.Mul
+    }
+}
+
+/// Ends block `cur_bi` (whose instruction segment is `seg`, handed over and
+/// emptied) with a `cond`-guarded trap split and returns the continuation
+/// block index plus the next free block id. The continuation starts EMPTY:
+/// the caller keeps moving the remaining instructions straight into it, so no
+/// instruction suffix is ever cloned.
+priv fn ssa_split_for_check(
     mut f: SsaFunc,
-    bi: u64,
-    ii: u64,
-    next_block_in: u32,
-    idx: SsaVal,
-    len: SsaVal,
+    mut seg: Vec<SsaInst>,
+    cur_bi: u64,
+    mut next_block: u32,
+    old_term: SsaTerm,
+    cond: SsaVal,
+    trap_kind: u8,
     site: u64,
-) -> u32 {
-    let next_block: u32 = next_block_in
-    let old_term = f.blocks[bi].term.clone()
-    let suffix = ssa_suffix(f.blocks[bi].insts, ii + 1)
-    f.blocks[bi].insts.truncate(ii)
-    let cond = ssa_alloc_val(mut f)
-    f.blocks[bi].insts.push(SsaInst {
-        dst: Option.Some(cond),
-        ty: SsaTy.Bool,
-        op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: idx, rhs: len },
-        facts: SsaFacts {}
-    })
+) -> u64 {
     let cont_id = SsaBlockId { id: next_block }
     next_block += 1
     let trap_id = SsaBlockId { id: next_block }
     next_block += 1
-    f.blocks[bi].term = SsaTerm.Branch {
+    f.blocks[cur_bi].insts = std.mem.replace(mut seg, [])
+    f.blocks[cur_bi].term = SsaTerm.Branch {
         cond,
         then_bb: cont_id,
         then_args: [],
@@ -846,59 +852,10 @@ priv fn ssa_lower_bounds_inst(
         else_args: [],
         cold_else: true
     }
-    f.blocks.push(SsaBlock { id: trap_id, params: [], insts: [], term: SsaTerm.Trap { kind: 0, site } })
-    f.blocks.push(SsaBlock { id: cont_id, params: [], insts: suffix, term: old_term })
-    next_block
-}
-
-priv fn ssa_lower_checked_inst(
-    mut f: SsaFunc,
-    bi: u64,
-    ii: u64,
-    next_block_in: u32,
-    ty: SsaTy,
-    dst: Option<SsaVal>,
-    facts: SsaFacts,
-    op: SsaBinOp,
-    lhs: SsaVal,
-    rhs: SsaVal,
-    signed: bool,
-    site: u64,
-) -> u32 {
-    let next_block: u32 = next_block_in
-    let old_term = f.blocks[bi].term.clone()
-    let suffix = ssa_suffix(f.blocks[bi].insts, ii + 1)
-    let res = match dst {
-        Option.Some(v) => v
-        Option.None => ssa_alloc_val(mut f)
-    }
-    f.blocks[bi].insts[ii] = SsaInst {
-        dst: Option.Some(res),
-        ty,
-        op: SsaOp.Bin { op, lhs, rhs },
-        facts
-    }
-    f.blocks[bi].insts.truncate(ii + 1)
-    let checks: Vec<SsaInst> = []
-    let nv: u32 = f.next_val
-    let safe_cond = ssa_overflow_safe(mut checks, mut nv, ty, op, signed, lhs, rhs, res)
-    f.next_val = nv
-    for check in checks { f.blocks[bi].insts.push(check.clone()) }
-    let cont_id = SsaBlockId { id: next_block }
-    next_block += 1
-    let trap_id = SsaBlockId { id: next_block }
-    next_block += 1
-    f.blocks[bi].term = SsaTerm.Branch {
-        cond: safe_cond,
-        then_bb: cont_id,
-        then_args: [],
-        else_bb: trap_id,
-        else_args: [],
-        cold_else: true
-    }
-    f.blocks.push(SsaBlock { id: trap_id, params: [], insts: [], term: SsaTerm.Trap { kind: 1, site } })
-    f.blocks.push(SsaBlock { id: cont_id, params: [], insts: suffix, term: old_term })
-    next_block
+    f.blocks.push(SsaBlock { id: trap_id, params: [], insts: [], term: SsaTerm.Trap { kind: trap_kind, site } })
+    f.blocks.push(SsaBlock { id: cont_id, params: [], insts: [], term: old_term.clone() })
+    let cont_bi = f.blocks.len() - 1
+    cont_bi
 }
 
 pub fn ssa_lower_semantic_ops(mut f: SsaFunc, mut stats: SsaOptStats) {
@@ -906,74 +863,119 @@ pub fn ssa_lower_semantic_ops(mut f: SsaFunc, mut stats: SsaOptStats) {
     let next_block = ssa_next_block_id(f)
     let bi: u64 = 0
     while bi < f.blocks.len() {
-        let ii: u64 = 0
-        while ii < f.blocks[bi].insts.len() {
-            let inst = f.blocks[bi].insts[ii].clone()
-            if !ssa_op_is_semantic(inst.op.clone()) {
-                ii += 1
+        if !ssa_block_has_semantic(f.blocks[bi].insts) {
+            bi += 1
+            continue
+        }
+        // ONE move-based traversal per block: `orig` is the block's whole
+        // instruction list (moved out), `seg` accumulates the segment being
+        // rebuilt. A split hands `seg` to the current block and empties it,
+        // so the continuation keeps filling the same `seg` and no instruction
+        // suffix is ever cloned.
+        let orig = std.mem.replace(mut f.blocks[bi].insts, [])
+        let old_term = f.blocks[bi].term.clone()
+        let seg: Vec<SsaInst> = []
+        let cur_bi: u64 = bi
+        let scan: u64 = 0
+        while scan < orig.len() {
+            if !ssa_op_is_semantic(orig[scan].op) {
+                seg.push(orig[scan].clone())
+                scan += 1
                 continue
             }
-            let facts = inst.facts
-            let ty = inst.ty
-            let dst = inst.dst
-            match inst.op {
-                SsaOp.BoundsCheck { idx, len, site } => {
-                    if facts.proved_bounds {
-                        let _ = f.blocks[bi].insts.try_remove(ii)
-                        stats.bounds_proved_elided += 1
-                    } else {
-                        next_block = ssa_lower_bounds_inst(mut f, bi, ii, next_block, idx, len, site)
-                        break
-                    }
+            let kind: u8 = 0
+            let a = SsaVal { id: 0 }
+            let b = SsaVal { id: 0 }
+            let site: u64 = 0
+            let signed = false
+            match orig[scan].op {
+                SsaOp.BoundsCheck { idx, len, site: s } => {
+                    kind = 1
+                    a = idx
+                    b = len
+                    site = s
                 }
-                SsaOp.CheckedAdd { lhs, rhs, signed, site } => {
-                    if facts.no_wrap {
-                        f.blocks[bi].insts[ii] = SsaInst {
-                            dst,
-                            ty,
-                            op: SsaOp.Bin { op: SsaBinOp.Add, lhs, rhs },
-                            facts
-                        }
-                        stats.overflow_proved_elided += 1
-                        ii += 1
-                    } else {
-                        next_block = ssa_lower_checked_inst(mut f, bi, ii, next_block, ty, dst, facts, SsaBinOp.Add, lhs, rhs, signed, site)
-                        break
-                    }
+                SsaOp.CheckedAdd { lhs, rhs, signed: sg, site: s } => {
+                    kind = 2
+                    a = lhs
+                    b = rhs
+                    signed = sg
+                    site = s
                 }
-                SsaOp.CheckedSub { lhs, rhs, signed, site } => {
-                    if facts.no_wrap {
-                        f.blocks[bi].insts[ii] = SsaInst {
-                            dst,
-                            ty,
-                            op: SsaOp.Bin { op: SsaBinOp.Sub, lhs, rhs },
-                            facts
-                        }
-                        stats.overflow_proved_elided += 1
-                        ii += 1
-                    } else {
-                        next_block = ssa_lower_checked_inst(mut f, bi, ii, next_block, ty, dst, facts, SsaBinOp.Sub, lhs, rhs, signed, site)
-                        break
-                    }
+                SsaOp.CheckedSub { lhs, rhs, signed: sg, site: s } => {
+                    kind = 3
+                    a = lhs
+                    b = rhs
+                    signed = sg
+                    site = s
                 }
-                SsaOp.CheckedMul { lhs, rhs, signed, site } => {
-                    if facts.no_wrap {
-                        f.blocks[bi].insts[ii] = SsaInst {
-                            dst,
-                            ty,
-                            op: SsaOp.Bin { op: SsaBinOp.Mul, lhs, rhs },
-                            facts
-                        }
-                        stats.overflow_proved_elided += 1
-                        ii += 1
-                    } else {
-                        next_block = ssa_lower_checked_inst(mut f, bi, ii, next_block, ty, dst, facts, SsaBinOp.Mul, lhs, rhs, signed, site)
-                        break
-                    }
+                SsaOp.CheckedMul { lhs, rhs, signed: sg, site: s } => {
+                    kind = 4
+                    a = lhs
+                    b = rhs
+                    signed = sg
+                    site = s
                 }
-                _ => { ii += 1 }
+                _ => ()
             }
+            let facts = orig[scan].facts
+            let ty = orig[scan].ty
+            let dst = orig[scan].dst
+            if kind == 0 {
+                // Semantic op with no lowering rule (`SliceLen` and friends).
+                seg.push(orig[scan].clone())
+                scan += 1
+                continue
+            }
+            if kind == 1 && facts.proved_bounds {
+                stats.bounds_proved_elided += 1
+                scan += 1
+                continue
+            }
+            if kind != 1 && facts.no_wrap {
+                seg.push(SsaInst {
+                    dst,
+                    ty,
+                    op: SsaOp.Bin { op: ssa_checked_bin_op(kind), lhs: a, rhs: b },
+                    facts
+                })
+                stats.overflow_proved_elided += 1
+                scan += 1
+                continue
+            }
+            let trap_kind: u8 = if kind == 1 { 0 } else { 1 }
+            let cond = SsaVal { id: 0 }
+            if kind == 1 {
+                cond = ssa_alloc_val(mut f)
+                seg.push(SsaInst {
+                    dst: Option.Some(cond),
+                    ty: SsaTy.Bool,
+                    op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: a, rhs: b },
+                    facts: SsaFacts {}
+                })
+            } else {
+                let res = match dst {
+                    Option.Some(v) => v
+                    Option.None => ssa_alloc_val(mut f)
+                }
+                let bop = ssa_checked_bin_op(kind)
+                seg.push(SsaInst {
+                    dst: Option.Some(res),
+                    ty,
+                    op: SsaOp.Bin { op: bop, lhs: a, rhs: b },
+                    facts
+                })
+                let checks: Vec<SsaInst> = []
+                let nv: u32 = f.next_val
+                cond = ssa_overflow_safe(mut checks, mut nv, ty, bop, signed, a, b, res)
+                f.next_val = nv
+                for check in checks { seg.push(check.clone()) }
+            }
+            let part = ssa_split_for_check(mut f, mut seg, cur_bi, mut next_block, old_term.clone(), cond, trap_kind, site)
+            cur_bi = part
+            scan += 1
         }
+        f.blocks[cur_bi].insts = std.mem.replace(mut seg, [])
         bi += 1
     }
 }

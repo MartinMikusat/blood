@@ -29,6 +29,8 @@ priv struct B2sCtx {
     priv bir_slot_count: u32
     priv memo: compiler.AbiMemo
     priv retain_seen: Map<u32, bool>
+    priv const_reg_syms: Map<u32, str>
+    priv const_slot_syms: Map<u32, str>
 }
 
 priv fn b2s_fail(ctx: B2sCtx, msg: str) fails { BirLowerError } {
@@ -192,6 +194,36 @@ priv fn b2s_str_cell_addr(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val
     b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotAddr { slot: tmp_id }, SsaFacts {})
 }
 
+/// Inline SSO test for the 24-byte `str` cell at `saddr`, mirroring `rt_helpers.blood`
+/// (`ms_emit_str_parts`): word 2 (`cap`) read as signed is below `0xA000_0000_0000_0000`
+/// exactly for inline SSO cells; every other cell (heap, borrowed, static) is `{ ptr, len, cap }`.
+priv fn b2s_str_cap_cond(mut insts: Vec<SsaInst>, mut next_val: u32, saddr: SsaVal) -> (SsaVal, SsaVal) {
+    let cap = b2s_load_at(mut insts, mut next_val, SsaTy.U64, saddr, 16)
+    let ceil = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 0xA000_0000_0000_0000)
+    let cond = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.LtS, cap, ceil)
+    (cap, cond)
+}
+
+/// Branchless `__blood_ms_str_len(saddr)`: SSO length is the low five bits of the top
+/// byte of word 2; otherwise word 1. No call, so LICM can hoist it out of loops.
+priv fn b2s_str_len_inline(mut insts: Vec<SsaInst>, mut next_val: u32, saddr: SsaVal) -> SsaVal {
+    let (cap, cond) = b2s_str_cap_cond(mut insts, mut next_val, saddr)
+    let heap_len = b2s_load_at(mut insts, mut next_val, SsaTy.U64, saddr, 8)
+    let sh = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 56)
+    let top = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.ShrU, cap, sh)
+    let mask = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 31)
+    let sso_len = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.And, top, mask)
+    b2s_emit(mut insts, mut next_val, SsaTy.U64, SsaOp.Select { cond, then_v: sso_len, else_v: heap_len }, SsaFacts {})
+}
+
+/// Branchless `__blood_ms_str_data(saddr)`: SSO bytes live in the cell itself;
+/// otherwise word 0 holds the data pointer. No call, so LICM can hoist it.
+priv fn b2s_str_data_inline(mut insts: Vec<SsaInst>, mut next_val: u32, saddr: SsaVal) -> SsaVal {
+    let (_, cond) = b2s_str_cap_cond(mut insts, mut next_val, saddr)
+    let heap_ptr = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, saddr, 0)
+    b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.Select { cond, then_v: saddr, else_v: heap_ptr }, SsaFacts {})
+}
+
 priv fn b2s_reg_slot(ctx: B2sCtx, reg: u32) -> u32 fails { BirLowerError } {
     if reg.to_u64() >= ctx.reg_types.len() {
         fail BirLowerError { unit: ctx.unit.clone(), msg: "register $reg out of range" }
@@ -247,6 +279,122 @@ priv fn b2s_closure_reg(ctx: B2sCtx, reg: u32) -> bool {
 
 priv fn b2s_needs_copy(sz: u64) -> bool {
     sz > 8 || sz == 3 || sz == 5 || sz == 6 || sz == 7
+}
+
+/// Read-only constant aliases for large `LoadConstDef` aggregates: a BIR register whose
+/// only definition is `LoadConstDef` of a non-scalar/non-text const over 16 bytes (the
+/// Brotli 122,784-byte dictionary class) may be addressed directly at its read-only
+/// symbol instead of copied into a stack slot (and copied again by `StorePlace`).
+/// A register is disqualified when passed `Inout` by value. A slot additionally aliases
+/// only when a whole-function pre-scan proves exactly one initializing
+/// `StorePlace { src }` from an aliased register, every other place rooted at the slot
+/// is a read (`LoadPlace` with projections, `CheckBounds`, `SliceLen`), and the slot is
+/// not a parameter slot, so no write can ever reach the read-only symbol.
+priv fn b2s_const_alias_maps(
+    f: compiler.BirFunction,
+    consts: Vec<compiler.UnitConstRef>,
+    ty_table: Vec<SsaTy>,
+) -> (Map<u32, str>, Map<u32, str>) {
+    let const_regs: Map<u32, str> = Map.new()
+    let bad_regs: Map<u32, bool> = Map.new()
+    let bad_slots: Map<u32, bool> = Map.new()
+    let slot_stores: Map<u32, u64> = Map.new()
+    let slot_srcs: Map<u32, u32> = Map.new()
+    for p in f.params { bad_slots.insert(p.slot, true) }
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                compiler.BirOp.LoadConstDef { dst, def_hash } => {
+                    let sym = ""
+                    let is_agg_const = false
+                    for c in consts {
+                        if c.def == def_hash && c.static_text is Option.None && c.static_scalar is Option.None {
+                            sym = compiler.unit_sym_text(c.const_sym)
+                            is_agg_const = true
+                        }
+                    }
+                    if is_agg_const && sym.len > 0 && dst.to_u64() < f.reg_types.len() && f.reg_types[dst.to_u64()].to_u64() < ty_table.len() {
+                        let sz = ssa_ty_size(ty_table[f.reg_types[dst.to_u64()].to_u64()])
+                        if sz > 16 && b2s_needs_copy(sz) { const_regs.insert(dst, sym.clone()) }
+                    }
+                }
+                compiler.BirOp.LoadPlace { place, .. } => {
+                    if place.projections.len() == 0 { bad_slots.insert(place.root, true) }
+                }
+                compiler.BirOp.StorePlace { place, src } => {
+                    if place.projections.len() == 0 {
+                        let n: u64 = match slot_stores.lookup(place.root) { Option.Some(v) => v, Option.None => 0 }
+                        slot_stores.insert(place.root, n + 1)
+                        slot_srcs.insert(place.root, src)
+                    } else {
+                        bad_slots.insert(place.root, true)
+                    }
+                }
+                compiler.BirOp.TakeSlot { slot, .. } => { bad_slots.insert(slot, true) }
+                compiler.BirOp.DropSlot { slot } => { bad_slots.insert(slot, true) }
+                compiler.BirOp.SwapPlaces { a, b } => { bad_slots.insert(a.root, true); bad_slots.insert(b.root, true) }
+                compiler.BirOp.LendPlace { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.AtomicAddr { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.StoreLe { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.StrPush { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufSet { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufPush { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufPushWithinCap { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufPop { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufTruncate { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufDropFrom { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufCopyBytes { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufGrowU8 { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufSlice { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.BufStrView { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.TakeRec { owner, .. } => { bad_slots.insert(owner, true) }
+                compiler.BirOp.Call { args, .. } => {
+                    for a in args {
+                        match a {
+                            compiler.BirCallArg.ByValue { reg, convention } => {
+                                match convention { compiler.ParamConvention.Inout => { bad_regs.insert(reg, true) }, _ => () }
+                            }
+                            compiler.BirCallArg.ByPlace { place, .. } => { bad_slots.insert(place.root, true) }
+                        }
+                    }
+                }
+                compiler.BirOp.CCall { args, .. } => {
+                    for a in args {
+                        match a {
+                            compiler.BirCallArg.ByValue { reg, convention } => {
+                                match convention { compiler.ParamConvention.Inout => { bad_regs.insert(reg, true) }, _ => () }
+                            }
+                            compiler.BirCallArg.ByPlace { place, .. } => { bad_slots.insert(place.root, true) }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    let reg_syms: Map<u32, str> = Map.new()
+    for r in 0..f.reg_types.len() {
+        if bad_regs.lookup(r.to_u32()) is Option.None {
+            if const_regs.lookup(r.to_u32()) is Option.Some(sym) { reg_syms.insert(r.to_u32(), sym.clone()) }
+        }
+    }
+    let slot_syms: Map<u32, str> = Map.new()
+    for s in f.slots {
+        let root = s.id
+        let stores: u64 = match slot_stores.lookup(root) { Option.Some(v) => v, Option.None => 0 }
+        if stores == 1 && bad_slots.lookup(root) is Option.None {
+            if slot_srcs.lookup(root) is Option.Some(src) {
+                if reg_syms.lookup(src) is Option.Some(sym) {
+                    let src_ty = if src.to_u64() < f.reg_types.len() { f.reg_types[src.to_u64()] } else { 0u32 }
+                    let slot_ty = s.ty
+                    if src_ty.to_u64() < ty_table.len() && slot_ty.to_u64() < ty_table.len() && ssa_ty_size(ty_table[src_ty.to_u64()]) == ssa_ty_size(ty_table[slot_ty.to_u64()]) {
+                        slot_syms.insert(root, sym.clone())
+                    }
+                }
+            }
+        }
+    }
+    (reg_syms, slot_syms)
 }
 
 priv fn b2s_load_reg(
@@ -323,6 +471,11 @@ priv fn b2s_slot_addr_reg(
     mut next_val: u32,
     reg: u32,
 ) -> SsaVal fails { BirLowerError } {
+    let aliased = ""
+    if ctx.const_reg_syms.lookup(reg) is Option.Some(sym) { aliased = sym.clone() }
+    if aliased.len > 0 {
+        return b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: aliased }, SsaFacts {})
+    }
     let slot = b2s_reg_slot(ctx, reg)?
     b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotAddr { slot: b2s_slot(slot) }, SsaFacts {})
 }
@@ -685,6 +838,13 @@ priv fn b2s_root_ptr(
     mut next_val: u32,
     sidx: u32,
 ) -> SsaVal {
+    let aliased = ""
+    if sidx.to_u64() < ctx.slots.len() {
+        if ctx.const_slot_syms.lookup(ctx.slots[sidx.to_u64()].id) is Option.Some(sym) { aliased = sym.clone() }
+    }
+    if aliased.len > 0 {
+        return b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: aliased }, SsaFacts {})
+    }
     if b2s_is_ptr_slot(ctx, sidx) {
         b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotLoad { slot: b2s_slot(sidx), offset: 0 }, SsaFacts {})
     } else {
@@ -2299,7 +2459,10 @@ priv fn b2s_lower_op(
                 compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
                 _ => false,
             })
-            if sz == 8 && psz > 8 && src_is_view && !b2s_is_str_ty(ctx, pt.to_u64()) {
+            let slot_aliased = place.projections.len() == 0 && (ctx.const_slot_syms.lookup(place.root) is Option.Some(_))
+            if slot_aliased {
+                ()
+            } else if sz == 8 && psz > 8 && src_is_view && !b2s_is_str_ty(ctx, pt.to_u64()) {
                 let dp = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 let sp = b2s_load_reg(ctx, mut insts, mut next_val, src)?
                 let nb = b2s_const_int(mut insts, mut next_val, SsaTy.U64, psz)
@@ -3017,10 +3180,14 @@ priv fn b2s_lower_op(
                         b2s_store_reg(ctx, mut insts, mut next_val, dst, val)?
                     }
                     Option.None => {
-                        let sym = match b2s_find_const(ctx, def_hash) { Option.Some(c2) => compiler.unit_sym_text(c2.const_sym), Option.None => "" }
-                        let addr = b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym }, SsaFacts {})
-                        let out = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
-                        b2s_copy_bytes(mut insts, mut next_val, out, addr, ssa_ty_size(b2s_reg_ty(ctx, dst)?))
+                        let aliased = ""
+                        if ctx.const_reg_syms.lookup(dst) is Option.Some(sym2) { aliased = sym2.clone() }
+                        if aliased.len == 0 {
+                            let sym = match b2s_find_const(ctx, def_hash) { Option.Some(c2) => compiler.unit_sym_text(c2.const_sym), Option.None => "" }
+                            let addr = b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym }, SsaFacts {})
+                            let out = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                            b2s_copy_bytes(mut insts, mut next_val, out, addr, ssa_ty_size(b2s_reg_ty(ctx, dst)?))
+                        }
                     }
                 },
             }
@@ -3568,7 +3735,7 @@ priv fn b2s_lower_op(
             let pt = b2s_place_ty(ctx, place)?
             let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
             let len_v = if b2s_is_str_ty(ctx, pt.to_u64()) {
-                b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [ptr], false)
+                b2s_str_len_inline(mut insts, mut next_val, ptr)
             } else {
                 b2s_load_at(mut insts, mut next_val, SsaTy.U64, ptr, 8)
             }
@@ -3582,8 +3749,8 @@ priv fn b2s_lower_op(
             let end_v = b2s_load_reg(ctx, mut insts, mut next_val, end)?
             let (data, len_v) = if b2s_is_str_ty(ctx, src_ty) {
                 (
-                    b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [saddr], false),
-                    b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [saddr], false),
+                    b2s_str_data_inline(mut insts, mut next_val, saddr),
+                    b2s_str_len_inline(mut insts, mut next_val, saddr),
                 )
             } else {
                 (
@@ -3606,7 +3773,7 @@ priv fn b2s_lower_op(
             let src_ty = if src.to_u64() < ctx.reg_types.len() { ctx.reg_types[src.to_u64()].to_u64() } else { ctx.types.len() }
             let saddr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
             let v = if b2s_is_str_ty(ctx, src_ty) {
-                b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [saddr], false)
+                b2s_str_data_inline(mut insts, mut next_val, saddr)
             } else {
                 b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, saddr, 0)
             }
@@ -3643,16 +3810,18 @@ priv fn b2s_lower_op(
         }
         compiler.BirOp.StrLen { dst, src } => {
             let saddr = b2s_str_cell_addr(mut ctx, mut insts, mut next_val, src)?
-            let v = b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [saddr], false)
+            let v = b2s_str_len_inline(mut insts, mut next_val, saddr)
             b2s_store_reg(ctx, mut insts, mut next_val, dst, v)?
         }
         compiler.BirOp.StrByte { dst, src, index, bounds } => {
             let dty = b2s_reg_ty(ctx, dst)?
             let saddr = b2s_str_cell_addr(mut ctx, mut insts, mut next_val, src)?
             let idx_v = b2s_load_reg(ctx, mut insts, mut next_val, index)?
-            let len_v = b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [saddr], false)
+            let len_v = b2s_str_len_inline(mut insts, mut next_val, saddr)
             b2s_bounds_emit(mut insts, idx_v, len_v, site, b2s_proved(bounds))
-            let v = b2s_call(mut insts, mut next_val, dty, "__blood_ms_str_byte", [saddr, idx_v], false)
+            let data = b2s_str_data_inline(mut insts, mut next_val, saddr)
+            let byte_ptr = b2s_elem_addr(mut insts, mut next_val, data, idx_v, 1)
+            let v = b2s_load_at(mut insts, mut next_val, dty, byte_ptr, 0)
             b2s_store_reg(ctx, mut insts, mut next_val, dst, v)?
         }
         compiler.BirOp.StrEq { dst, lhs, rhs } => {
@@ -3672,8 +3841,8 @@ priv fn b2s_lower_op(
                 _ => false,
             }
             if dst_is_view {
-                let data = b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [saddr], false)
-                let len_v = b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [saddr], false)
+                let data = b2s_str_data_inline(mut insts, mut next_val, saddr)
+                let len_v = b2s_str_len_inline(mut insts, mut next_val, saddr)
                 let one = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 1)
                 let len_p1 = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.Add, len_v, one)
                 let end_p1 = b2s_bin(mut insts, mut next_val, SsaTy.U64, SsaBinOp.Add, end_v, one)
@@ -4030,6 +4199,12 @@ priv fn b2s_lower_op(
                 let v = b2s_load_at(mut insts, mut next_val, dty, addr_v, 0)
                 b2s_store_reg(ctx, mut insts, mut next_val, dst, v)?
             }
+            let is_view_ty = dt_idx < ctx.types.len() && (ctx.types[dt_idx] is compiler.BirTypeNode.View)
+            if !is_thin_view && !is_view_ty && dsz > 0 && dt_idx < ctx.types.len() && compiler.owns_buf(ctx.m, dt_idx.to_u32(), mut ctx.memo) {
+                let zero = b2s_const_int(mut insts, mut next_val, SsaTy.U32, 0)
+                let nbytes = b2s_const_int(mut insts, mut next_val, SsaTy.U64, dsz)
+                b2s_call_void(mut insts, "memset", [addr_v, zero, nbytes], true)
+            }
         }
         .LaneSplat { dst, ty, src } => {
             let parts = b2s_lanes(ctx, ty)?
@@ -4253,6 +4428,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     let f_def = f.def
     let f_return_type = f.return_type
     let bir_slot_count = f.slots.len().to_u32()
+    let (const_reg_syms, const_slot_syms) = b2s_const_alias_maps(f.clone(), consts.clone(), ty_table.clone())
     let ctx = B2sCtx {
         unit: fn_name.clone(),
         m,
@@ -4276,15 +4452,19 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         bir_slot_count,
         memo,
         retain_seen: Map.new(),
+        const_reg_syms,
+        const_slot_syms,
     }
     let slots: Vec<SsaSlot> = Vec.with_capacity(ctx.slots.len() + ctx.reg_types.len())
     for i in 0..ctx.slots.len() {
         let is_ptr = ctx.slots[i].kind is compiler.BirSlotKind.ParamInout || ctx.slots[i].kind is compiler.BirSlotKind.ParamBorrow
-        let ty = if is_ptr { SsaTy.Ptr } else { b2s_ty(ctx, ctx.slots[i].ty)? }
+        let slot_aliased = ctx.const_slot_syms.lookup(ctx.slots[i].id) is Option.Some(_)
+        let ty = if slot_aliased { SsaTy.Agg { size: 0, align: 1 } } else if is_ptr { SsaTy.Ptr } else { b2s_ty(ctx, ctx.slots[i].ty)? }
         slots.push(SsaSlot { id: b2s_slot(i.to_u32()), ty, size: ssa_ty_size(ty), align: b2s_align(ty), no_alias: false })
     }
     for r in 0..ctx.reg_types.len() {
-        let ty = b2s_ty(ctx, ctx.reg_types[r])?
+        let reg_aliased = ctx.const_reg_syms.lookup(r.to_u32()) is Option.Some(_)
+        let ty = if reg_aliased { SsaTy.Agg { size: 0, align: 1 } } else { b2s_ty(ctx, ctx.reg_types[r])? }
         let id = ctx.bir_slot_count + r.to_u32()
         slots.push(SsaSlot { id: b2s_slot(id), ty, size: ssa_ty_size(ty), align: b2s_align(ty), no_alias: false })
     }

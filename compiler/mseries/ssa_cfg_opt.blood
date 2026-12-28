@@ -257,6 +257,28 @@ priv fn cfg_subst_all(mut f: SsaFunc, from: SsaVal, to: SsaVal) {
     }
 }
 
+/// Applies a whole chain-resolved `(from, to)` pair list in ONE pass over the
+/// function, so batching N param substitutions costs one sweep instead of N.
+priv fn cfg_subst_pairs(mut f: SsaFunc, pairs: Vec<(SsaVal, SsaVal)>) {
+    if pairs.len() == 0 { return }
+    for b in mut f.blocks {
+        for inst in mut b.insts {
+            for pr in pairs {
+                if cfg_op_uses(inst.op, pr.0) {
+                    let op = cfg_subst_op(inst.op, pr.0, pr.1)
+                    inst.op = op
+                }
+            }
+        }
+        for pr in pairs {
+            if cfg_term_uses(b.term, pr.0) {
+                let term = cfg_subst_term(b.term, pr.0, pr.1)
+                b.term = term
+            }
+        }
+    }
+}
+
 priv fn cfg_filter_args(args: Vec<SsaVal>, keep: Vec<bool>) -> Vec<SsaVal> {
     let out: Vec<SsaVal> = Vec.with_capacity(args.len())
     for i in 0..args.len() {
@@ -287,14 +309,6 @@ priv fn cfg_filter_edges(mut f: SsaFunc, preds: Vec<u64>, target_id: SsaBlockId,
         }
         f.blocks[bx].term = term
     }
-}
-
-priv fn cfg_remove_param(mut f: SsaFunc, bi: u64, k: u64, preds: Vec<u64>) {
-    let target_id = f.blocks[bi].id
-    let keep: Vec<bool> = Vec.filled(f.blocks[bi].params.len(), true)
-    keep[k] = false
-    let _ = f.blocks[bi].params.remove(k) ?? return
-    cfg_filter_edges(mut f, preds, target_id, keep)
 }
 
 /// Marks every value `op` reads as live.
@@ -379,86 +393,155 @@ priv fn cfg_prune_round(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         dbi += 1
     }
     let dom = cfg_dom(f)
-    let looping = true
-    while looping {
-        looping = false
-        let bi: u64 = 1
-        let applied = false
-        while bi < f.blocks.len() && !applied {
-            let k: u64 = 0
-            while k < f.blocks[bi].params.len() && !applied {
-                let p = f.blocks[bi].params[k].val
-                let target_id = f.blocks[bi].id
-                let cand: Option<SsaVal> = Option.None
-                let bad = false
-                for bx in dom.preds[bi] {
-                    match f.blocks[bx].term {
-                        SsaTerm.Jump { target, args } => {
-                            if target == target_id && k < args.len() {
-                                let a = args[k]
-                                if a != p {
-                                    match cand {
-                                        Option.None => cand = Option.Some(a)
-                                        Option.Some(c) => {
-                                            if c != a { bad = true }
-                                        }
+    // Step A: collect EVERY trivially-unified block param in one scan, then
+    // apply the whole mapping set in ONE substitution pass and prune the
+    // eliminated params in ONE pass. The old loop eliminated a single param
+    // and restarted the whole function scan after each one (O(P * N) restarts).
+    let subst: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
+    let found = false
+    let bi: u64 = 1
+    while bi < f.blocks.len() {
+        let target_id = f.blocks[bi].id
+        let k: u64 = 0
+        while k < f.blocks[bi].params.len() {
+            let p = f.blocks[bi].params[k].val
+            let cand: Option<SsaVal> = Option.None
+            let bad = false
+            for bx in dom.preds[bi] {
+                match f.blocks[bx].term {
+                    SsaTerm.Jump { target, args } => {
+                        if target == target_id && k < args.len() {
+                            let a = args[k]
+                            if a != p {
+                                match cand {
+                                    Option.None => cand = Option.Some(a)
+                                    Option.Some(c) => {
+                                        if c != a { bad = true }
                                     }
                                 }
                             }
-                        }
-                        SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
-                            if then_bb == target_id && k < then_args.len() {
-                                let a = then_args[k]
-                                if a != p {
-                                    match cand {
-                                        Option.None => cand = Option.Some(a)
-                                        Option.Some(c) => {
-                                            if c != a { bad = true }
-                                        }
-                                    }
-                                }
-                            }
-                            if else_bb == target_id && k < else_args.len() {
-                                let a = else_args[k]
-                                if a != p {
-                                    match cand {
-                                        Option.None => cand = Option.Some(a)
-                                        Option.Some(c) => {
-                                            if c != a { bad = true }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        _ => ()
-                    }
-                    if bad { break }
-                }
-                if !bad {
-                    if cand is Option.Some(v) {
-                        let ok = if v.id.to_u64() < size && func_param[v.id.to_u64()] {
-                            true
-                        } else if v.id.to_u64() < size {
-                            match def_block[v.id.to_u64()] {
-                                Option.Some(db) => db != bi && cfg_dominates(dom, db, bi)
-                                Option.None => false
-                            }
-                        } else {
-                            false
-                        }
-                        if ok {
-                            cfg_subst_all(mut f, p, v)
-                            cfg_remove_param(mut f, bi, k, dom.preds[bi])
-                            stats.dce_removed += 1
-                            changed += 1
-                            applied = true
-                            looping = true
                         }
                     }
+                    SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
+                        if then_bb == target_id && k < then_args.len() {
+                            let a = then_args[k]
+                            if a != p {
+                                match cand {
+                                    Option.None => cand = Option.Some(a)
+                                    Option.Some(c) => {
+                                        if c != a { bad = true }
+                                    }
+                                }
+                            }
+                        }
+                        if else_bb == target_id && k < else_args.len() {
+                            let a = else_args[k]
+                            if a != p {
+                                match cand {
+                                    Option.None => cand = Option.Some(a)
+                                    Option.Some(c) => {
+                                        if c != a { bad = true }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
                 }
-                k += 1
+                if bad { break }
             }
-            bi += 1
+            if !bad {
+                if cand is Option.Some(v) {
+                    let ok = if v.id.to_u64() < size && func_param[v.id.to_u64()] {
+                        true
+                    } else if v.id.to_u64() < size {
+                        match def_block[v.id.to_u64()] {
+                            Option.Some(db) => db != bi && cfg_dominates(dom, db, bi)
+                            Option.None => false
+                        }
+                    } else {
+                        false
+                    }
+                    if ok {
+                        let pk = p.id.to_u64()
+                        if pk < size {
+                            if subst[pk] is Option.None {
+                                subst[pk] = Option.Some(v)
+                                found = true
+                            }
+                        }
+                    }
+                }
+            }
+            k += 1
+        }
+        bi += 1
+    }
+    if found {
+        // Resolve `a -> b -> c` chains so a single substitution pass is exact.
+        let chaining = true
+        let rounds: u64 = 0
+        while chaining {
+            chaining = false
+            let i: u64 = 0
+            while i < size {
+                if subst[i] is Option.Some(v) {
+                    let vi = v.id.to_u64()
+                    if vi < size {
+                        if subst[vi] is Option.Some(w) {
+                            subst[i] = Option.Some(w)
+                            chaining = true
+                        }
+                    }
+                }
+                i += 1
+            }
+            rounds += 1
+            if rounds > size { chaining = false }
+        }
+        let pairs: Vec<(SsaVal, SsaVal)> = []
+        let bi2: u64 = 1
+        while bi2 < f.blocks.len() {
+            for p in f.blocks[bi2].params {
+                let k = p.val.id.to_u64()
+                if k < size {
+                    if subst[k] is Option.Some(v) {
+                        pairs.push((p.val, v))
+                        stats.dce_removed += 1
+                        changed += 1
+                    }
+                }
+            }
+            bi2 += 1
+        }
+        if pairs.len() > 0 {
+            cfg_subst_pairs(mut f, pairs)
+            // Prune every eliminated param and its edge arg in ONE pass.
+            let bi3: u64 = 1
+            while bi3 < f.blocks.len() {
+                let keep: Vec<bool> = []
+                let kept: Vec<SsaBlockParam> = []
+                let drop_any = false
+                for p in f.blocks[bi3].params {
+                    let k = p.val.id.to_u64()
+                    let drop_p = false
+                    if k < size {
+                        if subst[k] is Option.Some(_) { drop_p = true }
+                    }
+                    keep.push(!drop_p)
+                    if drop_p {
+                        drop_any = true
+                    } else {
+                        kept.push(p)
+                    }
+                }
+                if drop_any {
+                    let tid = f.blocks[bi3].id
+                    f.blocks[bi3].params = kept
+                    cfg_filter_edges(mut f, dom.preds[bi3], tid, keep)
+                }
+                bi3 += 1
+            }
         }
     }
     // Step B: exact backward liveness. Jump/branch args do not seed liveness;
