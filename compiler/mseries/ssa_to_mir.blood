@@ -49,8 +49,43 @@ priv fn lmir_ty_of_id(st: LmirState, id: u32) -> SsaTy {
     }
 }
 
+priv fn lmir_lane_of(ty: SsaTy) -> MLane {
+    match ty {
+        SsaTy.Vec128 { lane: SsaLane.U8 } => MLane.U8
+        SsaTy.Vec128 { lane: SsaLane.I8 } => MLane.I8
+        SsaTy.Vec128 { lane: SsaLane.U16 } => MLane.U16
+        SsaTy.Vec128 { lane: SsaLane.I16 } => MLane.I16
+        SsaTy.Vec128 { lane: SsaLane.U32 } => MLane.U32
+        SsaTy.Vec128 { lane: SsaLane.I32 } => MLane.I32
+        SsaTy.Vec128 { lane: SsaLane.U64 } => MLane.U64
+        SsaTy.Vec128 { lane: SsaLane.I64 } => MLane.I64
+        SsaTy.Vec128 { lane: SsaLane.F32 } => MLane.F32
+        SsaTy.Vec128 { lane: SsaLane.F64 } => MLane.F64
+        _ => MLane.U8
+    }
+}
+
+priv fn lmir_vec_bin_op(op: SsaVecBinOp) -> MVecBinOp {
+    match op {
+        SsaVecBinOp.Add => MVecBinOp.Add
+        SsaVecBinOp.Sub => MVecBinOp.Sub
+        SsaVecBinOp.Mul => MVecBinOp.Mul
+        SsaVecBinOp.And => MVecBinOp.And
+        SsaVecBinOp.Or => MVecBinOp.Or
+        SsaVecBinOp.Xor => MVecBinOp.Xor
+        SsaVecBinOp.FAdd => MVecBinOp.FAdd
+        SsaVecBinOp.FSub => MVecBinOp.FSub
+        SsaVecBinOp.FMul => MVecBinOp.FMul
+        SsaVecBinOp.FDiv => MVecBinOp.FDiv
+        SsaVecBinOp.CMeq => MVecBinOp.CMeq
+        SsaVecBinOp.Cmgt => MVecBinOp.Cmgt
+        SsaVecBinOp.Cmhi => MVecBinOp.Cmhi
+        SsaVecBinOp.Cmge => MVecBinOp.Cmge
+    }
+}
+
 priv fn lmir_reg_of(st: LmirState, v: SsaVal) -> LmirReg {
-    if ssa_ty_is_float(lmir_ty_of(st, v)) {
+    if ssa_ty_is_float(lmir_ty_of(st, v)) || ssa_ty_is_vec(lmir_ty_of(st, v)) {
         LmirReg.F { id: v.id }
     } else {
         LmirReg.G { id: v.id }
@@ -125,6 +160,28 @@ priv fn lmir_slot_index(st: LmirState, id: SsaSlotId) -> u32 {
 /// Emits one register-to-register move; FPR-to-FPR goes through a fresh GPR temp.
 priv fn lmir_emit_copy(mut insts: Vec<MInst>, mut st: LmirState, dst: LmirReg, src: LmirReg) {
     if dst == src { return }
+    // A Vec128 copy (including block-param and call-argument moves) is one
+    // NEON `mov` (orr with vm==vn), never an FPR-through-GPR detour.
+    let dst_is_vec = match dst {
+        LmirReg.F { id } => ssa_ty_is_vec(lmir_ty_of_id(st, id))
+        LmirReg.FP { id } => ssa_ty_is_vec(lmir_ty_of_id(st, id))
+        _ => false
+    }
+    let src_is_vec = match src {
+        LmirReg.F { id } => ssa_ty_is_vec(lmir_ty_of_id(st, id))
+        LmirReg.FP { id } => ssa_ty_is_vec(lmir_ty_of_id(st, id))
+        _ => false
+    }
+    if (dst_is_vec || src_is_vec) {
+        let df = lmir_fpr_of(dst)
+        let sf = lmir_fpr_of(src)
+        if df is Option.Some(d) {
+            if sf is Option.Some(s) {
+                insts.push(MInst.VMov { dst: d, src: s })
+                return
+            }
+        }
+    }
     let dg = lmir_gpr_of(dst)
     let sg = lmir_gpr_of(src)
     if dg is Option.Some(d) {
@@ -219,7 +276,8 @@ priv struct ArgumentLayout {
 }
 
 priv fn argument_register(mut layout: ArgumentLayout, ty: SsaTy) -> Option<LmirReg> {
-    if ssa_ty_is_float(ty) {
+    // Vec128 arguments travel in the FP/SIMD bank (V0..V7), like scalars.
+    if ssa_ty_is_float(ty) || ssa_ty_is_vec(ty) {
         if layout.fp_idx < 8 {
             let id = layout.fp_idx
             layout.fp_idx += 1
@@ -233,7 +291,15 @@ priv fn argument_register(mut layout: ArgumentLayout, ty: SsaTy) -> Option<LmirR
     .None
 }
 
-priv fn next_stack_offset(mut layout: ArgumentLayout) -> i64 {
+/// Size-aware stack argument offset: `Vec128` takes 16 bytes (two 8-byte
+/// slots, 16-aligned); every other type takes one 8-byte slot.
+priv fn next_stack_offset(mut layout: ArgumentLayout, ty: SsaTy = SsaTy.I64) -> i64 {
+    if ssa_ty_is_vec(ty) {
+        if layout.stack_idx % 2 == 1 { layout.stack_idx += 1 }
+        let offset = layout.stack_idx * 8
+        layout.stack_idx += 2
+        return offset.to_i64()
+    }
     let offset = layout.stack_idx * 8
     layout.stack_idx += 1
     offset.to_i64()
@@ -250,8 +316,10 @@ priv fn lmir_setup_call_args(mut insts: Vec<MInst>, mut st: LmirState, args: Vec
         if !force_stack && argument_register(mut layout, ty) is .Some(reg) {
             lmir_emit_copy(mut insts, mut st, reg, lmir_reg_of(st, a))
         } else {
-            let off = next_stack_offset(mut layout)
-            if ssa_ty_is_float(ty) {
+            let off = next_stack_offset(mut layout, ty)
+            if ssa_ty_is_vec(ty) {
+                insts.push(MInst.VStore { src: MFReg.Virt { id: a.id }, base: sp, offset: off })
+            } else if ssa_ty_is_float(ty) {
                 insts.push(MInst.FStore { src: MFReg.Virt { id: a.id }, base: sp, offset: off, is_f32: ty == SsaTy.F32 })
             } else {
                 insts.push(MInst.Store { width: MWidth.B8, src: MReg.Virt { id: a.id }, base: sp, offset: off })
@@ -275,7 +343,9 @@ priv fn lmir_copy_is_f32(st: LmirState, dst: LmirReg, src: LmirReg) -> bool {
 /// Moves the call result (`X0`, or `V0` for a float) into `dst`.
 priv fn lmir_take_call_result(mut insts: Vec<MInst>, mut st: LmirState, dst: Option<SsaVal>, ty: SsaTy) {
     if dst is Option.Some(v) {
-        if ssa_ty_is_float(ty) {
+        if ssa_ty_is_vec(ty) {
+            insts.push(MInst.VMov { dst: MFReg.Virt { id: v.id }, src: MFReg.Phys { id: 0 } })
+        } else if ssa_ty_is_float(ty) {
             let tmp = lmir_fresh_gpr(mut st, SsaTy.I64)
             insts.push(MInst.FMovToGpr { dst: tmp, src: MFReg.Phys { id: 0 }, is_f32: ty == SsaTy.F32 })
             insts.push(MInst.FMovFromGpr { dst: MFReg.Virt { id: v.id }, src: tmp, is_f32: ty == SsaTy.F32 })
@@ -384,7 +454,9 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
         }
         SsaOp.SlotLoad { slot, offset } => {
             if dstv is Option.Some(d) {
-                if ssa_ty_is_float(ty) {
+                if ssa_ty_is_vec(ty) {
+                    insts.push(MInst.VLoadSlot { dst: MFReg.Virt { id: d.id }, slot: lmir_slot_index(st, slot), offset: offset.to_i64() })
+                } else if ssa_ty_is_float(ty) {
                     let tmp = lmir_fresh_gpr(mut st, SsaTy.I64)
                     insts.push(MInst.LoadSlot {
                         width: lmir_width(ty),
@@ -433,6 +505,8 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
             let vty = if ty == SsaTy.Unit { lmir_ty_of(st, val) } else { ty }
             if vty == SsaTy.Unit {
                 ()
+            } else if ssa_ty_is_vec(vty) {
+                insts.push(MInst.VStoreSlot { src: MFReg.Virt { id: val.id }, slot: lmir_slot_index(st, slot), offset: offset.to_i64() })
             } else if ssa_ty_is_float(vty) {
                 let tmp = lmir_fresh_gpr(mut st, SsaTy.I64)
                 insts.push(MInst.FMovToGpr {
@@ -474,7 +548,9 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
         }
         SsaOp.Load { ptr, offset } => {
             if dstv is Option.Some(d) {
-                if ssa_ty_is_float(ty) {
+                if ssa_ty_is_vec(ty) {
+                    insts.push(MInst.VLoad { dst: MFReg.Virt { id: d.id }, base: MReg.Virt { id: ptr.id }, offset: offset })
+                } else if ssa_ty_is_float(ty) {
                     insts.push(MInst.FLoad { dst: MFReg.Virt { id: d.id }, base: MReg.Virt { id: ptr.id }, offset: offset, is_f32: is_f32 })
                 } else if (match ty { SsaTy.Agg { size, .. } => size == 3 || size == 5 || size == 6 || size == 7, _ => false }) {
                     let sz = ssa_ty_size(ty)
@@ -504,7 +580,9 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
         }
         SsaOp.Store { ptr, offset, val } => {
             let vty = if ty == SsaTy.Unit { lmir_ty_of(st, val) } else { ty }
-            if ssa_ty_is_float(vty) {
+            if ssa_ty_is_vec(vty) {
+                insts.push(MInst.VStore { src: MFReg.Virt { id: val.id }, base: MReg.Virt { id: ptr.id }, offset: offset })
+            } else if ssa_ty_is_float(vty) {
                 insts.push(MInst.FStore { src: MFReg.Virt { id: val.id }, base: MReg.Virt { id: ptr.id }, offset: offset, is_f32: vty == SsaTy.F32 })
             } else if (match vty { SsaTy.Agg { size, .. } => size == 3 || size == 5 || size == 6 || size == 7, _ => false }) {
                 let sz = ssa_ty_size(vty)
@@ -564,6 +642,78 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
         SsaOp.BlackBox { src } => {
             if dstv is Option.Some(d) {
                 lmir_emit_copy(mut insts, mut st, lmir_reg_of(st, d), lmir_reg_of(st, src))
+            }
+        }
+        SsaOp.VecLoad { ptr, offset } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VLoad { dst: MFReg.Virt { id: d.id }, base: MReg.Virt { id: ptr.id }, offset: offset })
+            }
+        }
+        SsaOp.VecStore { ptr, offset, val } => {
+            insts.push(MInst.VStore { src: MFReg.Virt { id: val.id }, base: MReg.Virt { id: ptr.id }, offset: offset })
+        }
+        SsaOp.VecSplat { src } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VDup { dst: MFReg.Virt { id: d.id }, src: MReg.Virt { id: src.id }, lane: lmir_lane_of(ty) })
+            }
+        }
+        SsaOp.VecBin { op, lhs, rhs } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VBin {
+                    op: lmir_vec_bin_op(op),
+                    lane: lmir_lane_of(ty),
+                    dst: MFReg.Virt { id: d.id },
+                    lhs: MFReg.Virt { id: lhs.id },
+                    rhs: MFReg.Virt { id: rhs.id }
+                })
+            }
+        }
+        SsaOp.VecFma { mul_l, mul_r, add } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VFma {
+                    lane: lmir_lane_of(ty),
+                    dst: MFReg.Virt { id: d.id },
+                    mul_l: MFReg.Virt { id: mul_l.id },
+                    mul_r: MFReg.Virt { id: mul_r.id },
+                    add: MFReg.Virt { id: add.id }
+                })
+            }
+        }
+        SsaOp.VecSwizzle { src, table } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VSwizzle {
+                    dst: MFReg.Virt { id: d.id },
+                    src: MFReg.Virt { id: src.id },
+                    table: MFReg.Virt { id: table.id }
+                })
+            }
+        }
+        SsaOp.VecMovemask { src } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VMovemask {
+                    dst: MReg.Virt { id: d.id },
+                    src: MFReg.Virt { id: src.id },
+                    lane: lmir_lane_of(lmir_ty_of(st, src))
+                })
+            }
+        }
+        SsaOp.VecShrImm { src, shift } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VShrImm {
+                    dst: MFReg.Virt { id: d.id },
+                    src: MFReg.Virt { id: src.id },
+                    lane: lmir_lane_of(ty),
+                    shift: shift
+                })
+            }
+        }
+        SsaOp.VecReduceAdd { src } => {
+            if dstv is Option.Some(d) {
+                insts.push(MInst.VReduceAdd {
+                    dst: MReg.Virt { id: d.id },
+                    src: MFReg.Virt { id: src.id },
+                    lane: lmir_lane_of(lmir_ty_of(st, src))
+                })
             }
         }
         _ => {
@@ -909,8 +1059,10 @@ priv fn lmir_entry_prologue(mut insts: Vec<MInst>, mut st: LmirState, f: SsaFunc
                 lmir_emit_copy(mut insts, mut st, lmir_reg_of(st, p.val), reg)
             }
         } else {
-            let off = 16 + next_stack_offset(mut layout)
-            if ssa_ty_is_float(p.ty) {
+            let off = 16 + next_stack_offset(mut layout, p.ty)
+            if ssa_ty_is_vec(p.ty) {
+                insts.push(MInst.VLoad { dst: MFReg.Virt { id: p.val.id }, base: fp, offset: off })
+            } else if ssa_ty_is_float(p.ty) {
                 insts.push(MInst.FLoad { dst: MFReg.Virt { id: p.val.id }, base: fp, offset: off, is_f32: p.ty == SsaTy.F32 })
             } else if lmir_narrow(p.ty) {
                 let dst = MReg.Virt { id: p.val.id }

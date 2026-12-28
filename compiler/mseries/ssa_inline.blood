@@ -452,6 +452,15 @@ priv fn inl_remap_op(
         SsaOp.StrLen { str_ptr } => SsaOp.StrLen { str_ptr: inl_map_val(table, valid, str_ptr) }
         SsaOp.ArenaSave => SsaOp.ArenaSave
         SsaOp.ArenaRestore { mark } => SsaOp.ArenaRestore { mark: inl_map_val(table, valid, mark) }
+        SsaOp.VecLoad { ptr, offset } => SsaOp.VecLoad { ptr: inl_map_val(table, valid, ptr), offset }
+        SsaOp.VecStore { ptr, offset, val } => SsaOp.VecStore { ptr: inl_map_val(table, valid, ptr), offset, val: inl_map_val(table, valid, val) }
+        SsaOp.VecSplat { src } => SsaOp.VecSplat { src: inl_map_val(table, valid, src) }
+        SsaOp.VecBin { op: vop, lhs, rhs } => SsaOp.VecBin { op: vop, lhs: inl_map_val(table, valid, lhs), rhs: inl_map_val(table, valid, rhs) }
+        SsaOp.VecFma { mul_l, mul_r, add } => SsaOp.VecFma { mul_l: inl_map_val(table, valid, mul_l), mul_r: inl_map_val(table, valid, mul_r), add: inl_map_val(table, valid, add) }
+        SsaOp.VecSwizzle { src, table: vt } => SsaOp.VecSwizzle { src: inl_map_val(table, valid, src), table: inl_map_val(table, valid, vt) }
+        SsaOp.VecMovemask { src } => SsaOp.VecMovemask { src: inl_map_val(table, valid, src) }
+        SsaOp.VecShrImm { src, shift } => SsaOp.VecShrImm { src: inl_map_val(table, valid, src), shift }
+        SsaOp.VecReduceAdd { src } => SsaOp.VecReduceAdd { src: inl_map_val(table, valid, src) }
     }
 }
 
@@ -597,6 +606,14 @@ priv fn inl_has_loop(f: SsaFunc) -> bool {
     inl_has_back_edge(n, succs, rpo_num)
 }
 
+/// Cold runtime helpers (drop/retain thunks, traps) must never be inlined.
+priv fn inl_is_cold_thunk(name: str) -> bool {
+    name.starts_with("__blood_ms_drop_")
+        || name.starts_with("__blood_ms_ret_")
+        || name.starts_with("__blood_rt_trap")
+        || name.starts_with("__blood_trap_")
+}
+
 priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
     let cold = inl_cold_mask(f.blocks)
     let hot: u64 = 0
@@ -630,6 +647,7 @@ priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
         || f.blocks[0].params.len() == f.params.len()
     let can_inline = f.abi == SsaAbi.Private && f.blocks.len() > 0
         && entry_ok && inl_frame_bytes(f) <= 4096 && !self_rec
+        && !inl_is_cold_thunk(f.name)
     let has_loop = if can_inline { inl_has_loop(f) } else { false }
     InlCalleeSummary {
         hot_insts: hot,
@@ -989,14 +1007,22 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
     }
     let modified: Vec<bool> = Vec.filled(funcs.len(), false)
     let sites_inlined: Vec<u64> = Vec.filled(funcs.len(), 0)
+    let summaries: Vec<InlCalleeSummary> = []
+    let smi0: u64 = 0
+    while smi0 < funcs.len() {
+        summaries.push(inl_empty_summary())
+        smi0 += 1
+    }
+    let prev_changed: Vec<bool> = Vec.filled(funcs.len(), false)
     let total: u64 = 0
     let round: u64 = 0
     while round < 3 {
         // O(total_insts) per-callee call-site count for this round.
         let counts: Vec<u64> = Vec.filled(funcs.len(), 0)
-        let caller_has_calls: Vec<bool> = Vec.filled(funcs.len(), false)
+        let dirty_caller: Vec<bool> = Vec.filled(funcs.len(), false)
         let fi: u64 = 0
         while fi < funcs.len() {
+            if round > 0 && prev_changed[fi] { dirty_caller[fi] = true }
             let bi: u64 = 0
             while bi < funcs[fi].blocks.len() {
                 let ii: u64 = 0
@@ -1004,9 +1030,13 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
                     match funcs[fi].blocks[bi].insts[ii].op {
                         SsaOp.Call { sym, is_c_abi, .. } => {
                             if !is_c_abi {
-                                caller_has_calls[fi] = true
                                 if name_to_idx.lookup_str(sym) is Option.Some(ki) {
-                                    if ki < counts.len() { counts[ki] += 1 }
+                                    if ki < counts.len() {
+                                        counts[ki] += 1
+                                        if round > 0 && ki < prev_changed.len() && prev_changed[ki] {
+                                            dirty_caller[fi] = true
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1018,20 +1048,63 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
             }
             fi += 1
         }
-        let summaries: Vec<InlCalleeSummary> = []
+        // Round 0 summarizes every called function; later rounds recompute
+        // only functions modified in the previous round.
         let smi: u64 = 0
         while smi < funcs.len() {
-            if smi < counts.len() && counts[smi] > 0 {
-                summaries.push(inl_summarize(funcs[smi]))
+            let need = if round == 0 {
+                smi < counts.len() && counts[smi] > 0
             } else {
-                summaries.push(inl_empty_summary())
+                smi < prev_changed.len() && prev_changed[smi]
+            }
+            if need {
+                summaries[smi] = inl_summarize(funcs[smi])
             }
             smi += 1
         }
+        // Per-caller eligibility: at least one non-C internal call whose
+        // callee summary allows inlining. Non-eligible callers skip all mask
+        // and CFG work in O(1).
+        let has_eligible_call: Vec<bool> = Vec.filled(funcs.len(), false)
+        let ei: u64 = 0
+        while ei < funcs.len() {
+            if round == 0 || (ei < dirty_caller.len() && dirty_caller[ei]) {
+                let found = false
+                let ebi: u64 = 0
+                while ebi < funcs[ei].blocks.len() && !found {
+                    let eii: u64 = 0
+                    while eii < funcs[ei].blocks[ebi].insts.len() {
+                        match funcs[ei].blocks[ebi].insts[eii].op {
+                            SsaOp.Call { sym, is_c_abi, .. } => {
+                                if !is_c_abi {
+                                    match name_to_idx.lookup_str(sym) {
+                                        Option.Some(ki) => {
+                                            if ki < summaries.len() && ki != ei
+                                                && summaries[ki].can_inline {
+                                                found = true
+                                            }
+                                        }
+                                        Option.None => ()
+                                    }
+                                }
+                            }
+                            _ => ()
+                        }
+                        if found { break }
+                        eii += 1
+                    }
+                    ebi += 1
+                }
+                has_eligible_call[ei] = found
+            }
+            ei += 1
+        }
+        let changed_this_round: Vec<bool> = Vec.filled(funcs.len(), false)
         let round_inlined: u64 = 0
         let ci: u64 = 0
         while ci < funcs.len() {
-            if ci < caller_has_calls.len() && caller_has_calls[ci] && sites_inlined[ci] < 16 {
+            if ci < has_eligible_call.len() && has_eligible_call[ci]
+                && sites_inlined[ci] < 16 && !inl_is_cold_thunk(funcs[ci].name) {
                 let loop_mask = inl_loop_mask(funcs[ci])
                 let cold_mask = inl_cold_mask(funcs[ci].blocks)
                 let caller_insts: u64 = inl_count_insts(funcs[ci])
@@ -1047,6 +1120,7 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
                         continue
                     }
                     modified[ci] = true
+                    changed_this_round[ci] = true
                     round_inlined += 1
                     sites_inlined[ci] += 1
                     cap += 1
@@ -1076,6 +1150,7 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
         }
         total += round_inlined
         if round_inlined == 0 { break }
+        prev_changed = changed_this_round
         round += 1
     }
     (total, modified)

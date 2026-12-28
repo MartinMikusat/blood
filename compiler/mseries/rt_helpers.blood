@@ -731,7 +731,7 @@ priv fn ms_buf_grow() -> MachoFunc fails { A64Error } {
 /// cell `{ ptr, count, count }` holding `count` copies of the `esz`-byte element at
 /// `elem_ptr`. A zero-byte buffer points at `__blood_buf_empty` with zero capacity. Traps on
 /// byte-size overflow or allocation failure.
-priv fn ms_buf_filled() -> MachoFunc fails { A64Error } {
+priv fn ms_buf_filled(bound: bool) -> MachoFunc fails { A64Error } {
     let b = a64_new()
     let empty = a64_label(mut b)
     let sized = a64_label(mut b)
@@ -754,8 +754,17 @@ priv fn ms_buf_filled() -> MachoFunc fails { A64Error } {
     a64_cbz_x(mut b, .X16, sized)
     ms_emit_trap(mut b)
     a64_bind(mut b, sized)?
-    a64_mul_x(mut b, .X0, .X20, .X21)
-    a64_bl_sym(mut b, "malloc", 0)
+    if bound {
+        // X4 is the resolved allocator. A nonzero X5 selects its aligned ABI.
+        a64_mov_x(mut b, .X0, .X20)
+        a64_mov_x(mut b, .X1, .X21)
+        a64_mov_x(mut b, .X2, .X5)
+        a64_mov_u64(mut b, .X3, 0)
+        a64_blr(mut b, .X4)
+    } else {
+        a64_mul_x(mut b, .X0, .X20, .X21)
+        a64_bl_sym(mut b, "malloc", 0)
+    }
     a64_mov_x(mut b, .X23, .X0)
     ms_emit_trap_if_zero(mut b, .X23)?
     a64_mov_u64(mut b, .X24, 0)
@@ -780,16 +789,47 @@ priv fn ms_buf_filled() -> MachoFunc fails { A64Error } {
     a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
     a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
     a64_ret(mut b)
-    finish_func(move b, "__blood_ms_buf_filled", true)?
+    finish_func(move b, if bound { "__blood_ms_fill_rt" } else { "__blood_ms_buf_filled" }, true)?
 }
 
-/// Only positive capacities own malloc storage. This excludes static, borrowed and
+/// Reserve only on overflow. The private ABI returns even a two-word pair
+/// through X0, so keep the old length intact and stage the pair on the stack.
+priv fn ms_reserve_rt() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let fast = a64_label(mut b)
+    a64_mov_x(mut b, .X9, .X0)
+    a64_mov_x(mut b, .X10, .X3)
+    a64_mov_x(mut b, .X4, .X1)
+    a64_mov_x(mut b, .X5, .X2)
+    a64_mov_u64(mut b, .X6, 0)
+    a64_ldr_x_imm(mut b, .X1, .X9, 0)
+    a64_ldr_x_imm(mut b, .X2, .X9, 8)
+    a64_ldr_x_imm(mut b, .X3, .X9, 16)
+    a64_cmp_x(mut b, .X2, .X3)
+    a64_b_cond(mut b, .Lo, fast)
+    a64_stp_x_pre(mut b, .X9, .X30, .Sp, -32)
+    a64_add_imm_x(mut b, .X0, .Sp, 16)
+    a64_blr(mut b, .X10)
+    a64_ldr_x_imm(mut b, .X1, .Sp, 16)
+    a64_ldr_x_imm(mut b, .X2, .Sp, 24)
+    a64_ldp_x_post(mut b, .X9, .X30, .Sp, 32)
+    a64_str_x_imm(mut b, .X1, .X9, 0)
+    a64_str_x_imm(mut b, .X2, .X9, 16)
+    a64_bind(mut b, fast)?
+    a64_mov_x(mut b, .X0, .X1)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_reserve_rt", true)?
+}
+
+/// Only positive capacities own storage. This excludes static, borrowed and
 /// inline strings. Clear the handle before tail-calling free.
 priv fn ms_handle_drop(name: str) -> MachoFunc fails { A64Error } {
     let b = a64_new()
     let done = a64_label(mut b)
-    a64_ldr_x_imm(mut b, .X1, .X0, 16)
-    a64_cmp_x(mut b, .X1, .Xzr)
+    // Preserve the resolved destructor before loading its data and capacity arguments.
+    if name == "__blood_ms_release_rt" { a64_mov_x(mut b, .X3, .X1) }
+    a64_ldr_x_imm(mut b, .X4, .X0, 16)
+    a64_cmp_x(mut b, .X4, .Xzr)
     a64_b_cond(mut b, .Le, done)
     a64_ldr_x_imm(mut b, .X1, .X0, 0)
     a64_cbz_x(mut b, .X1, done)
@@ -800,7 +840,12 @@ priv fn ms_handle_drop(name: str) -> MachoFunc fails { A64Error } {
     a64_str_x_imm(mut b, .Xzr, .X0, 8)
     a64_str_x_imm(mut b, .Xzr, .X0, 16)
     a64_mov_x(mut b, .X0, .X1)
-    a64_b_sym(mut b, "free", 0)
+    if name == "__blood_ms_release_rt" {
+        a64_mov_x(mut b, .X1, .X4)
+        a64_br(mut b, .X3)
+    } else {
+        a64_b_sym(mut b, "free", 0)
+    }
     a64_bind(mut b, done)?
     a64_ret(mut b)
     finish_func(move b, name, true)?
@@ -1048,7 +1093,10 @@ pub fn mseries_rt_helper_funcs() -> (Vec<MachoFunc>, Vec<MachoBss>, Vec<MachoImp
         ms_str_push_str()?,
         ms_str_parts()?,
         ms_str_data()?,
-        ms_buf_filled()?,
+        ms_buf_filled(false)?,
+        ms_buf_filled(true)?,
+        ms_reserve_rt()?,
+        ms_handle_drop("__blood_ms_release_rt")?,
         ms_element_range("__blood_ms_retain_range")?,
         ms_element_range("__blood_ms_drop_range")?,
         ms_handle_drop("__blood_ms_buf_drop")?,

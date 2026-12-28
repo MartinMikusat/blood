@@ -16,7 +16,39 @@ pub enum SsaTy {
     F64
     Ptr
     Pair
+    Vec128 { lane: SsaLane }
     Agg { size: u64, align: u64 }
+}
+
+/// Element lane of a 128-bit NEON vector type: 16/8/4/2 lanes respectively.
+@derive(Copy, Eq, Show)
+pub enum SsaLane {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+}
+
+/// Byte width of one `SsaLane` element (1, 2, 4 or 8).
+pub fn ssa_lane_size(lane: SsaLane) -> u64 {
+    match lane {
+        SsaLane.U8 => 1
+        SsaLane.I8 => 1
+        SsaLane.U16 => 2
+        SsaLane.I16 => 2
+        SsaLane.U32 => 4
+        SsaLane.I32 => 4
+        SsaLane.U64 => 8
+        SsaLane.I64 => 8
+        SsaLane.F32 => 4
+        SsaLane.F64 => 8
+    }
 }
 
 pub fn ssa_ty_size(t: SsaTy) -> u64 {
@@ -35,6 +67,7 @@ pub fn ssa_ty_size(t: SsaTy) -> u64 {
         SsaTy.F64 => 8
         SsaTy.Ptr => 8
         SsaTy.Pair => 16
+        SsaTy.Vec128 { .. } => 16
         SsaTy.Agg { size, .. } => size
     }
 }
@@ -50,6 +83,28 @@ pub fn ssa_ty_is_int(t: SsaTy) -> bool {
         SsaTy.U32 => true
         SsaTy.U64 => true
         _ => false
+    }
+}
+
+/// A `Vec128` is a register value (one NEON register), never an aggregate
+/// to scalarize: size and alignment are both 16.
+pub fn ssa_ty_is_vec(t: SsaTy) -> bool {
+    match t {
+        SsaTy.Vec128 { .. } => true
+        _ => false
+    }
+}
+
+/// Alignment of `t` in bytes; `Vec128` is 16-aligned, everything else
+/// follows its natural size (minimum 1).
+pub fn ssa_ty_align(t: SsaTy) -> u64 {
+    match t {
+        SsaTy.Vec128 { .. } => 16
+        SsaTy.Agg { align, .. } => align
+        _ => {
+            let sz = ssa_ty_size(t)
+            if sz == 0 { 1 } else { sz }
+        }
     }
 }
 
@@ -158,6 +213,25 @@ pub enum SsaCastOp {
     Bitcast
 }
 
+/// Binary operations on 128-bit vectors, lane-directed by the result type.
+@derive(Copy, Eq, Show)
+pub enum SsaVecBinOp {
+    Add
+    Sub
+    Mul
+    And
+    Or
+    Xor
+    FAdd
+    FSub
+    FMul
+    FDiv
+    CMeq
+    Cmgt
+    Cmhi
+    Cmge
+}
+
 pub enum SsaOp {
     ConstInt { val: u64 }
     ConstFloat { bits: u64 }
@@ -186,6 +260,15 @@ pub enum SsaOp {
     StrLen { str_ptr: SsaVal }
     ArenaSave
     ArenaRestore { mark: SsaVal }
+    VecLoad { ptr: SsaVal, offset: i64 }
+    VecStore { ptr: SsaVal, offset: i64, val: SsaVal }
+    VecSplat { src: SsaVal }
+    VecBin { op: SsaVecBinOp, lhs: SsaVal, rhs: SsaVal }
+    VecFma { mul_l: SsaVal, mul_r: SsaVal, add: SsaVal }
+    VecSwizzle { src: SsaVal, table: SsaVal }
+    VecMovemask { src: SsaVal }
+    VecShrImm { src: SsaVal, shift: u32 }
+    VecReduceAdd { src: SsaVal }
 }
 
 pub struct SsaInst {
@@ -497,6 +580,68 @@ priv fn ssa_verify_op(
         SsaOp.StrLen { str_ptr } => ssa_check_use(func, str_ptr, use_block, use_inst, defs, dom)?
         SsaOp.ArenaSave => ()
         SsaOp.ArenaRestore { mark } => ssa_check_use(func, mark, use_block, use_inst, defs, dom)?
+        SsaOp.VecLoad { ptr, .. } => ssa_check_use(func, ptr, use_block, use_inst, defs, dom)?
+        SsaOp.VecStore { ptr, val, .. } => {
+            ssa_check_use(func, ptr, use_block, use_inst, defs, dom)?
+            ssa_check_use(func, val, use_block, use_inst, defs, dom)?
+        }
+        SsaOp.VecSplat { src } => ssa_check_use(func, src, use_block, use_inst, defs, dom)?
+        SsaOp.VecBin { lhs, rhs, .. } => {
+            ssa_check_use(func, lhs, use_block, use_inst, defs, dom)?
+            ssa_check_use(func, rhs, use_block, use_inst, defs, dom)?
+        }
+        SsaOp.VecFma { mul_l, mul_r, add } => {
+            ssa_check_use(func, mul_l, use_block, use_inst, defs, dom)?
+            ssa_check_use(func, mul_r, use_block, use_inst, defs, dom)?
+            ssa_check_use(func, add, use_block, use_inst, defs, dom)?
+        }
+        SsaOp.VecSwizzle { src, table } => {
+            ssa_check_use(func, src, use_block, use_inst, defs, dom)?
+            ssa_check_use(func, table, use_block, use_inst, defs, dom)?
+        }
+        SsaOp.VecMovemask { src } => ssa_check_use(func, src, use_block, use_inst, defs, dom)?
+        SsaOp.VecShrImm { src, .. } => ssa_check_use(func, src, use_block, use_inst, defs, dom)?
+        SsaOp.VecReduceAdd { src } => ssa_check_use(func, src, use_block, use_inst, defs, dom)?
+    }
+}
+
+/// SSA values read by `op`, in field order. Slot-only and constant ops read none.
+pub fn ssa_op_uses(op: SsaOp) -> Vec<SsaVal> {
+    match op {
+        SsaOp.Copy { src } => [src]
+        SsaOp.Bin { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.Un { src, .. } => [src]
+        SsaOp.Cast { src, .. } => [src]
+        SsaOp.Select { cond, then_v, else_v } => [cond, then_v, else_v]
+        SsaOp.SlotStore { val, .. } => [val]
+        SsaOp.Load { ptr, .. } => [ptr]
+        SsaOp.Store { ptr, val, .. } => [ptr, val]
+        SsaOp.Call { args, .. } => args.clone()
+        SsaOp.CallIndirect { callee, args, .. } => {
+            let out: Vec<SsaVal> = [callee]
+            for a in args { out.push(a) }
+            out
+        }
+        SsaOp.Memcpy { dst, src, len } => [dst, src, len]
+        SsaOp.BlackBox { src } => [src]
+        SsaOp.BoundsCheck { idx, len, .. } => [idx, len]
+        SsaOp.CheckedAdd { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.CheckedSub { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.CheckedMul { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.SliceLen { slice_ptr } => [slice_ptr]
+        SsaOp.SliceData { slice_ptr } => [slice_ptr]
+        SsaOp.StrLen { str_ptr } => [str_ptr]
+        SsaOp.ArenaRestore { mark } => [mark]
+        SsaOp.VecLoad { ptr, .. } => [ptr]
+        SsaOp.VecStore { ptr, val, .. } => [ptr, val]
+        SsaOp.VecSplat { src } => [src]
+        SsaOp.VecBin { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.VecFma { mul_l, mul_r, add } => [mul_l, mul_r, add]
+        SsaOp.VecSwizzle { src, table } => [src, table]
+        SsaOp.VecMovemask { src } => [src]
+        SsaOp.VecShrImm { src, .. } => [src]
+        SsaOp.VecReduceAdd { src } => [src]
+        _ => []
     }
 }
 

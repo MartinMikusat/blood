@@ -614,13 +614,18 @@ test "CellLoad of owning buf zeroes the source cell" {
     }
     let data: Vec<SsaData> = []
     let func = lower_unit_input_to_ssa(input, "b2s.cell_load_owning", false, mut data)?
-    let memset_calls: u64 = 0
+    let offsets: Vec<i64> = []
     for b in func.blocks {
         for inst in b.insts {
-            if inst.op is SsaOp.Call { sym, .. } && sym == "memset" { memset_calls += 1 }
+            if inst.op is .Call { sym, .. } { assert sym != "memset" }
+            if inst.op is .Store { offset, .. } {
+                assert inst.ty == SsaTy.U64
+                offsets.push(offset)
+            }
         }
     }
-    assert memset_calls == 1
+    assert offsets.len() == 3
+    assert offsets[0] == 0 && offsets[1] == 8 && offsets[2] == 16
 }
 
 @derive(Copy)
@@ -694,8 +699,10 @@ test "DropSlot releases the local buffer and clears the same address" {
             if sym == "__blood_ms_buf_drop" {
                 drops += 1
                 addr = .Some(args[0].id)
-            } else if sym == "memset" && addr is .Some(id) && args[0].id == id { cleared = true }
+            }
+            assert sym != "memset"
         }
+        if inst.op is .Store { ptr, offset, .. } && addr is .Some(id) && ptr.id == id && offset == 16 { cleared = true }
     }
     assert drops == 1 && cleared
 }
@@ -708,10 +715,8 @@ test "TakeSlot clears the source after copying and skips the uninitialized DropS
     for inst in insts {
         if inst.op is .SlotAddr { slot } && slot.id == 0 && inst.dst is .Some(v) { locals.push(v.id) }
         if inst.op is .Memcpy { src, .. } && locals.contains(src.id) { copied = true }
-        if inst.op is .Call { sym, args, .. } {
-            assert sym != "__blood_ms_buf_drop"
-            if copied && sym == "memset" && locals.contains(args[0].id) { cleared = true }
-        }
+        if inst.op is .Call { sym, .. } { assert sym != "__blood_ms_buf_drop" && sym != "memset" }
+        if copied && inst.op is .Store { ptr, offset, .. } && locals.contains(ptr.id) && offset == 16 { cleared = true }
     }
     assert copied && cleared
 }
@@ -723,7 +728,7 @@ test "Replace stages an acquired buffer before dropping and overwriting the old 
     let stored = false
     for inst in insts {
         if inst.op is .Call { sym, args, .. } {
-            if sym == "__blood_ms_ret_drop_case_2" { staged = true }
+            if sym == "__blood_ms_buf_clone" { staged = true }
             if sym == "__blood_ms_buf_drop" && old is .None {
                 assert staged
                 old = .Some(args[0].id)
@@ -732,4 +737,107 @@ test "Replace stages an acquired buffer before dropping and overwriting the old 
         }
     }
     assert stored
+}
+
+test "small clears store exact widths and leave the large clear to memset" {
+    for size in [0u64, 1u64, 7u64, 15u64, 24u64, 63u64, 64u64, 65u64] {
+        let insts: Vec<SsaInst> = []
+        let next = 1u32
+        b2s_zero(mut insts, mut next, SsaVal { id: 0 }, size)
+        let written = 0u64
+        let calls = 0u64
+        let zeros: Vec<u32> = []
+        for inst in insts {
+            if inst.op is .ConstInt { val: 0 } && inst.dst is .Some(v) { zeros.push(v.id) }
+            if inst.op is .Store { ptr, offset, val } {
+                assert ptr.id == 0 && offset == written.to_i64() && zeros.contains(val.id)
+                let left = size - written
+                let width = if left >= 8 { 8u64 } else if left >= 4 { 4u64 } else if left >= 2 { 2u64 } else { 1u64 }
+                assert ssa_ty_size(inst.ty) == width
+                written += width
+            }
+            if inst.op is .Call { sym, .. } { assert sym == "memset"; calls += 1 }
+        }
+        if size <= 64 { assert calls == 0 && written == size }
+        else { assert calls == 1 && written == 0 }
+    }
+}
+
+priv fn b2s_drop_struct(unit: str, pair: bool, shift: bool) -> (SsaFunc, Vec<SsaFunc>) fails { compiler.BodyGap, BirLowerError } {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U8 }]
+    if shift { types.push(.Bool) }
+    let buf_ty = types.len().to_u32()
+    types.push(.Buf { elem: 1 })
+    let fields: Vec<compiler.BirField> = [compiler.BirField { name: "items", ty: buf_ty, private: true }]
+    let ranges: Vec<Option<compiler.WrappingRange>> = [.None]
+    if pair {
+        fields.push(compiler.BirField { name: "text", ty: types.len().to_u32(), private: true })
+        types.push(.Str)
+        ranges.push(.None)
+    }
+    let def = if shift { 5u32 } else { 1u32 }
+    let owner = types.len().to_u32()
+    types.push(.Struct { def })
+    let drop = compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .DropSlot { slot: 0 } }
+    let row = compiler.InstOwnership {
+        dead_uses: [], single_use_dead: [], unused_def: .None,
+        changes: [compiler.SlotChange { slot: 0, state: .Uninit }],
+    }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None, return_type: 0,
+        params: [compiler.BirParam { name: "value", slot: 0, ty: owner, convention: .Move }],
+        slots: [compiler.BirSlot { id: 0, name: "value", ty: owner, kind: .ParamSink }],
+        reg_types: [0], uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        blocks: [compiler.BirBlock { id: 0, label: "entry", insts: [drop], term: .Return { value: 0, origin: .None }, loop_origin: .None }],
+        counted: .Some(compiler.FnOwnership {
+            slots: [compiler.RcFlags { borrowed: false, needs_zero: true }],
+            regs: [compiler.RcFlags { borrowed: false, needs_zero: false }],
+            blocks: [compiler.BlockOwnership { entry: [.Init], dead_on_entry: [], insts: [row] }],
+        }),
+    }
+    let input = compiler.UnitInput {
+        target: "aarch64-apple-darwin", self_sym: b2s_test_syms()?, function: f,
+        steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types, structs: [compiler.UnitStructDef { def, hash: compiler.layout_hash_str("b2s.drop"), fields, field_ranges: ranges }],
+        enums: [], callees: [], services: [], consts: [], rt_decls: [], leaves: [],
+        runtime: [compiler.BirName { def: 2, name: "std.rt.buf_free_sized" }, compiler.BirName { def: 3, name: "std.rt.str_free_val" }],
+    }
+    let data: Vec<SsaData> = []
+    let thunks: Vec<SsaFunc> = []
+    let body = lower_unit_input_to_ssa_with_thunks(input, unit, false, mut data, mut thunks)?
+    (body, thunks)
+}
+
+test "drop symbols ignore unit names and local type and definition numbering" {
+    let (_, a) = b2s_drop_struct("first", true, false)?
+    let (_, b) = b2s_drop_struct("second", true, true)?
+    assert a.len() == 1 && b.len() == 1
+    assert a[0].name.starts_with("__blood_ms_drop_")
+    assert a[0].name == b[0].name
+}
+
+priv fn b2s_bound_release(f: SsaFunc, name: str) -> bool {
+    let addr: Option<u32> = .None
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.op is .ConstSymAddr { sym } && sym == name && inst.dst is .Some(v) { addr = .Some(v.id) }
+            if inst.op is .Call { sym, args, .. } && sym == "__blood_ms_release_rt" && addr is .Some(id) {
+                if args.len() == 3 && args[1].id == id { return true }
+            }
+        }
+    }
+    false
+}
+
+test "a single flat buffer wrapper drops inline without a thunk" {
+    let (body, thunks) = b2s_drop_struct("vec", false, false)?
+    assert thunks.len() == 0
+    assert b2s_bound_release(body, "std.rt.buf_free_sized")
+}
+
+test "owning fields dispatch to the bound buffer and string destructors" {
+    let (_, thunks) = b2s_drop_struct("both", true, false)?
+    assert thunks.len() == 1
+    assert b2s_bound_release(thunks[0], "std.rt.buf_free_sized")
+    assert b2s_bound_release(thunks[0], "std.rt.str_free_val")
 }

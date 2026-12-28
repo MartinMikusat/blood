@@ -112,6 +112,56 @@ pub struct MSlot {
     pub offset: i64,
 }
 
+/// Element lane of a 128-bit NEON vector operand (mirrors `SsaLane`).
+@derive(Copy, Eq, Show)
+pub enum MLane {
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    F32
+    F64
+}
+
+/// Byte width of one `MLane` element (1, 2, 4 or 8); lane count is 16/width.
+priv fn mlane_size(lane: MLane) -> u64 {
+    match lane {
+        MLane.U8 => 1,
+        MLane.I8 => 1,
+        MLane.U16 => 2,
+        MLane.I16 => 2,
+        MLane.U32 => 4,
+        MLane.I32 => 4,
+        MLane.U64 => 8,
+        MLane.I64 => 8,
+        MLane.F32 => 4,
+        MLane.F64 => 8,
+    }
+}
+
+/// Binary operations on 128-bit vectors (mirrors `SsaVecBinOp`).
+@derive(Copy, Eq, Show)
+pub enum MVecBinOp {
+    Add
+    Sub
+    Mul
+    And
+    Or
+    Xor
+    FAdd
+    FSub
+    FMul
+    FDiv
+    CMeq
+    Cmgt
+    Cmhi
+    Cmge
+}
+
 /// One machine instruction. Physical-only operands are spelled `MReg.Phys`; the allocator removes
 /// every `Virt`.
 pub enum MInst {
@@ -146,6 +196,18 @@ pub enum MInst {
     FCvtToInt { dst: MReg, src: MFReg, is_signed: bool, round_away: bool, is_f32: bool = false }
     FLoad { dst: MFReg, base: MReg, offset: i64, is_f32: bool }
     FStore { src: MFReg, base: MReg, offset: i64, is_f32: bool }
+    VLoad { dst: MFReg, base: MReg, offset: i64 }
+    VStore { src: MFReg, base: MReg, offset: i64 }
+    VLoadSlot { dst: MFReg, slot: u32, offset: i64 }
+    VStoreSlot { src: MFReg, slot: u32, offset: i64 }
+    VMov { dst: MFReg, src: MFReg }
+    VDup { dst: MFReg, src: MReg, lane: MLane }
+    VBin { op: MVecBinOp, lane: MLane, dst: MFReg, lhs: MFReg, rhs: MFReg }
+    VFma { lane: MLane, dst: MFReg, mul_l: MFReg, mul_r: MFReg, add: MFReg }
+    VSwizzle { dst: MFReg, src: MFReg, table: MFReg }
+    VMovemask { dst: MReg, src: MFReg, lane: MLane }
+    VShrImm { dst: MFReg, src: MFReg, lane: MLane, shift: u32 }
+    VReduceAdd { dst: MReg, src: MFReg, lane: MLane }
     Nop
 }
 
@@ -210,6 +272,18 @@ priv const CALLER_FPRS: [u32; 13] = [
 ]
 /// `V8..V15`: callee-saved.
 priv const CALLEE_FPRS: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
+/// Vector intervals crossing a call may only take `V16..V28`: AAPCS64 preserves
+/// only the low 64 bits of `V8..V15`, so a full 128-bit live vector there would
+/// lose its high half across any call.
+priv const VEC_CROSS_FPRS: [u32; 13] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
+]
+/// Vector intervals that do not cross a call may additionally take the
+/// caller-saved argument registers `V0..V7` (listed first so short-lived
+/// vectors prefer them and leave `V16..V28` for call-crossing values).
+priv const VEC_ANY_FPRS: [u32; 21] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
+]
 
 priv fn align_up(v: u64, a: u64) -> u64 { if a > 1 { (v + a - 1) / a * a } else { v } }
 
@@ -560,7 +634,14 @@ priv fn find_livein_phys(f: MirFunc) -> Vec<bool> {
                 MInst.FCvtToInt { dst, .. } => mark_phys_written(dst, mut written),
                 MInst.FLoad { base, .. } => mark_phys_livein(base, written, mut livein),
                 MInst.FStore { base, .. } => mark_phys_livein(base, written, mut livein),
+                MInst.VLoad { base, .. } => mark_phys_livein(base, written, mut livein),
+                MInst.VStore { base, .. } => mark_phys_livein(base, written, mut livein),
+                MInst.VDup { src, .. } => mark_phys_livein(src, written, mut livein),
+                MInst.VMov { .. } | MInst.VBin { .. } | MInst.VFma { .. } | MInst.VSwizzle { .. }
+                | MInst.VShrImm { .. } | MInst.VLoadSlot { .. } | MInst.VStoreSlot { .. } => (),
+                MInst.VReduceAdd { dst, .. } => mark_phys_written(dst, mut written),
                 MInst.FAlu { .. } | MInst.FMAdd { .. } | MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.Nop => (),
+                _ => (),
             }
         }
         match f.blocks[b].term {
@@ -707,9 +788,17 @@ priv fn step_origin_inst(
                 p_from_mem[p] = false
             }
         }
+        MInst.VStore { base, .. } => origin_escape_all(read_reg_origin(base, vorig, porig), mut escaped),
+        MInst.VReduceAdd { dst, .. } => {
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
         MInst.CmpRR { .. } | MInst.CmpRI { .. } | MInst.FAlu { .. } | MInst.FMAdd { .. } |
         MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.FLoad { .. } | MInst.FStore { .. } |
-        MInst.Nop => (),
+        MInst.VLoad { .. } | MInst.VLoadSlot { .. } | MInst.VStoreSlot { .. } | MInst.VMov { .. } |
+        MInst.VDup { .. } | MInst.VBin { .. } | MInst.VFma { .. } | MInst.VSwizzle { .. } |
+        MInst.VShrImm { .. } | MInst.Nop => (),
+        _ => (),
     }
     changed
 }
@@ -1127,7 +1216,70 @@ priv fn finalize_origin_inst(
             clear_phys_ret_flag(dst, mut p_from_mem)
             clear_phys_const(dst, mut p_has_c)
         }
+        MInst.VLoad { dst, base, .. } => {
+            let ob = read_reg_origin(base, vorig, porig)
+            origin_touch_all(ob, mut lives, pos)
+            origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            note_spill_op_gpr(base, has_gm, gm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VStore { src, base, .. } => {
+            let ob = read_reg_origin(base, vorig, porig)
+            origin_touch_all(ob, mut lives, pos)
+            origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_gpr(base, has_gm, gm, mut lives, pos)
+        }
+        MInst.VLoadSlot { dst, slot, .. } => {
+            note_slot_use(mut lives, slot, pos, false)
+            push_slot_event(mut evs, mut has_event, slot, pos, false)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VStoreSlot { src, slot, .. } => {
+            note_slot_use(mut lives, slot, pos, false)
+            push_slot_event(mut evs, mut has_event, slot, pos, false)
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+        }
+        MInst.VMov { dst, src } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VDup { dst, src, .. } => {
+            let o = read_reg_origin(src, vorig, porig)
+            origin_touch_all(o, mut lives, pos)
+            origin_escape_all(o, mut escaped)
+            note_spill_op_gpr(src, has_gm, gm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VBin { dst, lhs, rhs, .. } => {
+            note_spill_op_fpr(lhs, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(rhs, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VFma { dst, mul_l, mul_r, add, .. } => {
+            note_spill_op_fpr(mul_l, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(mul_r, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(add, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VSwizzle { dst, src, table } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(table, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VShrImm { dst, src, .. } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_fpr(dst, has_fm, fm, mut lives, pos)
+        }
+        MInst.VReduceAdd { dst, src, .. } => {
+            note_spill_op_fpr(src, has_fm, fm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
         MInst.Nop => (),
+        _ => (),
     }
 }
 
@@ -1597,6 +1749,8 @@ priv struct MInterval {
     priv weight: u64 = 0
     priv hint_vreg: u32 = NO_SLOT
     priv hint_ok: bool = false
+    /// A 128-bit NEON value: restricted register pools and 16-byte spill slots.
+    priv is_vec: bool = false
 }
 
 /// Per-virtual-register first/last position, def/use order, call positions, and block edges.
@@ -1620,6 +1774,8 @@ priv struct RegScan {
     priv weight_f: Vec<u64> = []
     priv cur_w: u64 = 1
     priv movs: Vec<(u32, u32)> = []
+    /// Per-FPR-virtual `is_vec` flag: set when any `MInst.V*` defines or uses it.
+    priv is_vec_f: Vec<bool> = []
 }
 
 /// The virtual-to-physical answer for one register class: `phys[vreg]` when `slot[vreg]` is
@@ -1677,6 +1833,24 @@ priv fn fpr_use(mut s: RegScan, r: MFReg, pos: u32) {
     }
 }
 
+/// Marks one FPR virtual as a 128-bit vector value in the scan.
+priv fn vec_mark(mut s: RegScan, r: MFReg) {
+    if r is MFReg.Virt { id } {
+        let i = id.to_u64()
+        if i < s.is_vec_f.len() { s.is_vec_f[i] = true }
+    }
+}
+
+priv fn vec_def(mut s: RegScan, r: MFReg, pos: u32) {
+    vec_mark(mut s, r)
+    fpr_def(mut s, r, pos)
+}
+
+priv fn vec_use(mut s: RegScan, r: MFReg, pos: u32) {
+    vec_mark(mut s, r)
+    fpr_use(mut s, r, pos)
+}
+
 priv fn record_back_edge(mut s: RegScan, base: Vec<u32>, b: u64, target: u32, at_term: u32) {
     if target.to_u64() <= b { s.backs.push((base[target.to_u64()], at_term)) }
 }
@@ -1692,6 +1866,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         lo_f: Vec.filled(nf, std.u32.MAX), hi_f: Vec.filled(nf, 0u32), seen_f: Vec.filled(nf, false),
         defs_f: Vec.filled(nf, 0u32), first_def_f: Vec.filled(nf, std.u32.MAX), first_use_f: Vec.filled(nf, std.u32.MAX),
         weight: Vec.filled(nv, 0u64), weight_f: Vec.filled(nf, 0u64),
+        is_vec_f: Vec.filled(nf, false),
     }
     let depths = block_loop_depths(f)
     let block_starts: Vec<u32> = Vec.with_capacity(f.blocks.len())
@@ -1811,6 +1986,52 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 MInst.FStore { src, base, .. } => {
                     fpr_use(mut s, src, at)
                     gpr_use(mut s, base, at)
+                }
+                MInst.VLoad { dst, base, .. } => {
+                    vec_def(mut s, dst, at)
+                    gpr_use(mut s, base, at)
+                }
+                MInst.VStore { src, base, .. } => {
+                    vec_use(mut s, src, at)
+                    gpr_use(mut s, base, at)
+                }
+                MInst.VLoadSlot { dst, .. } => vec_def(mut s, dst, at)
+                MInst.VStoreSlot { src, .. } => vec_use(mut s, src, at)
+                MInst.VMov { dst, src } => {
+                    vec_def(mut s, dst, at)
+                    vec_use(mut s, src, at)
+                }
+                MInst.VDup { dst, src, .. } => {
+                    vec_def(mut s, dst, at)
+                    gpr_use(mut s, src, at)
+                }
+                MInst.VBin { dst, lhs, rhs, .. } => {
+                    vec_def(mut s, dst, at)
+                    vec_use(mut s, lhs, at)
+                    vec_use(mut s, rhs, at)
+                }
+                MInst.VFma { dst, mul_l, mul_r, add, .. } => {
+                    vec_def(mut s, dst, at)
+                    vec_use(mut s, mul_l, at)
+                    vec_use(mut s, mul_r, at)
+                    vec_use(mut s, add, at)
+                }
+                MInst.VSwizzle { dst, src, table } => {
+                    vec_def(mut s, dst, at)
+                    vec_use(mut s, src, at)
+                    vec_use(mut s, table, at)
+                }
+                MInst.VShrImm { dst, src, .. } => {
+                    vec_def(mut s, dst, at)
+                    vec_use(mut s, src, at)
+                }
+                MInst.VReduceAdd { dst, src, .. } => {
+                    gpr_def(mut s, dst, at)
+                    vec_use(mut s, src, at)
+                }
+                MInst.VMovemask { dst, src, .. } => {
+                    gpr_def(mut s, dst, at)
+                    vec_use(mut s, src, at)
                 }
                 MInst.Nop => ()
             }
@@ -1958,7 +2179,8 @@ priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
         if s.seen_f[v] {
             let crosses = has_call_between(s.calls, s.lo_f[v], s.hi_f[v])
             let w = if v < s.weight_f.len() { s.weight_f[v] } else { 0u64 }
-            out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w })
+            let is_vec = v < s.is_vec_f.len() && s.is_vec_f[v]
+            out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w, is_vec: is_vec })
         }
     }
     out
@@ -2098,7 +2320,12 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             }
         }
         if coalesced { continue }
-        let got: Option<u32> = pick_free(free, caller, callee, ivs[i].crosses)
+        let got: Option<u32> = if ivs[i].is_vec {
+            // Vec intervals: V16..V28 when crossing a call, plus V0..V7 when not.
+            pick_free(free, VEC_ANY_FPRS, VEC_CROSS_FPRS, ivs[i].crosses)
+        } else {
+            pick_free(free, caller, callee, ivs[i].crosses)
+        }
         if got is Option.Some { value } {
             ivs[i].phys = value
             free[value.to_u64()] = false
@@ -2110,7 +2337,7 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             let worst_w = ivs[i].weight
             for k in 0..active.len() {
                 let cand = active[k]
-                if ivs[i].crosses && !reg_in_pool(ivs[cand].phys, callee) { continue }
+                if ivs[i].crosses && !(if ivs[i].is_vec { reg_in_pool(ivs[cand].phys, VEC_CROSS_FPRS) } else { reg_in_pool(ivs[cand].phys, callee) }) { continue }
                 if ivs[cand].weight < worst_w || (ivs[cand].weight == worst_w && ivs[cand].end > worst_end) {
                     worst_w = ivs[cand].weight
                     worst_end = ivs[cand].end
@@ -2143,12 +2370,14 @@ priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>) -> Reg
     let m = RegMap { phys: Vec.filled(count, 0u32), slot: Vec.filled(count, NO_SLOT) }
     let spill_sid: Vec<u32> = []
     let spill_end: Vec<u32> = []
+    let spill_sz: Vec<u64> = []
     for i in 0..ivs.len() {
         let at = ivs[i].vreg.to_u64()
         if ivs[i].spill {
+            let need_sz = if ivs[i].is_vec { 16 } else { 8 }
             let found: u64 = spill_end.len()
             for j in 0..spill_end.len() {
-                if spill_end[j] < ivs[i].start {
+                if spill_end[j] < ivs[i].start && spill_sz[j] >= need_sz {
                     found = j
                     break
                 }
@@ -2158,9 +2387,10 @@ priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>) -> Reg
                 spill_sid[found]
             } else {
                 let id = slots.len().to_u32()
-                slots.push(MSlot { id, size: 8, align: 8, offset: 0 })
+                slots.push(MSlot { id, size: need_sz, align: need_sz, offset: 0 })
                 spill_sid.push(id)
                 spill_end.push(ivs[i].end)
+                spill_sz.push(need_sz)
                 id
             }
             m.slot[at] = sid
@@ -2267,6 +2497,27 @@ priv fn fpr_store(m: RegMap, r: MFReg, is_f32: bool, mut out: RewriteBlock) {
         if s != NO_SLOT {
             out.push(MInst.FMovToGpr { dst: MReg.Phys { id: SCRATCH_GPR0 }, src: MFReg.Phys { id: SCRATCH_FPR0 }, is_f32: is_f32 })
             out.push(MInst.StoreSlot { width: width_of(is_f32), src: MReg.Phys { id: SCRATCH_GPR0 }, slot: s, offset: 0 })
+        }
+    }
+}
+
+/// A spilled vector reloads directly with `ldr q` into its scratch FPR:
+/// no GPR detour, because the slot is a full 16-byte NEON spill slot.
+priv fn vec_load(m: RegMap, r: MFReg, idx: u32, mut out: RewriteBlock) {
+    if r is MFReg.Virt { id } {
+        let s = m.slot[id.to_u64()]
+        if s != NO_SLOT {
+            out.push(MInst.VLoadSlot { dst: MFReg.Phys { id: fpr_scratch(idx) }, slot: s, offset: 0 })
+        }
+    }
+}
+
+/// A spilled vector stores back directly with `str q` from its scratch FPR.
+priv fn vec_store(m: RegMap, r: MFReg, mut out: RewriteBlock) {
+    if r is MFReg.Virt { id } {
+        let s = m.slot[id.to_u64()]
+        if s != NO_SLOT {
+            out.push(MInst.VStoreSlot { src: MFReg.Phys { id: SCRATCH_FPR0 }, slot: s, offset: 0 })
         }
     }
 }
@@ -2444,6 +2695,68 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 gpr_load(gm, base, 0, mut out)
                 out.push(MInst.FStore { src: fpr_of(fm, src, 0), base: gpr_of(gm, base, 0), offset: offset, is_f32: is_f32 })
             }
+            MInst.VLoad { dst, base, offset } => {
+                gpr_load(gm, base, 0, mut out)
+                out.push(MInst.VLoad { dst: fpr_of(fm, dst, 0), base: gpr_of(gm, base, 0), offset: offset })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VStore { src, base, offset } => {
+                vec_load(fm, src, 0, mut out)
+                gpr_load(gm, base, 0, mut out)
+                out.push(MInst.VStore { src: fpr_of(fm, src, 0), base: gpr_of(gm, base, 0), offset: offset })
+            }
+            MInst.VLoadSlot { dst, slot, offset } => {
+                out.push(MInst.VLoadSlot { dst: fpr_of(fm, dst, 0), slot: slot, offset: offset })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VStoreSlot { src, slot, offset } => {
+                vec_load(fm, src, 0, mut out)
+                out.push(MInst.VStoreSlot { src: fpr_of(fm, src, 0), slot: slot, offset: offset })
+            }
+            MInst.VMov { dst, src } => {
+                vec_load(fm, src, 0, mut out)
+                out.push(MInst.VMov { dst: fpr_of(fm, dst, 0), src: fpr_of(fm, src, 0) })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VDup { dst, src, lane } => {
+                gpr_load(gm, src, 0, mut out)
+                out.push(MInst.VDup { dst: fpr_of(fm, dst, 0), src: gpr_of(gm, src, 0), lane: lane })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VBin { op, lane, dst, lhs, rhs } => {
+                vec_load(fm, lhs, 0, mut out)
+                vec_load(fm, rhs, 1, mut out)
+                out.push(MInst.VBin { op: op, lane: lane, dst: fpr_of(fm, dst, 0), lhs: fpr_of(fm, lhs, 0), rhs: fpr_of(fm, rhs, 1) })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VFma { lane, dst, mul_l, mul_r, add } => {
+                vec_load(fm, mul_l, 0, mut out)
+                vec_load(fm, mul_r, 1, mut out)
+                vec_load(fm, add, 2, mut out)
+                out.push(MInst.VFma { lane: lane, dst: fpr_of(fm, dst, 0), mul_l: fpr_of(fm, mul_l, 0), mul_r: fpr_of(fm, mul_r, 1), add: fpr_of(fm, add, 2) })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VSwizzle { dst, src, table } => {
+                vec_load(fm, src, 0, mut out)
+                vec_load(fm, table, 1, mut out)
+                out.push(MInst.VSwizzle { dst: fpr_of(fm, dst, 0), src: fpr_of(fm, src, 0), table: fpr_of(fm, table, 1) })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VShrImm { dst, src, lane, shift } => {
+                vec_load(fm, src, 0, mut out)
+                out.push(MInst.VShrImm { dst: fpr_of(fm, dst, 0), src: fpr_of(fm, src, 0), lane: lane, shift: shift })
+                vec_store(fm, dst, mut out)
+            }
+            MInst.VMovemask { dst, src, lane } => {
+                vec_load(fm, src, 0, mut out)
+                out.push(MInst.VMovemask { dst: gpr_of(gm, dst, 0), src: fpr_of(fm, src, 0), lane: lane })
+                gpr_store(gm, dst, mut out)
+            }
+            MInst.VReduceAdd { dst, src, lane } => {
+                vec_load(fm, src, 0, mut out)
+                out.push(MInst.VReduceAdd { dst: gpr_of(gm, dst, 0), src: fpr_of(fm, src, 0), lane: lane })
+                gpr_store(gm, dst, mut out)
+            }
             MInst.Nop => out.push(MInst.Nop)
         }
     }
@@ -2518,6 +2831,19 @@ priv fn check_fpr(f: MirFunc, r: MFReg, post_ra: bool) fails { MirVerifyError } 
     match r {
         MFReg.Phys { id } => if id >= 32 { fail verify_bad(f, "invalid physical FPR $id") }
         MFReg.Virt { .. } => if post_ra { fail verify_bad(f, "a virtual FPR survived register allocation") }
+    }
+}
+
+/// A post-allocation vector operand must be physical and must not sit in
+/// `V8..V15` (AAPCS64 preserves only their low 64 bits across calls).
+priv fn check_vec_fpr(f: MirFunc, r: MFReg, post_ra: bool) fails { MirVerifyError } {
+    check_fpr(f, r, post_ra)?
+    if post_ra {
+        if r is MFReg.Phys { id } {
+            if id >= 8 && id <= 15 {
+                fail verify_bad(f, "a 128-bit vector lives in V8..V15, whose high half a call does not preserve")
+            }
+        }
     }
 }
 
@@ -2664,6 +2990,58 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                 MInst.FStore { src, base, .. } => {
                     check_fpr(f, src, post_ra)?
                     check_gpr(f, base, post_ra)?
+                }
+                MInst.VLoad { dst, base, .. } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_gpr(f, base, post_ra)?
+                }
+                MInst.VStore { src, base, .. } => {
+                    check_vec_fpr(f, src, post_ra)?
+                    check_gpr(f, base, post_ra)?
+                }
+                MInst.VLoadSlot { dst, slot, .. } => {
+                    check_slot(f, slot)?
+                    check_vec_fpr(f, dst, post_ra)?
+                }
+                MInst.VStoreSlot { src, slot, .. } => {
+                    check_slot(f, slot)?
+                    check_vec_fpr(f, src, post_ra)?
+                }
+                MInst.VMov { dst, src } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_vec_fpr(f, src, post_ra)?
+                }
+                MInst.VDup { dst, src, .. } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_gpr(f, src, post_ra)?
+                }
+                MInst.VBin { dst, lhs, rhs, .. } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_vec_fpr(f, lhs, post_ra)?
+                    check_vec_fpr(f, rhs, post_ra)?
+                }
+                MInst.VFma { dst, mul_l, mul_r, add, .. } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_vec_fpr(f, mul_l, post_ra)?
+                    check_vec_fpr(f, mul_r, post_ra)?
+                    check_vec_fpr(f, add, post_ra)?
+                }
+                MInst.VSwizzle { dst, src, table } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_vec_fpr(f, src, post_ra)?
+                    check_vec_fpr(f, table, post_ra)?
+                }
+                MInst.VShrImm { dst, src, .. } => {
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_vec_fpr(f, src, post_ra)?
+                }
+                MInst.VMovemask { dst, src, .. } => {
+                    check_gpr(f, dst, post_ra)?
+                    check_vec_fpr(f, src, post_ra)?
+                }
+                MInst.VReduceAdd { dst, src, .. } => {
+                    check_gpr(f, dst, post_ra)?
+                    check_vec_fpr(f, src, post_ra)?
                 }
                 MInst.Nop => ()
             }
