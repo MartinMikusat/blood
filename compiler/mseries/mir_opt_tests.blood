@@ -556,6 +556,126 @@ test "mir_opt keeps CSet when a successor reads its result" {
     verify_mir(f, false)?
 }
 
+test "mir_opt fuses CSet and CmpRI zero into CSel across an add" {
+    for polarity in [MCond.Ne, MCond.Eq] {
+        let f = mir_opt_t_func("cset_csel")
+        f.next_vreg = 1
+        let c = MReg.Virt { id: 0 }
+        f.blocks.push(mir_opt_t_block(0, [
+            MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+            MInst.CSet { dst: c, cond: MCond.Lo },
+            MInst.AluRI { op: .Add, dst: MReg.Phys { id: 2 }, lhs: MReg.Phys { id: 4 }, imm: 1 },
+            MInst.CmpRI { lhs: c, imm: 0 },
+            MInst.CSel {
+                dst: MReg.Phys { id: 3 }, cond: polarity,
+                lhs: MReg.Phys { id: 5 }, rhs: MReg.Phys { id: 6 },
+            },
+        ], MTerm.Ret))
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        assert stats.cbz_folded == 1
+        assert f.blocks[0].insts[0] is MInst.CmpRR { .. }
+        assert f.blocks[0].insts[1] is MInst.Nop
+        assert f.blocks[0].insts[2] is MInst.AluRI { .. }
+        assert f.blocks[0].insts[3] is MInst.Nop
+        assert f.blocks[0].insts[4] is MInst.CSel { lhs: .Phys { id: 5 }, rhs: .Phys { id: 6 }, .. }
+        if polarity is MCond.Ne { assert f.blocks[0].insts[4] is MInst.CSel { cond: .Lo, .. } }
+        else { assert f.blocks[0].insts[4] is MInst.CSel { cond: .Hs, .. } }
+    }
+}
+
+test "mir_opt keeps CSet when flags are clobbered before CmpRI zero" {
+    let f = mir_opt_t_func("cset_csel_clobber")
+    f.next_vreg = 1
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.CSet { dst: c, cond: MCond.Lo },
+        MInst.CmpRI { lhs: MReg.Phys { id: 4 }, imm: 1 },
+        MInst.CmpRI { lhs: c, imm: 0 },
+        MInst.CSel {
+            dst: MReg.Phys { id: 3 }, cond: MCond.Ne,
+            lhs: MReg.Phys { id: 5 }, rhs: MReg.Phys { id: 6 },
+        },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 0
+    assert f.blocks[0].insts[1] is MInst.CSet { .. }
+    assert f.blocks[0].insts[3] is MInst.CmpRI { .. }
+    assert f.blocks[0].insts[4] is MInst.CSel { cond: .Ne, .. }
+}
+
+test "mir_opt keeps CSet when a later CSel reads the zero-test flags" {
+    let f = mir_opt_t_func("cset_csel_later")
+    f.next_vreg = 1
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.CSet { dst: c, cond: MCond.Lo },
+        MInst.CmpRI { lhs: c, imm: 0 },
+        MInst.CSel {
+            dst: MReg.Phys { id: 3 }, cond: MCond.Ne,
+            lhs: MReg.Phys { id: 5 }, rhs: MReg.Phys { id: 6 },
+        },
+        MInst.CSel {
+            dst: MReg.Phys { id: 7 }, cond: MCond.Eq,
+            lhs: MReg.Phys { id: 8 }, rhs: MReg.Phys { id: 9 },
+        },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 0
+    assert f.blocks[0].insts[1] is MInst.CSet { .. }
+    assert f.blocks[0].insts[2] is MInst.CmpRI { .. }
+    assert f.blocks[0].insts[3] is MInst.CSel { cond: .Ne, .. }
+    assert f.blocks[0].insts[4] is MInst.CSel { cond: .Eq, .. }
+}
+
+test "mir_opt collapses identical overwritten stores in a block" {
+    let f = mir_opt_t_func("dedup_store")
+    let w9 = MReg.Phys { id: 9 }
+    let base = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Store { width: .B1, src: w9, base: base, offset: 40 },
+        MInst.Store { width: .B1, src: w9, base: base, offset: 40 },
+        MInst.Store { width: .B1, src: w9, base: base, offset: 40 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 2
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.Store { width: .B1, offset: 40, .. }
+    verify_mir(f, true)?
+}
+
+test "mir_opt keeps stores separated by a load or base write" {
+    let f = mir_opt_t_func("keep_store_load")
+    let src = MReg.Phys { id: 9 }
+    let dst = MReg.Phys { id: 10 }
+    let base = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+        MInst.Load { width: .B1, dst: dst, base: base, offset: 40 },
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 0
+    assert f.blocks[0].insts.len() == 3
+
+    let g = mir_opt_t_func("keep_store_base")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+        MInst.AluRI { op: .Add, dst: base, lhs: base, imm: 8 },
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut stats2)
+    assert stats2.dead_insts_removed == 0
+    assert g.blocks[0].insts.len() == 3
+}
+
 test "mir_opt threads jumps after eliminating redundant moves" {
     let f = mir_opt_t_func("thread_jump")
     let x = MReg.Phys { id: 0 }

@@ -1962,3 +1962,213 @@ priv fn optp_t_counted_sum_loop(limit: u64) -> SsaFunc {
         next_val: 10
     }
 }
+
+// ---------- narrowed bounds and unsigned underflow proving ----------
+
+priv fn optp_t2_count_bounds(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.BoundsCheck { .. } && inst.facts.proved_bounds { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn optp_t2_nowrap(f: SsaFunc, id: u32) -> bool {
+    let want = SsaVal { id: id }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == want { return inst.facts.no_wrap }
+            }
+        }
+    }
+    false
+}
+
+/// `len < 9` guard (optional), a `pos < len - guard_k` guard, then the three
+/// `b2s_word_bounds` checks: `7 < len` and `pos < len - 7`.
+priv fn optp_t2_sub_bounds(has_len_guard: bool, guard_k: u64) -> SsaFunc {
+    let len = SsaVal { id: 0 }
+    let pos = SsaVal { id: 1 }
+    let c9 = SsaVal { id: 2 }
+    let len_lt_9 = SsaVal { id: 3 }
+    let ck = SsaVal { id: 4 }
+    let sub_k = SsaVal { id: 5 }
+    let pos_lt_sub = SsaVal { id: 6 }
+    let c7 = SsaVal { id: 7 }
+    let sub_7 = SsaVal { id: 8 }
+    let entry_insts: Vec<SsaInst> = [
+        optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 9 })
+    ]
+    if has_len_guard {
+        entry_insts.push(optp_t_inst(3, SsaTy.Bool, SsaOp.Bin {
+            op: SsaBinOp.LtU, lhs: len, rhs: c9
+        }))
+    }
+    let entry_term = if has_len_guard {
+        SsaTerm.Branch {
+            cond: len_lt_9,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    } else {
+        SsaTerm.Jump { target: SsaBlockId { id: 2 }, args: [] }
+    }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: entry_insts,
+        term: entry_term
+    }
+    let guard = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(4, SsaTy.U64, SsaOp.ConstInt { val: guard_k }),
+            optp_t_inst(5, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Sub, lhs: len, rhs: ck }),
+            optp_t_inst(6, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: pos, rhs: sub_k })
+        ],
+        term: SsaTerm.Branch {
+            cond: pos_lt_sub,
+            then_bb: SsaBlockId { id: 3 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 1 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [
+            optp_t_inst(7, SsaTy.U64, SsaOp.ConstInt { val: 7 }),
+            optp_t_inst(8, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Sub, lhs: len, rhs: c7 }),
+            optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: pos, len: sub_7, site: 0 }),
+            optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: c7, len: len, site: 0 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(pos) }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(len) }
+    }
+    SsaFunc {
+        name: "sub_bounds",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: len, ty: SsaTy.U64 }, SsaBlockParam { val: pos, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, exit, guard, body],
+        next_val: 9
+    }
+}
+
+test "mseries prove narrowed sub bounds from le lower bound" {
+    let f = optp_t2_sub_bounds(true, 8)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 2
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries prove sub bounds rejects smaller slack" {
+    // `pos < len - 3` cannot bound `pos < len - 7`.
+    let f = optp_t2_sub_bounds(true, 3)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 1
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries prove sub bounds needs no-underflow proof" {
+    // Without `len < 9` nothing proves `8 <= len`, so `len - 8` may wrap.
+    let f = optp_t2_sub_bounds(false, 8)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 0
+    verify_ssa_func(f.clone(), true)?
+}
+
+/// `len < 9` in the then arm, with unsigned `CheckedSub` in both directions,
+/// so only `c9 <= len` (from the else edge) and `len <= c9` (from the strict
+/// guard) may be proved.
+priv fn optp_t2_checkedsub() -> SsaFunc {
+    let len = SsaVal { id: 0 }
+    let c9 = SsaVal { id: 1 }
+    let cond = SsaVal { id: 2 }
+    let then_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            optp_t_inst(3, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: c9, rhs: len, signed: false, site: 0
+            }),
+            optp_t_inst(4, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: len, rhs: c9, signed: false, site: 0
+            })
+        ],
+        term: SsaTerm.Return { val: Option.Some(c9) }
+    }
+    let else_block = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(5, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: c9, rhs: len, signed: false, site: 0
+            }),
+            optp_t_inst(6, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: len, rhs: c9, signed: false, site: 0
+            })
+        ],
+        term: SsaTerm.Return { val: Option.Some(len) }
+    }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 9 }),
+            optp_t_inst(2, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: len, rhs: c9 })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    SsaFunc {
+        name: "checkedsub_facts",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: len, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, then_block, else_block],
+        next_val: 7
+    }
+}
+
+test "mseries prove unsigned checked_sub no_wrap from comparisons" {
+    let f = optp_t2_checkedsub()
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    // `len < 9` (strict guard) gives `len <= 9 - 1`; `9 <= len` on the else edge.
+    assert optp_t2_nowrap(f.clone(), 3)
+    assert optp_t2_nowrap(f.clone(), 6)
+    // The reversed operands are not implied by either edge.
+    assert optp_t2_nowrap(f.clone(), 4) == false
+    assert optp_t2_nowrap(f.clone(), 5) == false
+    verify_ssa_func(f.clone(), true)?
+}

@@ -100,7 +100,8 @@ priv fn sets_compare_flags(inst: MInst) -> bool {
 
 priv fn mir_opt_preserves_flags(inst: MInst) -> bool {
     match inst {
-        .Mov | .AluShift | .VMov | .FUnary { op: .FMov, .. } => true
+        .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary | .VMov | .Nop
+        | .FUnary { op: .FMov, .. } => true
         _ => false
     }
 }
@@ -135,6 +136,165 @@ priv fn fuse_cset(mut block: MBlock, uses: Vec<u64>) {
         k += 1
     }
     block.insts.truncate(n - 1)
+}
+
+priv fn mir_opt_reads_reg(inst: MInst, r: MReg) -> bool {
+    match inst {
+        MInst.Mov { src, .. } => src == r,
+        MInst.AluRR { lhs, rhs, .. } | MInst.AluShift { lhs, rhs, .. } => lhs == r || rhs == r,
+        MInst.MSub { mul_l, mul_r, sub_from, .. } => mul_l == r || mul_r == r || sub_from == r,
+        MInst.AluRI { lhs, .. } => lhs == r,
+        MInst.Unary { src, .. } => src == r,
+        MInst.CmpRR { lhs, rhs } => lhs == r || rhs == r,
+        MInst.CmpRI { lhs, .. } => lhs == r,
+        MInst.CSel { lhs, rhs, .. } => lhs == r || rhs == r,
+        MInst.LoadIdx { base, idx, .. } => base == r || idx == r,
+        MInst.StoreIdx { src, base, idx, .. } => src == r || base == r || idx == r,
+        .AtomicLoad { addr, .. } => addr == r,
+        .AtomicStore { addr, val, .. } => addr == r || val == r,
+        .AtomicAdd { addr, delta, .. } => addr == r || delta == r,
+        MInst.Load { base, .. } => base == r,
+        MInst.Store { src, base, .. } => src == r || base == r,
+        MInst.StoreSlot { src, .. } => src == r,
+        MInst.CallIndirect { target, .. } => target == r,
+        MInst.FMovFromGpr { src, .. } => src == r,
+        MInst.SCvtF { src, .. } => src == r,
+        MInst.FLoad { base, .. } | MInst.FStore { base, .. } |
+        MInst.VLoad { base, .. } | MInst.VStore { base, .. } => base == r,
+        MInst.FLoadIdx { base, idx, .. } | MInst.FStoreIdx { base, idx, .. } |
+        MInst.VLoadIdx { base, idx, .. } | MInst.VStoreIdx { base, idx, .. } => base == r || idx == r,
+        MInst.VDup { src, .. } => src == r,
+        _ => false,
+    }
+}
+
+// Removing CmpRI(tmp, 0) hands the select the original compare flags. That is
+// only sound when nothing after the select reads the zero-test flags first.
+priv fn flags_live_after(insts: Vec<MInst>, at: u64, term: MTerm) -> bool {
+    for j in (at + 1)..insts.len() {
+        match insts[j] {
+            .CSet | .CSel => return true,
+            .CmpRR | .CmpRI | .FCmp | .CallDirect | .CallIndirect => return false,
+            _ => ()
+        }
+    }
+    term is .BrCond
+}
+
+// Cmp + CSet(cond, tmp) + ... + CmpRI(tmp, 0) + CSel(ne/eq, t, f) selects
+// directly on the original compare flags, dropping the boolean materialization
+// and the redundant zero test.
+priv fn fuse_cset_csel(mut block: MBlock, uses: Vec<u64>, mut stats: MirOptStats) {
+    let n = block.insts.len()
+    if n < 4 { return }
+    let i = 1
+    while i < n {
+        let .CSet { dst, cond } = block.insts[i] else {
+            i += 1
+            continue
+        }
+        let .Virt { id } = dst else {
+            i += 1
+            continue
+        }
+        if id.to_u64() >= uses.len() || uses[id.to_u64()] != 1 {
+            i += 1
+            continue
+        }
+        let p = i
+        while p > 0 && block.insts[p - 1] is .Nop { p -= 1 }
+        if p == 0 || !sets_compare_flags(block.insts[p - 1]) {
+            i += 1
+            continue
+        }
+        let cmp_at = n
+        let k = i + 1
+        while k < n {
+            let cur = block.insts[k]
+            if cur is MInst.CmpRI { lhs, imm } && lhs == dst && imm == 0 {
+                cmp_at = k
+                break
+            }
+            if !mir_opt_preserves_flags(cur) { break }
+            if mir_opt_reads_reg(cur, dst) || mir_opt_writes_dst(cur, dst) { break }
+            k += 1
+        }
+        if cmp_at >= n {
+            i += 1
+            continue
+        }
+        let sel_at = n
+        let m = cmp_at + 1
+        while m < n {
+            let cur = block.insts[m]
+            if cur is MInst.CSel { .. } {
+                sel_at = m
+                break
+            }
+            if !mir_opt_preserves_flags(cur) { break }
+            if mir_opt_reads_reg(cur, dst) || mir_opt_writes_dst(cur, dst) { break }
+            m += 1
+        }
+        if sel_at >= n {
+            i += 1
+            continue
+        }
+        let .CSel { dst: sel_dst, cond: sel_cond, lhs: tval, rhs: fval } = block.insts[sel_at] else {
+            i += 1
+            continue
+        }
+        if (sel_cond != MCond.Ne && sel_cond != MCond.Eq) || tval == dst || fval == dst {
+            i += 1
+            continue
+        }
+        if flags_live_after(block.insts, sel_at, block.term) {
+            i += 1
+            continue
+        }
+        let new_cond = if sel_cond == MCond.Ne { cond } else { mir_invert_cond(cond) }
+        block.insts[sel_at] = MInst.CSel { dst: sel_dst, cond: new_cond, lhs: tval, rhs: fval }
+        block.insts[i] = MInst.Nop
+        block.insts[cmp_at] = MInst.Nop
+        stats.cbz_folded += 1
+        i = sel_at + 1
+    }
+}
+
+// A store overwritten by an identical-width store to the same address with no
+// intervening memory access or base-register write is dead.
+priv fn dedup_same_stores(mut block: MBlock, mut stats: MirOptStats) {
+    let n = block.insts.len()
+    if n < 2 { return }
+    let has_prev = false
+    let prev_i = 0u64
+    let prev_w = MWidth.B8
+    let prev_base = MReg.Phys { id: 0 }
+    let prev_off = 0i64
+    for i in 0..n {
+        let inst = block.insts[i]
+        if inst is MInst.Store { width, base, offset, .. } {
+            if has_prev && prev_w == width && prev_base == base && prev_off == offset {
+                block.insts[prev_i] = MInst.Nop
+                stats.dead_insts_removed += 1
+            }
+            has_prev = true
+            prev_i = i
+            prev_w = width
+            prev_base = base
+            prev_off = offset
+            continue
+        }
+        match inst {
+            .Nop => ()
+            .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary
+            | .CmpRR | .CmpRI | .CSet | .CSel
+            | .FAlu | .FUnary | .FMovFromGpr | .FMovToGpr | .SCvtF | .FCvtToInt | .FCmp
+            | .VMov | .VDup | .VBin | .VFma | .VSwizzle | .VShrImm => {
+                if has_prev && mir_opt_writes_dst(inst, prev_base) { has_prev = false }
+            }
+            _ => { has_prev = false }
+        }
+    }
 }
 
 // Only consume a use when we can encode its replacement. A constant can feed
@@ -1315,6 +1475,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
         let branch = f.blocks[b].term is .BrCond
         fuse_adjacent(mut f.blocks[b].insts, live_writes, live_uses, branch, mut stats)
         fuse_cset(mut f.blocks[b], live_uses)
+        fuse_cset_csel(mut f.blocks[b], live_uses, mut stats)
     }
     if has_division { lower_constant_divisions(mut f, has_imm, immv, mut live_uses) }
 }
@@ -1929,6 +2090,7 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
     let n = f.blocks.len()
     for b in 0..n {
         let term = f.blocks[b].term
+        dedup_same_stores(mut f.blocks[b], mut stats)
         clean_allocated_block(mut f.blocks[b].insts, mut stats, term)
     }
     if n > 1 {

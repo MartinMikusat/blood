@@ -101,7 +101,7 @@ priv struct MsEdgeSummary {
 }
 
 /// Same reachability walk as [[ms_live_mask]], over [[MsEdgeSummary]]s only.
-priv fn ms_live_mask_edges(summaries: Vec<MsEdgeSummary>, entry_sym: str) -> Vec<bool> {
+priv fn ms_live_mask_edges(move summaries: Vec<MsEdgeSummary>, entry_sym: str) -> Vec<bool> {
     let name_to_idx = Map.with_capacity<str, u64>(summaries.len())
     let live: Vec<bool> = Vec.filled(summaries.len(), false)
     let work: Vec<u64> = []
@@ -368,10 +368,15 @@ priv fn ms_func_to_mir(move f: SsaFunc, optimize: bool, pre_opted: bool, defined
         for inst in b.insts {
             match inst.op {
                 SsaOp.Call { sym, .. } => {
-                    edges.push(sym.clone())
-                    if defined.lookup_str(sym) is .None { calls.push(sym.clone()) }
+                    if defined.lookup_str(sym) is .Some {
+                        edges.push(sym.clone())
+                    } else {
+                        calls.push(sym.clone())
+                    }
                 }
-                SsaOp.ConstSymAddr { sym } => edges.push(sym.clone()),
+                SsaOp.ConstSymAddr { sym } => {
+                    if defined.lookup_str(sym) is .Some { edges.push(sym.clone()) }
+                }
                 _ => ()
             }
         }
@@ -429,44 +434,54 @@ priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, b
 
 priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
     mut stats: SsaOptStats, mut call_syms: Vec<str>, mut mir_stats: MirOptStats, mut fn_count_live: u64) -> Vec<MachoFunc> fails { MSeriesBuildError } {
-    let chunk = ms_chunk_size(funcs.len())
-    let weights: Vec<u64> = Vec.with_capacity(funcs.len())
-    for f in funcs { weights.push(ms_func_weight(f)) }
-    let order = ms_balanced_order(weights, chunk)
-    let jobs: Vec<MsEmitJob> = Vec.filled(funcs.len(), MsEmitJob {})
-    let fi: u64 = 0
-    for f in move funcs {
-        let slot = order[fi]
-        jobs[slot].func = Option.Some(f)
-        jobs[slot].pre_opted = pre_opted[fi]
-        jobs[slot].orig_idx = fi
-        fi += 1
-    }
-    let all: [MsEmitJob] = jobs.view_of_mut()
-    if chunk > 0 {
-        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-            std.tasks.par_for_chunks_mut<MsEmitJob>(mut all, chunk, |_c: u64, mut part: [MsEmitJob]| -> () {
-                ms_emit_chunk(mut part, optimize, defined)
-            })
+    let summaries: Vec<MsEdgeSummary> = Vec.filled(funcs.len(), MsEdgeSummary { name: "", exported: false, edges: [] })
+    let slots: Vec<MsEmitSlot> = Vec.filled(funcs.len(), MsEmitSlot.Empty)
+    // Pop from the tail to avoid shifting the remaining SSA. Restore source
+    // order before resolving cross-wave edges, imports and errors.
+    while !funcs.is_empty() {
+        let n = if funcs.len() < 4096 { funcs.len() } else { 4096 }
+        let base = funcs.len() - n
+        let chunk = ms_chunk_size(n)
+        let jobs: Vec<MsEmitJob> = Vec.filled(n, MsEmitJob {})
+        let slot_for: Vec<u64> = []
+        if chunk > 0 {
+            let weights: Vec<u64> = Vec.with_capacity(n)
+            for i in 0..n { weights.push(ms_func_weight(funcs[base + i])) }
+            let order = ms_balanced_order(weights, chunk)
+            // Invert the job-to-function permutation in the weight buffer.
+            slot_for = move weights
+            for slot in 0..n { slot_for[order[slot]] = slot }
         }
-    } else {
-        ms_emit_chunk(mut all, optimize, defined)
+        while funcs.len() > base {
+            let orig = funcs.len() - 1
+            let slot = if chunk > 0 { slot_for[orig - base] } else { orig - base }
+            let f = funcs.pop() ?? fail ms_build_fail("missing function to emit")
+            jobs[slot].func = Option.Some(move f)
+            jobs[slot].pre_opted = pre_opted[orig]
+            jobs[slot].orig_idx = orig
+        }
+        let all: [MsEmitJob] = jobs.view_of_mut()
+        if chunk > 0 {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<MsEmitJob>(mut all, chunk, |_c: u64, mut part: [MsEmitJob]| -> () {
+                    ms_emit_chunk(mut part, optimize, defined)
+                })
+            }
+        } else {
+            ms_emit_chunk(mut all, optimize, defined)
+        }
+        for job in move jobs {
+            let orig = job.orig_idx
+            match move job.summary {
+                Option.Some(sum) => { summaries[orig] = move sum }
+                Option.None => fail ms_build_fail("missing function edge summary")
+            }
+            slots[orig] = move job.output
+        }
     }
+    let _ = move funcs
     // The final pipeline can remove edges. Count every pass, but link only live results.
-    // Jobs no longer hold `SsaFunc`s (dropped during emission); reachability
-    // runs on the compact edge summaries only, in the original job order.
-    let n_jobs = jobs.len()
-    let summaries: Vec<MsEdgeSummary> = Vec.filled(n_jobs, MsEdgeSummary { name: "", exported: false, edges: [] })
-    let slots: Vec<MsEmitSlot> = Vec.filled(n_jobs, MsEmitSlot.Empty)
-    for job in move jobs {
-        let orig = job.orig_idx
-        match move job.summary {
-            Option.Some(sum) => { summaries[orig] = move sum }
-            Option.None => ()
-        }
-        slots[orig] = move job.output
-    }
-    let live = ms_live_mask_edges(summaries, entry_sym)
+    let live = ms_live_mask_edges(move summaries, entry_sym)
     for li in 0..live.len() {
         if live[li] { fn_count_live += 1 }
     }
@@ -577,12 +592,12 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
             macho_funcs.push(move f)
         }
     }
-    let macho_data: Vec<MachoData> = []
+    let macho_data: Vec<MachoData> = Vec.with_capacity(data_in.len() + rb.data.len())
     for d in move data_in {
         macho_data.push(MachoData { name: d.name, bytes: d.bytes, align: d.align, writable: d.writable })
     }
     for d in move rb.data { macho_data.push(move d) }
-    let macho_bss: Vec<MachoBss> = []
+    let macho_bss: Vec<MachoBss> = Vec.with_capacity(rb.bss.len() + h_bss.len())
     let bss_names = Map.with_capacity<str, bool>(rb.bss.len() + h_bss.len())
     for b in move rb.bss {
         bss_names.insert(b.name.clone(), true)
@@ -614,12 +629,14 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
         }
     }
     for sym in move call_syms {
-        if defined_names.lookup_str(sym) is Option.None && rb_names.lookup_str(sym) is Option.None && import_names.lookup_str(sym) is Option.None {
+        if rb_names.lookup_str(sym) is Option.None && import_names.lookup_str(sym) is Option.None {
             let ord: u32 = if has_ffi && ffi_set.lookup_str(sym) is .Some { 2 } else { 1 }
             imports.push(MachoImport { dylib_index: ord, name: sym.clone() })
             import_names.insert(sym, true)
         }
     }
+    let _ = move defined_names
+    let _ = move rb_names
     for imp in move rb.imports {
         if import_names.lookup_str(imp.name) is Option.None {
             import_names.insert(imp.name.clone(), true)
@@ -991,17 +1008,16 @@ pub fn build_closed_bundle_mseries_with_ffi(
     let phases = MSeriesPhaseStats {}
     let phase_mark = build_started
     let entry_unit = prog.units[entry_idx].id
-    let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
-    for i in 0..prog.consts.len() { const_by_hash.insert(prog.consts[i].baked.def, prog.consts[i].id) }
-    // Decode + consts + lower run in this scope so `env`, `rt_table`, the
-    // const rows and every `MsLowerJob` drop before emit/link starts, instead
-    // of their maps staying resident beside the `MachoFunc`s.
     let funcs: Vec<SsaFunc> = Vec.with_capacity(prog.units.len())
+    let unique_thunks: Vec<SsaFunc> = []
     let data: Vec<SsaData> = []
     let entry_sym = ""
     let ret_u8 = false
     let pre_stats = SsaOptStats {}
+    // Release the lowering environment and lookup tables before optimizing thunks.
     {
+    let const_by_hash = Map.with_capacity<blood.Hash, blood.link.UnitId>(prog.consts.len())
+    for i in 0..prog.consts.len() { const_by_hash.insert(prog.consts[i].baked.def, prog.consts[i].id) }
     let (env, rt_table) = ms_build_env(prog, const_by_hash)?
     phases.decode_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()
@@ -1040,7 +1056,6 @@ pub fn build_closed_bundle_mseries_with_ffi(
     let wave_size: u64 = 8192
     let total_units = prog.units.len()
     let seen_thunks = Map.with_capacity<str, bool>(total_units)
-    let unique_thunks: Vec<SsaFunc> = []
     let base: u64 = 0
     while base < total_units {
         let wave_len = if total_units - base < wave_size { total_units - base } else { wave_size }
@@ -1084,6 +1099,7 @@ pub fn build_closed_bundle_mseries_with_ffi(
         base += wave_len
     }
     phases.lower_ns = std.perf.now_ns() - phase_mark
+    }
     phase_mark = std.perf.now_ns()
     if optimize {
         // Unit functions were optimized inside `lower_ns`, so `opt_ns` covers
@@ -1094,7 +1110,6 @@ pub fn build_closed_bundle_mseries_with_ffi(
         phases.opt_ns = std.perf.now_ns() - opt_mark
     } else {
         for thunk in move unique_thunks { funcs.push(move thunk) }
-    }
     }
     let fn_count = funcs.len()
     let module = SsaModule { entry_sym, funcs, data, imports: [] }

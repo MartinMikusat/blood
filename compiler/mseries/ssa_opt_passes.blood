@@ -3054,8 +3054,106 @@ priv fn optp_le_holds(
     false
 }
 
-/// Proves `idx < len` directly, or through one dominating `<=` fact on either
-/// side: `idx <= m` with `m < len`, or `m <= len` with `idx`'s range below `m`'s.
+/// `rhs <= lhs` for an unsigned subtraction, from `lhs`'s range or from a
+/// dominating `<=`/`<` fact: `rhs <= c <= lhs`, or `rhs < c` with
+/// `c <= lhs`. Every fact and range here is unsigned, so the result is a
+/// real `rhs <= lhs` and the subtraction cannot wrap.
+priv fn optp_guarded_sub(
+    lhs: SsaVal,
+    rhs: SsaVal,
+    bi: u64,
+    tree: OptpDomTree,
+    guards: Vec<Option<(SsaVal, SsaVal)>>,
+    nearest: Vec<u64>,
+    le: Vec<Vec<(SsaVal, SsaVal)>>,
+    le_nearest: Vec<u64>,
+    ranges: Vec<OptpRange>,
+) -> bool {
+    if lhs == rhs { return true }
+    if optp_le_holds(rhs, lhs, bi, tree, le, le_nearest, ranges) { return true }
+    let cur = nearest[bi]
+    while cur < tree.n {
+        if guards[cur] is Option.Some(g) {
+            if g.0 == rhs && optp_le_holds(g.1, lhs, bi, tree, le, le_nearest, ranges) {
+                return true
+            }
+            if g.1 == lhs && optp_le_holds(rhs, g.0, bi, tree, le, le_nearest, ranges) {
+                return true
+            }
+        }
+        let up = tree.idom[cur]
+        if up >= tree.n { break }
+        cur = nearest[up]
+    }
+    false
+}
+
+/// A value defined by an unsigned `Sub`/`CheckedSub` with an exactly known
+/// constant right operand: `(base, k)` for `base - k`.
+priv fn optp_sub_of_const(
+    v: SsaVal,
+    def_code: Vec<u64>,
+    def_lhs: Vec<SsaVal>,
+    def_rhs: Vec<SsaVal>,
+    def_valid: Vec<bool>,
+    ranges: Vec<OptpRange>,
+) -> Option<(SsaVal, u64)> {
+    let vi = v.id.to_u64()
+    if vi >= def_code.len() || !def_valid[vi] { return Option.None }
+    if def_code[vi] != optp_bin_code(.Sub) { return Option.None }
+    let r = optp_range_of(ranges, def_rhs[vi])
+    if !optp_range_exact(r) { return Option.None }
+    Option.Some((def_lhs[vi], r.lo))
+}
+
+/// `k <= base` for the constant `k`, so `base - k` cannot wrap: from `base`'s
+/// own range, a dominating `<=` fact with a big enough left range, or a
+/// dominating strict guard `c < base` with `c + 1 >= k`.
+priv fn optp_const_le_val(
+    k: u64,
+    base: SsaVal,
+    bi: u64,
+    tree: OptpDomTree,
+    guards: Vec<Option<(SsaVal, SsaVal)>>,
+    nearest: Vec<u64>,
+    le: Vec<Vec<(SsaVal, SsaVal)>>,
+    le_nearest: Vec<u64>,
+    ranges: Vec<OptpRange>,
+) -> bool {
+    let br = optp_range_of(ranges, base)
+    if br.valid && br.lo >= k { return true }
+    let cur = le_nearest[bi]
+    while cur < tree.n {
+        for rel in le[cur] {
+            if rel.1 == base {
+                let lr = optp_range_of(ranges, rel.0)
+                if lr.valid && lr.lo >= k { return true }
+            }
+        }
+        let up = tree.idom[cur]
+        if up >= tree.n { break }
+        cur = le_nearest[up]
+    }
+    let g = nearest[bi]
+    while g < tree.n {
+        if guards[g] is Option.Some(gd) {
+            if gd.1 == base {
+                let gr = optp_range_of(ranges, gd.0)
+                if gr.valid && (k == 0 || gr.lo >= k - 1) { return true }
+            }
+        }
+        let up2 = tree.idom[g]
+        if up2 >= tree.n { break }
+        g = nearest[up2]
+    }
+    false
+}
+
+/// Proves `idx < len` directly, through one dominating `<=` fact on either
+/// side (`idx <= m` with `m < len`, or `m <= len` with `idx`'s range below
+/// `m`'s), or through a `len = base - k` definition: a dominating
+/// `idx < base - k2` (or `idx <= a < base - k2`) with `k2 >= k` gives
+/// `idx < base - k2 <= base - k = len` once `k2 <= base` rules out underflow.
 priv fn optp_bounds_proved(
     idx: SsaVal,
     len: SsaVal,
@@ -3066,6 +3164,10 @@ priv fn optp_bounds_proved(
     le: Vec<Vec<(SsaVal, SsaVal)>>,
     le_nearest: Vec<u64>,
     ranges: Vec<OptpRange>,
+    def_code: Vec<u64>,
+    def_lhs: Vec<SsaVal>,
+    def_rhs: Vec<SsaVal>,
+    def_valid: Vec<bool>,
 ) -> bool {
     if optp_lt_holds(idx, len, bi, tree, guards, nearest, le, le_nearest, ranges) { return true }
     let ir = optp_range_of(ranges, idx)
@@ -3081,6 +3183,30 @@ priv fn optp_bounds_proved(
             }
         }
         cur = le_nearest[tree.idom[cur]]
+    }
+    // `idx <= a` (or `idx < a`) with `a < base - k2 <= base - k = len`.
+    if optp_sub_of_const(len, def_code, def_lhs, def_rhs, def_valid, ranges) is Option.Some(ls) {
+        let base = ls.0
+        let k = ls.1
+        if optp_const_le_val(k, base, bi, tree, guards, nearest, le, le_nearest, ranges) {
+            let at = nearest[bi]
+            while at < tree.n {
+                if guards[at] is Option.Some(g) {
+                    if optp_sub_of_const(g.1, def_code, def_lhs, def_rhs, def_valid, ranges) is Option.Some(bs) {
+                        if bs.0 == base && bs.1 >= k
+                            && optp_const_le_val(bs.1, base, bi, tree, guards, nearest, le, le_nearest, ranges)
+                            && (g.0 == idx
+                                || optp_le_holds(idx, g.0, bi, tree, le, le_nearest, ranges)
+                                || optp_lt_holds(idx, g.0, bi, tree, guards, nearest, le, le_nearest, ranges)) {
+                            return true
+                        }
+                    }
+                }
+                let up = tree.idom[at]
+                if up >= tree.n { break }
+                at = nearest[up]
+            }
+        }
     }
     false
 }
@@ -3322,6 +3448,12 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                     def_code[di] = optp_bin_code(.Add)
                     def_lhs[di] = lhs
                     def_rhs[di] = rhs
+                    def_valid[di] = true
+                } else if di < size && inst.op is .CheckedSub { lhs, rhs, signed, .. } && !signed {
+                    def_code[di] = optp_bin_code(.Sub)
+                    def_lhs[di] = lhs
+                    def_rhs[di] = rhs
+                    def_valid[di] = true
                 }
             }
         }
@@ -3411,7 +3543,10 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             let proved = false
             match f.blocks[bi].insts[ii].op {
                 SsaOp.BoundsCheck { idx, len, .. } => {
-                    if !proved_bounds0 && optp_bounds_proved(idx, len, bi, tree, guards, nearest, le, le_nearest, ranges) {
+                    if !proved_bounds0 && optp_bounds_proved(
+                        idx, len, bi, tree, guards, nearest, le, le_nearest, ranges,
+                        def_code, def_lhs, def_rhs, def_valid,
+                    ) {
                         proved = true
                     }
                 }
@@ -3424,8 +3559,12 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                     }
                 }
                 SsaOp.CheckedSub { lhs, rhs, signed, .. } => {
-                    if !no_wrap0 && optp_checked_sub_ok(ty0, lhs, rhs, signed, ranges) {
-                        proved = true
+                    if !no_wrap0 {
+                        if optp_checked_sub_ok(ty0, lhs, rhs, signed, ranges) {
+                            proved = true
+                        } else if !signed && ty0 == SsaTy.U64 {
+                            proved = optp_guarded_sub(lhs, rhs, bi, tree, guards, nearest, le, le_nearest, ranges)
+                        }
                     }
                 }
                 _ => ()
