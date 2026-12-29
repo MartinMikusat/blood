@@ -270,8 +270,18 @@ priv fn emit_vec_memory(mut b: A64Buf, r: Fpr, base: Gpr, offset: i64, store: bo
     else { a64_ldr_q_imm(mut b, r, tmp, 0) }
 }
 
-priv fn emit_vec_bin(mut b: A64Buf, op: MVecBinOp, lane: MLane, d: Fpr, l: Fpr, r: Fpr) {
+priv fn emit_vec_bin(mut b: A64Buf, op: MVecBinOp, lane: MLane, d: Fpr, l: Fpr, r: Fpr) fails { A64Error } {
     match op {
+        .Zip1 => match lane {
+            .U32 | .I32 | .F32 => a64_zip1_4s(mut b, d, l, r)
+            .U64 | .I64 | .F64 => a64_zip1_2d(mut b, d, l, r)
+            _ => fail A64Error { msg: "unsupported vec zip lane" }
+        }
+        .Zip2 => match lane {
+            .U32 | .I32 | .F32 => a64_zip2_4s(mut b, d, l, r)
+            .U64 | .I64 | .F64 => a64_zip2_2d(mut b, d, l, r)
+            _ => fail A64Error { msg: "unsupported vec zip lane" }
+        }
         .And => a64_and_16b(mut b, d, l, r)
         .Or => a64_orr_16b(mut b, d, l, r)
         .Xor => a64_eor_16b(mut b, d, l, r)
@@ -445,6 +455,7 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr,
         .AluRI { op, dst, lhs, imm } => emit_immediate(mut b, op, physical(dst)?, physical(lhs)?, imm)
         .Unary { op, dst, src } => emit_unary(mut b, op, physical(dst)?, physical(src)?)
         .CmpRR { lhs, rhs } => a64_cmp_x(mut b, physical(lhs)?, physical(rhs)?)
+        .TstRR { lhs, rhs } => a64_tst_x(mut b, physical(lhs)?, physical(rhs)?)
         .CmpRI { lhs, imm } => {
             let l = physical(lhs)?
             if imm < 4096 && l != Gpr.Xzr {
@@ -613,7 +624,7 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr,
             if d != s { a64_orr_16b(mut b, d, s, s) }
         }
         .VDup { dst, src, lane } => emit_vec_dup(mut b, float_reg(dst)?, physical(src)?, lane)
-        .VBin { op, lane, dst, lhs, rhs } => emit_vec_bin(mut b, op, lane, float_reg(dst)?, float_reg(lhs)?, float_reg(rhs)?)
+        .VBin { op, lane, dst, lhs, rhs } => emit_vec_bin(mut b, op, lane, float_reg(dst)?, float_reg(lhs)?, float_reg(rhs)?)?
         .VFma { lane, dst, mul_l, mul_r, add } => {
             // FMLA accumulates into its destination, so seed dst with `add` first.
             let d = float_reg(dst)?
@@ -770,7 +781,7 @@ priv fn emit_frame_restore(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_ba
     }
 }
 
-priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>, trap_stub: Option<A64Label>, epilogue_stub: Option<A64Label>) fails { A64Error } {
+priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>, trap_stub: Option<A64Label>, epilogue_stub: Option<A64Label>, short_bits: bool) fails { A64Error } {
     match term {
         .Br { target } => {
             if next_block is Option.Some(nb) && target == nb { return }
@@ -805,6 +816,25 @@ priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slo
                 a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
                 a64_b(mut b, labels[else_bb.to_u64()])
             }
+        }
+        .Tbz { reg, bit, then_bb, else_bb } | .Tbnz { reg, bit, then_bb, else_bb } => {
+            if bit >= 64 { fail A64Error { msg: "invalid bit branch index" } }
+            let r = physical(reg)?
+            let invert = next_block is .Some(nb) && then_bb == nb
+            let target = if invert { else_bb } else { then_bb }
+            let label = labels[target.to_u64()]
+            let nonzero = (term is .Tbnz { .. }) != invert
+            if short_bits {
+                if nonzero { a64_tbnz(mut b, r, bit, label) } else { a64_tbz(mut b, r, bit, label) }
+            } else {
+                if !a64_and_imm_x(mut b, .X16, r, 1u64 << bit.to_u64()) {
+                    fail A64Error { msg: "invalid bit branch mask" }
+                }
+                if nonzero { a64_cbnz_x(mut b, .X16, label) } else { a64_cbz_x(mut b, .X16, label) }
+            }
+            if invert { return }
+            if next_block is .Some(nb) && else_bb == nb { return }
+            a64_b(mut b, labels[else_bb.to_u64()])
         }
         .Ret => {
             if epilogue_stub is Option.Some(ep) {
@@ -1094,6 +1124,16 @@ priv fn emit_block_insts(mut b: A64Buf, insts: Vec<MInst>, limit: u64, slots: Ve
 
 /// Encode one allocated function in block order, resolving local branches before linking.
 pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
+    let total_insts = 0u64
+    let has_bits = false
+    for block in f.blocks {
+        total_insts += block.insts.len()
+        if block.term is .Tbz || block.term is .Tbnz { has_bits = true }
+    }
+    emit_mir_body(f, has_bits && total_insts <= 3000)?
+}
+
+priv fn emit_mir_body(f: MirFunc, short_bits: bool) -> MachoFunc fails { A64Error } {
     if f.frame_size < 16 || f.frame_size % 16 != 0 {
         fail A64Error { msg: "Invalid MIR frame size" }
     }
@@ -1144,7 +1184,7 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         } else {
             Option.None
         }
-        emit_term(mut b, f.blocks[bi].term, f, doubles, slot_base, labels, next_block, trap_stub, epilogue_stub)?
+        emit_term(mut b, f.blocks[bi].term, f, doubles, slot_base, labels, next_block, trap_stub, epilogue_stub, short_bits)?
     }
     if epilogue_stub is Option.Some(ep) {
         a64_bind(mut b, ep)?
@@ -1156,5 +1196,7 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         a64_bl_sym(mut b, "__blood_rt_trap", 0)
         a64_brk(mut b, 1)
     }
+    // Multi-instruction expansions can exceed imm14 even in a small MIR function.
+    if short_bits && a64_pos(b) > 32768 { return emit_mir_body(f, false)? }
     finish_func(move b, f.name, f.exported)?
 }

@@ -3936,6 +3936,51 @@ priv struct B2sArrayLoad {
     priv inst: u64
 }
 
+/// `kind`: 0 = copy, 1 = Zip1.4S, 2 = Zip2.4S, 3 = Zip1.2D, 4 = Zip2.2D.
+priv struct B2sHalfZip {
+    priv kind: u64
+    priv slot_b: u32
+    priv base_b: u64
+}
+
+/// Classify one 4-element half `[p0, p1, p2, p3]` of `u32`-width elements as a
+/// contiguous copy or a two-source NEON zip of the 16-byte chunks holding them.
+priv fn b2s_half_zip(p0: B2sArrayLoad, p1: B2sArrayLoad, p2: B2sArrayLoad, p3: B2sArrayLoad) -> Option<B2sHalfZip> {
+    let slot_a = p0.slot
+    let base_a = p0.offset / 16 * 16
+    let rel = p0.offset - base_a
+    if rel == 0 {
+        let base_b = p1.offset / 16 * 16
+        if p2.slot == slot_a && p2.offset == base_a + 4 && p3.slot == p1.slot
+            && p3.offset / 16 * 16 == base_b && p1.offset == base_b && p3.offset == base_b + 4 {
+            return .Some(B2sHalfZip { kind: 1, slot_b: p1.slot, base_b })
+        }
+        let base_b = p2.offset / 16 * 16
+        if p1.slot == slot_a && p1.offset == base_a + 4 && p3.slot == p2.slot
+            && p3.offset / 16 * 16 == base_b && p2.offset == base_b && p3.offset == base_b + 4 {
+            return .Some(B2sHalfZip { kind: 3, slot_b: p2.slot, base_b })
+        }
+        if p1.slot == slot_a && p1.offset == base_a + 4 && p2.slot == slot_a && p2.offset == base_a + 8
+            && p3.slot == slot_a && p3.offset == base_a + 12 {
+            return .Some(B2sHalfZip { kind: 0, slot_b: slot_a, base_b: base_a })
+        }
+        return .None
+    }
+    if rel == 8 {
+        let base_b = p1.offset / 16 * 16
+        if p2.slot == slot_a && p2.offset == base_a + 12 && p3.slot == p1.slot
+            && p3.offset / 16 * 16 == base_b && p1.offset == base_b + 8 && p3.offset == base_b + 12 {
+            return .Some(B2sHalfZip { kind: 2, slot_b: p1.slot, base_b })
+        }
+        let base_b = p2.offset / 16 * 16
+        if p1.slot == slot_a && p1.offset == base_a + 12 && p3.slot == p2.slot
+            && p3.offset / 16 * 16 == base_b && p2.offset == base_b + 8 && p3.offset == base_b + 12 {
+            return .Some(B2sHalfZip { kind: 4, slot_b: p2.slot, base_b })
+        }
+    }
+    .None
+}
+
 /// Validate the entire literal before suppressing any scalar reads.
 priv fn b2s_array_plan(ctx: B2sCtx, ty: u32, elems: Vec<u32>, loads: Map<u32, B2sArrayLoad>) -> Option<Vec<B2sArrayLoad>> {
     if ty.to_u64() >= ctx.types.len() { return .None }
@@ -3952,12 +3997,20 @@ priv fn b2s_array_plan(ctx: B2sCtx, ty: u32, elems: Vec<u32>, loads: Map<u32, B2
         if load.elem != elem { return .None }
         if lanes == 16 {
             if i > 0 && load.slot != plan[0].slot { return .None }
-        } else if load.offset % 16 != (i % lanes) * 4 { return .None }
-        if i % lanes != 0 {
-            let first = plan[i - i % lanes]
-            if first.slot != load.slot || first.offset / 16 != load.offset / 16 { return .None }
+            if i % lanes != 0 {
+                let first = plan[i - i % lanes]
+                if first.slot != load.slot || first.offset / 16 != load.offset / 16 { return .None }
+            }
         }
         plan.push(load)
+    }
+    if lanes == 4 {
+        for h in 0..plan.len() / 4 {
+            let start = h * 4
+            if b2s_half_zip(plan[start], plan[start + 1], plan[start + 2], plan[start + 3]) is .None {
+                return .None
+            }
+        }
     }
     .Some(plan)
 }
@@ -4019,10 +4072,31 @@ priv fn b2s_emit_array(
     let mask: Option<SsaVal> = .None
     for h in 0..plan.len() / lanes {
         let start = h * lanes
+        if !bytes {
+            let half = b2s_half_zip(plan[start], plan[start + 1], plan[start + 2], plan[start + 3])
+            let hz = match half {
+                .Some(hz) => hz,
+                .None => B2sHalfZip { kind: 0, slot_b: plan[start].slot, base_b: plan[start].offset / 16 * 16 },
+            }
+            if hz.kind == 0 {
+                let base = plan[start].offset / 16 * 16
+                let ptr = b2s_root_ptr(ctx, mut insts, mut next_val, plan[start].slot)
+                results.push(b2s_vec_load(mut insts, mut next_val, ty, ptr, base.to_i64()))
+                continue
+            }
+            let vty = SsaTy.Vec128 { lane: if hz.kind >= 3 { SsaLane.U64 } else { SsaLane.U32 } }
+            let base_a = plan[start].offset / 16 * 16
+            let ptr_a = b2s_root_ptr(ctx, mut insts, mut next_val, plan[start].slot)
+            let lhs = b2s_vec_load(mut insts, mut next_val, vty, ptr_a, base_a.to_i64())
+            let ptr_b = b2s_root_ptr(ctx, mut insts, mut next_val, hz.slot_b)
+            let rhs = b2s_vec_load(mut insts, mut next_val, vty, ptr_b, hz.base_b.to_i64())
+            let op = if hz.kind == 1 || hz.kind == 3 { SsaVecBinOp.Zip1 } else { SsaVecBinOp.Zip2 }
+            results.push(b2s_emit(mut insts, mut next_val, vty, SsaOp.VecBin { op, lhs, rhs }, SsaFacts {}))
+            continue
+        }
         let base = plan[start].offset / 16 * 16
         let ptr = b2s_root_ptr(ctx, mut insts, mut next_val, plan[start].slot)
         let table = b2s_vec_load(mut insts, mut next_val, ty, ptr, base.to_i64())
-        if !bytes { results.push(table); continue }
         let indices: Vec<u8> = Vec.with_capacity(16)
         for i in 0..16 { indices.push((plan[start + i].offset - base).to_u8()) }
         let src = if mask is .Some(prev) && indices == data_out[data_out.len() - 1].bytes {

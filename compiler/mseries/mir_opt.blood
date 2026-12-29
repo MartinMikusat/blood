@@ -68,6 +68,12 @@ priv fn mir_opt_remap_term(t: MTerm, map: Vec<u32>) -> MTerm {
         MTerm.Cbnz { reg, then_bb, else_bb } => MTerm.Cbnz {
             reg: reg, then_bb: map[then_bb.to_u64()], else_bb: map[else_bb.to_u64()],
         },
+        MTerm.Tbz { reg, bit, then_bb, else_bb } => MTerm.Tbz {
+            reg: reg, bit, then_bb: map[then_bb.to_u64()], else_bb: map[else_bb.to_u64()],
+        },
+        MTerm.Tbnz { reg, bit, then_bb, else_bb } => MTerm.Tbnz {
+            reg: reg, bit, then_bb: map[then_bb.to_u64()], else_bb: map[else_bb.to_u64()],
+        },
         MTerm.Ret => MTerm.Ret,
         MTerm.Trap { kind, site } => MTerm.Trap { kind: kind, site: site },
     }
@@ -91,7 +97,7 @@ priv fn mir_invert_cond(c: MCond) -> MCond {
 // The inverse pairs complement NZCV directly, including unordered FCMP flags.
 priv fn sets_compare_flags(inst: MInst) -> bool {
     match inst {
-        .CmpRR | .CmpRI | .FCmp => true
+        .CmpRR | .TstRR | .CmpRI | .FCmp => true
         _ => false
     }
 }
@@ -103,6 +109,52 @@ priv fn mir_opt_preserves_flags(inst: MInst) -> bool {
         _ => false
     }
 }
+
+// A bit branch reads lhs at the terminator. Check intervening definitions
+// before extending its lifetime. TST stays adjacent so its flags reach B.cond.
+priv fn fuse_and_branch(mut block: MBlock, writes: Vec<u64>, uses: Vec<u64>) {
+    let (reg, then_bb, else_bb) = match block.term {
+        .Cbz { reg, then_bb, else_bb } | .Cbnz { reg, then_bb, else_bb } => (reg, then_bb, else_bb)
+        _ => return
+    }
+    let .Virt { id } = reg else { return }
+    if !single_temp(id, writes, uses) { return }
+    let zero = block.term is .Cbz { .. }
+    let n = block.insts.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if !mir_opt_writes_dst(block.insts[i], reg) { continue }
+        match block.insts[i] {
+            .AluRI { op: .And, lhs, imm, .. } => {
+                if imm == 0 || (imm & (imm - 1)) != 0 { return }
+                for j in (i + 1)..n {
+                    if mir_opt_writes_dst(block.insts[j], lhs) { return }
+                    if lhs is .Phys && !mir_opt_preserves_flags(block.insts[j]) { return }
+                }
+                let bit = (63u64 - imm.leading_zeros()).to_u32()
+                block.term = if zero {
+                    MTerm.Tbz { reg: lhs, bit, then_bb, else_bb }
+                } else {
+                    MTerm.Tbnz { reg: lhs, bit, then_bb, else_bb }
+                }
+                while i + 1 < n {
+                    block.insts.swap(i, i + 1)
+                    i += 1
+                }
+                block.insts.truncate(n - 1)
+            }
+            .AluRR { op: .And, lhs, rhs, .. } if i + 1 == n => {
+                block.insts[i] = MInst.TstRR { lhs, rhs }
+                let cond = if zero { MCond.Eq } else { MCond.Ne }
+                block.term = MTerm.BrCond { cond, then_bb, else_bb }
+            }
+            _ => ()
+        }
+        return
+    }
+}
+
 
 // CmpRI 0 + BrCond has already been normalized to Cbz or Cbnz.
 // Look past trailing flag-preserving register moves (e.g. inlined loop-latch
@@ -143,7 +195,7 @@ priv fn mir_opt_reads_reg(inst: MInst, r: MReg) -> bool {
         MInst.MSub { mul_l, mul_r, sub_from, .. } => mul_l == r || mul_r == r || sub_from == r,
         MInst.AluRI { lhs, .. } => lhs == r,
         MInst.Unary { src, .. } => src == r,
-        MInst.CmpRR { lhs, rhs } => lhs == r || rhs == r,
+        MInst.CmpRR { lhs, rhs } | MInst.TstRR { lhs, rhs } => lhs == r || rhs == r,
         MInst.CmpRI { lhs, .. } => lhs == r,
         MInst.CSel { lhs, rhs, .. } => lhs == r || rhs == r,
         MInst.LoadIdx { base, idx, .. } => base == r || idx == r,
@@ -172,7 +224,7 @@ priv fn flags_live_after(insts: Vec<MInst>, at: u64, term: MTerm) -> bool {
     for j in (at + 1)..insts.len() {
         match insts[j] {
             .CSet | .CSel => return true,
-            .CmpRR | .CmpRI | .FCmp | .CallDirect | .CallIndirect => return false,
+            .CmpRR | .TstRR | .CmpRI | .FCmp | .CallDirect | .CallIndirect => return false,
             _ => ()
         }
     }
@@ -285,7 +337,7 @@ priv fn dedup_same_stores(mut block: MBlock, mut stats: MirOptStats) {
         match inst {
             .Nop => ()
             .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary
-            | .CmpRR | .CmpRI | .CSet | .CSel
+            | .CmpRR | .TstRR | .CmpRI | .CSet | .CSel
             | .FAlu | .FUnary | .FMovFromGpr | .FMovToGpr | .SCvtF | .FCvtToInt | .FCmp
             | .VMov | .VDup | .VBin | .VFma | .VSwizzle | .VShrImm | .VShlImm | .VRorImm => {
                 if has_prev && mir_opt_writes_dst(inst, prev_base) { has_prev = false }
@@ -366,7 +418,7 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, src)
                 }
-                MInst.CmpRR { lhs, rhs } => {
+                MInst.CmpRR { lhs, rhs } | MInst.TstRR { lhs, rhs } => {
                     mir_opt_u(mut uses, lhs)
                     mir_opt_u(mut uses, rhs)
                 }
@@ -435,7 +487,7 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
         }
         match f.blocks[b].term {
             MTerm.Cbz { reg, .. } => mir_opt_u(mut uses, reg),
-            MTerm.Cbnz { reg, .. } => mir_opt_u(mut uses, reg),
+            MTerm.Cbnz { reg, .. } | MTerm.Tbz { reg, .. } | MTerm.Tbnz { reg, .. } => mir_opt_u(mut uses, reg),
             _ => (),
         }
     }
@@ -478,6 +530,7 @@ priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
         }),
         MInst.Unary { op, dst, src } => .Some(MInst.Unary { op: op, dst: dst, src: copy_use(m, src) }),
         MInst.CmpRR { lhs, rhs } => .Some(MInst.CmpRR { lhs: copy_use(m, lhs), rhs: copy_use(m, rhs) }),
+        MInst.TstRR { lhs, rhs } => .Some(MInst.TstRR { lhs: copy_use(m, lhs), rhs: copy_use(m, rhs) }),
         MInst.CmpRI { lhs, imm } => .Some(MInst.CmpRI { lhs: copy_use(m, lhs), imm: imm }),
         MInst.CSel { dst, cond, lhs, rhs } => .Some(MInst.CSel {
             dst: dst, cond: cond, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
@@ -599,6 +652,12 @@ priv fn propagate_copies(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStat
             }
             MTerm.Cbnz { reg, then_bb, else_bb } => {
                 f.blocks[b].term = MTerm.Cbnz { reg: copy_use(copy_of, reg), then_bb: then_bb, else_bb: else_bb }
+            }
+            MTerm.Tbz { reg, bit, then_bb, else_bb } => {
+                f.blocks[b].term = MTerm.Tbz { reg: copy_use(copy_of, reg), bit: bit, then_bb: then_bb, else_bb: else_bb }
+            }
+            MTerm.Tbnz { reg, bit, then_bb, else_bb } => {
+                f.blocks[b].term = MTerm.Tbnz { reg: copy_use(copy_of, reg), bit: bit, then_bb: then_bb, else_bb: else_bb }
             }
             _ => (),
         }
@@ -1026,7 +1085,7 @@ priv fn flags_used_after(insts: Vec<MInst>, at: u64, branch: bool) -> bool {
     for j in (at + 1)..insts.len() {
         match insts[j] {
             .CSet | .CSel => return true
-            .CmpRR | .CmpRI | .FCmp => return false
+            .CmpRR | .TstRR | .CmpRI | .FCmp => return false
             _ => ()
         }
     }
@@ -1851,6 +1910,15 @@ priv fn fold_constant_uses(mut block: MBlock, has_imm: Vec<bool>, immv: Vec<u64>
             block.term = MTerm.Br { target: if taken { then_bb } else { else_bb } }
             drop_use(mut uses, reg)
         }
+        .Tbz { reg, bit, then_bb, else_bb } | .Tbnz { reg, bit, then_bb, else_bb } => {
+            let MReg.Virt { id } = reg else { return }
+            let k = id.to_u64()
+            if k >= has_imm.len() || !has_imm[k] || bit >= 64 { return }
+            let zero = (immv[k] & (1u64 << bit.to_u64())) == 0
+            let taken = if block.term is .Tbz { .. } { zero } else { !zero }
+            block.term = MTerm.Br { target: if taken { then_bb } else { else_bb } }
+            drop_use(mut uses, reg)
+        }
         _ => ()
     }
 }
@@ -2098,6 +2166,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     fuse_shifts(mut f, live_writes, mut live_uses, mut stats)
     remove_dead(mut f, mut live_uses, mut stats)
     for b in 0..nb {
+        fuse_and_branch(mut f.blocks[b], live_writes, live_uses)
         let branch = f.blocks[b].term is .BrCond
         fuse_adjacent(mut f.blocks[b].insts, live_writes, live_uses, branch, mut stats)
         fuse_cset(mut f.blocks[b], live_uses)
@@ -2318,7 +2387,7 @@ priv fn mir_opt_reads_phys(inst: MInst, id: u32) -> bool {
         }
         MInst.AluRI { lhs, .. } => mir_opt_reg_is(lhs, id),
         MInst.Unary { src, .. } => mir_opt_reg_is(src, id),
-        MInst.CmpRR { lhs, rhs } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
+        MInst.CmpRR { lhs, rhs } | MInst.TstRR { lhs, rhs } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
         MInst.CmpRI { lhs, .. } => mir_opt_reg_is(lhs, id),
         MInst.CSel { lhs, rhs, .. } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
         MInst.LoadIdx { base, idx, .. } => mir_opt_reg_is(base, id) || mir_opt_reg_is(idx, id),
@@ -2376,7 +2445,8 @@ priv fn mir_opt_scratch_dead(insts: Vec<MInst>, start: u64, id: u32, term: MTerm
         i += 1
     }
     match term {
-        MTerm.Cbz { reg, .. } | MTerm.Cbnz { reg, .. } => return !mir_opt_reg_is(reg, id),
+        MTerm.Cbz { reg, .. } | MTerm.Cbnz { reg, .. } |
+        MTerm.Tbz { reg, .. } | MTerm.Tbnz { reg, .. } => return !mir_opt_reg_is(reg, id),
         _ => return true,
     }
 }
@@ -2699,7 +2769,8 @@ priv fn mir_opt_reachable(f: MirFunc, n: u64) -> Vec<bool> {
             }
             MTerm.BrCond { then_bb, else_bb, .. } |
             MTerm.Cbz { then_bb, else_bb, .. } |
-            MTerm.Cbnz { then_bb, else_bb, .. } => {
+            MTerm.Cbnz { then_bb, else_bb, .. } |
+            MTerm.Tbz { then_bb, else_bb, .. } | MTerm.Tbnz { then_bb, else_bb, .. } => {
                 let t = then_bb.to_u64()
                 if t < n && !reachable[t] {
                     reachable[t] = true
@@ -2811,7 +2882,7 @@ priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                     if id < 31 { has_imm[id.to_u64()] = false }
                 }
             }
-            MInst.CmpRR { .. } | MInst.StoreIdx { .. } |
+            MInst.TstRR { .. } | MInst.CmpRR { .. } | MInst.StoreIdx { .. } |
             MInst.AtomicStore { .. } | MInst.AtomicFence |
             MInst.FMovFromGpr { .. } | MInst.FAlu { .. } |
             MInst.FMAdd { .. } | MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.SCvtF { .. } |

@@ -138,6 +138,85 @@ priv fn ms_keep_live(move funcs: Vec<SsaFunc>, live: Vec<bool>) -> Vec<SsaFunc> 
     out
 }
 
+// Reachability prune for the batch between inlining and emission: the exact
+// walk and roots of [[ms_live_mask]]/[[ms_live_mask_edges]] (entry symbol plus
+// every exported function), with edge extraction matching [[ms_func_to_mir]]
+// (a `Call`/`ConstSymAddr` symbol is an edge only when `defined` knows it).
+// The post-inline pipeline can only remove calls, so a function judged
+// unreachable here stays unreachable for `ms_emit_module`; dropping it now
+// frees its SSA before the emitter allocates slots, summaries and
+// `MachoFunc`s. `pre_opted` stays index-aligned with the kept functions and
+// the original order is preserved.
+priv fn ms_prune_dead_ssa(
+    move funcs: Vec<SsaFunc>,
+    move pre_opted: Vec<bool>,
+    entry_sym: str,
+    defined: Map<str, bool>,
+) -> (Vec<SsaFunc>, Vec<bool>) {
+    let name_to_idx = Map.with_capacity<str, u64>(funcs.len())
+    let live: Vec<bool> = Vec.filled(funcs.len(), false)
+    let work: Vec<u64> = []
+    for i in 0..funcs.len() {
+        name_to_idx.insert(funcs[i].name.clone(), i)
+        if funcs[i].exported || funcs[i].name == entry_sym {
+            live[i] = true
+            work.push(i)
+        }
+    }
+    let wi: u64 = 0
+    while wi < work.len() {
+        let cur = work[wi]
+        wi += 1
+        for b in funcs[cur].blocks {
+            for inst in b.insts {
+                match inst.op {
+                    SsaOp.Call { sym, .. } => {
+                        if defined.lookup_str(sym) is .Some {
+                            if name_to_idx.lookup_str(sym) is Option.Some(ti) {
+                                if !live[ti] {
+                                    live[ti] = true
+                                    work.push(ti)
+                                }
+                            }
+                        }
+                    }
+                    SsaOp.ConstSymAddr { sym } => {
+                        if defined.lookup_str(sym) is .Some {
+                            if name_to_idx.lookup_str(sym) is Option.Some(ti) {
+                                if !live[ti] {
+                                    live[ti] = true
+                                    work.push(ti)
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    let live_n: u64 = 0
+    for li in 0..live.len() {
+        if live[li] { live_n += 1 }
+    }
+    // The index map is done with; free its keys before the copies below.
+    let _ = move name_to_idx
+    let _ = move work
+    // Dead `SsaFunc`s are dropped here, one loop step each, instead of being
+    // carried into `ms_emit_module`.
+    let out: Vec<SsaFunc> = Vec.with_capacity(live_n)
+    let kept_opted: Vec<bool> = Vec.with_capacity(live_n)
+    let fi: u64 = 0
+    for f in move funcs {
+        if live[fi] {
+            out.push(move f)
+            kept_opted.push(pre_opted[fi])
+        }
+        fi += 1
+    }
+    (out, kept_opted)
+}
+
 priv fn ms_has_semantic_op(f: SsaFunc) -> bool {
     for b in f.blocks {
         for inst in b.insts {
@@ -485,7 +564,12 @@ priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym
     for li in 0..live.len() {
         if live[li] { fn_count_live += 1 }
     }
-    let seen = Map.with_capacity<str, bool>(slots.len())
+    // `seen` only tracks distinct external call symbols, a small fraction of
+    // the function count; seed it small and let it grow so the emitter does
+    // not reserve one slot per function. Dedup order and results are
+    // unchanged (capacity is not semantic).
+    let seen_cap = if slots.len() < 4096 { slots.len() } else { 4096 }
+    let seen = Map.with_capacity<str, bool>(seen_cap)
     let out: Vec<MachoFunc> = Vec.with_capacity(slots.len())
     let i: u64 = 0
     for slot in move slots {
@@ -566,10 +650,16 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
     ms_add_stats(mut stats, pre_stats)
     let inlined_count: u64 = 0
     let (funcs_opt, pre_opted) = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, pre_inlined, mut stats, mut inlined_count, mut phases)
+    // Inlining leaves functions nothing can reach any more. Drop them (and
+    // their SSA heap) before the emitter allocates per-function slots,
+    // summaries and `MachoFunc`s for work whose results are discarded.
+    // `fn_count_in` stays the pre-prune total and `fn_count_live` still comes
+    // from the emitter's own post-opt edge walk below.
+    let (funcs_live, pre_opted_live) = ms_prune_dead_ssa(move funcs_opt, move pre_opted, entry_sym, defined_names)
     let mir_stats = MirOptStats {}
     let fn_count_live: u64 = 0
     let emit_mark = std.perf.now_ns()
-    let macho_funcs = ms_emit_module(move funcs_opt, pre_opted, entry_sym, optimize, defined_names, mut stats, mut call_syms, mut mir_stats, mut fn_count_live)?
+    let macho_funcs = ms_emit_module(move funcs_live, pre_opted_live, entry_sym, optimize, defined_names, mut stats, mut call_syms, mut mir_stats, mut fn_count_live)?
     phases.mir_emit_ns = std.perf.now_ns() - emit_mark
     let link_mark = std.perf.now_ns()
     let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
