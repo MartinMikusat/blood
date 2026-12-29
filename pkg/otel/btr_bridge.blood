@@ -592,6 +592,152 @@ priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, ca
     }
 }
 
+priv fn seg_descend(tree: Vec<u64>, size: u64, start_node: u64, threshold: u64) -> Option<u64> {
+    let node = start_node
+    while node < size {
+        let right = node * 2u64 + 1u64
+        if tree[right] >= threshold { node = right } else { node = node * 2u64 }
+    }
+    .Some(node - size)
+}
+
+// Rightmost leaf in [0, limit) whose segment tree value reaches `threshold`.
+priv fn seg_rightmost(tree: Vec<u64>, size: u64, limit: u64, threshold: u64) -> Option<u64> {
+    if limit == 0u64 || threshold == 0u64 { return .None }
+    let left_nodes: Vec<u64> = []
+    let right_nodes: Vec<u64> = []
+    let l = size
+    let r = size + limit
+    while l < r {
+        if (l & 1u64) != 0u64 {
+            left_nodes.push(l)
+            l += 1u64
+        }
+        if (r & 1u64) != 0u64 {
+            r -= 1u64
+            right_nodes.push(r)
+        }
+        l /= 2u64
+        r /= 2u64
+    }
+    for k in 0..right_nodes.len() {
+        let node = right_nodes[k]
+        if tree[node] >= threshold { return seg_descend(tree, size, node, threshold) }
+    }
+    let n = left_nodes.len()
+    for k in 0..n {
+        let node = left_nodes[n - 1u64 - k]
+        if tree[node] >= threshold { return seg_descend(tree, size, node, threshold) }
+    }
+    .None
+}
+
+// Non-auto spans parent to the rightmost enclosing positive-duration span on the same
+// ring and thread, using an iterative max-end segment tree per ring.
+priv fn link_manual_parents(bytes: [u8], records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>) {
+    let order: Vec<u64> = []
+    for i in 0..records.len() {
+        let rec = records[i].value
+        if rec.auto || rec.start_ns == std.u64.MAX { continue }
+        let kind = bytes[rec.offset + 29u64]
+        if kind == 3u8 || kind == 4u8 || kind == 5u8 || kind == 6u8 { continue }
+        order.push(i)
+    }
+    if order.is_empty() { return }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let ra = records[a].value
+        let rb = records[b].value
+        let c = ra.ring_idx.cmp(rb.ring_idx)
+        if !(c is .Equal) { return c }
+        let c = ra.tid.cmp(rb.tid)
+        if !(c is .Equal) { return c }
+        let c = ra.start_ns.cmp(rb.start_ns)
+        if !(c is .Equal) { return c }
+        let c = rb.dur_ns.cmp(ra.dur_ns)
+        if !(c is .Equal) { return c }
+        rb.seq.cmp(ra.seq)
+    })
+    let group_start: u64 = 0u64
+    while group_start < order.len() {
+        let first = records[order[group_start]].value
+        let group_end = group_start + 1u64
+        while group_end < order.len() {
+            let next = records[order[group_end]].value
+            if next.ring_idx != first.ring_idx || next.tid != first.tid { break }
+            group_end += 1u64
+        }
+        let m = group_end - group_start
+        let size: u64 = 1u64
+        while size < m { size *= 2u64 }
+        let tree: Vec<u64> = []
+        tree.reserve(size * 2u64)
+        for _k in 0..(size * 2u64) { tree.push(0u64) }
+        for pos in 0..m {
+            let rec = records[order[group_start + pos]].value
+            if rec.dur_ns > 0u64 {
+                tree[size + pos] = rec.start_ns.saturating_add(rec.dur_ns)
+            }
+        }
+        let node: u64 = size
+        while node > 1u64 {
+            node -= 1u64
+            let a = tree[node * 2u64]
+            let b = tree[node * 2u64 + 1u64]
+            tree[node] = if a >= b { a } else { b }
+        }
+        for pos in 0..m {
+            if pos == 0u64 { continue }
+            let i = order[group_start + pos]
+            let rec = records[i].value
+            let end = rec.start_ns.saturating_add(rec.dur_ns)
+            let need = if end == 0u64 { 1u64 } else { end }
+            if seg_rightmost(tree, size, pos, need) is .Some(p_pos) {
+                let p = order[group_start + p_pos]
+                spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
+            }
+        }
+        group_start = group_end
+    }
+}
+
+// Every non-origin span sharing a non-zero flow links to the flow's origin context.
+priv fn link_flows(bytes: [u8], records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>) {
+    let origin_by_flow: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..records.len() {
+        let rec = records[i].value
+        if rec.auto || rec.start_ns == std.u64.MAX { continue }
+        let at = rec.offset
+        if bytes[at + 29u64] != 4u8 { continue }
+        let flow = std.bytes.load_u64_le(bytes, at + 32u64)
+        if flow != 0u64 && !origin_by_flow.contains(flow) { origin_by_flow.insert(flow, i) }
+    }
+    for i in 0..records.len() {
+        let rec = records[i].value
+        if rec.auto || rec.start_ns == std.u64.MAX { continue }
+        let flow = std.bytes.load_u64_le(bytes, rec.offset + 32u64)
+        if flow != 0u64 && !origin_by_flow.contains(flow) { origin_by_flow.insert(flow, i) }
+    }
+    for i in 0..records.len() {
+        let rec = records[i].value
+        if rec.auto || rec.start_ns == std.u64.MAX { continue }
+        let flow = std.bytes.load_u64_le(bytes, rec.offset + 32u64)
+        if flow == 0u64 { continue }
+        match origin_by_flow.get_cloned(flow) {
+            .Some(origin) => {
+                if origin != i {
+                    let attributes: Vec<Attribute> = [unsigned_attribute("blood.trace.flow_id", flow)]
+                    let context = TraceContext {
+                        span: spans[origin].context.span,
+                        trace_state: spans[origin].context.trace_state.clone(),
+                    }
+                    spans[i].links.push(Link { context: move context, attributes: move attributes })
+                }
+            },
+            .None => {},
+        }
+    }
+}
+
 // Reverse exit order puts the smallest later sequence at the head of each chain.
 // Bound the search so even long runs of orphaned siblings cost linear time.
 priv fn link_parents(records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>) {
@@ -647,7 +793,10 @@ priv fn link_parents(records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>
 /// newest selected records up to the capped limit in chronological order. Unknown section kinds
 /// are skipped. Auto spans search up to 64 candidate exits across shallower depths
 /// (down to depth - 64, floored at 0) in the same ring and link to the first
-/// enclosing span with a later sequence. Point
+/// enclosing span with a later sequence. Non-auto spans parent to the rightmost enclosing
+/// positive-duration span on the same ring and thread, excluding flow markers and counters.
+/// Every other span sharing a non-zero `blood.trace.flow_id` links to that flow's origin
+/// (`FLOW_START`, or the earliest span with that flow when the start was clipped). Point
 /// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
 /// `blood.trace.hitch.*` summarizes every hitch-flagged record in the capture, so `max_spans`
 /// clipping can never hide a hitch or a watchdog freeze; captures with more than
@@ -737,6 +886,8 @@ priv fn btr_to_otel_read(bytes: [u8], second: [u8], config: BtrExportConfig) -> 
         }
     }
     link_parents(records, mut spans)
+    link_manual_parents(bytes, records, mut spans)
+    link_flows(bytes, records, mut spans)
     let resource = Resource.with_service_name(config.service_name)
     resource.attributes.push(unsigned_attribute("process.pid", std.bytes.load_u64_le(bytes, 48)))
     resource.attributes.push(Attribute.str("blood.trace.image_id", std.enc.hex_str(bytes[56u64..72u64])))

@@ -121,22 +121,33 @@ typedef struct {
     _Atomic uint32_t id;
     _Atomic uint32_t lock;
 } UiTraceSiteSlot;
+// The ID when `slot` holds `trace_gen`, else 0. The acquire load of `id` keeps the re-check after
+// it, and pairs with the writer's release store: seeing a newer ID implies seeing `gen` change.
+static inline uint32_t ui_trace_site_load(UiTraceSiteSlot *slot, uint64_t trace_gen) {
+    if (atomic_load_explicit(&slot->gen, memory_order_acquire) != trace_gen) return 0u;
+    uint32_t id = atomic_load_explicit(&slot->id, memory_order_acquire);
+    return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen ? id : 0u;
+}
+// The lock is taken before interning and held across the re-check and the publish, so a racing
+// writer cannot interleave a second intern/write between this thread's check and its store (ABA):
+// whoever loses the lock re-reads the winner's ID under the lock instead of overwriting it.
 static inline uint32_t ui_trace_site_cached(UiTraceSiteSlot *slot, uint64_t trace_gen, const char *name, const char *cat) {
     if (trace_gen == 0uLL) return 0u;
-    uint64_t g1 = atomic_load_explicit(&slot->gen, memory_order_acquire);
-    if (g1 == trace_gen) {
-        uint32_t id = atomic_load_explicit(&slot->id, memory_order_acquire);
-        uint64_t g2 = atomic_load_explicit(&slot->gen, memory_order_acquire);
-        if (g2 == trace_gen && id != 0u) return id;
+    uint32_t id = ui_trace_site_load(slot, trace_gen);
+    if (id != 0u) return id;
+    while (atomic_exchange_explicit(&slot->lock, 1u, memory_order_acquire) != 0u) {
+        while (atomic_load_explicit(&slot->lock, memory_order_relaxed) != 0u) {}
     }
-    if (!name) return 0u;
-    uint32_t id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
-                                         (uint64_t)(uintptr_t)(cat ? cat : ""), cat ? (uint64_t)strlen(cat) : 0uLL);
-    if (id == 0u) return 0u;
-    while (atomic_exchange_explicit(&slot->lock, 1u, memory_order_acquire) != 0u) {}
-    atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
-    atomic_store_explicit(&slot->id, id, memory_order_release);
-    atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
+    id = ui_trace_site_load(slot, trace_gen);
+    if (id == 0u && name) {
+        id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
+                                    (uint64_t)(uintptr_t)(cat ? cat : ""), cat ? (uint64_t)strlen(cat) : 0uLL);
+        if (id != 0u) {
+            atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
+            atomic_store_explicit(&slot->id, id, memory_order_release);
+            atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
+        }
+    }
     atomic_store_explicit(&slot->lock, 0u, memory_order_release);
     return id;
 }
@@ -236,6 +247,18 @@ static inline void ui_trace_frame_end(uint64_t expected_gen, uint32_t site, uint
     if (expected_gen != 0uLL && site != 0u) {
         blood_trace_end_gen(expected_gen, site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, budget_ns);
     }
+}
+
+// Close a frame the CPU dropped before present (permit or drawable timeout, allocation or
+// encode failure): emit the dropped FLOW_END that the presented/completed handlers emit for
+// GPU-side drops, then close the deadline span exactly as the committed path does. Only for
+// pre-commit exits; a committed frame's FLOW_END belongs to its presented/completed handler.
+static inline void ui_trace_frame_drop(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
+                                      uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    if (expected_gen != 0uLL && site != 0u) {
+        blood_trace_event_gen(expected_gen, site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, flow, sub, frame, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
+    }
+    ui_trace_frame_end(expected_gen, site, start, flow, frame, sub, sp, spid);
 }
 
 static inline void ui_trace_encode_end(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
@@ -6760,7 +6783,7 @@ uint64_t ui_metal_render_frame(
             for (uint32_t i = 0; i < held; i++) dispatch_semaphore_signal(m->inflight);
             if (held < RING_COUNT) {
                 m->dropped_frames++;
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 finish_onscreen_drop(m, use_offscreen);
                 recover_icon_grow_drain_timeout(m, async_fail, use_offscreen);
                 return 0;
@@ -6824,7 +6847,7 @@ uint64_t ui_metal_render_frame(
         if (trace_gen != 0uLL && site_inflight_id != 0u) blood_trace_end_gen(trace_gen, site_inflight_id, inflight_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
         if (inflight_rc != 0) {
             m->dropped_frames++;
-            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             finish_onscreen_drop(m, use_offscreen);
             wake_for_frame_atlas_reset(m);
             return 0;
@@ -6850,7 +6873,7 @@ uint64_t ui_metal_render_frame(
             (runs && run_count && !ensure_glyph_atlas(m))) {
             fprintf(stderr, "ui metal: could not allocate frame storage\n");
             m->dropped_quads += quad_count;
-            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
@@ -7106,7 +7129,7 @@ uint64_t ui_metal_render_frame(
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
         } else {
@@ -7115,7 +7138,7 @@ uint64_t ui_metal_render_frame(
                 if (ui_band_mask_has(base_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                    ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                    ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                     return drop_frame(m);
                 }
                 slot->base_bands.glyphs.start[b] = s;
@@ -7127,7 +7150,7 @@ uint64_t ui_metal_render_frame(
         if (ov_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
         } else {
@@ -7136,7 +7159,7 @@ uint64_t ui_metal_render_frame(
                 if (ui_band_mask_has(ov_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                    ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                    ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                     return drop_frame(m);
                 }
                 slot->ov_bands.glyphs.start[b] = s;
@@ -7157,7 +7180,7 @@ uint64_t ui_metal_render_frame(
         bool has_overlay = (ov_q_count | ov_t_count | ov_ic_count | ov_g_count | ov_s_count | ov_i_count) != 0u;
         if (use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
@@ -7170,7 +7193,7 @@ uint64_t ui_metal_render_frame(
             if (sp) os_signpost_interval_end(sp, spid, "ui.metal.next_drawable");
             if (trace_gen != 0uLL && site_next_id != 0u) blood_trace_end_gen(trace_gen, site_next_id, next_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
             if (!drawable) {
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             target_tex = drawable.texture;
@@ -7199,7 +7222,7 @@ uint64_t ui_metal_render_frame(
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (!cb) {
             ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
-            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         bool atlas_cleared = false;
@@ -7212,7 +7235,7 @@ uint64_t ui_metal_render_frame(
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
                 ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             [cenc endEncoding];
@@ -7228,7 +7251,7 @@ uint64_t ui_metal_render_frame(
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
                 ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             [cenc endEncoding];
@@ -7242,7 +7265,7 @@ uint64_t ui_metal_render_frame(
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) {
                 ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             blit_atlas_prev(blit, m->atlas_prev, m->atlas_tex);
@@ -7323,7 +7346,7 @@ uint64_t ui_metal_render_frame(
         if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             m->encode_pending = false;
             ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
-            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         // Holding an inflight permit guarantees one unused group. Don't
@@ -7339,7 +7362,7 @@ uint64_t ui_metal_render_frame(
         if (!gpu_done) {
             m->encode_pending = false;
             ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
-            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         // This command buffer commits below, and its icon + glyph blits (and any atlas copy) with it.
@@ -7531,7 +7554,11 @@ uint64_t ui_metal_render_frame(
                 completed = cb.status == MTLCommandBufferStatusCompleted;
             }
             atomic_store(&m->offscreen_fresh, completed);
-            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            if (!completed) {
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            } else {
+                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            }
             // The completion handler still owns the in-flight permit. A caller
             // timing a headless frame must not count a timeout as a receipt.
             if (!completed) m->dropped_frames++;

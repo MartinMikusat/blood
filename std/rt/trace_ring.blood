@@ -55,6 +55,8 @@ priv const TG_HITCH_WARNINGS: u64 = 2272
 priv const TG_HITCH_DUMPS: u64 = 2280
 // Last thread registration generation handed out. Never reset while the mapping lives.
 priv const TG_REG_SEQ: u64 = 2320
+// A crash handler that misses TG_BUSY can only touch permanent storage.
+priv const TG_CRASH_PENDING: u64 = 2328
 // Mapping of the previous `.btrm` capture, kept for one more session so a hook that was already
 // publishing when the capture stopped still writes to mapped memory.
 priv const TG_LIVE_RETIRED: u64 = 2336
@@ -110,6 +112,7 @@ priv const TG_BYTES: u64 = TG_SPARES + 256 * 8
 // the compact snapshot, so section sizes and loss counts describe the same read.
 priv const TT_OWNER: u64 = 0
 priv const TT_TID: u64 = 8
+// 0 retired, 1 live, 2 awaiting retirement under TG_REGISTRY.
 priv const TT_ALIVE: u64 = 16
 priv const TT_SUPPRESSED: u64 = 24
 priv const TT_OVERFLOW: u64 = 32
@@ -191,6 +194,7 @@ priv fn trace_load(p: u64) -> u64 { std.rt.atomic_load_at<u64>(p, .SeqCst) }
 @inline(always)
 priv fn trace_store(p: u64, v: u64) { std.rt.atomic_store_at<u64>(p, v, .SeqCst) }
 
+@inline(always)
 priv fn trace_claim(p: u64, old: u64, next: u64) -> bool {
     std.rt.atomic_cas_at<u64>(p, old, next, .SeqCst, .SeqCst).1
 }
@@ -825,7 +829,7 @@ priv fn trace_writer_enter(g: u64, t: u64) -> bool {
     if std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .SeqCst) == g
         && std.rt.atomic_load_at<u64>(g + TG_OFF, .SeqCst) == 0
         && rt_load_u64(t, TT_OWNER) == g
-        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) != 0
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) == 1
     {
         return true
     }
@@ -1113,7 +1117,7 @@ priv fn rt_trace_thread_ptr() -> u64 {
 @overflow(wrap)
 priv fn trace_slot_current(t: u64, epoch: u64) -> bool {
     std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == epoch
-        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) != 0
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) == 1
         && (std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Relaxed) >> 1) == tls_get(TLS_TRACE_GEN)
 }
 
@@ -1158,7 +1162,13 @@ priv fn trace_register(g: u64) -> u64 {
         idx = 0
         while idx < count {
             let t = trace_load(g + TG_THREADS + idx * 8)
-            if t != 0 && trace_load(t + TT_ALIVE) == 0 && trace_unreg_idle(t) { break }
+            if t != 0 {
+                let alive = trace_load(t + TT_ALIVE)
+                if (alive == 0 || alive == 2) && trace_unreg_idle(t) {
+                    if alive == 2 { trace_retire(t) }
+                    break
+                }
+            }
             idx = idx + 1
         }
         if idx == count { return trace_deny(g) }
@@ -1251,16 +1261,31 @@ priv fn trace_lock_bounded(at: u64) -> bool {
     true
 }
 
+// Pin the registration across the identity check and the retirement request.
+// The OS destructor has no runtime TLS, so it supplies the observed generation.
+priv fn trace_defer_retirement(g: u64, t: u64, reg: u64) {
+    let word = reg << 1
+    if word == 0 || !trace_claim(t + TT_REG_GEN, word, word | 1) { return () }
+    defer trace_store(t + TT_REG_GEN, word)
+    if trace_load(t + TT_OWNER) == g && trace_load(t + TT_TID) == pool_tid() {
+        let _ = trace_claim(t + TT_ALIVE, 1, 2)
+    }
+}
+
 pub fn rt_trace_thread_exit() {
     defer trace_clear_tls()
     let t = rt_trace_thread_ptr()
     if t < 4096 { return () }
     let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire)
-    if !trace_ready(g) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
+    if !trace_ready(g) { return () }
+    if !trace_lock_bounded(g + TG_REGISTRY) {
+        trace_defer_retirement(g, t, tls_get(TLS_TRACE_GEN))
+        return ()
+    }
     defer trace_store(g + TG_REGISTRY, 0)
     // On unbind failure leave retirement to the OS destructor.
     if std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) == g
-        && trace_load(t + TT_ALIVE) != 0
+        && trace_load(t + TT_ALIVE) == 1
         && (trace_load(t + TT_REG_GEN) >> 1) == tls_get(TLS_TRACE_GEN)
         && trace_bind(g, 0) {
         trace_retire(t)
@@ -1272,7 +1297,11 @@ priv fn trace_tls_dtor(val: u64) {
     // Runtime TLS may be gone and a later capture may have reassigned the slot.
     if val < 4096 { return () }
     let g = std.rt.atomic_load_at<u64>(val + TT_OWNER, .Acquire)
-    if !trace_ready(g) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
+    if !trace_ready(g) { return () }
+    if !trace_lock_bounded(g + TG_REGISTRY) {
+        trace_defer_retirement(g, val, trace_load(val + TT_REG_GEN) >> 1)
+        return ()
+    }
     defer trace_store(g + TG_REGISTRY, 0)
     if std.rt.atomic_load_at<u64>(val + TT_OWNER, .Acquire) == g
         && std.rt.atomic_load_at<u64>(val + TT_TID, .Acquire) == pool_tid()
@@ -1340,6 +1369,11 @@ priv fn trace_teardown_held(g: u64) -> bool {
     defer trace_store(g + TG_REGISTRY, 0)
     // Keep every slot registered so a retry still sees any stalled writer.
     if !trace_quiesce(g) { return false }
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 {
+        if trace_load(g + TG_CRASH_PENDING) != 0 { trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH) }
+        trace_live_sync(g, live)
+    }
     let i = 0u64
     while i < 256 {
         let t = trace_load(g + TG_THREADS + i * 8)
@@ -1352,6 +1386,7 @@ priv fn trace_teardown_held(g: u64) -> bool {
         i = i + 1
     }
     trace_live_detach(g)
+    trace_store(g + TG_CRASH_PENDING, 0)
     zero_bytes(g + TG_SITES, MAX_MANUAL_SITES * 128)
     zero_bytes(g + TG_INDEX, MAX_MANUAL_SITES * 8)
     trace_store(g + TG_RETIRED_OVERWRITTEN, 0)
@@ -1616,7 +1651,12 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
     }
     std.rt.atomic_store_at<u64>(slot, seq, .Release)
     let live = rt_load_u64(t, TT_LIVE_SLOT)
-    if live != 0 { trace_live_publish(t, live) }
+    if live != 0 {
+        let sup = rt_load_u64(t, TT_SUPPRESSED)
+        if sup != 0 && rt_load_u64(live, BTRM_SLOT_SUPPRESSED) < sup {
+            trace_live_raise(live + BTRM_SLOT_SUPPRESSED, sup)
+        }
+    }
     std.rt.atomic_store_at<u64>(hw_ptr, seq, .Release)
 }
 
@@ -1874,7 +1914,7 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     // Validate the watched thread before claiming the dump cooldown so a missing/retired
     // watched thread never consumes the cooldown window.
     let wt = std.rt.atomic_load_at<u64>(g + TG_WD_THREAD, .Acquire)
-    if wt < 4096 || rt_load_u64(wt, TT_OWNER) != g || trace_load(wt + TT_ALIVE) == 0 { return false }
+    if wt < 4096 || rt_load_u64(wt, TT_OWNER) != g || trace_load(wt + TT_ALIVE) != 1 { return false }
     // The main thread may have resumed during the debugger query or thread registration.
     if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
         || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
@@ -2159,13 +2199,19 @@ pub fn rt_trace_auto_enter(fn_addr: u64, tick: u64 = 0) {
     if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
     tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
     let depth = tls_get(TLS_TRACE_DEPTH)
-    if t >= 4096 && depth < 256 && tick != 0 && tick < TICK_TAG && rt_load_u64(t, TT_TICK_FREQ) != 0 {
-        let g = rt_load_u64(t, TT_OWNER)
-        if g >= 4096 && std.rt.atomic_load_at<u64>(g + TG_OFF, .Relaxed) == 0 {
-            trace_auto_push(t, depth, fn_addr, tick | TICK_TAG)
+    if t >= 4096 && depth < 256 && tick != 0 && tick < TICK_TAG {
+        let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+        if g < 4096 || !trace_writer_enter(g, t) {
+            tls_set(TLS_FLAGS, tls_flags)
+            return ()
         }
-        tls_set(TLS_FLAGS, tls_flags)
-        return ()
+        if rt_load_u64(t, TT_TICK_FREQ) != 0 {
+            trace_auto_push(t, depth, fn_addr, tick | TICK_TAG)
+            trace_writer_leave(t)
+            tls_set(TLS_FLAGS, tls_flags)
+            return ()
+        }
+        trace_writer_leave(t)
     }
     trace_auto_enter_cold(t, fn_addr, tick)
 }
@@ -2236,6 +2282,11 @@ pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
     let tls_flags = tls_get(TLS_FLAGS)
     if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
     tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+    if g < 4096 || !trace_writer_enter(g, t) {
+        tls_set(TLS_FLAGS, tls_flags)
+        return ()
+    }
     // Any overflow count puts the packed word above the stored stack limit.
     if packed <= 256 && tick != 0 && tick < TICK_TAG {
         let depth = packed - 1
@@ -2248,20 +2299,20 @@ pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
                 tls_set(TLS_TRACE_DEPTH, depth)
                 std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Release)
                 trace_local_inc(t + TT_SUPPRESSED)
+                trace_writer_leave(t)
                 tls_set(TLS_FLAGS, tls_flags)
                 return ()
             }
         }
     }
-    trace_auto_exit_slow(t, fn_addr, tick, packed)
+    trace_auto_exit_slow(g, t, fn_addr, tick, packed)
 }
 
+// Inherits both the TLS guard and the registration pin from the fast path.
 @cold
 @overflow(wrap)
-priv fn trace_auto_exit_slow(t: u64, fn_addr: u64, tick: u64, packed: u64) {
+priv fn trace_auto_exit_slow(g: u64, t: u64, fn_addr: u64, tick: u64, packed: u64) {
     defer trace_leave()
-    let g = rt_load_u64(t, TT_OWNER)
-    if g < 4096 || !trace_writer_enter(g, t) { return () }
     defer trace_writer_leave(t)
     let logical_depth = packed & 0xffff_ffffu64
     let overflow_count = packed >> 32
@@ -2380,7 +2431,7 @@ priv fn trace_snapshot(g: u64) -> u64 {
         count = count + 1
         let stats = t + TT_STATS
         rt_store_u64(stats, 0, std.rt.atomic_load_at<u64>(t + TT_TID, .Acquire))
-        rt_store_u64(stats, 8, trace_load(t + TT_ALIVE))
+        rt_store_u64(stats, 8, if trace_load(t + TT_ALIVE) == 1 { 1u64 } else { 0u64 })
         rt_store_u64(stats, 40, 0)
         rt_store_u64(stats, 48, 0)
         let manual_hw = std.rt.atomic_load_at<u64>(t + TT_MANUAL_HW, .Acquire)
@@ -2653,18 +2704,19 @@ priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
 
 priv fn trace_flush_locked(g: u64, flags: u32) -> bool {
     if trace_load(g + TG_OFF) != 0 { return false }
+    let effective = if trace_load(g + TG_CRASH_PENDING) != 0 { flags | TRACE_HEADER_FLAG_CRASH } else { flags }
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
         if !trace_lock_bounded(g + TG_REGISTRY) { return false }
         defer trace_store(g + TG_REGISTRY, 0)
-        trace_live_or_flags(live, flags)
+        trace_live_or_flags(live, effective)
         trace_live_sync(g, live)
         return true
     }
     let tmp = ProfOutBuf { bytes: [0u8; 4096] }
     let base = prof_out_buf_addr(tmp)
     if !trace_tmp_path(g, base) || !trace_lock_bounded(g + TG_REGISTRY) { return false }
-    trace_write(g, base, flags.to_u64(), false)
+    trace_write(g, base, effective.to_u64(), false)
 }
 
 pub fn rt_trace_flush_now() -> bool { trace_flush(0, true) }
@@ -2677,12 +2729,7 @@ pub fn rt_trace_flush_crash() {
     let g = trace_load(root_at(ROOT_TRACE_STATE))
     if !trace_ready(g) { return () }
     if !trace_claim(g + TG_BUSY, 0, 1) {
-        // A flush or watchdog dump holds the lock, perhaps on this very thread. Marking a mapped
-        // capture needs no lock: teardown sets `TG_OFF` first and keeps the mapping it detaches.
-        if trace_load(g + TG_OFF) == 0 {
-            let live = trace_load(g + TG_LIVE_BASE)
-            if live != 0 { trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH) }
-        }
+        trace_store(g + TG_CRASH_PENDING, 1)
         return ()
     }
     defer trace_store(g + TG_BUSY, 0)

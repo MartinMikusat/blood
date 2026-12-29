@@ -883,7 +883,8 @@ priv fn trace_manual_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u
             let dur = records[i].dur_ns
             let end = trace_add_sat(start, dur)
             // Crossing spans can still enclose later children. Keep them open.
-            let has_target = dur > 0u64 || start < std.u64.MAX
+            // A saturated start must never attach to an earlier span or charge its coverage.
+            let has_target = start < std.u64.MAX
             let target = if dur > 0u64 { end } else if has_target { start + 1u64 } else { 0u64 }
             if has_target {
                 if seg_rightmost_ge(tree, size, k - gstart, target) is .Some(j) {
@@ -1452,10 +1453,12 @@ priv fn trace_category_stats(stats: Vec<TraceSiteStat>) -> Vec<TraceCategoryStat
     move categories
 }
 
+priv fn trace_is_dropped_frame(rec: TraceRecord) -> bool { !rec.auto && (rec.flags & TRACE_FLAG_DROPPED) != 0u8 }
+
 priv fn trace_dropped_frames(records: Vec<TraceRecord>) -> u64 {
     let dropped = 0u64
     for rec in records.view_of() {
-        if !rec.auto && (rec.flags & TRACE_FLAG_DROPPED) != 0u8 { dropped += 1u64 }
+        if trace_is_dropped_frame(rec) { dropped += 1u64 }
     }
     dropped
 }
@@ -1849,7 +1852,7 @@ pub fn trace_ndjson_bytes(data: TraceFileData, filter: str = "") -> std.bytes.By
         let hitch = rec.flags & TRACE_FLAG_HITCH != 0u8
         let gpu = rec.flags & TRACE_FLAG_GPU != 0u8
         let unwound = rec.flags & TRACE_FLAG_UNWOUND != 0u8
-        let dropped_frame = rec.flags & TRACE_FLAG_DROPPED != 0u8
+        let dropped_frame = trace_is_dropped_frame(rec)
         out.push_str("{\"ph\":${trace_js(ph)},\"cat\":${trace_js(cat)},\"name\":${trace_js(name)},\"ts_ns\":${rec.start_ns},\"dur_ns\":${rec.dur_ns},\"tid\":${rec.tid},\"depth\":${rec.depth},\"flow_id\":${rec.flow_id},\"hitch\":${hitch},\"gpu\":${gpu},\"unwound\":${unwound},\"dropped_frame\":${dropped_frame},\"arg0\":${rec.arg0},\"arg1\":${rec.arg1},\"arg_meta\":${rec.arg_meta},\"file\":${trace_js(file)},\"line\":$line,\"active_name\":${trace_js(active_name)}}\n")
     }
     out
@@ -1879,23 +1882,51 @@ priv fn trace_folded_records(
         frames.push((trace_folded_frame(name), trace_name_matches(name, filter)))
     }
     let path: Vec<u64> = Vec.with_capacity(256u64)
+    // Memoized ancestor-match per node (0 = unknown, 1 = false, 2 = true), filled
+    // iteratively so a filter costs O(N) total instead of re-walking deep chains.
+    let anc_match: Vec<u8> = Vec.filled(records.len(), 0u8)
+    let anc_stack: Vec<u64> = Vec.with_capacity(records.len())
     for i in 0..records.len() {
         let kind = records[i].kind
         if records[i].dur_ns == 0u64 || (kind != TRACE_REC_MANUAL_SPAN && kind != TRACE_REC_ASYNC_INTERVAL && kind != TRACE_REC_AUTO_SPAN) { continue }
+        let matched = if filter == "" {
+            true
+        } else {
+            if anc_match[i] == 0u8 {
+                let at = i
+                let steps = 0u64
+                while anc_match[at] == 0u8 && steps < records.len() {
+                    if frames[at].1 {
+                        anc_match[at] = 2u8
+                        break
+                    }
+                    anc_stack.push(at)
+                    steps += 1u64
+                    let .Some(parent) = parents[at] else { break }
+                    at = parent
+                }
+                let anc_result: u8 = if anc_match[at] == 2u8 { 2u8 } else { 1u8 }
+                while !anc_stack.is_empty() {
+                    let top = anc_stack.len() - 1u64
+                    anc_match[anc_stack[top]] = anc_result
+                    anc_stack.truncate(top)
+                }
+                if anc_match[i] == 0u8 { anc_match[i] = anc_result }
+            }
+            anc_match[i] == 2u8
+        }
+        if !matched { continue }
+        // Keep only the innermost 256 frames for display; matching above has
+        // already accounted for every ancestor, however deep.
         path.clear()
         let at = i
-        let matched = false
         let steps = 0u64
-        // Each parent precedes its child in tree order. Keep the innermost 256 frames
-        // for display, but walk all ancestors so filters never miss deep roots.
-        while steps < records.len() {
-            if path.len() < 256u64 { path.push(at) }
-            matched = matched || frames[at].1
+        while steps < 256u64 {
+            path.push(at)
             steps += 1u64
             let .Some(parent) = parents[at] else { break }
             at = parent
         }
-        if !matched { continue }
         let stack = "${records[i].tid}"
         for j in 0..path.len() {
             stack.push(";")
@@ -1975,6 +2006,9 @@ pub struct TraceCompareReport {
     pub cand_hitches: TraceHitchSummary,
     pub base_loss_total: u64,
     pub cand_loss_total: u64,
+    pub baseline_dropped_frames: u64 = 0u64
+    pub candidate_dropped_frames: u64 = 0u64
+    pub dropped_frames_delta: i64 = 0i64
 }
 
 priv fn trace_diff_i64(cur: u64, prev: u64) -> i64 {
@@ -2126,6 +2160,8 @@ pub fn trace_compare(base: TraceFileData, cand: TraceFileData, filter: str, limi
     let total_sites = rows.len()
     let keep = trace_cap(total_sites, limit)
     if keep < total_sites { rows.truncate(keep) }
+    let baseline_dropped_frames = trace_dropped_frames(base.manual_records)
+    let candidate_dropped_frames = trace_dropped_frames(cand.manual_records)
     TraceCompareReport {
         total_sites,
         rows,
@@ -2138,6 +2174,9 @@ pub fn trace_compare(base: TraceFileData, cand: TraceFileData, filter: str, limi
         cand_hitches: trace_hitch_summary(cand, filter),
         base_loss_total: trace_loss_total(base.loss),
         cand_loss_total: trace_loss_total(cand.loss),
+        baseline_dropped_frames,
+        candidate_dropped_frames,
+        dropped_frames_delta: trace_diff_i64(candidate_dropped_frames, baseline_dropped_frames),
     }
 }
 
@@ -2155,6 +2194,9 @@ pub fn render_trace_compare_text(report: TraceCompareReport, baseline: str, cand
         text.push("HITCHES: warnings=${report.base_hitches.warnings} -> ${report.cand_hitches.warnings} criticals=${report.base_hitches.criticals} -> ${report.cand_hitches.criticals} peak_ratio=${format_ms_per_s(report.base_hitches.peak_ratio_ns_per_s)} -> ${format_ms_per_s(report.cand_hitches.peak_ratio_ns_per_s)} (${report.base_hitches.severity} -> ${report.cand_hitches.severity}) total_excess_ns=${report.base_hitches.total_excess_ns} -> ${report.cand_hitches.total_excess_ns}\n")
     }
     text.push("loss: base=${report.base_loss_total} cand=${report.cand_loss_total} delta=${trace_signed_i64(loss_delta)}\n")
+    if report.baseline_dropped_frames > 0u64 || report.candidate_dropped_frames > 0u64 {
+        text.push("dropped_frames: base=${report.baseline_dropped_frames} cand=${report.candidate_dropped_frames} delta=${trace_signed_i64(report.dropped_frames_delta)}\n")
+    }
     if report.rows.len() < report.total_sites {
         text.push("spans (showing ${report.rows.len()} of ${report.total_sites} sites):\n")
     } else {
@@ -2199,6 +2241,12 @@ pub fn render_trace_compare_json(report: TraceCompareReport, baseline: str, cand
     out.push_u64(report.cand_watchdog_freezes)
     out.push_str(",\"delta\":")
     out.push_i64(trace_diff_i64(report.cand_watchdog_freezes, report.base_watchdog_freezes))
+    out.push_str("},\"dropped_frames\":{\"baseline\":")
+    out.push_u64(report.baseline_dropped_frames)
+    out.push_str(",\"candidate\":")
+    out.push_u64(report.candidate_dropped_frames)
+    out.push_str(",\"delta\":")
+    out.push_i64(report.dropped_frames_delta)
     out.push_str("},\"hitch_summary\":{\"base\":")
     trace_hitch_summary_push(mut out, report.base_hitches)
     out.push_str(",\"cand\":")
@@ -2207,6 +2255,8 @@ pub fn render_trace_compare_json(report: TraceCompareReport, baseline: str, cand
     out.push_u64(report.base_loss_total)
     out.push_str(",\"candidate\":")
     out.push_u64(report.cand_loss_total)
+    out.push_str(",\"delta\":")
+    out.push_i64(trace_diff_i64(report.cand_loss_total, report.base_loss_total))
     out.push_str("},\"total_sites\":")
     out.push_u64(report.total_sites)
     out.push_str(",\"shown_sites\":")

@@ -151,6 +151,20 @@ static inline void ui_trace_gpu_frame_end(uint64_t trace_gen, uint32_t site_fram
         ui_trace_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, ui_trace_refresh_budget_ns());
     }
 }
+// Report a real render attempt that failed before acquire (device lost, or a target that could
+// not be (re)created) as one dropped FLOW_END. This runs before the frame's trace spans begin,
+// so it stands alone: no FLOW_START and no frame span to close. Harmless skips never reach it --
+// occluded/minimized surfaces and zero sizes are taken in acquire/configure itself (configure
+// clamps to at least 1x1) and close cleanly there, so they must not be counted as drops.
+static inline void ui_trace_preacquire_drop(uint64_t trace_frame_id) {
+    uint64_t trace_gen = blood_trace_generation();
+    if (trace_gen == 0uLL) return;
+    static UiTraceSiteSlot site_frame;
+    uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.gpu.frame", "ui.gpu");
+    if (site_frame_id == 0u) return;
+    uint64_t trace_flow_id = blood_trace_next_flow_id_gen(trace_gen);
+    ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+}
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
@@ -1406,14 +1420,20 @@ uint64_t ui_gpu_render_scene(
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
-    if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
+    if (!g->device || is_device_lost(g) || !configure_targets(g)) {
+        ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+        return 0;
+    }
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
     uint32_t img_need = images ? image_count : 0u;
     reserve_frame(
         g, (quads ? (uint64_t)quad_count : 0u) + sidebar,
         tris ? tri_count : 0u, strokes ? stroke_count : 0u, img_need
     );
-    if (is_device_lost(g)) return 0;
+    if (is_device_lost(g)) {
+        ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+        return 0;
+    }
     bool fresh = ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1568,7 +1588,10 @@ uint64_t ui_gpu_render_scene(
         upload_cn = g->prev_clip_count;
     }
 
-    if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
+    if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) {
+        ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+        return 0;
+    }
     uint64_t t0 = now_ns();
 
     static UiTraceSiteSlot site_acquire;
