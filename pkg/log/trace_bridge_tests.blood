@@ -1,0 +1,183 @@
+/// Unit tests for `log.TraceBridge` forwarding, `.btr` mirroring, level gating, and active-span cleanup.
+namespace log;
+
+priv const TB_KIND_SPAN: u8 = 7u8;
+priv const TB_KIND_INSTANT: u8 = 3u8;
+
+priv fn tb_record_offset(data: [u8], name: str, cat: str, kind: u8) -> Option<u64> {
+    let id = std.perf.trace.Site.intern(name, cat).raw()
+    let section: u64 = 96
+    while section < data.len() {
+        let payload = section + 16
+        let limit = payload + std.bytes.load_u64_le(data, section + 8)
+        if limit > data.len() { return .None }
+        if std.bytes.load_u32_le(data, section) == 4 {
+            let at = payload + 16
+            while at + 64 <= limit {
+                if data[at + 29] == kind && std.bytes.load_u32_le(data, at + 24) == id {
+                    return .Some(at)
+                }
+                at += 64
+            }
+        }
+        section = limit
+    }
+    .None
+}
+
+priv fn tb_record_count(data: [u8], name: str, cat: str, kind: u8) -> u64 {
+    let id = std.perf.trace.Site.intern(name, cat).raw()
+    let count: u64 = 0
+    let section: u64 = 96
+    while section < data.len() {
+        let payload = section + 16
+        let limit = payload + std.bytes.load_u64_le(data, section + 8)
+        if limit > data.len() { return count }
+        if std.bytes.load_u32_le(data, section) == 4 {
+            let at = payload + 16
+            while at + 64 <= limit {
+                if data[at + 29] == kind && std.bytes.load_u32_le(data, at + 24) == id { count += 1 }
+                at += 64
+            }
+        }
+        section = limit
+    }
+    count
+}
+
+priv fn tb_active(span_id: std.log.SpanId, start_ns: u64) -> TraceBridgeActive {
+    TraceBridgeActive {
+        span_id,
+        name: "s",
+        target: "t",
+        start_ns,
+        flow_id: 0u64,
+        arg0: 0u64,
+        arg1: 0u64,
+    }
+}
+
+test "TraceBridge forwards logs, mirrors spans and warn/error markers, and bounds active spans" {
+    // Disabled capture: every event and span still reaches the downstream Ring cleanly.
+    std.perf.trace.stop()
+    assert !std.perf.trace.is_active()
+    let disabled_buf = Ring.Buffer.new(16)
+    defer disabled_buf.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(disabled_buf), TraceBridge(.Warn) } {
+        let s = std.Log.span_at(.Info, "app", .None, "disabled-span", [])
+        std.Log.warn("disabled-warn", [])
+        s.end()
+    }
+    let disabled_recs = disabled_buf.drain()
+    assert disabled_recs.len() == 3
+    assert disabled_recs[0].kind is .SpanBegin && disabled_recs[0].msg == "disabled-span"
+    assert disabled_recs[1].kind is .Event && disabled_recs[1].msg == "disabled-warn"
+    assert disabled_recs[2].kind is .SpanEnd && disabled_recs[2].msg == "disabled-span"
+
+    // Active-span table: bounded, pops newest match, ignores unmatched ends.
+    let id1 = std.log.SpanId.from_u64(1u64).get()?
+    let id2 = std.log.SpanId.from_u64(2u64).get()?
+    let id3 = std.log.SpanId.from_u64(3u64).get()?
+    let st = TraceBridgeState { active: [] }
+    assert trace_bridge_push(mut st, tb_active(id1, 1u64))
+    assert trace_bridge_push(mut st, tb_active(id2, 2u64))
+    assert st.active.len() == 2
+    let hit = trace_bridge_take(mut st, id2)
+    assert hit is .Some && st.active.len() == 1
+    let miss = trace_bridge_take(mut st, id2)
+    assert miss is .None && st.active.len() == 1
+    let hit1 = trace_bridge_take(mut st, id1)
+    assert hit1 is .Some && st.active.len() == 0
+
+    let full = TraceBridgeState { active: [] }
+    for i in 0..TRACE_MAX_ACTIVE_SPANS {
+        let sid = std.log.SpanId.from_u64(i + 1u64).get()?
+        assert trace_bridge_push(mut full, tb_active(sid, 1u64))
+    }
+    assert full.active.len() == TRACE_MAX_ACTIVE_SPANS
+    assert !trace_bridge_push(mut full, tb_active(id3, 1u64))
+
+    // Active capture: nested spans become manual span records; only Warn/Error events become instants.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "bridge.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+        assert std.perf.trace.is_active()
+
+        let buf = Ring.Buffer.new(32)
+        defer buf.close()
+        let outer_sid: u64 = 0u64
+        let outer_tlo: u64 = 0u64
+        let inner_sid: u64 = 0u64
+        provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), TraceBridge(.Warn) } {
+            let outer = std.Log.span_at(.Info, "app", .None, "outer", [])
+            let .Some(outer_ctx) = outer.context() else { assert false; outer.end(); return }
+            outer_sid = outer_ctx.span_id.as_u64()
+            outer_tlo = outer_ctx.trace_id.lo()
+            let inner = std.Log.span_at(.Info, "app", .None, "inner", [])
+            let .Some(inner_ctx) = inner.context() else { assert false; inner.end(); outer.end(); return }
+            inner_sid = inner_ctx.span_id.as_u64()
+            std.Log.debug("debug-noise", [])
+            std.Log.info("info-noise", [])
+            std.Log.warn("warn-marker", [])
+            std.Log.error("error-marker", [])
+            inner.end()
+            outer.end()
+
+            // Out-of-order ends and an unmatched raw end must not panic or corrupt tracking.
+            let a = std.Log.span_at(.Info, "app", .None, "ord-a", [])
+            let b = std.Log.span_at(.Info, "app", .None, "ord-b", [])
+            a.end()
+            b.end()
+            let fake_ctx = std.log.SpanContext {
+                trace_id: outer_ctx.trace_id,
+                span_id: std.log.SpanId.from_u64(0xdead_beefu64).get()?,
+                flags: 1u8,
+            }
+            std.Log.end_span(std.log.SpanOpen.new(fake_ctx, .None, 0u64), .Ok, [])
+        }
+
+        let recs = buf.drain()
+        assert recs.len() == 12
+        assert recs[0].kind is .SpanBegin && recs[0].msg == "outer"
+        assert recs[1].kind is .SpanBegin && recs[1].msg == "inner"
+        assert recs[2].kind is .Event && recs[2].msg == "debug-noise"
+        assert recs[3].kind is .Event && recs[3].msg == "info-noise"
+        assert recs[4].kind is .Event && recs[4].msg == "warn-marker"
+        assert recs[5].kind is .Event && recs[5].msg == "error-marker"
+        assert recs[6].kind is .SpanEnd && recs[6].msg == "inner"
+        assert recs[7].kind is .SpanEnd && recs[7].msg == "outer"
+        assert recs[8].kind is .SpanBegin && recs[8].msg == "ord-a"
+        assert recs[9].kind is .SpanBegin && recs[9].msg == "ord-b"
+        assert recs[10].kind is .SpanEnd && recs[10].msg == "ord-a"
+        assert recs[11].kind is .SpanEnd && recs[11].msg == "ord-b"
+
+        assert std.perf.trace.flush()
+        let bytes = std.sys.Fs.read(path)?
+        let data = bytes.view_of()
+
+        assert tb_record_count(data, "outer", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "inner", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "ord-a", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "ord-b", "app", TB_KIND_SPAN) == 1
+        let outer_at = tb_record_offset(data, "outer", "app", TB_KIND_SPAN).get()?
+        assert std.bytes.load_u64_le(data, outer_at + 32) == outer_sid
+        assert std.bytes.load_u64_le(data, outer_at + 40) == outer_tlo
+        assert std.bytes.load_u64_le(data, outer_at + 48) == 9u64
+        let inner_at = tb_record_offset(data, "inner", "app", TB_KIND_SPAN).get()?
+        assert std.bytes.load_u64_le(data, inner_at + 32) == inner_sid
+
+        let warn_tgt = recs[4].target
+        let err_tgt = recs[5].target
+        assert tb_record_count(data, "warn-marker", warn_tgt, TB_KIND_INSTANT) == 1
+        assert tb_record_count(data, "error-marker", err_tgt, TB_KIND_INSTANT) == 1
+        assert tb_record_count(data, "info-noise", recs[3].target, TB_KIND_INSTANT) == 0
+        assert tb_record_count(data, "debug-noise", recs[2].target, TB_KIND_INSTANT) == 0
+        let warn_at = tb_record_offset(data, "warn-marker", warn_tgt, TB_KIND_INSTANT).get()?
+        assert std.bytes.load_u64_le(data, warn_at + 40) == 13u64
+        let error_at = tb_record_offset(data, "error-marker", err_tgt, TB_KIND_INSTANT).get()?
+        assert std.bytes.load_u64_le(data, error_at + 40) == 17u64
+    }
+}

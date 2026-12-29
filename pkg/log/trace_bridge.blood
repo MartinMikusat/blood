@@ -1,0 +1,127 @@
+/// Optional `std.Log` layer that mirrors spans and warning/error events into the
+/// zero-`needs` `std.perf.trace` flight recorder with no work while capture is off.
+namespace log;
+
+priv const TRACE_MAX_ACTIVE_SPANS: u64 = 1024u64;
+
+/// One active log span mirrored into `std.perf.trace`, keyed by `std.Log` span ID.
+priv struct TraceBridgeActive {
+    priv span_id: std.log.SpanId,
+    priv name: str,
+    priv target: str,
+    priv start_ns: u64,
+    priv flow_id: u64,
+    priv arg0: u64,
+    priv arg1: u64,
+}
+
+/// Bounded active-span table owned by a `log.TraceBridge` layer instance.
+priv struct TraceBridgeState {
+    priv active: Vec<TraceBridgeActive>,
+}
+
+priv fn trace_bridge_open() -> std.sync.Mutex<TraceBridgeState> {
+    std.sync.Mutex.new<TraceBridgeState>(TraceBridgeState { active: [] })
+}
+
+priv fn trace_bridge_close(move state: std.sync.Mutex<TraceBridgeState>) {
+    let _ = std.sync.Mutex.into_inner<TraceBridgeState>(move state)
+}
+
+priv fn trace_bridge_push(mut st: TraceBridgeState, move entry: TraceBridgeActive) -> bool {
+    if st.active.len() >= TRACE_MAX_ACTIVE_SPANS { return false }
+    st.active.push(move entry)
+    true
+}
+
+priv fn trace_bridge_take(mut st: TraceBridgeState, span_id: std.log.SpanId) -> Option<TraceBridgeActive> {
+    let n = st.active.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        if st.active[i].span_id == span_id {
+            return st.active.try_remove(i)
+        }
+    }
+    .None
+}
+
+priv fn trace_bridge_begin(
+    state: std.sync.Mutex<TraceBridgeState>,
+    level: std.log.Level,
+    target: str,
+    name: str,
+    ctx: std.log.SpanContext,
+) {
+    if !std.perf.trace.is_active() { return }
+    let start_ns = std.perf.now_ns()
+    let flow_id: u64 = ctx.span_id.as_u64()
+    let arg0: u64 = ctx.trace_id.lo()
+    let arg1: u64 = level.severity().to_u64()
+    let entry = TraceBridgeActive {
+        span_id: ctx.span_id,
+        name: name.clone(),
+        target: target.clone(),
+        start_ns,
+        flow_id,
+        arg0,
+        arg1,
+    }
+    let _ = std.sync.Mutex.with<TraceBridgeState, bool>(state, |mut st: TraceBridgeState| -> bool {
+        trace_bridge_push(mut st, move entry)
+    })
+}
+
+priv fn trace_bridge_end(state: std.sync.Mutex<TraceBridgeState>, ctx: std.log.SpanContext) {
+    let entry = std.sync.Mutex.with<TraceBridgeState, Option<TraceBridgeActive>>(state, |mut st: TraceBridgeState| -> Option<TraceBridgeActive> {
+        trace_bridge_take(mut st, ctx.span_id)
+    })
+    if move entry is .Some(act) && std.perf.trace.is_active() {
+        let now = std.perf.now_ns()
+        let dur_ns = if now >= act.start_ns { now - act.start_ns } else { 0u64 }
+        std.perf.trace.interval(act.name, act.target, act.start_ns, dur_ns, act.flow_id, act.arg0, act.arg1, false)
+    }
+}
+
+priv fn trace_bridge_event(level: std.log.Level, target: str, msg: str, ctx: Option<std.log.SpanContext>) {
+    let name = if msg.len() > 0u64 { msg } else { target }
+    let site = std.perf.trace.Site.intern(name, target)
+    let (flow_id, arg1) = match ctx {
+        .Some(c) => (c.trace_id.lo(), c.span_id.as_u64()),
+        .None => (0u64, 0u64),
+    }
+    std.perf.trace.event_with(site, flow_id, level.severity().to_u64(), arg1)
+}
+
+/// Wrapping layer that forwards every event and span downstream and, while `std.perf.trace`
+/// capture is active, mirrors spans as trace intervals and events at or above `min_event_level`
+/// as instant markers (level severity in `arg0`). Tracks at most 1,024 concurrent active spans;
+/// entries are released on `end_span` and unmatched ends are ignored.
+pub layer TraceBridge(min_event_level: std.log.Level): std.Log needs { std.Log } {
+    let state: std.sync.Mutex<TraceBridgeState> = trace_bridge_open()
+    defer trace_bridge_close(move state)
+
+    @inline
+    fn enabled(level: std.log.Level, target: str) -> bool {
+        std.Log.enabled(level, target)
+    }
+    fn emit(level: std.log.Level, target: str, ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        std.Log.emit(level, target, ctx, msg, fields)
+        if level_at_least(level, min_event_level) && std.perf.trace.is_active() {
+            trace_bridge_event(level, target, msg, ctx)
+        }
+    }
+    fn begin_span(level: std.log.Level, target: str, parent: Option<std.log.SpanContext>, name: str, fields: [std.log.Field]) -> Option<std.log.SpanOpen> {
+        let inner: Option<SpanTracker.Meta> = match std.Log.begin_span(level, target, parent, name, fields) {
+            .Some(open) => .Some(SpanTracker.Meta.from_open(move open)),
+            .None => .None,
+        };
+        let .Some(meta) = inner else { return .None };
+        trace_bridge_begin(state, level, target, name, meta.ctx);
+        .Some(SpanTracker.Meta.to_open(meta))
+    }
+    fn end_span(move open: std.log.SpanOpen, status: std.log.SpanStatus, fields: [std.log.Field]) {
+        let meta = SpanTracker.Meta.from_open(move open);
+        trace_bridge_end(state, meta.ctx);
+        std.Log.end_span(SpanTracker.Meta.to_open(meta), status, fields);
+    }
+}
