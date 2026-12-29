@@ -13,7 +13,7 @@ Measure first: same machine, one change, old and new runs interleaved.
 | Which traps/spills remain? | `blood profile ENTRY --static`; `--prove` counts pre-LLVM checks |
 | PGO hot counts? | `blood profile --profdata PATH` |
 | Capture trace / hitches? | `BLOOD_TRACE_OUT=out.btr`/`.btrm`, `std.perf.trace`, or `--trace-instrument` |
-| Inspect a trace? | `blood profile --trace-file PATH` (`--json`, `--export perfetto`, `--folded`, `--compare BASE`) |
+| Inspect a trace? | `blood profile --trace-file PATH` (`--json`, `--perfetto PATH`, `--folded`, `--compare BASE`) |
 | Did it regress? | `--save TAG`, then `--compare TAG` (exits 2 on rise) |
 | Compare two binaries? | `--against CMD` (paired runs, `--runs` even, >= 6) |
 
@@ -24,7 +24,7 @@ Measure first: same machine, one change, old and new runs interleaved.
 - **`std.perf.trace`:** `Site.intern`, `Span.{begin,begin_site,begin_flow,begin_deadline,end,end_with}`, `event`/`event_with`, `flow_{start,step,end}`, `interval`, `counter`, `flush`. `start_to_path`/`stop` (`needs { std.sys.Fs }`) toggle capture.
 - **Env knobs:** `BLOOD_TRACE_OUT=out.btr` snapshots on exit/hitch/crash; `out.btrm` is a `MAP_SHARED` live ring surviving `SIGKILL`. If a live process owns `out.btrm`, writes `out.<pid>.btrm` (path to stderr). `BLOOD_TRACE_HITCH_MS=N` sets hitch threshold (default 100 ms, 30 s cooldown); `BLOOD_TRACE_SIGNPOST=1` mirrors `pkg/ui` Metal frames to Apple `os_signpost`.
 - **Compiler tracing:** `blood build --trace-instrument` / `blood run --trace-instrument` (macOS/Linux) add selective post-inlining hooks, skip small leaves/`std.rt`, embed a discardable auto-catalog (no DWARF/`dladdr`).
-- **Inspect traces:** `blood profile --trace-file PATH` renders TTY, `--json`, `--export perfetto`, `--folded`, or `--compare BASE` A/B diff; auto-detects `.btr`/`.btrm`. Bridges: `log.TraceBridge(min_level)` (`pkg/log`) mirrors `std.Log` spans and warn/error events; `otel.btr_to_otel` (`pkg/otel`) exports OTel.
+- **Inspect traces:** `blood profile --trace-file PATH` renders TTY, `--json`, `--perfetto PATH`, `--folded`, or `--compare BASE` A/B diff; auto-detects `.btr`/`.btrm`. Bridges: `log.TraceBridge(min_level)` (`pkg/log`) mirrors `std.Log` spans and warn/error events; `otel.btr_to_otel` (`pkg/otel`) exports OTel.
 
 ## Benchmarks
 
