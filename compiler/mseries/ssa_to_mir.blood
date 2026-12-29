@@ -270,11 +270,11 @@ priv fn lmir_edge_pairs(st: LmirState, params: Vec<SsaBlockParam>, args: Vec<Ssa
     pairs
 }
 
-/// Integer and FP arguments have independent register banks but share stack slots.
+/// Integer and FP arguments have independent register banks but share the stack area.
 priv struct ArgumentLayout {
     priv int_idx: u32 = 0
     priv fp_idx: u32 = 0
-    priv stack_idx: u64 = 0
+    priv stack_bytes: u64 = 0
 }
 
 priv fn argument_register(mut layout: ArgumentLayout, ty: SsaTy) -> Option<LmirReg> {
@@ -293,42 +293,47 @@ priv fn argument_register(mut layout: ArgumentLayout, ty: SsaTy) -> Option<LmirR
     .None
 }
 
-/// Size-aware stack argument offset: `Vec128` takes 16 bytes (two 8-byte
-/// slots, 16-aligned); every other type takes one 8-byte slot.
-priv fn next_stack_offset(mut layout: ArgumentLayout, ty: SsaTy = SsaTy.I64) -> i64 {
-    if ssa_ty_is_vec(ty) {
-        if layout.stack_idx % 2 == 1 { layout.stack_idx += 1 }
-        let offset = layout.stack_idx * 8
-        layout.stack_idx += 2
-        return offset.to_i64()
-    }
-    let offset = layout.stack_idx * 8
-    layout.stack_idx += 1
+/// Darwin ARM64 packs fixed C scalars on the stack by natural size. Variadic
+/// arguments, aggregates and the private Blood ABI use 8-byte slots.
+priv fn packs_on_stack(ty: SsaTy, is_c_abi: bool, is_variadic_arg: bool) -> bool {
+    is_c_abi && !is_variadic_arg && (ty == SsaTy.Bool || ssa_ty_is_int(ty) || ssa_ty_is_float(ty))
+}
+
+/// Reserves stack space for one argument and returns its byte offset: 16 aligned
+/// bytes for `Vec128`, the natural size for a packed scalar, else one 8-byte slot.
+priv fn next_stack_offset(mut layout: ArgumentLayout, ty: SsaTy, packed: bool) -> i64 {
+    let (size, align) = if ssa_ty_is_vec(ty) { (16u64, 16u64) }
+        else if packed { (ssa_ty_size(ty), ssa_ty_align(ty)) }
+        else { (8u64, 8u64) }
+    let offset = align_up(layout.stack_bytes, align)
+    layout.stack_bytes = offset + size
     offset.to_i64()
 }
 
-priv fn lmir_setup_call_args(mut insts: Vec<MInst>, mut st: LmirState, args: Vec<SsaVal>, variadic_from: u32 = 0) {
+priv fn lmir_setup_call_args(mut insts: Vec<MInst>, mut st: LmirState, args: Vec<SsaVal>, is_c_abi: bool, variadic_from: u32) {
     let layout = ArgumentLayout {}
     let sp = MReg.Phys { id: 31 }
     let ai: u64 = 0
     for a in args {
         let ty = lmir_ty_of(st, a)
-        let force_stack = variadic_from > 0 && ai >= (variadic_from - 1).to_u64()
+        let is_variadic_arg = variadic_from > 0 && ai >= (variadic_from - 1).to_u64()
         ai += 1
-        if !force_stack && argument_register(mut layout, ty) is .Some(reg) {
+        if !is_variadic_arg && argument_register(mut layout, ty) is .Some(reg) {
             lmir_emit_copy(mut insts, mut st, reg, lmir_reg_of(st, a))
         } else {
-            let off = next_stack_offset(mut layout, ty)
+            let packed = packs_on_stack(ty, is_c_abi, is_variadic_arg)
+            let off = next_stack_offset(mut layout, ty, packed)
             if ssa_ty_is_vec(ty) {
                 insts.push(MInst.VStore { src: MFReg.Virt { id: a.id }, base: sp, offset: off })
             } else if ssa_ty_is_float(ty) {
                 insts.push(MInst.FStore { src: MFReg.Virt { id: a.id }, base: sp, offset: off, is_f32: ty == SsaTy.F32 })
             } else {
-                insts.push(MInst.Store { width: MWidth.B8, src: MReg.Virt { id: a.id }, base: sp, offset: off })
+                let width = if packed { lmir_width(ty) } else { MWidth.B8 }
+                insts.push(MInst.Store { width: width, src: MReg.Virt { id: a.id }, base: sp, offset: off })
             }
         }
     }
-    st.outgoing_arg_bytes = std.num.max(st.outgoing_arg_bytes, align_up(layout.stack_idx * 8, 16))
+    st.outgoing_arg_bytes = std.num.max(st.outgoing_arg_bytes, align_up(layout.stack_bytes, 16))
 }
 
 /// Whether a float copy between `dst` and `src` is single precision.
@@ -678,15 +683,15 @@ priv fn lmir_lower_inst(mut insts: Vec<MInst>, mut st: LmirState, inst: SsaInst)
                 if lower_atomic_call(mut insts, mut st, sym, args, dstv, ty) { return }
             }
             st.has_calls = true
-            lmir_setup_call_args(mut insts, mut st, args, inst.facts.variadic_from)
+            lmir_setup_call_args(mut insts, mut st, args, is_c_abi, inst.facts.variadic_from)
             insts.push(MInst.CallDirect { sym: sym.clone(), arg_count: args.len().to_u32(), has_ret: lmir_has_dst(dstv) })
             lmir_take_call_result(mut insts, dstv, ty)
         }
-        SsaOp.CallIndirect { callee, args, .. } => {
+        SsaOp.CallIndirect { callee, args, is_c_abi } => {
             st.has_calls = true
             let target = lmir_fresh_gpr(mut st, SsaTy.I64)
             insts.push(MInst.Mov { dst: target, src: MReg.Virt { id: callee.id } })
-            lmir_setup_call_args(mut insts, mut st, args, inst.facts.variadic_from)
+            lmir_setup_call_args(mut insts, mut st, args, is_c_abi, inst.facts.variadic_from)
             insts.push(MInst.CallIndirect { target: target, arg_count: args.len().to_u32(), has_ret: lmir_has_dst(dstv) })
             lmir_take_call_result(mut insts, dstv, ty)
         }
@@ -864,6 +869,8 @@ priv fn lmir_needs_extension(inst: SsaInst) -> bool {
             .Bitcast => true
             _ => false
         }
+        // The reduction leaves a zero-extended lane in the GPR.
+        .VecReduceAdd => !unsigned
         _ => false
     }
 }
@@ -1009,8 +1016,12 @@ priv fn lmir_lower_cast(mut insts: Vec<MInst>, mut st: LmirState, op: SsaCastOp,
         .Trunc => lmir_define_gpr(mut insts, ty, dg, sg)
         SsaCastOp.Sitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: true, is_f32: ty == SsaTy.F32 })
         SsaCastOp.Uitofp => insts.push(MInst.SCvtF { dst: df, src: sg, is_signed: false, is_f32: ty == SsaTy.F32 })
-        SsaCastOp.FptosiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: true, round_away: false, is_f32: src_ty == SsaTy.F32 })
-        SsaCastOp.FptouiSat => insts.push(MInst.FCvtToInt { dst: dg, src: sf, is_signed: false, round_away: false, is_f32: src_ty == SsaTy.F32 })
+        .FptosiSat | .FptouiSat => {
+            let signed = op is .FptosiSat
+            let wide = if lmir_narrow(ty) { lmir_fresh_gpr(mut st, .I64) } else { dg }
+            insts.push(MInst.FCvtToInt { dst: wide, src: sf, is_signed: signed, round_away: false, is_f32: src_ty == SsaTy.F32 })
+            if lmir_narrow(ty) { lmir_clamp_narrow(mut insts, mut st, signed, ty, dg, wide) }
+        }
         SsaCastOp.Fext => lmir_lower_float_width(mut insts, mut st, src, dst)
         SsaCastOp.Ftrunc => lmir_lower_float_width(mut insts, mut st, src, dst)
         SsaCastOp.Bitcast => {
@@ -1029,6 +1040,25 @@ priv fn lmir_lower_cast(mut insts: Vec<MInst>, mut st: LmirState, op: SsaCastOp,
             }
         }
     }
+}
+
+/// Clamps a 64-bit integer to the range of the narrow type `ty`. The result is
+/// already extended, so a later extension to `ty` keeps its value.
+priv fn lmir_clamp_narrow(mut insts: Vec<MInst>, mut st: LmirState, signed: bool, ty: SsaTy, dst: MReg, src: MReg) {
+    let mask = optp_unsigned_max(ty)
+    let max = if signed { mask >> 1 } else { mask }
+    let max_reg = lmir_fresh_gpr(mut st, .I64)
+    let capped = if signed { lmir_fresh_gpr(mut st, .I64) } else { dst }
+    let above = if signed { MCond.Gt } else { MCond.Hi }
+    insts.push(MInst.MovImm { dst: max_reg, imm: max })
+    insts.push(MInst.CmpRR { lhs: src, rhs: max_reg })
+    insts.push(MInst.CSel { dst: capped, cond: above, lhs: max_reg, rhs: src })
+    if !signed { return }
+    // In two's complement the signed minimum is the complement of the maximum.
+    let min_reg = lmir_fresh_gpr(mut st, .I64)
+    insts.push(MInst.MovImm { dst: min_reg, imm: std.u64.MAX ^ max })
+    insts.push(MInst.CmpRR { lhs: capped, rhs: min_reg })
+    insts.push(MInst.CSel { dst, cond: MCond.Lt, lhs: min_reg, rhs: capped })
 }
 
 priv fn lmir_define_gpr(mut insts: Vec<MInst>, ty: SsaTy, dst: MReg, src: MReg) {
@@ -1219,7 +1249,8 @@ priv fn lmir_entry_prologue(mut insts: Vec<MInst>, mut st: LmirState, f: SsaFunc
                 lmir_emit_copy(mut insts, mut st, lmir_reg_of(st, p.val), reg)
             }
         } else {
-            let off = 16 + next_stack_offset(mut layout, p.ty)
+            let packed = packs_on_stack(p.ty, f.abi == SsaAbi.CAbi, false)
+            let off = 16 + next_stack_offset(mut layout, p.ty, packed)
             if ssa_ty_is_vec(p.ty) {
                 insts.push(MInst.VLoad { dst: MFReg.Virt { id: p.val.id }, base: fp, offset: off })
             } else if ssa_ty_is_float(p.ty) {
@@ -1230,11 +1261,12 @@ priv fn lmir_entry_prologue(mut insts: Vec<MInst>, mut st: LmirState, f: SsaFunc
                 insts.push(MInst.Load { width: lmir_width(p.ty), dst: raw, base: fp, offset: off })
                 if raw != dst { lmir_define_gpr(mut insts, p.ty, dst, raw) }
             } else {
-                insts.push(MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: p.val.id }, base: fp, offset: off })
+                let width = if packed { lmir_width(p.ty) } else { MWidth.B8 }
+                insts.push(MInst.Load { width: width, dst: MReg.Virt { id: p.val.id }, base: fp, offset: off })
             }
         }
     }
-    st.has_stack_params = layout.stack_idx > 0
+    st.has_stack_params = layout.stack_bytes > 0
 }
 
 /// Verifies `f` as semantic-free SSA, then lowers it to MIR with dense block ids

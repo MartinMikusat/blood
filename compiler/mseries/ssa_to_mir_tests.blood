@@ -549,6 +549,124 @@ test "integer and float overflow arguments share slots in parameter order" {
     assert offsets[3] == 0 && offsets[4] == 8 && offsets[5] == 16
 }
 
+/// Stack stores emitted by a call with ten `U32` arguments, plus the outgoing area size.
+priv fn ten_u32_stack_stores(is_c_abi: bool, variadic_from: u32) -> (Vec<(MWidth, i64)>, u64) fails { SsaVerifyError } {
+    let args: Vec<SsaVal> = []
+    let insts: Vec<SsaInst> = []
+    let next: u32 = 0
+    while next < 10 {
+        args.push(ssa_const_int(mut insts, mut next, .U32, 7))
+    }
+    let call = lmir_test_inst(10, .I64, SsaOp.Call { sym: "c_ten", args: args, is_c_abi: is_c_abi })
+    call.facts.variadic_from = variadic_from
+    insts.push(move call)
+    let m = ssa_lower_to_mir(returning_i64("caller", [], move insts, 10))?
+    let stores: Vec<(MWidth, i64)> = []
+    for inst in m.blocks[0].insts {
+        if inst is MInst.Store { width, base: .Phys { id: 31 }, offset, .. } { stores.push((width, offset)) }
+    }
+    (stores, m.outgoing_arg_bytes)
+}
+
+test "fixed C stack arguments pack while variadic and private arguments use 8-byte slots" {
+    // (is_c_abi, variadic_from, first width, second width, second offset)
+    let cases: Vec<(bool, u32, MWidth, MWidth, i64)> = [
+        (true, 0, .B4, .B4, 4),
+        (true, 10, .B4, .B8, 8),
+        (true, 9, .B8, .B8, 8),
+        (false, 0, .B8, .B8, 8),
+    ]
+    for item in cases {
+        let (is_c_abi, variadic_from, first, second, second_offset) = item
+        let (stores, bytes) = ten_u32_stack_stores(is_c_abi, variadic_from)?
+        assert bytes == 16
+        assert stores.len() == 2
+        let (w0, off0) = stores[0]
+        let (w1, off1) = stores[1]
+        assert w0 == first && off0 == 0
+        assert w1 == second && off1 == second_offset
+    }
+}
+
+test "C ABI entry loads packed stack parameters" {
+    let params: Vec<SsaBlockParam> = []
+    let i: u32 = 0
+    while i < 11 {
+        params.push(SsaBlockParam { val: SsaVal { id: i }, ty: if i == 8 { SsaTy.Bool } else { SsaTy.U32 } })
+        i += 1
+    }
+    let f = returning_i64("exported_eleven", move params, [], 10)
+    f.ret_ty = .U32
+    f.abi = SsaAbi.CAbi
+    let m = ssa_lower_to_mir(f)?
+    assert m.has_stack_params
+    let ops = m.blocks[0].insts.clone()
+    assert ops[8] is .Load { width: .B1, base: .Phys { id: 29 }, offset: 16, .. }
+    assert ops[9] is .Load { width: .B4, base: .Phys { id: 29 }, offset: 20, .. }
+    assert ops[10] is .Load { width: .B4, base: .Phys { id: 29 }, offset: 24, .. }
+}
+
+test "saturating float casts clamp to the narrow integer range" {
+    // (type, cast, f64 bits, low byte of the result)
+    let cases: Vec<(SsaTy, SsaCastOp, u64, u8)> = [
+        (.U8, .FptouiSat, 0x4072_C000_0000_0000, 255), // 300.0
+        (.U8, .FptouiSat, 0xC069_0000_0000_0000, 0),   // -200.0
+        (.I8, .FptosiSat, 0xC069_0000_0000_0000, 128), // -200.0 -> -128
+        (.I8, .FptosiSat, 0x4069_0000_0000_0000, 127), // 200.0
+        (.I8, .FptosiSat, 0x7FF8_0000_0000_0000, 0),   // NaN
+    ]
+    for item in cases {
+        let (ty, op, bits, expected) = item
+        let f = returning_i64("user_entry", [], [
+            lmir_test_inst(0, .F64, SsaOp.ConstFloat { bits: bits }),
+            lmir_test_inst(1, ty, SsaOp.Cast { op: op, src: SsaVal { id: 0 } }),
+        ], 1)
+        f.ret_ty = ty
+        let m = ssa_lower_to_mir(f)?
+        let ops = m.blocks[0].insts.clone()
+        assert ops[2] is .FCvtToInt { .. }
+        assert ops[4] is .CmpRR { .. }
+        if op is .FptosiSat {
+            assert ops[3] is .MovImm { imm: 127, .. }
+            assert ops[5] is .CSel { cond: .Gt, .. }
+            assert ops[6] is .MovImm { imm: 0xFFFF_FFFF_FFFF_FF80, .. }
+            assert ops[8] is .CSel { cond: .Lt, .. }
+            assert ops[9] is .Unary { op: .Sxtb, dst: .Virt { id: 1 }, .. }
+        } else {
+            assert ops[3] is .MovImm { imm: 255, .. }
+            assert ops[5] is .CSel { cond: .Hi, .. }
+            assert ops[6] is .Unary { op: .Uxtb, dst: .Virt { id: 1 }, .. }
+        }
+        if apple_silicon() {
+            let entry = lmir_alloc_checked(f)?
+            let out = run_native_funcs([entry])?
+            assert out.status is .Code { code } && code == expected
+        }
+    }
+}
+
+test "signed narrow VecReduceAdd sign-extends its result" {
+    let insts: Vec<SsaInst> = [
+        lmir_test_inst(0, .I8, SsaOp.ConstInt { val: 0xFF }),
+        lmir_test_inst(1, .Vec128 { lane: .I8 }, SsaOp.VecSplat { src: SsaVal { id: 0 } }),
+        lmir_test_inst(2, .I8, SsaOp.VecReduceAdd { src: SsaVal { id: 1 } }), // -16
+        lmir_test_inst(3, .I64, SsaOp.Cast { op: .Sext, src: SsaVal { id: 2 } }),
+        lmir_test_inst(4, .I64, SsaOp.ConstInt { val: 0 }),
+        lmir_test_inst(5, .Bool, SsaOp.Bin { op: .LtS, lhs: SsaVal { id: 3 }, rhs: SsaVal { id: 4 } }),
+    ]
+    let f = returning_i64("user_entry", [], move insts, 5)
+    f.ret_ty = .Bool
+    let m = ssa_lower_to_mir(f)?
+    let ops = m.blocks[0].insts.clone()
+    assert ops[2] is .VReduceAdd { lane: .I8, .. }
+    assert ops[3] is .Unary { op: .Sxtb, dst: .Virt { id: 2 }, .. }
+    if apple_silicon() {
+        let entry = lmir_alloc_checked(f)?
+        let out = run_native_funcs([entry])?
+        assert out.status is std.sys.Exit.Code { code: 1 }
+    }
+}
+
 test "integer casts preserve single precision through allocation" {
     let f = returning_i64("casts", [], [
         lmir_test_inst(0, SsaTy.I64, SsaOp.ConstInt { val: 42 }),

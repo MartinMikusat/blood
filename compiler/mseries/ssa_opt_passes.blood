@@ -236,6 +236,16 @@ priv fn optp_slot_promotable(ty: SsaTy) -> bool {
     optp_slot_scalar(ty) || ssa_ty_is_vec(ty)
 }
 
+/// Whether a register holding an `a` can stand in for a `b` unconverted: the
+/// same type, two 64-bit integers or pointers, or two 128-bit vectors.
+/// Narrow integers differ in extension, so they need an exact match.
+priv fn optp_same_repr(a: SsaTy, b: SsaTy) -> bool {
+    if a == b || (ssa_ty_is_vec(a) && ssa_ty_is_vec(b)) { return true }
+    optp_slot_scalar(a) && optp_slot_scalar(b)
+        && !ssa_ty_is_float(a) && !ssa_ty_is_float(b)
+        && ssa_ty_size(a) == 8 && ssa_ty_size(b) == 8
+}
+
 /// Scalar element type of a `Vec128` lane.
 priv fn optp_lane_ty(lane: SsaLane) -> SsaTy {
     match lane {
@@ -1281,7 +1291,8 @@ priv fn optp_elim_trivial_params(mut f: SsaFunc) {
 /// Batched single-block scalar slot promotion: for every block that hosts
 /// at least one single-block slot, promotes ALL of that block's slots in one
 /// pass (each slot keeps its own latest-stored value), creating zero block
-/// parameters. Blocks without such a slot are skipped with no clones.
+/// parameters. Blocks without such a slot are skipped with no clones. The
+/// caller must exclude slots with a converting store: values forward as is.
 priv fn optp_promote_single_blocks(mut f: SsaFunc, sb_slot: Vec<bool>, sb_ty: Vec<SsaTy>, sb_blk_has: Vec<bool>) {
     let max_sid = sb_slot.len()
     let cur: Vec<Option<SsaVal>> = Vec.filled(max_sid, Option.None)
@@ -1430,7 +1441,9 @@ priv fn optp_agg_slot_types(mut f: SsaFunc, want: Vec<bool>, reachable: Vec<bool
 /// A 1/2/4/8-byte aggregate slot promotes too when every access is at offset
 /// zero with one scalar type; that type stands in for the aggregate. A
 /// `Vec128` slot (or a 16-byte aggregate accessed only as one `Vec128`
-/// type) promotes the same way, as a single NEON register value.
+/// type) promotes the same way, as a single NEON register value. A slot that
+/// is read stays in memory when any store converts its value (a `U64` stored
+/// as `U8`), since promotion forwards the stored value unconverted.
 pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.slots.len() == 0 { return 0 }
     if f.blocks.len() == 0 { return 0 }
@@ -1446,8 +1459,13 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     for slot in f.slots {
         if slot.id.id.to_u64() + 1 > max_sid { max_sid = slot.id.id.to_u64() + 1 }
     }
+    optp_refresh_next_val(mut f)
+    let val_tys = sroa_type_table(f)
+    let slot_tys: Vec<SsaTy> = Vec.filled(max_sid, SsaTy.Unit)
+    for slot in f.slots { slot_tys[slot.id.id.to_u64()] = slot.ty }
     let taken: Vec<bool> = Vec.filled(max_sid, false)
     let bad_off: Vec<bool> = Vec.filled(max_sid, false)
+    let converts: Vec<bool> = Vec.filled(max_sid, false)
     let reads: Vec<u64> = Vec.filled(max_sid, 0u64)
     let writes: Vec<u64> = Vec.filled(max_sid, 0u64)
     let only_blk: Vec<u64> = Vec.filled(max_sid, n)
@@ -1465,15 +1483,24 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         let k = slot.id.to_u64()
                         if k < max_sid {
                             if offset != 0 { bad_off[k] = true }
+                            if optp_slot_promotable(slot_tys[k]) && !optp_same_repr(slot_tys[k], inst.ty) {
+                                converts[k] = true
+                            }
                             reads[k] += 1
                             if only_blk[k] == n { only_blk[k] = bi }
                             else if only_blk[k] != bi { multi_blk[k] = true }
                         }
                     }
-                    SsaOp.SlotStore { slot, offset, .. } => {
+                    SsaOp.SlotStore { slot, offset, val } => {
                         let k = slot.id.to_u64()
                         if k < max_sid {
                             if offset != 0 { bad_off[k] = true }
+                            let val_ty = sroa_ty_of(val_tys, val)
+                            // Aggregate slots get their type check in `optp_agg_slot_types`.
+                            if !optp_same_repr(sroa_store_ty(val_tys, inst.ty, val), val_ty)
+                                || (optp_slot_promotable(slot_tys[k]) && !optp_same_repr(slot_tys[k], val_ty)) {
+                                converts[k] = true
+                            }
                             writes[k] += 1
                             if only_blk[k] == n { only_blk[k] = bi }
                             else if only_blk[k] != bi { multi_blk[k] = true }
@@ -1531,6 +1558,8 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         if !optp_slot_promotable(ty) { continue }
         if k >= max_sid || taken[k] || bad_off[k] { continue }
         if reads[k] == 0 && writes[k] == 0 { continue }
+        // Dropping a write-only slot forwards nothing, so only reads matter.
+        if reads[k] > 0 && converts[k] { continue }
         if reads[k] == 0 {
             drop_wo[k] = true
             any_drop_wo = true
@@ -2735,9 +2764,11 @@ priv fn optp_local_block_cse(mut f: SsaFunc, mut stats: SsaOptStats, constants: 
                         cand_val = dv.id
                     }
                 } else if has_store {
+                    // A converting store only invalidates (above): a later load
+                    // sees the converted value, not `val`.
                     if f.blocks[bi].insts[ii].op is SsaOp.Store { ptr, offset, val } {
                         let val_ty = sroa_ty_of(types, val)
-                        if optp_cse_forwardable(val_ty)
+                        if val_ty == sroa_store_ty(types, ty0, val) && optp_cse_forwardable(val_ty)
                             && optp_cse_entry(SsaOp.Load { ptr: ptr, offset: offset }, val_ty) is Option.Some(entry) {
                             cand_entry = Option.Some(entry)
                             cand_val = optp_cse_canon(canon, canon_gen, gen, val).id
@@ -2745,7 +2776,7 @@ priv fn optp_local_block_cse(mut f: SsaFunc, mut stats: SsaOptStats, constants: 
                         }
                     } else if f.blocks[bi].insts[ii].op is SsaOp.SlotStore { slot, offset, val } {
                         let val_ty = sroa_ty_of(types, val)
-                        if optp_cse_forwardable(val_ty)
+                        if val_ty == sroa_store_ty(types, ty0, val) && optp_cse_forwardable(val_ty)
                             && optp_cse_entry(SsaOp.SlotLoad { slot: slot, offset: offset }, val_ty) is Option.Some(entry) {
                             cand_entry = Option.Some(entry)
                             cand_val = optp_cse_canon(canon, canon_gen, gen, val).id
@@ -3073,6 +3104,10 @@ priv fn optp_local_mem_forward(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             } else if is_store {
                 let store_sz = ssa_ty_size(store_ty)
                 if store_sz > 0 && store_ty != SsaTy.Unit {
+                    // A converting store still kills what it overlaps, but its
+                    // unconverted value must never reach a load.
+                    let val_ty = sroa_ty_of(types, store_val)
+                    let forwardable = val_ty == store_ty || (ssa_ty_is_vec(val_ty) && ssa_ty_is_vec(store_ty))
                     let (sroot, sdelta) = optp_fwd_norm(store_ptr, roots, deltas)
                     if optp_fwd_off_add(sdelta, store_off) is Option.Some(noff) {
                         store_ptr = sroot
@@ -3099,12 +3134,14 @@ priv fn optp_local_mem_forward(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                                 stats.dce_removed += 1
                                 forwarded += 1
                             }
-                            tracked[w] = OptpTrackedStore {
-                                ptr: store_ptr, offset: store_off, size: store_sz, ty: store_ty,
-                                val: store_val, inst_idx: ii, read_since: false
+                            if forwardable {
+                                tracked[w] = OptpTrackedStore {
+                                    ptr: store_ptr, offset: store_off, size: store_sz, ty: val_ty,
+                                    val: store_val, inst_idx: ii, read_since: false
+                                }
+                                w += 1
+                                updated = true
                             }
-                            w += 1
-                            updated = true
                         } else if (e.ptr == store_ptr
                             && !optp_fwd_overlap(e.offset, e.size, store_off, store_sz))
                             || optp_fwd_non_alias(e.ptr, store_ptr, slot_ids, slot_table, is_param) {
@@ -3114,9 +3151,9 @@ priv fn optp_local_mem_forward(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         k2 += 1
                     }
                     tracked.truncate(w)
-                    if !updated {
+                    if forwardable && !updated {
                         let entry = OptpTrackedStore {
-                            ptr: store_ptr, offset: store_off, size: store_sz, ty: store_ty,
+                            ptr: store_ptr, offset: store_off, size: store_sz, ty: val_ty,
                             val: store_val, inst_idx: ii, read_since: false
                         }
                         if tracked.len() >= 32 {

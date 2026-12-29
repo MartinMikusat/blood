@@ -2368,12 +2368,21 @@ priv fn b2s_scalar_binary(
             (b2s_bin(mut insts, mut next_val, ty, SsaBinOp.Or, lo, hi), ty)
         }
         compiler.BirBinOp.FloatRem => {
-            let q = b2s_bin(mut insts, mut next_val, ty, SsaBinOp.FDiv, lhs, rhs)
-            let qt = b2s_emit(mut insts, mut next_val, ty, SsaOp.Un { op: SsaUnOp.FTrunc, src: q }, SsaFacts {})
-            let p = b2s_bin(mut insts, mut next_val, ty, SsaBinOp.FMul, qt, rhs)
-            (b2s_bin(mut insts, mut next_val, ty, SsaBinOp.FSub, lhs, p), ty)
+            let name = if ty is .F32 { "fmodf" } else { "fmod" }
+            (b2s_call(mut insts, mut next_val, ty, name, [lhs, rhs], true), ty)
         }
         compiler.BirBinOp.IntMulHigh => {
+            if ssa_ty_size(ty) < 8 {
+                let wide = if signed { SsaTy.I64 } else { SsaTy.U64 }
+                let ext = if signed { SsaCastOp.Sext } else { SsaCastOp.Zext }
+                let a = b2s_emit(mut insts, mut next_val, wide, .Cast { op: ext, src: lhs }, SsaFacts {})
+                let b = b2s_emit(mut insts, mut next_val, wide, .Cast { op: ext, src: rhs }, SsaFacts {})
+                let product = b2s_bin(mut insts, mut next_val, wide, .Mul, a, b)
+                let bits = b2s_const_int(mut insts, mut next_val, wide, ssa_ty_size(ty) * 8)
+                let shift = if signed { SsaBinOp.ShrS } else { SsaBinOp.ShrU }
+                let high = b2s_bin(mut insts, mut next_val, wide, shift, product, bits)
+                return (b2s_narrow_to(mut insts, mut next_val, ty, high), ty)
+            }
             // Portable 64x64 -> high 64 unsigned/signed multiply via 32-bit split.
             let mask32 = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 0xFFFF_FFFFu64)
             let sh32 = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 32)
@@ -2732,13 +2741,60 @@ priv fn b2s_lane_read(mut insts: Vec<SsaInst>, mut next_val: u32, elem: SsaTy, p
     }
 }
 
+priv fn b2s_f16_to_f32(mut insts: Vec<SsaInst>, mut next_val: u32, bits: SsaVal) -> SsaVal {
+    b2s_call(mut insts, mut next_val, .F32, "__blood_ms_f16_to_f32", [bits], true)
+}
+
+priv fn b2s_f32_to_f16(mut insts: Vec<SsaInst>, mut next_val: u32, value: SsaVal) -> SsaVal {
+    b2s_call(mut insts, mut next_val, .U16, "__blood_ms_f32_to_f16", [value], true)
+}
+
+priv fn b2s_lane_binary(
+    mut insts: Vec<SsaInst>, mut next_val: u32, parts: compiler.LaneEmit, op: compiler.BirBinOp,
+    lhs: SsaVal, rhs: SsaVal, broadcast: bool, out: SsaVal, site: u64,
+) {
+    let half = parts.scalar is .F16
+    let elem = if half { SsaTy.U16 } else if parts.bool_lane { SsaTy.Bool } else { b2s_scalar_ty(parts.scalar) }
+    let size = ssa_ty_size(elem)
+    let n = parts.width.to_u64()
+    let divisors: Vec<SsaVal> = []
+    if op is .IntDivChecked || op is .IntRemChecked {
+        // Zero takes priority across the vector. Keep checked scalar ops below
+        // because the non_zero fact also suppresses the signed MIN / -1 trap.
+        let zero = b2s_const_int(mut insts, mut next_val, elem, 0)
+        let count = if broadcast { 1u64 } else { n }
+        for i in 0..count {
+            let divisor = if broadcast { rhs } else { b2s_lane_read(mut insts, mut next_val, elem, rhs, (i * size).to_i64()) }
+            // Unsigned 0 < divisor holds for every nonzero bit pattern.
+            b2s_bounds_emit_kind(mut insts, zero, divisor, site, false, std.rt.TRAP_DIVISION_BY_ZERO)
+            divisors.push(divisor)
+        }
+    }
+    for i in 0..n {
+        let off = (i * size).to_i64()
+        let x = b2s_lane_read(mut insts, mut next_val, elem, lhs, off)
+        let y = if broadcast { rhs } else if divisors.len() > 0 { divisors[i] }
+            else { b2s_lane_read(mut insts, mut next_val, elem, rhs, off) }
+        let (val, result) = if half {
+            let a = b2s_f16_to_f32(mut insts, mut next_val, x)
+            let b = b2s_f16_to_f32(mut insts, mut next_val, y)
+            let (v, ty) = b2s_scalar_binary(mut insts, mut next_val, .F32, .Some(compiler.BirScalar.F32), op, a, b)
+            if ty is .Bool { (v, ty) } else { (b2s_f32_to_f16(mut insts, mut next_val, v), SsaTy.U16) }
+        } else {
+            b2s_scalar_binary(mut insts, mut next_val, elem, .Some(parts.scalar), op, x, y)
+        }
+        b2s_write(mut insts, result, out, (i * ssa_ty_size(result)).to_i64(), val)
+    }
+}
+
 priv fn b2s_lane_op(
     mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32,
     dst: Option<u32>, ty: u32, kind: compiler.LaneOpKind, args: Vec<u32>,
     place: Option<compiler.BirPlace>, bounds: compiler.Bounds, site: u64,
 ) fails { BirLowerError } {
     let parts = b2s_lanes(ctx, ty)?
-    let elem = b2s_scalar_ty(parts.scalar)
+    let half = parts.scalar is .F16
+    let elem = if half { SsaTy.U16 } else { b2s_scalar_ty(parts.scalar) }
     let size = ssa_ty_size(elem)
     let n = parts.width.to_u64()
     let a = if kind is .Load || kind is .LoadSlice {
@@ -2832,7 +2888,7 @@ priv fn b2s_lane_op(
         }
         return
     }
-    if kind is .ReduceAdd && vec_info is Option.Some(info) {
+    if kind is .ReduceAdd && !parts.float && vec_info is Option.Some(info) {
         let (vec_ty, chunks) = info
         if chunks == 1 {
             let v = b2s_vec_load(mut insts, mut next_val, vec_ty, a, 0)
@@ -2874,7 +2930,14 @@ priv fn b2s_lane_op(
         let sum = b2s_load_at(mut insts, mut next_val, elem, a, 0)
         for i in 1..n {
             let v = b2s_load_at(mut insts, mut next_val, elem, a, (i * size).to_i64())
-            sum = b2s_bin(mut insts, mut next_val, elem, if parts.float { SsaBinOp.FAdd } else { SsaBinOp.Add }, sum, v)
+            sum = if half {
+                let x = b2s_f16_to_f32(mut insts, mut next_val, sum)
+                let y = b2s_f16_to_f32(mut insts, mut next_val, v)
+                let added = b2s_bin(mut insts, mut next_val, .F32, .FAdd, x, y)
+                b2s_f32_to_f16(mut insts, mut next_val, added)
+            } else {
+                b2s_bin(mut insts, mut next_val, elem, if parts.float { SsaBinOp.FAdd } else { SsaBinOp.Add }, sum, v)
+            }
         }
         b2s_write(mut insts, elem, out, 0, sum)
         return
@@ -2955,15 +3018,26 @@ priv fn b2s_lane_op(
             }
             .PopCount => {
                 let x = b2s_load_at(mut insts, mut next_val, elem, a, off)
-                let val = b2s_popcount(mut insts, mut next_val, x)
+                let lane = if size < 8 {
+                    b2s_imm(mut insts, mut next_val, .And, x, (1u64 << (size * 8)) - 1u64)
+                } else { x }
+                let val = b2s_popcount(mut insts, mut next_val, lane)
                 b2s_write(mut insts, elem, out, off, val)
             }
             .Fma => {
                 let x = b2s_load_at(mut insts, mut next_val, elem, a, off)
                 let y = b2s_load_at(mut insts, mut next_val, elem, b, off)
                 let z = b2s_load_at(mut insts, mut next_val, elem, c, off)
-                let name = if elem is .F32 { "fmaf" } else { "fma" }
-                let val = b2s_call(mut insts, mut next_val, elem, name, [x, y, z], true)
+                let val = if half {
+                    let fx = b2s_f16_to_f32(mut insts, mut next_val, x)
+                    let fy = b2s_f16_to_f32(mut insts, mut next_val, y)
+                    let fz = b2s_f16_to_f32(mut insts, mut next_val, z)
+                    let fused = b2s_call(mut insts, mut next_val, .F32, "fmaf", [fx, fy, fz], true)
+                    b2s_f32_to_f16(mut insts, mut next_val, fused)
+                } else {
+                    let name = if elem is .F32 { "fmaf" } else { "fma" }
+                    b2s_call(mut insts, mut next_val, elem, name, [x, y, z], true)
+                }
                 b2s_write(mut insts, elem, out, off, val)
             }
             .SatAdd | .SatSub => {
@@ -2975,10 +3049,28 @@ priv fn b2s_lane_op(
                 let top = 1u64 << (size * 8 - 1)
                 let max = b2s_const_int(mut insts, mut next_val, .U64, if signed { top - 1 } else { top | (top - 1) })
                 let min = if signed { b2s_const_int(mut insts, mut next_val, .U64, 0xffffffffffffffffu64 - (top - 1)) } else { zero }
-                let small = b2s_bin(mut insts, mut next_val, .Bool, .LtS, v, min)
-                let big = b2s_bin(mut insts, mut next_val, .Bool, .GtS, v, max)
-                let lo = b2s_pick(mut insts, mut next_val, elem, small, min, v)
-                let val = b2s_pick(mut insts, mut next_val, elem, big, max, lo)
+                let val = if size < 8 {
+                    let small = b2s_bin(mut insts, mut next_val, .Bool, .LtS, v, min)
+                    let big = b2s_bin(mut insts, mut next_val, .Bool, .GtS, v, max)
+                    let lo = b2s_pick(mut insts, mut next_val, elem, small, min, v)
+                    b2s_pick(mut insts, mut next_val, elem, big, max, lo)
+                } else if signed {
+                    // The result changed sign relative to x. For subtraction the
+                    // inputs must differ in sign, for addition y must differ from v.
+                    let changed = b2s_bin(mut insts, mut next_val, .U64, .Xor, x, v)
+                    let other = b2s_bin(mut insts, mut next_val, .U64, .Xor, y, if sub { x } else { v })
+                    let flags = b2s_bin(mut insts, mut next_val, .U64, .And, changed, other)
+                    let overflow = b2s_bin(mut insts, mut next_val, .Bool, .LtS, flags, zero)
+                    let negative = b2s_bin(mut insts, mut next_val, .Bool, .LtS, x, zero)
+                    let limit = b2s_pick(mut insts, mut next_val, elem, negative, min, max)
+                    b2s_pick(mut insts, mut next_val, elem, overflow, limit, v)
+                } else if sub {
+                    let borrow = b2s_bin(mut insts, mut next_val, .Bool, .LtU, x, y)
+                    b2s_pick(mut insts, mut next_val, elem, borrow, zero, v)
+                } else {
+                    let carry = b2s_bin(mut insts, mut next_val, .Bool, .LtU, v, x)
+                    b2s_pick(mut insts, mut next_val, elem, carry, max, v)
+                }
                 b2s_write(mut insts, elem, out, off, val)
             }
             .Load | .LoadSlice | .Store | .StoreSlice | .Movemask | .ReduceAdd | .Bitcast => ()
@@ -4273,11 +4365,8 @@ priv fn b2s_lower_op(
                 let dp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                 let vec_info = b2s_native_vec_info(ctx, operand_ty)
                 if !parts.bool_lane && b2s_try_vec_shift(ctx, mut insts, mut next_val, vec_info, op, rhs, lp, dp) { return }
-                let rp = if rhs_is_simd { b2s_slot_addr_reg(ctx, mut insts, mut next_val, rhs)? } else { lp }
-                let rv_scalar = if rhs_is_simd { lp } else { b2s_load_reg(ctx, mut insts, mut next_val, rhs)? }
-                let out_parts = b2s_lanes(ctx, ctx.reg_types[dst.to_u64()])?
-                let out_elem = if out_parts.bool_lane { SsaTy.Bool } else { b2s_scalar_ty(out_parts.scalar) }
-                let out_size = ssa_ty_size(out_elem)
+                let rp = if rhs_is_simd { b2s_slot_addr_reg(ctx, mut insts, mut next_val, rhs)? }
+                    else { b2s_load_reg(ctx, mut insts, mut next_val, rhs)? }
                 let vec_map = b2s_vec_bin_map(op, parts.scalar)
                 let handled = if rhs_is_simd {
                     b2s_try_vec_bin(
@@ -4286,14 +4375,7 @@ priv fn b2s_lower_op(
                     )
                 } else { false }
                 if !handled {
-                    for i in 0..n {
-                        let off = (i * size).to_i64()
-                        let ooff = (i * out_size).to_i64()
-                        let lv = b2s_load_at(mut insts, mut next_val, elem, lp, off)
-                        let rv = if rhs_is_simd { b2s_load_at(mut insts, mut next_val, elem, rp, off) } else { rv_scalar }
-                        let (val, _) = b2s_scalar_binary(mut insts, mut next_val, elem, Option.Some(parts.scalar), op, lv, rv)
-                        b2s_write(mut insts, out_elem, dp, ooff, val)
-                    }
+                    b2s_lane_binary(mut insts, mut next_val, parts, op, lp, rp, !rhs_is_simd, dp, site)
                 }
             } else {
                 let lhs_v = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, lhs)?
@@ -4309,17 +4391,17 @@ priv fn b2s_lower_op(
             let dst_ssa = b2s_ty(ctx, dst_ty)?
             if dst_is_f16 && (kind is compiler.BirCastKind.FloatTrunc || kind is compiler.BirCastKind.FloatExtend) {
                 let f32_v = if src_is_f16 {
-                    b2s_call(mut insts, mut next_val, SsaTy.F32, "__blood_ms_f16_to_f32", [src_v], true)
+                    b2s_f16_to_f32(mut insts, mut next_val, src_v)
                 } else if b2s_ty(ctx, src_ty)? == SsaTy.F64 {
                     b2s_emit(mut insts, mut next_val, SsaTy.F32, SsaOp.Cast { op: SsaCastOp.Ftrunc, src: src_v }, SsaFacts {})
                 } else {
                     src_v
                 }
-                let u16_v = b2s_call(mut insts, mut next_val, SsaTy.U16, "__blood_ms_f32_to_f16", [f32_v], true)
+                let u16_v = b2s_f32_to_f16(mut insts, mut next_val, f32_v)
                 let dst_slot = b2s_reg_slot(ctx, dst)?
                 b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: 0, val: u16_v }, SsaFacts {})
             } else if src_is_f16 && (kind is compiler.BirCastKind.FloatExtend || kind is compiler.BirCastKind.FloatTrunc) {
-                let f32_v = b2s_call(mut insts, mut next_val, SsaTy.F32, "__blood_ms_f16_to_f32", [src_v], true)
+                let f32_v = b2s_f16_to_f32(mut insts, mut next_val, src_v)
                 let val = if dst_ssa == SsaTy.F64 {
                     b2s_emit(mut insts, mut next_val, SsaTy.F64, SsaOp.Cast { op: SsaCastOp.Fext, src: f32_v }, SsaFacts {})
                 } else {
@@ -4383,7 +4465,10 @@ priv fn b2s_lower_op(
                     b2s_call_retain(mut ctx, mut insts, mut next_val, pt, dp)?
                 }
             } else if sz == 0 {
-                ()
+                // Indexed projections can still trap when the element has no bytes.
+                if place.projections.len() > 0 {
+                    let _ = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
+                }
             } else {
                 let val = if place.projections.len() == 0 {
                     let slot = b2s_bir_slot_index(ctx, place.root)?
@@ -4498,6 +4583,8 @@ priv fn b2s_lower_op(
                     let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                     b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Store { ptr, offset: 0, val }, SsaFacts {})
                 }
+            } else if place.projections.len() > 0 {
+                let _ = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
             }
             if ctx.counted && psz == 8 && inst.ownership is .Some(.Fill { src: .Acquire, .. }) && compiler.owns_buf(ctx.m, pt, mut ctx.memo) && !src_static_str {
                 let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
@@ -6484,13 +6571,7 @@ priv fn b2s_lower_op(
                 elem, parts.width.to_u64() * ssa_ty_size(elem), dst, a, b, out,
             )
             if !handled {
-                for i in 0..parts.width.to_u64() {
-                    let off = (i * ssa_ty_size(elem)).to_i64()
-                    let x = b2s_lane_read(mut insts, mut next_val, elem, a, off)
-                    let y = b2s_lane_read(mut insts, mut next_val, elem, b, off)
-                    let (val, result) = b2s_scalar_binary(mut insts, mut next_val, elem, .Some(parts.scalar), op, x, y)
-                    b2s_write(mut insts, result, out, (i * ssa_ty_size(result)).to_i64(), val)
-                }
+                b2s_lane_binary(mut insts, mut next_val, parts, op, a, b, false, out, site)
             }
         }
         .LaneOp { dst, ty, kind, args, place, bounds } => {

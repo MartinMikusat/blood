@@ -316,22 +316,40 @@ pub fn tsv_field(line: str, index: u64) -> Option<str> {
     .Some(line[at..end].clone())
 }
 
-priv fn field_u64(line: str, index: u64) -> u64 {
-    std.text.parse_u64(tsv_field(line, index) ?? "") ?? 0
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(raw)?) } catch { _ => .None }
 }
 
-/// Parses one workload `--measure` TSV line; `.None` when the name field is missing.
+priv fn field_u64_strict(line: str, index: u64) -> Option<u64> {
+    let raw: str = match tsv_field(line, index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    parse_u64_opt(raw)
+}
+
+/// Parses one workload `--measure` TSV line; `.None` when the name is missing/empty,
+/// there are fewer than 7 tab-separated fields, or any numeric field `1..6` is malformed.
 pub fn parse_measure_line(line: str) -> Option<MeasureRow> {
-    let name: str = tsv_field(line, 0) ?? (return .None)
+    let name: str = match tsv_field(line, 0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
     if name == "" { return .None }
+    let checksum: u64 = match field_u64_strict(line, 1) { .Some(v) => v, .None => return .None }
+    let median_ns: u64 = match field_u64_strict(line, 2) { .Some(v) => v, .None => return .None }
+    let iqr_ns: u64 = match field_u64_strict(line, 3) { .Some(v) => v, .None => return .None }
+    let min_ns: u64 = match field_u64_strict(line, 4) { .Some(v) => v, .None => return .None }
+    let max_ns: u64 = match field_u64_strict(line, 5) { .Some(v) => v, .None => return .None }
+    let insts: u64 = match field_u64_strict(line, 6) { .Some(v) => v, .None => return .None }
     .Some(MeasureRow {
         name: name,
-        checksum: field_u64(line, 1),
-        median_ns: field_u64(line, 2),
-        iqr_ns: field_u64(line, 3),
-        min_ns: field_u64(line, 4),
-        max_ns: field_u64(line, 5),
-        insts: field_u64(line, 6),
+        checksum: checksum,
+        median_ns: median_ns,
+        iqr_ns: iqr_ns,
+        min_ns: min_ns,
+        max_ns: max_ns,
+        insts: insts,
     })
 }
 
@@ -417,6 +435,24 @@ pub fn json_str(s: str) -> str {
         } else if b == 92u8 {
             bytes.push(92u8)
             bytes.push(92u8)
+        } else if b == 10u8 {
+            bytes.push(92u8)
+            bytes.push(110u8)
+        } else if b == 13u8 {
+            bytes.push(92u8)
+            bytes.push(114u8)
+        } else if b == 9u8 {
+            bytes.push(92u8)
+            bytes.push(116u8)
+        } else if b < 32u8 {
+            bytes.push(92u8)
+            bytes.push(117u8)
+            bytes.push(48u8)
+            bytes.push(48u8)
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            bytes.push(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            bytes.push(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
         } else {
             bytes.push(b)
         }
@@ -596,13 +632,18 @@ priv fn mul_ratio_str(a0: u64, b0: u64, c0: u64, d0: u64) -> str {
     out
 }
 
-/// Best-effort removal of the duel binaries and the LLVM binary's `.dSYM` bundle.
-priv fn cleanup_duel_bins(llvm_bin: str, ms_bin: str) needs { std.sys.Fs } {
+/// Best-effort removal of the duel binaries (including the separate untimed
+/// `--symbols` LLVM build used only for `nm`) and their `.dSYM` bundles.
+priv fn cleanup_duel_bins(llvm_bin: str, llvm_sym_bin: str, ms_bin: str) needs { std.sys.Fs } {
     let dsym: str = llvm_bin.clone()
     dsym.push(".dSYM")
+    let sym_dsym: str = llvm_sym_bin.clone()
+    sym_dsym.push(".dSYM")
     let _a: () = try { std.sys.Fs.remove_tree(llvm_bin)?; () } catch { std.sys.IoError { .. } => () }
     let _b: () = try { std.sys.Fs.remove_tree(ms_bin)?; () } catch { std.sys.IoError { .. } => () }
     let _c: () = try { std.sys.Fs.remove_tree(dsym)?; () } catch { std.sys.IoError { .. } => () }
+    let _d: () = try { std.sys.Fs.remove_tree(llvm_sym_bin)?; () } catch { std.sys.IoError { .. } => () }
+    let _e: () = try { std.sys.Fs.remove_tree(sym_dsym)?; () } catch { std.sys.IoError { .. } => () }
 }
 
 /// Count of distinct LLVM symbol names that also appear among the mseries symbols.
@@ -644,18 +685,18 @@ priv fn timed_trial(bin: str, run_args: [str]) -> (u64, str, PmuSample) needs { 
 /// Builds both backends for `entry`, gates ABBA parity, and prints PMU + bloat tables.
 priv fn run_duel(blood: str, out_dir: str, entry: str, run_args: Vec<str>, rounds: u64, top_bloat: u64, scrub: bool, parity_mode: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let llvm_bin: str = std.path.join(out_dir, "duel_llvm")
+    let llvm_sym_bin: str = std.path.join(out_dir, "duel_llvm_syms")
     let ms_bin: str = std.path.join(out_dir, "duel_mseries")
     defer {
-        cleanup_duel_bins(llvm_bin, ms_bin)
+        cleanup_duel_bins(llvm_bin, llvm_sym_bin, ms_bin)
     }
     let exit_only: bool = parity_mode == "exit"
 
-    let llvm_args: Vec<str> = Vec.with_capacity<str>(6)
+    // Timed builds never pass `--symbols`: DWARF/`.dSYM` overhead would skew the
+    // build-time ratio against LLVM. Symbol extraction uses a separate untimed build.
+    let llvm_args: Vec<str> = Vec.with_capacity<str>(5)
     llvm_args.push("build")
     llvm_args.push("--release")
-    if top_bloat > 0 {
-        llvm_args.push("--symbols")
-    }
     llvm_args.push(entry.clone())
     llvm_args.push("-o")
     llvm_args.push(llvm_bin.clone())
@@ -703,6 +744,10 @@ priv fn run_duel(blood: str, out_dir: str, entry: str, run_args: Vec<str>, round
                 std.sys.Stdio.eprintln("mseries-duel: failed to spawn /usr/bin/time for $bin")
                 return 1u8
             }
+            if !exit_only && code != 0 {
+                std.sys.Stdio.eprintln("mseries-duel: parity requires exit 0 in stdout mode (got $code for $bin)")
+                return 1u8
+            }
             let h: str = blake3_hex(std.bytes.of_str(out).view_of())
             if !have_base {
                 base_code = code
@@ -728,6 +773,14 @@ priv fn run_duel(blood: str, out_dir: str, entry: str, run_args: Vec<str>, round
         while b < 2 {
             let bin: str = if b == 0 { llvm_bin.clone() } else { ms_bin.clone() }
             let (code, out, _): (u64, str, str) = run_full(bin, run_args.view_of(), Option.Some(envs.clone()))
+            if code == 997 {
+                std.sys.Stdio.eprintln("mseries-duel: scrub spawn failed for $bin")
+                return 1u8
+            }
+            if !exit_only && code != 0 {
+                std.sys.Stdio.eprintln("mseries-duel: scrub parity requires exit 0 in stdout mode (got $code for $bin)")
+                return 1u8
+            }
             let h: str = blake3_hex(std.bytes.of_str(out).view_of())
             if code != base_code || (!exit_only && h != base_hash) {
                 std.sys.Stdio.eprintln("mseries-duel: scrub parity mismatch (exit $code vs $base_code, hash $h vs $base_hash)")
@@ -826,7 +879,20 @@ priv fn run_duel(blood: str, out_dir: str, entry: str, run_args: Vec<str>, round
     md.push(" |\n")
 
     if top_bloat > 0 {
-        let (nm_ll_code, nm_ll_out): (u64, str) = run_capture("/usr/bin/nm", ["-n", llvm_bin.clone()])
+        // Untimed `--symbols` build solely for `nm` symbol-size extraction.
+        let sym_args: Vec<str> = Vec.with_capacity<str>(6)
+        sym_args.push("build")
+        sym_args.push("--release")
+        sym_args.push("--symbols")
+        sym_args.push(entry.clone())
+        sym_args.push("-o")
+        sym_args.push(llvm_sym_bin.clone())
+        let (sym_code, sym_out, sym_err): (u64, str, str) = run_full(blood, sym_args.view_of(), Option.None)
+        if sym_code != 0 {
+            std.sys.Stdio.eprintln("mseries-duel: llvm symbols build failed (exit $sym_code): $sym_out$sym_err")
+            return 1u8
+        }
+        let (nm_ll_code, nm_ll_out): (u64, str) = run_capture("/usr/bin/nm", ["-n", llvm_sym_bin.clone()])
         let (nm_ms_code, nm_ms_out): (u64, str) = run_capture("/usr/bin/nm", ["-n", ms_bin.clone()])
         if nm_ll_code != 0 || nm_ms_code != 0 {
             std.sys.Stdio.eprintln("mseries-duel: nm failed (llvm $nm_ll_code, mseries $nm_ms_code)")
@@ -881,6 +947,16 @@ pub fn main() -> u8 {
         let top_bloat: u64 = 10
         let scrub: bool = false
         let parity_mode: str = "stdout"
+        let has_json: bool = false
+        let has_candidate_label: bool = false
+        let has_candidate_flag: bool = false
+        let has_scale: bool = false
+        let has_duel: bool = false
+        let has_duel_rounds: bool = false
+        let has_top_bloat: bool = false
+        let has_scrub: bool = false
+        let has_parity_mode: bool = false
+        let has_run_arg: bool = false
         let i: u64 = 0
         let scanning: bool = true
         while scanning {
@@ -899,6 +975,7 @@ pub fn main() -> u8 {
                         }
                         i += 1
                     } else if value == "--json" {
+                        has_json = true
                         match std.sys.Env.arg(i + 1) {
                             .Some(v) => json_path = v,
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --json requires a value"); return 2u8 }
@@ -906,73 +983,132 @@ pub fn main() -> u8 {
                         i += 1
                     } else if value == "--warmup" {
                         match std.sys.Env.arg(i + 1) {
-                            .Some(v) => warmup = std.text.parse_u64(v) ?? warmup,
+                            .Some(v) => warmup = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --warmup requires a numeric value (got '$v')"); return 2u8 } },
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --warmup requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--samples" {
                         match std.sys.Env.arg(i + 1) {
-                            .Some(v) => samples = std.text.parse_u64(v) ?? samples,
+                            .Some(v) => samples = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --samples requires a numeric value (got '$v')"); return 2u8 } },
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --samples requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--scale" {
+                        has_scale = true
                         match std.sys.Env.arg(i + 1) {
-                            .Some(v) => scale = std.text.parse_u64(v) ?? scale,
+                            .Some(v) => scale = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --scale requires a numeric value (got '$v')"); return 2u8 } },
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --scale requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--compare-dev" {
                         compare_dev = true
                     } else if value == "--candidate-label" {
+                        has_candidate_label = true
                         match std.sys.Env.arg(i + 1) {
                             .Some(v) => cand_labels.push(v),
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --candidate-label requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--candidate-flag" {
+                        has_candidate_flag = true
                         match std.sys.Env.arg(i + 1) {
                             .Some(v) => cand_flags.push(v),
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --candidate-flag requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--duel" {
+                        has_duel = true
                         match std.sys.Env.arg(i + 1) {
                             .Some(v) => duel_entry = v,
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --duel requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--run-arg" {
+                        has_run_arg = true
                         match std.sys.Env.arg(i + 1) {
                             .Some(v) => run_args.push(v),
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --run-arg requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--duel-rounds" {
+                        has_duel_rounds = true
                         match std.sys.Env.arg(i + 1) {
-                            .Some(v) => duel_rounds = std.text.parse_u64(v) ?? duel_rounds,
+                            .Some(v) => duel_rounds = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --duel-rounds requires a numeric value (got '$v')"); return 2u8 } },
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --duel-rounds requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--top-bloat" {
+                        has_top_bloat = true
                         match std.sys.Env.arg(i + 1) {
-                            .Some(v) => top_bloat = std.text.parse_u64(v) ?? top_bloat,
+                            .Some(v) => top_bloat = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --top-bloat requires a numeric value (got '$v')"); return 2u8 } },
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --top-bloat requires a value"); return 2u8 }
                         }
                         i += 1
                     } else if value == "--scrub" {
+                        has_scrub = true
                         scrub = true
                     } else if value == "--parity-mode" {
+                        has_parity_mode = true
                         match std.sys.Env.arg(i + 1) {
                             .Some(v) => parity_mode = v,
                             .None => { std.sys.Stdio.eprintln("mseries-runner: --parity-mode requires a value"); return 2u8 }
                         }
                         i += 1
+                    } else {
+                        std.sys.Stdio.eprintln("mseries-runner: unknown argument '$value'")
+                        return 2u8
                     }
                 },
                 .None => scanning = false,
             }
             i += 1
+        }
+        if has_duel && duel_entry.len == 0 {
+            std.sys.Stdio.eprintln("mseries-runner: --duel requires a non-empty entry")
+            return 2u8
+        }
+        if has_duel {
+            if has_json || json_path.len > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --json")
+                return 2u8
+            }
+            if has_candidate_label || cand_labels.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --candidate-label")
+                return 2u8
+            }
+            if has_candidate_flag || cand_flags.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --candidate-flag")
+                return 2u8
+            }
+            if compare_dev {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --compare-dev")
+                return 2u8
+            }
+            if has_scale {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --scale")
+                return 2u8
+            }
+        } else {
+            if has_duel_rounds {
+                std.sys.Stdio.eprintln("mseries-runner: --duel-rounds requires --duel")
+                return 2u8
+            }
+            if has_top_bloat {
+                std.sys.Stdio.eprintln("mseries-runner: --top-bloat requires --duel")
+                return 2u8
+            }
+            if has_scrub {
+                std.sys.Stdio.eprintln("mseries-runner: --scrub requires --duel")
+                return 2u8
+            }
+            if has_parity_mode {
+                std.sys.Stdio.eprintln("mseries-runner: --parity-mode requires --duel")
+                return 2u8
+            }
+            if has_run_arg || run_args.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --run-arg requires --duel")
+                return 2u8
+            }
         }
         if samples == 0 {
             std.sys.Stdio.eprintln("mseries-runner: --samples must be >= 1")
@@ -1012,10 +1148,10 @@ pub fn main() -> u8 {
             build_args.push("-o")
             build_args.push(bin_path.clone())
             let t0: u64 = std.perf.now_ns()
-            let (build_code, build_out): (u64, str) = run_capture(blood, build_args.view_of())
+            let (build_code, build_out, build_err): (u64, str, str) = run_full(blood, build_args.view_of(), Option.None)
             let build_ns: u64 = std.perf.now_ns() - t0
             if build_code != 0 {
-                std.sys.Stdio.eprintln("mseries-runner: build failed for ${spec.label} (exit $build_code): $build_out")
+                std.sys.Stdio.eprintln("mseries-runner: build failed for ${spec.label} (exit $build_code): $build_out$build_err")
                 return 1u8
             }
             let bytes: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { std.sys.IoError { .. } => return 1u8 }
@@ -1027,11 +1163,11 @@ pub fn main() -> u8 {
                 return 1u8
             }
             let all_hash: str = blake3_hex(std.bytes.of_str(all_out).view_of())
-            let (bounds_code, _) = run_capture(bin_path, ["--trap", "trap_bounds"])
-            let (overflow_code, _) = run_capture(bin_path, ["--trap", "trap_overflow"])
-            let traps_ok: bool = bounds_code != 0 && overflow_code != 0
+            let (bounds_code, _, bounds_err): (u64, str, str) = run_full(bin_path, ["--trap", "trap_bounds"], Option.None)
+            let (overflow_code, _, overflow_err): (u64, str, str) = run_full(bin_path, ["--trap", "trap_overflow"], Option.None)
+            let traps_ok: bool = bounds_code == 101 && bounds_err.contains("blood trap: bounds_check") && overflow_code == 101 && overflow_err.contains("blood trap: integer_overflow")
             if !traps_ok {
-                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} trap fixtures did not trap (bounds $bounds_code, overflow $overflow_code)")
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} trap fixtures did not trap as expected (bounds $bounds_code: $bounds_err, overflow $overflow_code: $overflow_err)")
                 return 1u8
             }
             let rows: Vec<MeasureRow> = Vec.with_capacity<MeasureRow>(kernels.len())
@@ -1042,9 +1178,9 @@ pub fn main() -> u8 {
                 margs.push(u64_str(iters_for(kspec, scale)))
                 margs.push(u64_str(warmup))
                 margs.push(u64_str(samples))
-                let (mcode, mout): (u64, str) = run_capture(bin_path, margs.view_of())
+                let (mcode, mout, merr): (u64, str, str) = run_full(bin_path, margs.view_of(), Option.None)
                 if mcode != 0 {
-                    std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} exited $mcode: $mout")
+                    std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} exited $mcode: $mout$merr")
                     return 1u8
                 }
                 match parse_measure_line(first_line(mout)) {
