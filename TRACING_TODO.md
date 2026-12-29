@@ -178,6 +178,11 @@
 - **2026-12-29 14:32 CET:** Landed & verified Waves 33–34 (`93c014f14` + final profiler/E2E polish; 83/83 scrubbed `trace_ring`, dual-provider whole-branch audit clean with 0 HIGH findings, full 3-stage release self-build Stage-1 -> Stage-2 -> self-traced Stage-2 clean):
   - Swept all remaining pre-admission `TT_OWNER` reads to atomics, added `,` deny-all sentinel for unparseable oversized `BLOOD_TRACE_CAT`, preserved stored shadow-stack ancestors during >256-deep mixed recursion, implemented out-of-order `TT_MANUAL_STACK` removal for overlapping manual spans, prevented inactive/filtered spans from evicting allowed spans in `pkg/log/trace_bridge.blood`, unified `trace_effective_dur` across `trace_manual_tree`/`trace_auto_tree`/`trace_collect_stats`/`trace_overlaps`, and ran final Apple M4 benchmarks & full monorepo verification gate.
 
+- **2026-12-29 15:01 CET:** Landed & verified Wave 35 (ARM64 disassembly-driven hot-path barrier & register-spill elimination in `std/rt/trace_ring.blood`; 83/83 scrubbed `trace_ring` tests pass):
+  - Removed redundant `.SeqCst` `TG_OFF` load (invariantly implied by `.SeqCst` `ROOT_TRACE_STATE == g`) and redundant `.Acquire` `TT_ALIVE` barrier (already ordered by the preceding `.SeqCst` `casal` on `TT_REG_GEN`) in `trace_writer_enter`, and moved cold TLS-clear calls off the `rt_trace_auto_{enter,exit}` fast paths.
+  - Verified via ARM64 disassembly: **ZERO callee-saved register spills** (`stp x29, x30` only) on BOTH `rt_trace_auto_enter` (down from 4 spills `x19..x22`) AND `rt_trace_auto_exit`, and **6 fewer acquire barriers per auto enter+exit pair**.
+  - Interleaved A/B (3 pairs, Apple M4): `auto_suppressed` **16–20 ns -> 13–14 ns (-22%, 6.5 ns/hook with full atomic slot pinning)**, `auto_published_btr` **25–27 ns -> 21–25 ns (-15%)**, `manual_deadline_site` **51–53 ns -> 47–48 ns (-8%)**, `flow_site_start_end` **57–62 ns -> 55–57 ns** (all 0 allocs).
+
 ---
 
 ## Final Verified Results (Baseline `bc8212ca2` vs. Final `feat/runtime-tracing`, Apple M4 ARM64)
