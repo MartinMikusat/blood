@@ -126,7 +126,6 @@ priv const TT_MANUAL_HW: u64 = 40
 priv const TT_AUTO_HW: u64 = 48
 priv const TT_MANUAL_NEXT: u64 = 56
 priv const TT_AUTO_NEXT: u64 = 64
-priv const TT_OVERFLOW_ADDR: u64 = 72
 // Bits 63..1 identify the registration. Bit 0 pins its rings for a writer.
 priv const TT_REG_GEN: u64 = 80
 priv const TT_MAX_RATE: u64 = 88
@@ -802,7 +801,7 @@ priv fn trace_route(t: u64, live: u64) {
 
 /// Retire `t`. The shared slot goes first: once `TT_ALIVE` clears, another thread may claim both.
 priv fn trace_retire(t: u64) {
-    let owner = rt_load_u64(t, TT_OWNER)
+    let owner = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire)
     let slot = rt_load_u64(t, TT_LIVE_SLOT)
     // A forked child inherits the parent's shared pages but must not write to them.
     let same_mapping = owner >= 4096 && trace_mapping(trace_load(root_at(ROOT_TRACE_STATE))) == owner
@@ -849,7 +848,7 @@ priv fn trace_writer_enter(g: u64, t: u64) -> bool {
     if !trace_claim(t + TT_REG_GEN, base, base | 1) { return false }
     if std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .SeqCst) == g
         && std.rt.atomic_load_at<u64>(g + TG_OFF, .SeqCst) == 0
-        && rt_load_u64(t, TT_OWNER) == g
+        && std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == g
         && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) == 1
     {
         return true
@@ -1172,7 +1171,6 @@ priv fn trace_clear_thread(t: u64) {
     rt_store_u64(t, TT_AUTO_NEXT, 0)
     rt_store_u64(t, TT_RATE_WIN_NS, 0)
     rt_store_u64(t, TT_RATE_COUNT, 0)
-    rt_store_u64(t, TT_OVERFLOW_ADDR, 0)
 }
 
 /// Count a thread the active capture `g` cannot register, and stop it from retrying until the next
@@ -1472,6 +1470,12 @@ priv fn trace_set_cat_filter(g: u64, p: u64, n: u64) {
         // A partial component can widen the filter from ui.metal to all of ui.
         len = CAT_FILTER_CAP
         while len != 0 && rt_load_u8(p, len - 1) != 44u8 { len -= 1 }
+        if len == 0 {
+            // A comma admits no tokens. Zero length would disable filtering.
+            rt_store_u8(g, TG_CAT_FILTER, 44u8)
+            rt_store_u64(g, TG_CAT_FILTER_LEN, 1)
+            return ()
+        }
     }
     if len != 0 { rt_memcpy(g, TG_CAT_FILTER, p, 0, len) }
     rt_store_u64(g, TG_CAT_FILTER_LEN, len)
@@ -1765,12 +1769,13 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
     std.rt.atomic_store_at<u64>(hw_ptr, seq, .Release)
 }
 
+@overflow(wrap)
 priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
     if site_id == 0 || !trace_guard() { return 0 }
     defer trace_leave()
     // A cached slot names its capture. `trace_writer_enter` rechecks both.
     let t = rt_trace_thread_ptr()
-    let g = if t >= 4096 { rt_load_u64(t, TT_OWNER) } else { trace_global() }
+    let g = if t >= 4096 { std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) } else { trace_global() }
     if g < 4096 { return 0 }
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
     if t < 4096 { t = trace_thread(g) }
@@ -1780,6 +1785,7 @@ priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
     let start = monotonic_ns()
     let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
+    // Count only stored spans so an untracked end cannot displace an open span.
     if depth < TT_MANUAL_STACK_CAP {
         let seq = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_SEQ, .Relaxed)
         std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 1, .Release)
@@ -1788,8 +1794,6 @@ priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
         std.rt.atomic_store_at<u64>(slot + 8, start, .Release)
         std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
         std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 2, .Release)
-    } else {
-        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
     }
     start
 }
@@ -2019,7 +2023,7 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     // Validate the watched thread before claiming the dump cooldown so a missing/retired
     // watched thread never consumes the cooldown window.
     let wt = std.rt.atomic_load_at<u64>(g + TG_WD_THREAD, .Acquire)
-    if wt < 4096 || rt_load_u64(wt, TT_OWNER) != g || trace_load(wt + TT_ALIVE) != 1 { return false }
+    if wt < 4096 || std.rt.atomic_load_at<u64>(wt + TT_OWNER, .Acquire) != g || trace_load(wt + TT_ALIVE) != 1 { return false }
     // The main thread may have resumed during the debugger query or thread registration.
     if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
         || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
@@ -2035,8 +2039,7 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
             let cand_site = 0u64
             let cand_start = 0u64
             if md > 0 {
-                let idx = if md > TT_MANUAL_STACK_CAP { TT_MANUAL_STACK_CAP - 1 } else { md - 1 }
-                let mslot = wt + TT_MANUAL_STACK + idx * 16
+                let mslot = wt + TT_MANUAL_STACK + (md - 1) * 16
                 cand_site = std.rt.atomic_load_at<u64>(mslot, .Acquire)
                 cand_start = std.rt.atomic_load_at<u64>(mslot + 8, .Acquire)
             }
@@ -2077,12 +2080,38 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     true
 }
 
+@overflow(wrap)
+priv fn trace_manual_remove(t: u64, site: u64, start: u64) {
+    let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
+    let i = depth
+    while i != 0 {
+        i -= 1
+        let slot = t + TT_MANUAL_STACK + i * 16
+        if std.rt.atomic_load_at<u64>(slot, .Relaxed) != site { continue }
+        if start != 0 && std.rt.atomic_load_at<u64>(slot + 8, .Relaxed) != start { continue }
+        // Publish the shifted entries and depth as one watchdog snapshot.
+        let seq = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_SEQ, .Relaxed)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 1, .Release)
+        while i + 1 < depth {
+            let dst = t + TT_MANUAL_STACK + i * 16
+            let next_site = std.rt.atomic_load_at<u64>(dst + 16, .Relaxed)
+            let next_start = std.rt.atomic_load_at<u64>(dst + 24, .Relaxed)
+            std.rt.atomic_store_at<u64>(dst, next_site, .Release)
+            std.rt.atomic_store_at<u64>(dst + 8, next_start, .Release)
+            i += 1
+        }
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth - 1, .Release)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 2, .Release)
+        return ()
+    }
+}
+
 priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
     if site == 0 || kind == TRACE_REC_AUTO_SPAN || !trace_guard() { return () }
     defer trace_leave()
     // A cached slot names its capture. `trace_writer_enter` rechecks both.
     let t = rt_trace_thread_ptr()
-    let g = if t >= 4096 { rt_load_u64(t, TT_OWNER) } else { trace_global() }
+    let g = if t >= 4096 { std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) } else { trace_global() }
     if g < 4096 { return () }
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return () }
     if t < 4096 { t = trace_thread(g) }
@@ -2098,8 +2127,7 @@ priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur
     let excess = 0u64
     if kind == TRACE_REC_MANUAL_SPAN {
         let now = monotonic_ns()
-        let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
-        if depth > 0 { std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth - 1, .Release) }
+        trace_manual_remove(t, site.to_u64(), start)
         if now >= start { elapsed = now - start }
         if (flags & TRACE_FLAG_DEADLINE) != 0u8 {
             let deadline = if meta != 0 { meta } else { rt_trace_refresh_period_ns() }
@@ -2333,17 +2361,11 @@ priv fn trace_auto_enter_cold(cached: u64, fn_addr: u64, tick: u64) {
         t = trace_thread(g)
         if t == 0 { return () }
     }
-    let g = rt_load_u64(t, TT_OWNER)
+    let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
     if g < 4096 || !trace_writer_enter(g, t) { return () }
     defer trace_writer_leave(t)
     let depth = tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64
     if depth >= 256 {
-        // Preserve ordinary recursion when stored and unstored frames share an address.
-        if depth == 256 {
-            rt_store_u64(t, TT_OVERFLOW_ADDR, fn_addr)
-        } else if rt_load_u64(t, TT_OVERFLOW_ADDR) != fn_addr {
-            rt_store_u64(t, TT_OVERFLOW_ADDR, 0)
-        }
         trace_local_inc(rt_load_u64(t, TT_OVERFLOW_PTR))
         if depth < 0xffff_ffffu64 { trace_depth(t, depth + 1) }
         return ()
@@ -2421,12 +2443,13 @@ priv fn trace_auto_exit_slow(g: u64, t: u64, fn_addr: u64, tick: u64, packed: u6
     defer trace_writer_leave(t)
     let logical_depth = packed & 0xffff_ffffu64
     let overflow_count = packed >> 32
-    if overflow_count != 0 && rt_load_u64(t, TT_OVERFLOW_ADDR) == fn_addr {
+    // Unstored recursive calls can share any stored ancestor's address.
+    if overflow_count != 0 {
         trace_depth(t, logical_depth - 1)
         return ()
     }
     let stack = tls_get(TLS_TRACE_STACK)
-    let depth = logical_depth - overflow_count
+    let depth = logical_depth
     while depth != 0 {
         depth = depth - 1
         let frame = stack + depth * 16
@@ -2495,13 +2518,7 @@ priv fn trace_auto_exit_slow(g: u64, t: u64, fn_addr: u64, tick: u64, packed: u6
             return ()
         }
     }
-    // An unknown exit consumes one unstored frame only when the shadow stack
-    // overflowed; an unmatched exit at normal depth (for example a call whose
-    // enter was skipped during startup or re-entrancy) must leave enclosing
-    // frames intact instead of zeroing the stack.
-    if overflow_count != 0 {
-        trace_depth(t, logical_depth - 1)
-    }
+    // An unmatched exit at normal depth leaves enclosing frames intact.
 }
 
 // === Section: Snapshot (trace_snapshot) ===

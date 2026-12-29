@@ -535,6 +535,21 @@ test "a truncated category token cannot widen the allowlist" {
     }
 }
 
+test "an oversized first category admits only watchdog until the filter is cleared" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_cat_long_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "cat.btr"), 0)
+        defer rt_trace_test_disable()
+        rt_trace_test_set_cat_filter("x".repeat(300))
+        assert rt_trace_intern_site("draw", "ui") == 0
+        assert rt_trace_intern_site("freeze", "watchdog") != 0
+        rt_trace_test_set_cat_filter("")
+        assert rt_trace_intern_site("draw", "ui") != 0
+    }
+}
+
 test "auto rate cap suppresses excess spans until the next second" {
     if std.os.target_os() >= 2 { return }
     assert trace_env_scaled(rt_slice_ptr(b"18446744073709551615\0"), 1, 0) == std.u64.MAX
@@ -620,6 +635,38 @@ test "watchdog reports the outer manual span after the inner span closes" {
         assert (trace_load(slot + 24) & 0xffff_ffffu64) == freeze.to_u64()
         assert trace_load(slot + 48) == outer.to_u64()
         rt_trace_manual_end(outer, frame, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+    }
+}
+
+test "watchdog keeps the latest open span after out of order and duplicate ends" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watchdog_overlap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "freeze.btr"), 0)
+        defer rt_trace_test_disable()
+        let a = rt_trace_intern_site("frame", "ui")
+        let b = rt_trace_intern_site("layout", "ui")
+        rt_trace_watchdog_heartbeat()
+        let first = rt_trace_manual_begin(a, 0, 0, 0, TRACE_FLAG_NONE)
+        let middle = rt_trace_manual_begin(b, 0, 0, 0, TRACE_FLAG_NONE)
+        while monotonic_ns() <= first {}
+        let last = rt_trace_manual_begin(a, 0, 0, 0, TRACE_FLAG_NONE)
+        assert first != 0 && middle != 0 && last > first
+        let t = rt_trace_thread_ptr()
+        rt_trace_manual_end(a, first, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 2
+        assert trace_load(t + TT_MANUAL_STACK) == b.to_u64()
+        assert trace_load(t + TT_MANUAL_STACK + 24) == last
+        rt_trace_manual_end(a, first, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 2
+        rt_trace_manual_end(b, middle, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 1
+        assert trace_load(t + TT_MANUAL_STACK + 8) == last
+        assert rt_trace_watchdog_poll(1, true)
+        assert trace_load(trace_load(t + TT_MANUAL_PTR) + 3 * 64 + 48) == a.to_u64()
+        rt_trace_manual_end(a, last, 0, 0, 0, TRACE_FLAG_NONE, 0)
         assert trace_load(t + TT_ACTIVE_DEPTH) == 0
     }
 }
@@ -1930,13 +1977,51 @@ test "trace ring rejects truncated UTF-8 in either C site field" {
     }
 }
 
-test "trace ring resynchronizes stored frames on mismatched exits during overflow" {
+test "mixed recursion beyond the shadow stack preserves every stored duration" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_mixed_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "mixed.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        trace_store(g + TG_TICK_BASE_TICKS, 100)
+        trace_store(g + TG_TICK_BASE_NS, 1_000_000_000)
+        for i: u64 in 0..259 {
+            rt_trace_auto_enter(42 + i % 2, 100 + i)
+        }
+        let t = rt_trace_thread_ptr()
+        for i: u64 in 0..3 {
+            rt_trace_auto_exit(42 + i % 2, 400 + i)
+            assert trace_load(t + TT_AUTO_HW) == 0
+            assert trace_load(t + TT_AUTO_DEPTH) == 258 - i
+        }
+        assert tls_get(TLS_TRACE_DEPTH) == 256
+        let ring = rt_load_u64(t, TT_AUTO_PTR)
+        for i: u64 in 0..256 {
+            let ancestor = 255 - i
+            rt_trace_auto_exit(42 + ancestor % 2, 500 + i)
+            assert trace_load(ring + i * 32 + 8) == 1_000_000_000 + ancestor
+            assert trace_load(ring + i * 32 + 16) == 400 + i - ancestor
+        }
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+    }
+}
+
+test "overflow exits consume unstored frames before matching a stored address" {
     defer rt_trace_test_disable()
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("btr_rt_")?
         let path = "${std.r#test.TempDir.path(td)}/trace.btr"
         assert rt_trace_test_enable(path, 0)
         for i: u64 in 0..260 { rt_trace_auto_enter(0x20000 + i) }
+        for i: u64 in 0..4 {
+            rt_trace_auto_exit(0x20000 + 255)
+            assert tls_get(TLS_TRACE_DEPTH) == (((3 - i) << 32) | (259 - i))
+        }
         rt_trace_auto_exit(0x20000 + 255)
         assert tls_get(TLS_TRACE_DEPTH) == 255
         rt_trace_shadow_reset(1)
@@ -2507,9 +2592,9 @@ test "trace global and thread layouts have unique aligned fields" {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }
     }
-    let thread: [u64; 66] = [
+    let thread: [u64; 64] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
-        TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
+        TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
         TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8,
         TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
@@ -2517,7 +2602,7 @@ test "trace global and thread layouts have unique aligned fields" {
         TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
         TT_MAX_RATE, 8, TT_RATE_WIN_NS, 8, TT_RATE_COUNT, 8,
     ]
-    trace_test_assert_layout(thread[0..66], TT_BYTES)
+    trace_test_assert_layout(thread[0..64], TT_BYTES)
     assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
     assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_TICK_FREQ
     assert TT_TICK_FREQ == 312 && TT_TICK_FREQ + 8 <= TT_MANUAL_STACK
