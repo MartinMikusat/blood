@@ -1384,6 +1384,139 @@ test "ArenaSave and ArenaRestore access the thread-local watermark" {
     assert stores >= 1
 }
 
+priv struct B2sStateOps {
+    priv calls: u64,
+    priv cap_addrs: u64,
+    priv buf_addrs: u64,
+    priv tls_addrs: u64,
+    priv nots: u64,
+    priv loads: u64,
+    priv stores: u64,
+}
+
+/// Lower one state access and count its operations. `loads` and `stores` count only `offset`.
+/// `named` supplies the slot through a scalar constant definition, as `std.rt` does.
+priv fn b2s_state_ops(slot: u64, store: bool, named: bool, constant: bool, offset: i64) -> B2sStateOps fails { compiler.BodyGap, BirLowerError, SsaVerifyError } {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U8 },
+    ]
+    let slot_op = if !constant { compiler.BirOp.MonotonicNs { dst: 0 } }
+        else if named { compiler.BirOp.LoadConstDef { dst: 0, def_hash: 7 } }
+        else { compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U8, bits: slot } } }
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: slot_op },
+        compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Scalar { scalar: compiler.BirScalar.U64, bits: 77 } } },
+    ]
+    if store {
+        insts.push(compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.RtStateSet { slot: 0, val: 1 } })
+    } else {
+        insts.push(compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.RtStateGet { dst: 2, slot: 0 } })
+    }
+    let slot_ty: u32 = if constant { 2 } else { 1 }
+    let f = compiler.BirFunction {
+        def: 0,
+        always_inline: false,
+        budget: Option.None,
+        overflow: Option.None,
+        params: [],
+        return_type: 1,
+        slots: [],
+        reg_types: [slot_ty, 1, 1],
+        blocks: [compiler.BirBlock {
+            id: 0,
+            label: "entry",
+            insts: insts.clone(),
+            term: compiler.BirTerminator.Return { value: if store { 1 } else { 2 }, origin: Option.None },
+            loop_origin: Option.None,
+        }],
+        uses_arena: false,
+        fails: Option.None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+    }
+    let input = compiler.UnitInput {
+        target: "aarch64-apple-darwin",
+        self_sym: b2s_test_syms()?,
+        function: f,
+        steps: .Off,
+        located: false,
+        unchecked_bounds: false,
+        recoverable_handles: false,
+        types: types.clone(),
+        structs: [],
+        enums: [],
+        callees: [],
+        runtime: [],
+        services: [],
+        consts: [compiler.UnitConstRef {
+            def: 7, const_sym: compiler.unit_sym("@blood_const_state_slot")?, ty: 2,
+            static_text: Option.None, baked_bufs: [], static_scalar: Option.Some(slot),
+        }],
+        rt_decls: [],
+        leaves: [],
+    }
+    let data: Vec<SsaData> = []
+    let func = lower_unit_input_to_ssa(input, "b2s.state_access", false, mut data)?
+    verify_ssa_func(func.clone(), true)?
+    let out = B2sStateOps { calls: 0, cap_addrs: 0, buf_addrs: 0, tls_addrs: 0, nots: 0, loads: 0, stores: 0 }
+    for b in func.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.Call { sym, .. } && (sym == "__blood_rt_state_get" || sym == "__blood_rt_state_set") { out.calls += 1 }
+            if inst.op is SsaOp.ConstSymAddr { sym } {
+                if sym == "__blood_arena_cap" { out.cap_addrs += 1 }
+                if sym == "__blood_rt_state_buf" { out.buf_addrs += 1 }
+            }
+            if inst.op is SsaOp.TlvAddr { sym } && sym == "__blood_rt_state_tls" { out.tls_addrs += 1 }
+            if inst.op is SsaOp.Un { op, .. } && op is SsaUnOp.BitNot { out.nots += 1 }
+            if inst.op is SsaOp.Load { offset: at, .. } && at == offset { out.loads += 1 }
+            if inst.op is SsaOp.Store { offset: at, .. } && at == offset { out.stores += 1 }
+        }
+    }
+    out
+}
+
+test "constant shared state slots access process-wide storage inline" {
+    for store in [false, true] {
+        // Slot 34 masks to slot 2, as in the runtime helper.
+        for slot in [2u64, 34u64] {
+            let cap = b2s_state_ops(slot, store, false, true, 0)?
+            assert cap.calls == 0 && cap.cap_addrs == 1 && cap.buf_addrs == 0 && cap.tls_addrs == 0 && cap.nots == 0
+            assert cap.loads == (if store { 0u64 } else { 1u64 })
+            assert cap.stores == (if store { 1u64 } else { 0u64 })
+        }
+        for slot in [9u64, 10u64, 16u64] {
+            let shared = b2s_state_ops(slot, store, false, true, (slot * 8).to_i64())?
+            assert shared.calls == 0 && shared.cap_addrs == 0 && shared.buf_addrs == 1 && shared.tls_addrs == 0 && shared.nots == 0
+            assert shared.loads == (if store { 0u64 } else { 1u64 })
+            assert shared.stores == (if store { 1u64 } else { 0u64 })
+        }
+    }
+}
+
+test "constant thread-local state slots go through TLS and complement deadlines" {
+    for store in [false, true] {
+        for named in [false, true] {
+            for slot in [0u64, 4u64, 5u64, 15u64, 31u64] {
+                let local = b2s_state_ops(slot, store, named, true, (slot * 8).to_i64())?
+                assert local.calls == 0 && local.cap_addrs == 0 && local.buf_addrs == 0 && local.tls_addrs == 1
+                assert local.nots == (if slot == 5 || slot == 15 { 1u64 } else { 0u64 })
+                assert local.loads == (if store { 0u64 } else { 1u64 })
+                assert local.stores == (if store { 1u64 } else { 0u64 })
+            }
+        }
+    }
+}
+
+test "a dynamic state slot keeps the runtime helper call" {
+    for store in [false, true] {
+        let dynamic = b2s_state_ops(0, store, false, false, 0)?
+        assert dynamic.calls == 1 && dynamic.cap_addrs == 0 && dynamic.buf_addrs == 0 && dynamic.tls_addrs == 0
+    }
+}
+
 test "BufPush splits into a len-below-cap fast path and a cold grow block" {
     let types: Vec<compiler.BirTypeNode> = [
         compiler.BirTypeNode.Unit,

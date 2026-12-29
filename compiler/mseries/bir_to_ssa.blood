@@ -180,6 +180,8 @@ priv fn b2s_constant_regs(
     types: Vec<compiler.BirTypeNode>,
     reg_types: Vec<u32>,
     f: compiler.BirFunction,
+    consts: Vec<compiler.UnitConstRef>,
+    const_by_def: Map<u32, u64>,
 ) -> (Vec<bool>, Vec<Option<u64>>) {
     let def_counts: Vec<u32> = Vec.filled(reg_types.len(), 0u32)
     let str_const_defs: Vec<bool> = Vec.filled(reg_types.len(), false)
@@ -193,6 +195,7 @@ priv fn b2s_constant_regs(
                 .MakeTuple { ty, .. } => {
                     if ty.to_u64() < types.len() && types[ty.to_u64()] is .Array { need_constants = true }
                 }
+                .RtStateGet { .. } | .RtStateSet { .. } => { need_constants = true }
                 _ => ()
             }
             let (d1, d2) = compiler.op_defs(inst.op)
@@ -221,6 +224,18 @@ priv fn b2s_constant_regs(
                     let i = dst.to_u64()
                     if i < counts.len() && def_counts[i] == 1 && !compiler.is_float(scalar) {
                         counts[i] = Option.Some(compiler.canonical_scalar_bits(scalar, bits))
+                    }
+                }
+                // Named constants such as `std.rt.STATE_ARENA_CAP` arrive with a baked scalar.
+                .LoadConstDef { dst, def_hash } => {
+                    let i = dst.to_u64()
+                    if i < counts.len() && def_counts[i] == 1 && const_by_def.lookup(def_hash) is Option.Some(ci) {
+                        let ty = reg_types[i].to_u64()
+                        if ty < types.len() && types[ty] is compiler.BirTypeNode.Scalar { scalar } && !compiler.is_float(scalar) {
+                            if consts[ci].static_scalar is Option.Some(bits) {
+                                counts[i] = Option.Some(compiler.canonical_scalar_bits(scalar, bits))
+                            }
+                        }
                     }
                 }
                 .LaneSplat { dst, src, .. } => splats.push((dst, src))
@@ -910,6 +925,32 @@ priv fn b2s_load_at(mut insts: Vec<SsaInst>, mut next_val: u32, ty: SsaTy, ptr: 
 
 priv fn b2s_store_at(mut insts: Vec<SsaInst>, ptr: SsaVal, offset: i64, val: SsaVal) {
     b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Store { ptr, offset, val }, SsaFacts {})
+}
+
+/// Masked runtime state slot held by `reg` when it is a compile-time constant.
+priv fn b2s_const_state_slot(ctx: B2sCtx, reg: u32) -> Option<u64> {
+    if reg.to_u64() >= ctx.const_int_regs.len() { return Option.None }
+    let .Some(raw) = ctx.const_int_regs[reg.to_u64()] else { return Option.None }
+    Option.Some(raw & 31)
+}
+
+/// Base address and byte offset of a masked state slot, matching `runtime_state` in `rt.blood`:
+/// the arena capacity and process arguments are shared, every other slot is thread-local.
+priv fn b2s_state_addr(mut insts: Vec<SsaInst>, mut next_val: u32, slot: u64) -> (SsaVal, i64) {
+    if slot == 2 {
+        return (b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: "__blood_arena_cap" }, SsaFacts {}), 0)
+    }
+    let offset = (slot * 8).to_i64()
+    if slot == 9 || slot == 10 || slot == 16 {
+        return (b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: "__blood_rt_state_buf" }, SsaFacts {}), offset)
+    }
+    (b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.TlvAddr { sym: "__blood_rt_state_tls" }, SsaFacts {}), offset)
+}
+
+/// Deadline slots are stored complemented so zero-filled TLS starts unlimited.
+priv fn b2s_state_value(mut insts: Vec<SsaInst>, mut next_val: u32, slot: u64, val: SsaVal) -> SsaVal {
+    if slot != 5 && slot != 15 { return val }
+    b2s_emit(mut insts, mut next_val, SsaTy.U64, SsaOp.Un { op: SsaUnOp.BitNot, src: val }, SsaFacts {})
 }
 
 priv fn b2s_slot_addr_reg(
@@ -6224,11 +6265,27 @@ priv fn b2s_lower_op(
             b2s_call_void(mut insts, "__blood_rt_free_guarded", [addr_v], false)
         }
         compiler.BirOp.RtStateGet { dst, slot } => {
+            if b2s_const_state_slot(ctx, slot) is Option.Some(s) {
+                let (base, offset) = b2s_state_addr(mut insts, mut next_val, s)
+                let raw = b2s_load_at(mut insts, mut next_val, SsaTy.U64, base, offset)
+                let v = b2s_state_value(mut insts, mut next_val, s, raw)
+                b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, v)?
+                return
+            }
             let slot_v = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, slot)?
             let v = b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_rt_state_get", [slot_v], false)
             b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, v)?
         }
         compiler.BirOp.RtStateSet { slot, val } => {
+            // The helper always stores 64 bits, so only a U64 value may use a direct store.
+            let val_ty = b2s_reg_ty(ctx, val)?
+            if val_ty is SsaTy.U64 && b2s_const_state_slot(ctx, slot) is Option.Some(s) {
+                let raw = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, val)?
+                let v = b2s_state_value(mut insts, mut next_val, s, raw)
+                let (base, offset) = b2s_state_addr(mut insts, mut next_val, s)
+                b2s_store_at(mut insts, base, offset, v)
+                return
+            }
             let slot_v = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, slot)?
             let val_v = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, val)?
             b2s_call_void(mut insts, "__blood_rt_state_set", [slot_v, val_v], false)
@@ -6598,7 +6655,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     let bir_slot_count = f.slots.len().to_u32()
     let (const_reg_syms, const_slot_syms) = b2s_const_alias_maps(f.clone(), consts.clone(), ty_table.clone())
     let f_for_direct = f.clone()
-    let (static_str_regs, const_int_regs) = b2s_constant_regs(types.clone(), f.reg_types.clone(), f.clone())
+    let (static_str_regs, const_int_regs) = b2s_constant_regs(types.clone(), f.reg_types.clone(), f.clone(), consts, const_by_def)
     let ctx = B2sCtx {
         unit: fn_name.clone(),
         m,

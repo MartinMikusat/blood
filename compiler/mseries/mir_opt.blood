@@ -17,6 +17,7 @@ pub struct MirOptStats {
     pub msub_fused: u64 = 0,
     pub ror_fused: u64 = 0,
     pub alu_shift_fused: u64 = 0,
+    pub ubfx_fused: u64 = 0,
     pub extend_removed: u64 = 0,
 }
 
@@ -104,7 +105,7 @@ priv fn sets_compare_flags(inst: MInst) -> bool {
 
 priv fn mir_opt_preserves_flags(inst: MInst) -> bool {
     match inst {
-        .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary | .VMov | .Nop
+        .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Ubfx | .Unary | .VMov | .Nop
         | .FUnary { op: .FMov, .. } => true
         _ => false
     }
@@ -194,7 +195,7 @@ priv fn mir_opt_reads_reg(inst: MInst, r: MReg) -> bool {
         MInst.AluRR { lhs, rhs, .. } | MInst.AluShift { lhs, rhs, .. } => lhs == r || rhs == r,
         MInst.MSub { mul_l, mul_r, sub_from, .. } => mul_l == r || mul_r == r || sub_from == r,
         MInst.AluRI { lhs, .. } => lhs == r,
-        MInst.Unary { src, .. } => src == r,
+        MInst.Unary { src, .. } | MInst.Ubfx { src, .. } => src == r,
         MInst.CmpRR { lhs, rhs } | MInst.TstRR { lhs, rhs } => lhs == r || rhs == r,
         MInst.CmpRI { lhs, .. } => lhs == r,
         MInst.CSel { lhs, rhs, .. } => lhs == r || rhs == r,
@@ -336,7 +337,7 @@ priv fn dedup_same_stores(mut block: MBlock, mut stats: MirOptStats) {
         }
         match inst {
             .Nop => ()
-            .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary
+            .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Ubfx | .Unary
             | .CmpRR | .TstRR | .CmpRI | .CSet | .CSel
             | .FAlu | .FUnary | .FMovFromGpr | .FMovToGpr | .SCvtF | .FCvtToInt | .FCmp
             | .VMov | .VDup | .VBin | .VFma | .VSwizzle | .VShrImm | .VShlImm | .VRorImm => {
@@ -414,7 +415,7 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, lhs)
                 }
-                MInst.Unary { dst, src, .. } => {
+                MInst.Unary { dst, src, .. } | MInst.Ubfx { dst, src, .. } => {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, src)
                 }
@@ -528,6 +529,7 @@ priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
         MInst.AluRI { op, dst, lhs, imm } => .Some(MInst.AluRI {
             op: op, dst: dst, lhs: copy_use(m, lhs), imm: imm,
         }),
+        MInst.Ubfx { dst, src, lsb, width } => .Some(MInst.Ubfx { dst, src: copy_use(m, src), lsb, width }),
         MInst.Unary { op, dst, src } => .Some(MInst.Unary { op: op, dst: dst, src: copy_use(m, src) }),
         MInst.CmpRR { lhs, rhs } => .Some(MInst.CmpRR { lhs: copy_use(m, lhs), rhs: copy_use(m, rhs) }),
         MInst.TstRR { lhs, rhs } => .Some(MInst.TstRR { lhs: copy_use(m, lhs), rhs: copy_use(m, rhs) }),
@@ -721,7 +723,7 @@ priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
             drop_use(mut uses, rhs)
             true
         }
-        MInst.Unary { dst, src, .. } => {
+        MInst.Unary { dst, src, .. } | MInst.Ubfx { dst, src, .. } => {
             if !is_dead_reg(dst, uses) { return false }
             drop_use(mut uses, src)
             true
@@ -1174,6 +1176,24 @@ priv fn shifted_operand(
 
 priv fn fuse_alu_shifts(mut insts: Vec<MInst>, shifts: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
     for i in 0..insts.len() {
+        if insts[i] is .AluRI { op: .And, dst, lhs, imm } {
+            if !shifted_gpr(dst) || dst is .Phys { id: 32 } { continue }
+            if imm == 0 || (imm != std.u64.MAX && (imm & (imm + 1)) != 0) { continue }
+            let .Some((shift, lsb, src)) = shifted_operand(insts, shifts, i, lhs) else { continue }
+            if shift is .Lsr {
+                let width = (64u64 - imm.leading_zeros()).to_u32()
+                if lsb + width >= 64 {
+                    insts[i] = MInst.AluRI { op: .Lsr, dst, lhs: src, imm: lsb.to_u64() }
+                    stats.extend_removed += 1
+                } else {
+                    insts[i] = MInst.Ubfx { dst, src, lsb, width }
+                    stats.ubfx_fused += 1
+                }
+                drop_use(mut uses, lhs)
+                mir_opt_u(mut uses, src)
+            }
+            continue
+        }
         let MInst.AluRR { op, dst, lhs, rhs } = insts[i] else { continue }
         if !supports_shifted_rhs(op) || !shifted_gpr(dst) || dst is .Phys { id: 32 } { continue }
         if !shifted_gpr(lhs) || !shifted_gpr(rhs) { continue }
@@ -1319,6 +1339,10 @@ priv fn fold_redundant_extends(mut f: MirFunc, mut stats: MirOptStats) {
                     mir_opt_set_bits(mut zext, dst, mir_opt_zext_for_imm(imm))
                     mir_opt_set_bits(mut sext, dst, 0u8)
                 }
+                MInst.Ubfx { dst, width, .. } => {
+                    mir_opt_set_bits(mut zext, dst, width.to_u8())
+                    mir_opt_set_bits(mut sext, dst, 0u8)
+                }
                 MInst.AluRI { op, dst, imm, .. } => {
                     let z: u8 = if op == MAluOp.And { mir_opt_zext_for_imm(imm) } else { 0u8 }
                     mir_opt_set_bits(mut zext, dst, z)
@@ -1422,6 +1446,9 @@ priv fn mir_opt_elim_zext(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptSta
                     }
                     MInst.VMovemask { dst, .. } => {
                         if zext_note(mut bits, mut safe, writes, dst, 32u8) { changed = true }
+                    }
+                    MInst.Ubfx { dst, width, .. } => {
+                        if zext_note(mut bits, mut safe, writes, dst, width.to_u8()) { changed = true }
                     }
                     MInst.AluRI { op, dst, lhs, imm } => {
                         let lb = zext_known(bits, safe, writes, lhs)
@@ -1569,6 +1596,12 @@ priv fn mir_opt_fold_and_masks(mut f: MirFunc, writes: Vec<u64>, mut stats: MirO
                         seeded[k] = true
                     }
                 }
+                MInst.Ubfx { dst, width, .. } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        known[k] = if width < 64 { (1u64 << width.to_u64()) - 1 } else { std.u64.MAX }
+                        seeded[k] = true
+                    }
+                }
                 MInst.AluRI { op, dst, lhs, imm } => {
                     if mask_dst(dst, writes, nv) is .Some(k) {
                         let lm = mask_of(known, seeded, writes, lhs)
@@ -1673,6 +1706,7 @@ priv fn mir_opt_fold_and_masks(mut f: MirFunc, writes: Vec<u64>, mut stats: MirO
 priv fn narrow_consumer_ok(inst: MInst, tmp: MReg, bits: u8) -> bool {
     let limit: u64 = if bits >= 32 { 0xffffffff } else if bits >= 16 { 0xffff } else { 0xff }
     match inst {
+        MInst.Ubfx { src, lsb, width, .. } => src == tmp && lsb + width <= bits.to_u32(),
         MInst.AluRI { op, lhs, imm, .. } => op == MAluOp.And && lhs == tmp && imm <= limit,
         MInst.Unary { op, src, .. } => {
             if src != tmp { return false }
@@ -2268,6 +2302,10 @@ priv fn fold_redundant_extends_allocated(mut insts: Vec<MInst>, mut stats: MirOp
                 mir_opt_pset_bits(mut zext, dst, mir_opt_zext_for_imm(imm))
                 mir_opt_pset_bits(mut sext, dst, 0u8)
             }
+            MInst.Ubfx { dst, width, .. } => {
+                mir_opt_pset_bits(mut zext, dst, width.to_u8())
+                mir_opt_pset_bits(mut sext, dst, 0u8)
+            }
             MInst.AluRI { op, dst, imm, .. } => {
                 let z: u8 = if op == MAluOp.And { mir_opt_zext_for_imm(imm) } else { 0u8 }
                 mir_opt_pset_bits(mut zext, dst, z)
@@ -2386,7 +2424,7 @@ priv fn mir_opt_reads_phys(inst: MInst, id: u32) -> bool {
             mir_opt_reg_is(mul_l, id) || mir_opt_reg_is(mul_r, id) || mir_opt_reg_is(sub_from, id)
         }
         MInst.AluRI { lhs, .. } => mir_opt_reg_is(lhs, id),
-        MInst.Unary { src, .. } => mir_opt_reg_is(src, id),
+        MInst.Unary { src, .. } | MInst.Ubfx { src, .. } => mir_opt_reg_is(src, id),
         MInst.CmpRR { lhs, rhs } | MInst.TstRR { lhs, rhs } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
         MInst.CmpRI { lhs, .. } => mir_opt_reg_is(lhs, id),
         MInst.CSel { lhs, rhs, .. } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
@@ -2423,7 +2461,7 @@ priv fn mir_opt_writes_dst(inst: MInst, reg: MReg) -> bool {
     match inst {
         MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
         MInst.AluShift { dst, .. } |
-        MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
+        MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } | MInst.Ubfx { dst, .. } |
         MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
         .AtomicLoad { dst, .. } | .AtomicAdd { dst, .. } |
         MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } |
@@ -2589,7 +2627,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
             }
             MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
             MInst.AluShift { dst, .. } |
-            MInst.MSub { dst, .. } | MInst.Unary { dst, .. } |
+            MInst.MSub { dst, .. } | MInst.Unary { dst, .. } | MInst.Ubfx { dst, .. } |
             MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
             MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
             MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } |
@@ -2872,7 +2910,7 @@ priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                 }
             }
             MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } |
-            MInst.MSub { dst, .. } | MInst.Unary { dst, .. } |
+            MInst.MSub { dst, .. } | MInst.Unary { dst, .. } | MInst.Ubfx { dst, .. } |
             MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
             MInst.AtomicLoad { dst, .. } | MInst.AtomicAdd { dst, .. } |
             MInst.AddrSym { dst, .. } |
