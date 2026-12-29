@@ -724,16 +724,15 @@ priv fn trace_percentile(sorted: Vec<u64>, pct: u64) -> u64 {
 
 // Auto rings commit on exit. Visit parents first and charge each direct child
 // once, even when the display filter later hides that child.
-priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
+priv fn trace_auto_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u64>) {
+    let parents: Vec<Option<u64>> = Vec.filled(records.len(), Option.None)
     let out: Vec<u64> = [rec.dur_ns for rec in records.view_of()]
     let order: Vec<u64> = [i for i in 0..records.len()]
     order.sort_by_key(|i: u64| -> u64 { std.u64.MAX - records[i].seq })
     order.sort_by_key(|i: u64| -> u64 { records[i].tid })
     order.sort_by_key(|i: u64| -> u64 { records[i].ring_idx })
     let heads: Vec<Option<u64>> = []
-    let prev_at_depth: Vec<Option<u64>> = []
-    prev_at_depth.reserve(records.len())
-    for _i in 0..records.len() { prev_at_depth.push(.None) }
+    let prev_at_depth: Vec<Option<u64>> = Vec.filled(records.len(), Option.None)
     for i in order {
         let child = records[i]
         let depth = child.depth.to_u64()
@@ -755,13 +754,19 @@ priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
             if parent.ring_idx != child.ring_idx || parent.tid != child.tid { break }
             if parent.seq > child.seq && parent.start_ns <= child.start_ns &&
                 end <= trace_add_sat(parent.start_ns, parent.dur_ns) {
+                parents[i] = .Some(p)
                 out[p] = if out[p] >= child.dur_ns { out[p] - child.dur_ns } else { 0u64 }
                 break
             }
             candidate = prev_at_depth[p]
         }
     }
-    move out
+    (move parents, move out)
+}
+
+priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
+    let (_parents, self_ns) = trace_auto_tree(records)
+    move self_ns
 }
 
 priv fn trace_collect_stats(
@@ -1309,34 +1314,60 @@ pub fn trace_perfetto_bytes(data: TraceFileData) -> std.bytes.Bytes {
     blood.drive_core.render_perfetto_events(spans, data.header.pid, wall_ns, .Some(extra))
 }
 
-/// Folded stacks (`thread;site count_us`), aggregated per (tid, site).
+priv fn trace_folded_frame(name: str) -> str {
+    name.replace(";", "_").replace("\n", "_").replace("\r", "_")
+}
+
+priv fn trace_folded_add(mut totals: Map<str, u64>, move stack: str, ns: u64) {
+    let prev = totals.lookup(stack) ?? 0u64
+    totals.insert(move stack, trace_add_sat(prev, ns))
+}
+
+/// Folded stacks in microseconds. Charge each auto span only its exclusive time.
 pub fn render_trace_folded(data: TraceFileData, filter: str) -> str {
     let sites = trace_site_lookup(data)
     let catalog = trace_catalog_lookup(data)
-    let keys: Vec<(u64, str)> = []
-    let totals: Vec<u64> = []
-    let by_key: Map<str, u64> = Map.new()
-    for r in data.manual_records.view_of() { trace_folded_add(mut keys, mut totals, mut by_key, sites, catalog, r, filter) }
-    for r in data.auto_records.view_of() { trace_folded_add(mut keys, mut totals, mut by_key, sites, catalog, r, filter) }
-    let text = ""
-    for i in 0..keys.len() {
-        text.push("${keys[i].0};${keys[i].1} ${totals[i] / 1000u64}\n")
-    }
-    text
-}
-
-priv fn trace_folded_add(mut keys: Vec<(u64, str)>, mut totals: Vec<u64>, mut by_key: Map<str, u64>, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>, rec: TraceRecord, filter: str) {
-    let (name, _cat) = trace_record_name(sites, catalog, rec)
-    if !trace_name_matches(name, filter) { return }
-    let key = "${rec.tid}\t${name}"
-    match by_key.lookup(key) {
-        .Some(idx) => { totals[idx] = trace_add_sat(totals[idx], rec.dur_ns) }
-        .None => {
-            by_key.insert(key, keys.len())
-            keys.push((rec.tid, name))
-            totals.push(rec.dur_ns)
+    let totals: Map<str, u64> = Map.new()
+    for rec in data.manual_records.view_of() {
+        let (name, _cat) = trace_record_name(sites, catalog, rec)
+        if trace_name_matches(name, filter) {
+            trace_folded_add(mut totals, "${rec.tid};${trace_folded_frame(name)}", rec.dur_ns)
         }
     }
+    let (parents, self_ns) = trace_auto_tree(data.auto_records)
+    let frames: Vec<(str, bool)> = Vec.with_capacity(data.auto_records.len())
+    for rec in data.auto_records.view_of() {
+        let (name, _cat) = trace_record_name(sites, catalog, rec)
+        frames.push((trace_folded_frame(name), trace_name_matches(name, filter)))
+    }
+    let path: Vec<u64> = Vec.with_capacity(256u64)
+    for i in 0..data.auto_records.len() {
+        path.clear()
+        let at = i
+        let matched = false
+        // Parent depth strictly decreases. Keep the innermost 256 frames.
+        for _step in 0..256u64 {
+            path.push(at)
+            matched = matched || frames[at].1
+            let .Some(parent) = parents[at] else { break }
+            at = parent
+        }
+        if !matched { continue }
+        let stack = "${data.auto_records[i].tid}"
+        for j in 0..path.len() {
+            stack.push(";")
+            stack.push(frames[path[path.len() - 1u64 - j]].0)
+        }
+        trace_folded_add(mut totals, move stack, self_ns[i])
+    }
+    let keys: Vec<str> = [key.clone() for key in totals.keys_view()]
+    keys.sort()
+    let text = ""
+    for stack in keys.view_of() {
+        let ns = totals.lookup(stack) ?? 0u64
+        text.push("$stack ${ns / 1000u64}\n")
+    }
+    text
 }
 
 /// One matched span delta row for trace-to-trace comparison.
@@ -1361,11 +1392,27 @@ pub struct TraceCompareRow {
     pub cand_hitches: u64,
 }
 
-/// Capture-level totals plus span delta rows for trace-to-trace comparison.
+/// One matched flow-latency delta row for trace-to-trace comparison.
+pub struct TraceFlowCompareRow {
+    pub name: str,
+    pub base_count: u64,
+    pub cand_count: u64,
+    pub base_closed: u64,
+    pub cand_closed: u64,
+    pub base_p95_ns: u64,
+    pub cand_p95_ns: u64,
+    pub delta_p95_ns: i64,
+    pub base_max_ns: u64,
+    pub cand_max_ns: u64,
+    pub delta_max_ns: i64,
+}
+
+/// Capture-level totals plus span and flow delta rows for trace-to-trace comparison.
 /// `total_sites` is the total distinct matched sites before `limit` truncation.
 pub struct TraceCompareReport {
     pub total_sites: u64,
     pub rows: Vec<TraceCompareRow>,
+    pub flow_rows: Vec<TraceFlowCompareRow> = []
     pub base_hitch_total: u64,
     pub cand_hitch_total: u64,
     pub base_loss_total: u64,
@@ -1408,6 +1455,49 @@ priv fn trace_compare_key(stat: TraceSiteStat) -> str {
     } else {
         "m:${stat.name.len()}:${stat.name}:${stat.cat}"
     }
+}
+
+priv fn trace_compare_flows(base: Vec<TraceFlowStat>, cand: Vec<TraceFlowStat>, limit: u64) -> Vec<TraceFlowCompareRow> {
+    let rows: Vec<TraceFlowCompareRow> = []
+    let by_name: Map<str, u64> = Map.new()
+    for b in base.view_of() {
+        by_name.insert(b.name.clone(), rows.len())
+        rows.push(TraceFlowCompareRow {
+            name: b.name.clone(), base_count: b.count, cand_count: 0u64,
+            base_closed: b.closed, cand_closed: 0u64,
+            base_p95_ns: b.p95_ns, cand_p95_ns: 0u64, delta_p95_ns: 0i64,
+            base_max_ns: b.max_ns, cand_max_ns: 0u64, delta_max_ns: 0i64,
+        })
+    }
+    for c in cand.view_of() {
+        if by_name.lookup(c.name) is .Some(i) {
+            rows[i].cand_count = c.count
+            rows[i].cand_closed = c.closed
+            rows[i].cand_p95_ns = c.p95_ns
+            rows[i].cand_max_ns = c.max_ns
+        } else {
+            rows.push(TraceFlowCompareRow {
+                name: c.name.clone(), base_count: 0u64, cand_count: c.count,
+                base_closed: 0u64, cand_closed: c.closed,
+                base_p95_ns: 0u64, cand_p95_ns: c.p95_ns, delta_p95_ns: 0i64,
+                base_max_ns: 0u64, cand_max_ns: c.max_ns, delta_max_ns: 0i64,
+            })
+        }
+    }
+    for i in 0..rows.len() {
+        rows[i].delta_p95_ns = trace_diff_i64(rows[i].cand_p95_ns, rows[i].base_p95_ns)
+        rows[i].delta_max_ns = trace_diff_i64(rows[i].cand_max_ns, rows[i].base_max_ns)
+    }
+    rows.sort_by(|a: TraceFlowCompareRow, b: TraceFlowCompareRow| -> std.Ordering {
+        let p95 = b.delta_p95_ns.abs().cmp(a.delta_p95_ns.abs())
+        if !(p95 is std.Ordering.Equal) { return p95 }
+        let peak = b.delta_max_ns.abs().cmp(a.delta_max_ns.abs())
+        if !(peak is std.Ordering.Equal) { return peak }
+        a.name.cmp(b.name)
+    })
+    let keep = trace_cap(rows.len(), limit)
+    if keep < rows.len() { rows.truncate(keep) }
+    move rows
 }
 
 /// Matches manual spans by `(name, cat)` and auto spans by function `name` alone,
@@ -1481,6 +1571,7 @@ pub fn trace_compare(base: TraceFileData, cand: TraceFileData, filter: str, limi
     TraceCompareReport {
         total_sites,
         rows,
+        flow_rows: trace_compare_flows(trace_flow_stats(base, filter), trace_flow_stats(cand, filter), limit),
         base_hitch_total,
         cand_hitch_total,
         base_loss_total: trace_loss_total(base.loss),
@@ -1508,6 +1599,14 @@ pub fn render_trace_compare_text(report: TraceCompareReport, baseline: str, cand
         let base_p95_s = "${row.base_p95_ns}"
         let cand_p95_s = "${row.cand_p95_ns}"
         text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left(base_total_s, 12)} ${trace_pad_left(cand_total_s, 12)} ${trace_pad_left(delta_s, 12)} ${trace_pad_left(base_p95_s, 12)} ${trace_pad_left(cand_p95_s, 12)} ${row.base_hitches} -> ${row.cand_hitches}\n")
+    }
+    if !report.flow_rows.is_empty() {
+        text.push("flow latencies (p95):\n")
+        text.push("  ${trace_pad_right("name", 24)} ${trace_pad_left("base_p95", 12)} ${trace_pad_left("cand_p95", 12)} ${trace_pad_left("delta_p95", 12)} ${trace_pad_left("base_max", 12)} ${trace_pad_left("cand_max", 12)} closed (base -> cand)\n")
+        for row in report.flow_rows.view_of() {
+            text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left("${row.base_p95_ns}", 12)} ${trace_pad_left("${row.cand_p95_ns}", 12)} ${trace_pad_left(trace_signed_i64(row.delta_p95_ns), 12)}")
+            text.push(" ${trace_pad_left("${row.base_max_ns}", 12)} ${trace_pad_left("${row.cand_max_ns}", 12)} ${row.base_closed} -> ${row.cand_closed}\n")
+        }
     }
     text
 }
@@ -1537,6 +1636,14 @@ pub fn render_trace_compare_json(report: TraceCompareReport, baseline: str, cand
     for i in 0..report.rows.len() {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"name\":${trace_js(report.rows[i].name)},\"cat\":${trace_js(report.rows[i].cat)},\"base_count\":${report.rows[i].base_count},\"cand_count\":${report.rows[i].cand_count},\"base_total_ns\":${report.rows[i].base_total_ns},\"cand_total_ns\":${report.rows[i].cand_total_ns},\"delta_total_ns\":${report.rows[i].delta_total_ns},\"base_self_ns\":${report.rows[i].base_self_ns},\"cand_self_ns\":${report.rows[i].cand_self_ns},\"delta_self_ns\":${report.rows[i].delta_self_ns},\"base_p95_ns\":${report.rows[i].base_p95_ns},\"cand_p95_ns\":${report.rows[i].cand_p95_ns},\"delta_p95_ns\":${report.rows[i].delta_p95_ns},\"base_max_ns\":${report.rows[i].base_max_ns},\"cand_max_ns\":${report.rows[i].cand_max_ns},\"delta_max_ns\":${report.rows[i].delta_max_ns},\"base_hitches\":${report.rows[i].base_hitches},\"cand_hitches\":${report.rows[i].cand_hitches}}")
+    }
+    out.push_str("],\"flows\":[")
+    for i in 0..report.flow_rows.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let row = report.flow_rows[i]
+        out.push_str("{\"name\":${trace_js(row.name)},\"base_count\":${row.base_count},\"cand_count\":${row.cand_count},\"base_closed\":${row.base_closed},\"cand_closed\":${row.cand_closed}")
+        out.push_str(",\"base_p95_ns\":${row.base_p95_ns},\"cand_p95_ns\":${row.cand_p95_ns},\"delta_p95_ns\":${row.delta_p95_ns}")
+        out.push_str(",\"base_max_ns\":${row.base_max_ns},\"cand_max_ns\":${row.cand_max_ns},\"delta_max_ns\":${row.delta_max_ns}}")
     }
     out.push_str("]}")
     (try out.to_str()).ok() ?? "{}"
