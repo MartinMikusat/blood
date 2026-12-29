@@ -405,9 +405,102 @@ priv fn ms_optimize_module_funcs(
     (out, pre_opted)
 }
 
+// === Section: Optional emission diagnostics (ms_) ===
+
+priv struct MsTelemetry {
+    priv dump_filter: str = ""
+    priv hot_n: u64 = 0
+}
+
+priv fn ms_telemetry() -> MsTelemetry {
+    provide { std.sys.SystemEnv } {
+        let dump_filter = std.sys.Env.var("BLOOD_MSERIES_DUMP") ?? ""
+        let limit = std.sys.Env.var("BLOOD_MSERIES_HOT_REPORT") ?? ""
+        let hot_n: u64 = if limit.is_empty() { 0 } else { std.num.parse_u64(limit) ?? 0 }
+        MsTelemetry { dump_filter, hot_n }
+    }
+}
+
+priv struct MsFuncMetric {
+    priv name: str
+    priv code_bytes: u64
+    priv mir_insts: u64
+    priv blocks: u64
+    priv frame_bytes: u64
+    priv slots: u64
+    priv saved_gprs: u64
+    priv calls: u64
+}
+
+priv fn ms_format_hot_report(move rows: Vec<MsFuncMetric>, hot_n: u64) -> str {
+    if hot_n == 0 { return "" }
+    rows.sort_by(|a: MsFuncMetric, b: MsFuncMetric| -> Ordering {
+        if a.code_bytes != b.code_bytes { return std.Ord.cmp(b.code_bytes, a.code_bytes) }
+        a.name.cmp(b.name)
+    })
+    let out = "mseries-hot-report rank\tcode_bytes\tmir_insts\tblocks\tframe_bytes\tslots\tsaved_gprs\tcalls\tname"
+    let limit = std.num.min(hot_n, rows.len())
+    for i in 0..limit {
+        let row: view MsFuncMetric = rows[i]
+        out.push("\n${i + 1}\t${row.code_bytes}\t${row.mir_insts}\t${row.blocks}\t${row.frame_bytes}\t${row.slots}\t${row.saved_gprs}\t${row.calls}\t${row.name}")
+    }
+    out
+}
+
+priv fn ms_push_counter(mut out: str, name: str, value: u64) {
+    if value != 0 { out.push(" $name=$value") }
+}
+
+priv fn ms_ssa_dump(f: SsaFunc, stats: SsaOptStats) -> str {
+    let live = optp_reachable(f.blocks.len(), optp_succs(f, optp_block_indices(f)))
+    let blocks: u64 = 0
+    let insts: u64 = 0
+    for i in 0..live.len() {
+        if live[i] {
+            blocks += 1
+            insts += f.blocks[i].insts.len()
+        }
+    }
+    let out = "mseries-dump ${f.name}\n  SSA blocks=$blocks insts=$insts"
+    ms_push_counter(mut out, "bounds_proved_elided", stats.bounds_proved_elided)
+    ms_push_counter(mut out, "overflow_proved_elided", stats.overflow_proved_elided)
+    ms_push_counter(mut out, "const_folded", stats.const_folded)
+    ms_push_counter(mut out, "dce_removed", stats.dce_removed)
+    ms_push_counter(mut out, "copy_propagated", stats.copy_propagated)
+    out
+}
+
+priv fn ms_push_mir_summary(mut out: str, stage: str, mir: MirFunc, insts: u64) {
+    out.push("\n  MIR $stage blocks=${mir.blocks.len()} mir_insts=$insts frame_size=${mir.frame_size} slots=${mir.slots.len()} saved_gprs=${mir.saved_gprs.len()}")
+}
+
+priv fn ms_finish_dump(mut out: str, mir: MirFunc, insts: u64, code_bytes: u64, stats: MirOptStats) {
+    ms_push_mir_summary(mut out, "post-RA", mir, insts)
+    out.push(" code_bytes=$code_bytes")
+    ms_push_counter(mut out, "self_movs_removed", stats.self_movs_removed)
+    ms_push_counter(mut out, "add_zero_removed", stats.add_zero_removed)
+    ms_push_counter(mut out, "cbz_folded", stats.cbz_folded)
+    ms_push_counter(mut out, "imm_folded", stats.imm_folded)
+    ms_push_counter(mut out, "store_load_forwarded", stats.store_load_forwarded)
+    ms_push_counter(mut out, "cold_traps_sunk", stats.cold_traps_sunk)
+    ms_push_counter(mut out, "copies_propagated", stats.copies_propagated)
+    ms_push_counter(mut out, "dead_insts_removed", stats.dead_insts_removed)
+    ms_push_counter(mut out, "addr_folded", stats.addr_folded)
+    ms_push_counter(mut out, "fmadd_fused", stats.fmadd_fused)
+    ms_push_counter(mut out, "msub_fused", stats.msub_fused)
+    ms_push_counter(mut out, "ror_fused", stats.ror_fused)
+    ms_push_counter(mut out, "alu_shift_fused", stats.alu_shift_fused)
+    ms_push_counter(mut out, "ubfx_fused", stats.ubfx_fused)
+    ms_push_counter(mut out, "extend_removed", stats.extend_removed)
+    out.push("\n")
+    out.push(mir_format_func(mir))
+}
+
+// === Section: Parallel emission (ms_emit_) ===
+
 priv enum MsEmitSlot {
     Empty,
-    Ok { mf: MachoFunc, calls: Vec<str>, stats: SsaOptStats, mir_stats: MirOptStats },
+    Ok { mf: MachoFunc, calls: Vec<str>, stats: SsaOptStats, mir_stats: MirOptStats, dump: str, metric: Option<MsFuncMetric> },
     Err { msg: str, stats: SsaOptStats, mir_stats: MirOptStats },
 }
 
@@ -435,10 +528,11 @@ priv fn ms_add_mir_stats(mut total: MirOptStats, part: MirOptStats) {
 }
 
 // Optimize, summarize edges, lower and emit one function. The `SsaFunc` is
-// consumed by `ssa_lower_to_mir`, so it is freed here — before the next
+// freed after lowering, before register allocation and before the next
 // function in the chunk — instead of being retained beside every
 // `MachoFunc` until the batch finishes.
-priv fn ms_func_to_mir(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>) -> (Option<MirFunc>, MsEdgeSummary, Vec<str>, SsaOptStats, Option<str>) {
+priv fn ms_func_to_mir(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>,
+    dump_filter: str, mut dump: str) -> (Option<MirFunc>, MsEdgeSummary, Vec<str>, SsaOptStats, Option<str>) {
     let stats = SsaOptStats {}
     ssa_run_opt_pipeline_post(mut f, optimize, pre_opted, mut stats)
     let calls: Vec<str> = []
@@ -464,11 +558,15 @@ priv fn ms_func_to_mir(move f: SsaFunc, optimize: bool, pre_opted: bool, defined
     let mir = try { ssa_lower_to_mir(f)? } catch {
         SsaVerifyError { msg, .. } => return (Option.None, summary, calls, stats, Option.Some(msg))
     }
+    if !dump_filter.is_empty() && f.name.contains(dump_filter) {
+        dump = ms_ssa_dump(f, stats)
+    }
     (Option.Some(move mir), summary, calls, stats, Option.None)
 }
 
-priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>) -> (MsEmitSlot, MsEdgeSummary) {
-    let (mir_opt, summary, calls, stats, lower_err) = ms_func_to_mir(move f, optimize, pre_opted, defined)
+priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>, telemetry: MsTelemetry) -> (MsEmitSlot, MsEdgeSummary) {
+    let dump = ""
+    let (mir_opt, summary, calls, stats, lower_err) = ms_func_to_mir(move f, optimize, pre_opted, defined, telemetry.dump_filter, mut dump)
     let mir_stats = MirOptStats {}
     let mir = match move mir_opt {
         Option.Some(m) => move m,
@@ -481,6 +579,7 @@ priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: 
         }
     }
     if optimize { mir_optimize_pre_ra(mut mir, mut mir_stats) }
+    if !dump.is_empty() { ms_push_mir_summary(mut dump, "pre-RA", mir, mir_count_insts(mir)) }
     mir_regalloc_linear(mut mir)
     if optimize { mir_optimize_post_ra(mut mir, mut mir_stats) }
     try { verify_mir(mir, true)? } catch {
@@ -489,17 +588,30 @@ priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: 
     let mf = try { mir_emit_func(mir)? } catch {
         A64Error { msg } => return (MsEmitSlot.Err { msg, stats, mir_stats }, summary)
     }
-    (MsEmitSlot.Ok { mf, calls, stats, mir_stats }, summary)
+    let metric: Option<MsFuncMetric> = .None
+    if telemetry.hot_n > 0 || !dump.is_empty() {
+        let (mir_insts, call_count) = mir_counts(mir)
+        let code_bytes = mf.code.len()
+        if telemetry.hot_n > 0 {
+            metric = .Some(MsFuncMetric {
+                name: mir.name.clone(), code_bytes, mir_insts, blocks: mir.blocks.len(),
+                frame_bytes: mir.frame_size, slots: mir.slots.len(),
+                saved_gprs: mir.saved_gprs.len(), calls: call_count
+            })
+        }
+        if !dump.is_empty() { ms_finish_dump(mut dump, mir, mir_insts, code_bytes, mir_stats) }
+    }
+    (MsEmitSlot.Ok { mf, calls, stats, mir_stats, dump, metric }, summary)
 }
 
-priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, bool>) {
+priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, bool>, telemetry: MsTelemetry) {
     for j in 0..part.len() {
         // Take the `SsaFunc` out of the job so it drops inside
         // `ms_emit_func` rather than lingering in the job until the join.
         let taken = std.mem.replace(mut part[j].func, Option.None)
         match move taken {
             Option.Some(f) => {
-                let (output, summary) = ms_emit_func(move f, optimize, part[j].pre_opted, defined)
+                let (output, summary) = ms_emit_func(move f, optimize, part[j].pre_opted, defined, telemetry)
                 part[j].output = output
                 part[j].summary = Option.Some(summary)
             }
@@ -512,7 +624,8 @@ priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, b
 }
 
 priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
-    mut stats: SsaOptStats, mut call_syms: Vec<str>, mut mir_stats: MirOptStats, mut fn_count_live: u64) -> Vec<MachoFunc> fails { MSeriesBuildError } {
+    mut stats: SsaOptStats, mut call_syms: Vec<str>, mut mir_stats: MirOptStats, mut fn_count_live: u64,
+    telemetry: MsTelemetry) -> Vec<MachoFunc> fails { MSeriesBuildError } {
     let summaries: Vec<MsEdgeSummary> = Vec.filled(funcs.len(), MsEdgeSummary { name: "", exported: false, edges: [] })
     let slots: Vec<MsEmitSlot> = Vec.filled(funcs.len(), MsEmitSlot.Empty)
     // Pop from the tail to avoid shifting the remaining SSA. Restore source
@@ -543,11 +656,11 @@ priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym
         if chunk > 0 {
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                 std.tasks.par_for_chunks_mut<MsEmitJob>(mut all, chunk, |_c: u64, mut part: [MsEmitJob]| -> () {
-                    ms_emit_chunk(mut part, optimize, defined)
+                    ms_emit_chunk(mut part, optimize, defined, telemetry)
                 })
             }
         } else {
-            ms_emit_chunk(mut all, optimize, defined)
+            ms_emit_chunk(mut all, optimize, defined, telemetry)
         }
         for job in move jobs {
             let orig = job.orig_idx
@@ -571,13 +684,21 @@ priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym
     let seen_cap = if slots.len() < 4096 { slots.len() } else { 4096 }
     let seen = Map.with_capacity<str, bool>(seen_cap)
     let out: Vec<MachoFunc> = Vec.with_capacity(slots.len())
+    let rows: Vec<MsFuncMetric> = if telemetry.hot_n > 0 { Vec.with_capacity(fn_count_live) } else { [] }
     let i: u64 = 0
     for slot in move slots {
         match move slot {
-            .Ok { mf, calls, stats: local, mir_stats: local_mir } => {
+            .Ok { mf, calls, stats: local, mir_stats: local_mir, dump, metric } => {
                 ms_add_stats(mut stats, local)
                 ms_add_mir_stats(mut mir_stats, local_mir)
                 if live[i] {
+                    if !dump.is_empty() {
+                        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(dump) }
+                    }
+                    match move metric {
+                        .Some(row) => rows.push(move row)
+                        .None => ()
+                    }
                     for sym in move calls {
                         if seen.lookup_str(sym) is .None {
                             seen.insert(sym.clone(), true)
@@ -595,6 +716,10 @@ priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym
             .Empty => fail ms_build_fail("missing function emission result")
         }
         i += 1
+    }
+    if telemetry.hot_n > 0 {
+        let report = ms_format_hot_report(move rows, telemetry.hot_n)
+        provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(report) }
     }
     out
 }
@@ -615,7 +740,7 @@ pub fn compile_ssa_module_to_exe_with_ffi(
     ffi_syms: Vec<str>,
 ) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
     let phases = MSeriesPhaseStats {}
-    let (linked, stats, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(move m, ret_u8, optimize, false, SsaOptStats {}, ffi_dylib, ffi_syms, mut phases)?
+    let (linked, stats, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(move m, ret_u8, optimize, false, SsaOptStats {}, ffi_dylib, ffi_syms, mut phases, ms_telemetry())?
     (linked, stats)
 }
 
@@ -632,6 +757,7 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
     ffi_dylib: str,
     ffi_syms: Vec<str>,
     mut phases: MSeriesPhaseStats,
+    telemetry: MsTelemetry,
 ) -> (MachoLinked, SsaOptStats, MirOptStats, u64, u64, u64) fails { MSeriesBuildError } {
     let entry_sym = m.entry_sym
     let fn_count_in = m.funcs.len()
@@ -659,7 +785,7 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
     let mir_stats = MirOptStats {}
     let fn_count_live: u64 = 0
     let emit_mark = std.perf.now_ns()
-    let macho_funcs = ms_emit_module(move funcs_live, pre_opted_live, entry_sym, optimize, defined_names, mut stats, mut call_syms, mut mir_stats, mut fn_count_live)?
+    let macho_funcs = ms_emit_module(move funcs_live, pre_opted_live, entry_sym, optimize, defined_names, mut stats, mut call_syms, mut mir_stats, mut fn_count_live, telemetry)?
     phases.mir_emit_ns = std.perf.now_ns() - emit_mark
     let link_mark = std.perf.now_ns()
     let rb = try { mseries_runtime_stubs(entry_sym, ret_u8)? } catch { A64Error { msg } => fail MSeriesBuildError { msg } }
@@ -1203,7 +1329,7 @@ pub fn build_closed_bundle_mseries_with_ffi(
     }
     let fn_count = funcs.len()
     let module = SsaModule { entry_sym, funcs, data, imports: [] }
-    let (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count) = ms_compile_ssa_module_to_exe_with_ffi(move module, ret_u8, optimize, optimize, pre_stats, ffi_dylib, ffi_syms, mut phases)?
+    let (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count) = ms_compile_ssa_module_to_exe_with_ffi(move module, ret_u8, optimize, optimize, pre_stats, ffi_dylib, ffi_syms, mut phases, ms_telemetry())?
     phases.emit_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()
     let staged = try { std.sys.AtomicFile.create(out_path, 0o755u32)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to create output executable") }

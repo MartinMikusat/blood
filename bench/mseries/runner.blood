@@ -37,6 +37,28 @@ priv struct TargetSpec {
     priv flag: str
 }
 
+/// One macOS `/usr/bin/time -l` sample (missing fields default to `0`).
+pub struct PmuSample {
+    pub real_ms: u64
+    pub insts: u64
+    pub cycles: u64
+    pub peak_rss_bytes: u64
+}
+
+/// One text symbol's approximate byte span from `nm -n`.
+pub struct SymSpan {
+    pub name: str
+    pub bytes: u64
+}
+
+/// One per-symbol code-size delta between the LLVM and mseries binaries.
+pub struct SymBloatRow {
+    pub name: str
+    pub ll_bytes: u64
+    pub ms_bytes: u64
+    pub delta_bytes: i64
+}
+
 /// Total `__TEXT,__text` section bytes in a Mach-O 64 image (`0` when unparsable or absent).
 pub fn macho_text_size(bytes: [u8]) -> u64 {
     let file: binfmt.Mach64File = match binfmt.parse_macho64(bytes) {
@@ -60,6 +82,210 @@ pub fn blake3_hex(bytes: [u8]) -> str {
         let b: u64 = digest[i].to_u64()
         out.push(hex_chars[b / 16])
         out.push(hex_chars[b % 16])
+    }
+    out
+}
+
+priv fn first_token(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len && line.byte(i) != 32u8 && line.byte(i) != 9u8 {
+        i += 1
+    }
+    line[0..i].clone()
+}
+
+/// Decimal seconds (`"1.234"`) to milliseconds (`1234`).
+priv fn parse_sec_ms(s: str) -> u64 {
+    let dot: u64 = try { std.text.find(s, ".")? } catch { std.NotFound { .. } => s.len }
+    let whole: u64 = std.text.parse_u64(s[0..dot]) ?? 0
+    let ms: u64 = whole * 1000
+    if dot >= s.len { return ms }
+    let frac: u64 = 0
+    let scale: u64 = 100
+    let i: u64 = dot + 1
+    while i < s.len && scale > 0 {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        frac += (b - 48u8).to_u64() * scale
+        scale /= 10
+        i += 1
+    }
+    ms + frac
+}
+
+/// Parses macOS `/usr/bin/time -l` stderr into PMU and RSS counters.
+pub fn parse_time_l(stderr: str) -> PmuSample {
+    let real_ms: u64 = 0
+    let insts: u64 = 0
+    let cycles: u64 = 0
+    let peak: u64 = 0
+    let max_rss: u64 = 0
+    for raw in std.text.lines(stderr) {
+        let line: str = std.text.trim(raw)
+        if line.len == 0 { continue }
+        let tok: str = first_token(line)
+        let rest: str = std.text.trim_start(line[tok.len..])
+        let v: u64 = std.text.parse_u64(tok) ?? 0
+        if std.text.starts_with(rest, "real") {
+            real_ms = parse_sec_ms(tok)
+        } else if std.text.contains(line, "instructions retired") {
+            insts = v
+        } else if std.text.contains(line, "cycles elapsed") {
+            cycles = v
+        } else if std.text.contains(line, "peak memory footprint") {
+            peak = v
+        } else if std.text.contains(line, "maximum resident set size") {
+            max_rss = v
+        }
+    }
+    if peak == 0 { peak = max_rss }
+    PmuSample {
+        real_ms: real_ms,
+        insts: insts,
+        cycles: cycles,
+        peak_rss_bytes: peak,
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u64()) }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.len == 0 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let d: u64 = match hex_val(s.byte(i)) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        v = (v << 4u64) | d
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    match hex_val(b) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Strips leading `_@blood$` / `_` and a trailing `$<32-hex-hash>` from a symbol name.
+pub fn canonical_sym_name(raw: str) -> str {
+    let s: str = raw
+    if std.text.starts_with(s, "_@blood$") {
+        s = s[8..s.len]
+    } else if std.text.starts_with(s, "_") {
+        s = s[1..s.len]
+    }
+    let n: u64 = s.len
+    if n >= 33 && s.byte(n - 33) == 36u8 {
+        let i: u64 = n - 32
+        let all_hex: bool = true
+        while i < n {
+            if !is_hex_byte(s.byte(i)) {
+                all_hex = false
+                break
+            }
+            i += 1
+        }
+        if all_hex {
+            return s[0..n - 33].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Parses `nm -n` output into consecutive `t`/`T` text spans with canonical names.
+pub fn parse_nm_text_spans(nm_out: str) -> Vec<SymSpan> {
+    let addrs: Vec<u64> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    for raw in std.text.lines(nm_out) {
+        let line: str = std.text.trim(raw)
+        if line.len == 0 { continue }
+        let parts: Vec<str> = std.text.split_whitespace(line)
+        if parts.len() < 3 { continue }
+        let ty: str = parts[1]
+        if ty != "t" && ty != "T" { continue }
+        let addr: u64 = parse_hex_u64(parts[0]) ?? 0
+        addrs.push(addr)
+        names.push(canonical_sym_name(parts[2]))
+    }
+    let out: Vec<SymSpan> = Vec.with_capacity<SymSpan>(addrs.len())
+    let i: u64 = 0
+    while i < addrs.len() {
+        let bytes: u64 = if i + 1 < addrs.len() && addrs[i + 1] >= addrs[i] {
+            addrs[i + 1] - addrs[i]
+        } else {
+            0
+        }
+        out.push(SymSpan { name: names[i].clone(), bytes: bytes })
+        i += 1
+    }
+    out
+}
+
+priv fn add_span(mut map: Map<str, u64>, mut names: Vec<str>, mut vals: Vec<u64>, name: str, bytes: u64) {
+    match map.lookup_str(name) {
+        .Some(idx) => vals[idx] += bytes,
+        .None => {
+            let idx: u64 = names.len()
+            map.insert(name.clone(), idx)
+            names.push(name.clone())
+            vals.push(bytes)
+        },
+    }
+}
+
+/// Compares canonical per-symbol text sizes, sorted by descending `ms - ll` delta.
+pub fn diff_sym_bloat(ll_spans: Vec<SymSpan>, ms_spans: Vec<SymSpan>, top_n: u64) -> Vec<SymBloatRow> {
+    if top_n == 0 { return Vec.new() }
+    let index: Map<str, u64> = Map.new()
+    let names: Vec<str> = Vec.new()
+    let ll_vals: Vec<u64> = Vec.new()
+    let ms_vals: Vec<u64> = Vec.new()
+    for s in ll_spans {
+        add_span(mut index, mut names, mut ll_vals, s.name.clone(), s.bytes)
+        if ms_vals.len() < names.len() { ms_vals.push(0) }
+    }
+    for s in ms_spans {
+        add_span(mut index, mut names, mut ms_vals, s.name.clone(), s.bytes)
+        if ll_vals.len() < names.len() { ll_vals.push(0) }
+    }
+    let rows: Vec<SymBloatRow> = Vec.with_capacity<SymBloatRow>(names.len())
+    let i: u64 = 0
+    while i < names.len() {
+        let ll_b: u64 = ll_vals[i]
+        let ms_b: u64 = ms_vals[i]
+        rows.push(SymBloatRow {
+            name: names[i].clone(),
+            ll_bytes: ll_b,
+            ms_bytes: ms_b,
+            delta_bytes: ms_b.to_i64() - ll_b.to_i64(),
+        })
+        i += 1
+    }
+    rows.sort_by(|a: SymBloatRow, b: SymBloatRow| -> Ordering {
+        if a.delta_bytes > b.delta_bytes {
+            Ordering.Less
+        } else if a.delta_bytes < b.delta_bytes {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    })
+    let n: u64 = if top_n < rows.len() { top_n } else { rows.len() }
+    let out: Vec<SymBloatRow> = Vec.with_capacity<SymBloatRow>(n)
+    let j: u64 = 0
+    while j < n {
+        out.push(rows[j].clone())
+        j += 1
     }
     out
 }
@@ -288,6 +514,271 @@ priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
     try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false }
 }
 
+pub fn i64_str(v: i64) -> str {
+    if v < 0 {
+        let s: str = "-"
+        s.push_u64((0i64 - v).to_u64())
+        s
+    } else {
+        u64_str(v.to_u64())
+    }
+}
+
+priv fn run_full(program: str, args: [str], env: Option<Vec<str>>) -> (u64, str, str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.env = env.clone()
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return (997, "", "") }
+    (exit_code_of(out.status), out.stdout.clone(), out.stderr.clone())
+}
+
+priv fn median_u64(mut xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while y != 0 {
+        let t: u64 = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// `(a * b) / (c * d)` with cross-cancellation to keep products small; `n/a` on zero.
+priv fn mul_ratio_str(a0: u64, b0: u64, c0: u64, d0: u64) -> str {
+    if c0 == 0 || d0 == 0 || b0 == 0 { return "n/a" }
+    let a: u64 = a0
+    let b: u64 = b0
+    let c: u64 = c0
+    let d: u64 = d0
+    let g1: u64 = gcd_u64(a, c)
+    if g1 > 0 { a = a / g1; c = c / g1 }
+    let g2: u64 = gcd_u64(b, d)
+    if g2 > 0 { b = b / g2; d = d / g2 }
+    let g3: u64 = gcd_u64(a, d)
+    if g3 > 0 { a = a / g3; d = d / g3 }
+    let g4: u64 = gcd_u64(b, c)
+    if g4 > 0 { b = b / g4; c = c / g4 }
+    ratio_str(a * b, c * d)
+}
+
+priv fn timed_trial(bin: str, run_args: [str]) -> (u64, str, PmuSample) needs { std.sys.Process } {
+    let args: Vec<str> = Vec.with_capacity<str>(run_args.len() + 2)
+    args.push("-l")
+    args.push(bin.clone())
+    for a in run_args {
+        args.push(a.clone())
+    }
+    let (code, out, err): (u64, str, str) = run_full("/usr/bin/time", args.view_of(), Option.None)
+    (code, out, parse_time_l(err))
+}
+
+/// Builds both backends for `entry`, gates ABBA parity, and prints PMU + bloat tables.
+priv fn run_duel(blood: str, out_dir: str, entry: str, run_args: Vec<str>, rounds: u64, top_bloat: u64, scrub: bool) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let llvm_bin: str = std.path.join(out_dir, "duel_llvm")
+    let ms_bin: str = std.path.join(out_dir, "duel_mseries")
+
+    let llvm_args: Vec<str> = Vec.with_capacity<str>(5)
+    llvm_args.push("build")
+    llvm_args.push("--release")
+    llvm_args.push(entry.clone())
+    llvm_args.push("-o")
+    llvm_args.push(llvm_bin.clone())
+    let t0: u64 = std.perf.now_ns()
+    let (ll_code, ll_out, ll_err): (u64, str, str) = run_full(blood, llvm_args.view_of(), Option.None)
+    let ll_build_ns: u64 = std.perf.now_ns() - t0
+    if ll_code != 0 {
+        std.sys.Stdio.eprintln("mseries-duel: llvm build failed (exit $ll_code): $ll_out$ll_err")
+        return 1u8
+    }
+
+    let ms_args: Vec<str> = Vec.with_capacity<str>(7)
+    ms_args.push("build")
+    ms_args.push("--backend")
+    ms_args.push("mseries")
+    ms_args.push(entry.clone())
+    ms_args.push("-o")
+    ms_args.push(ms_bin.clone())
+    let t1: u64 = std.perf.now_ns()
+    let (ms_code, ms_out, ms_err): (u64, str, str) = run_full(blood, ms_args.view_of(), Option.None)
+    let ms_build_ns: u64 = std.perf.now_ns() - t1
+    if ms_code != 0 {
+        std.sys.Stdio.eprintln("mseries-duel: mseries build failed (exit $ms_code): $ms_out$ms_err")
+        return 1u8
+    }
+
+    let ll_bytes: Vec<u8> = try { std.sys.Fs.read(llvm_bin)? } catch { std.sys.IoError { .. } => return 1u8 }
+    let ms_bytes: Vec<u8> = try { std.sys.Fs.read(ms_bin)? } catch { std.sys.IoError { .. } => return 1u8 }
+    let ll_text: u64 = macho_text_size(ll_bytes.view_of())
+    let ms_text: u64 = macho_text_size(ms_bytes.view_of())
+
+    let ll_samples: Vec<PmuSample> = Vec.new()
+    let ms_samples: Vec<PmuSample> = Vec.new()
+    let base_code: u64 = 0
+    let base_hash: str = ""
+    let have_base: bool = false
+    let r: u64 = 0
+    while r < rounds {
+        let k: u64 = 0
+        while k < 4 {
+            let is_llvm: bool = k == 0 || k == 3
+            let bin: str = if is_llvm { llvm_bin.clone() } else { ms_bin.clone() }
+            let (code, out, sample): (u64, str, PmuSample) = timed_trial(bin, run_args.view_of())
+            let h: str = blake3_hex(std.bytes.of_str(out).view_of())
+            if !have_base {
+                base_code = code
+                base_hash = h.clone()
+                have_base = true
+            } else if code != base_code || h != base_hash {
+                std.sys.Stdio.eprintln("mseries-duel: parity mismatch (exit $code vs $base_code, hash $h vs $base_hash)")
+                return 1u8
+            }
+            if is_llvm {
+                ll_samples.push(sample)
+            } else {
+                ms_samples.push(sample)
+            }
+            k += 1
+        }
+        r += 1
+    }
+
+    if scrub {
+        let envs: Vec<str> = ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1"]
+        let b: u64 = 0
+        while b < 2 {
+            let bin: str = if b == 0 { llvm_bin.clone() } else { ms_bin.clone() }
+            let (code, out, _): (u64, str, str) = run_full(bin, run_args.view_of(), Option.Some(envs.clone()))
+            let h: str = blake3_hex(std.bytes.of_str(out).view_of())
+            if code != base_code || h != base_hash {
+                std.sys.Stdio.eprintln("mseries-duel: scrub parity mismatch (exit $code vs $base_code, hash $h vs $base_hash)")
+                return 1u8
+            }
+            b += 1
+        }
+    }
+
+    let ll_real_v: Vec<u64> = Vec.with_capacity<u64>(ll_samples.len())
+    let ll_insts_v: Vec<u64> = Vec.with_capacity<u64>(ll_samples.len())
+    let ll_cycles_v: Vec<u64> = Vec.with_capacity<u64>(ll_samples.len())
+    let ll_rss_v: Vec<u64> = Vec.with_capacity<u64>(ll_samples.len())
+    for s in ll_samples {
+        ll_real_v.push(s.real_ms)
+        ll_insts_v.push(s.insts)
+        ll_cycles_v.push(s.cycles)
+        ll_rss_v.push(s.peak_rss_bytes)
+    }
+    let ms_real_v: Vec<u64> = Vec.with_capacity<u64>(ms_samples.len())
+    let ms_insts_v: Vec<u64> = Vec.with_capacity<u64>(ms_samples.len())
+    let ms_cycles_v: Vec<u64> = Vec.with_capacity<u64>(ms_samples.len())
+    let ms_rss_v: Vec<u64> = Vec.with_capacity<u64>(ms_samples.len())
+    for s in ms_samples {
+        ms_real_v.push(s.real_ms)
+        ms_insts_v.push(s.insts)
+        ms_cycles_v.push(s.cycles)
+        ms_rss_v.push(s.peak_rss_bytes)
+    }
+    let ll_real: u64 = median_u64(mut ll_real_v)
+    let ll_insts: u64 = median_u64(mut ll_insts_v)
+    let ll_cycles: u64 = median_u64(mut ll_cycles_v)
+    let ll_rss: u64 = median_u64(mut ll_rss_v)
+    let ms_real: u64 = median_u64(mut ms_real_v)
+    let ms_insts: u64 = median_u64(mut ms_insts_v)
+    let ms_cycles: u64 = median_u64(mut ms_cycles_v)
+    let ms_rss: u64 = median_u64(mut ms_rss_v)
+
+    let md: str = ""
+    md.push("# mseries duel: ")
+    md.push(entry)
+    md.push("\n\n| metric | LLVM | mseries | mult (mseries/LLVM) |\n")
+    md.push("|---|---|---|---|\n")
+    md.push("| build ms | ")
+    md.push(ms_str(ll_build_ns))
+    md.push(" | ")
+    md.push(ms_str(ms_build_ns))
+    md.push(" | ")
+    md.push(ratio_str(ms_build_ns, ll_build_ns))
+    md.push(" |\n| __text B | ")
+    md.push_u64(ll_text)
+    md.push(" | ")
+    md.push_u64(ms_text)
+    md.push(" | ")
+    md.push(ratio_str(ms_text, ll_text))
+    md.push(" |\n| real ms | ")
+    md.push(ms_str(ll_real * 1_000_000))
+    md.push(" | ")
+    md.push(ms_str(ms_real * 1_000_000))
+    md.push(" | ")
+    md.push(ratio_str(ms_real, ll_real))
+    md.push(" |\n| insts | ")
+    md.push_u64(ll_insts)
+    md.push(" | ")
+    md.push_u64(ms_insts)
+    md.push(" | ")
+    md.push(ratio_str(ms_insts, ll_insts))
+    md.push(" |\n| cycles | ")
+    md.push_u64(ll_cycles)
+    md.push(" | ")
+    md.push_u64(ms_cycles)
+    md.push(" | ")
+    md.push(ratio_str(ms_cycles, ll_cycles))
+    md.push(" |\n| IPC | ")
+    md.push(ratio_str(ll_insts, ll_cycles))
+    md.push(" | ")
+    md.push(ratio_str(ms_insts, ms_cycles))
+    md.push(" | ")
+    md.push(mul_ratio_str(ms_insts, ll_cycles, ms_cycles, ll_insts))
+    md.push(" |\n| peak RSS B | ")
+    md.push_u64(ll_rss)
+    md.push(" | ")
+    md.push_u64(ms_rss)
+    md.push(" | ")
+    md.push(ratio_str(ms_rss, ll_rss))
+    md.push(" |\n| exit code | ")
+    md.push_u64(base_code)
+    md.push(" | ")
+    md.push_u64(base_code)
+    md.push(" | ")
+    md.push("parity ok")
+    md.push(" |\n")
+
+    if top_bloat > 0 {
+        let (nm_ll_code, nm_ll_out): (u64, str) = run_capture("/usr/bin/nm", ["-n", llvm_bin])
+        let (nm_ms_code, nm_ms_out): (u64, str) = run_capture("/usr/bin/nm", ["-n", ms_bin])
+        if nm_ll_code == 0 && nm_ms_code == 0 {
+            let bloat: Vec<SymBloatRow> = diff_sym_bloat(
+                parse_nm_text_spans(nm_ll_out),
+                parse_nm_text_spans(nm_ms_out),
+                top_bloat,
+            )
+            md.push("\n| symbol | LLVM B | mseries B | delta B |\n|---|---|---|---|\n")
+            for row in bloat {
+                md.push("| ")
+                md.push(row.name)
+                md.push(" | ")
+                md.push_u64(row.ll_bytes)
+                md.push(" | ")
+                md.push_u64(row.ms_bytes)
+                md.push(" | ")
+                md.push(i64_str(row.delta_bytes))
+                md.push(" |\n")
+            }
+        } else {
+            std.sys.Stdio.eprintln("mseries-duel: nm failed (llvm $nm_ll_code, mseries $nm_ms_code)")
+        }
+    }
+
+    if !write_stdout(md) { return 1u8 }
+    0u8
+}
+
 /// Builds and benchmarks every configured variant, then gates on strict parity.
 /// Candidate flags are single argv tokens (for example `--backend=mseries`); labels and
 /// flags zip by position, and a label without a flag uses `--backend=mseries`.
@@ -302,6 +793,11 @@ pub fn main() -> u8 {
         let compare_dev: bool = false
         let cand_labels: Vec<str> = Vec.new()
         let cand_flags: Vec<str> = Vec.new()
+        let duel_entry: str = ""
+        let run_args: Vec<str> = Vec.new()
+        let duel_rounds: u64 = 2
+        let top_bloat: u64 = 10
+        let scrub: bool = false
         let i: u64 = 0
         let scanning: bool = true
         while scanning {
@@ -333,6 +829,20 @@ pub fn main() -> u8 {
                     } else if value == "--candidate-flag" {
                         cand_flags.push(std.sys.Env.arg(i + 1) ?? "")
                         i += 1
+                    } else if value == "--duel" {
+                        duel_entry = std.sys.Env.arg(i + 1) ?? duel_entry
+                        i += 1
+                    } else if value == "--run-arg" {
+                        run_args.push(std.sys.Env.arg(i + 1) ?? "")
+                        i += 1
+                    } else if value == "--duel-rounds" {
+                        duel_rounds = std.text.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? duel_rounds
+                        i += 1
+                    } else if value == "--top-bloat" {
+                        top_bloat = std.text.parse_u64(std.sys.Env.arg(i + 1) ?? "") ?? top_bloat
+                        i += 1
+                    } else if value == "--scrub" {
+                        scrub = true
                     }
                 },
                 .None => scanning = false,
@@ -344,6 +854,13 @@ pub fn main() -> u8 {
             return 2u8
         }
         try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => { let _ = e; return 1u8 } }
+        if duel_entry.len > 0 {
+            if duel_rounds == 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel-rounds must be >= 1")
+                return 2u8
+            }
+            return run_duel(blood, out_dir, duel_entry, run_args, duel_rounds, top_bloat, scrub)
+        }
         let specs: Vec<TargetSpec> = Vec.with_capacity<TargetSpec>(2 + cand_labels.len())
         specs.push(TargetSpec { label: "llvm-release", flag: "--release" })
         if compare_dev {

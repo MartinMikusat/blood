@@ -219,7 +219,7 @@ test "mseries pre-inlined modules prune and run like the staged pipeline" {
             if pre_inlined { funcs = ms_pre_inline_pass(move funcs, false, mut pre_stats) }
             let module = SsaModule { entry_sym: "blood_entry", funcs, data: [], imports: [] }
             let phases = MSeriesPhaseStats {}
-            let (linked, stats, _, fn_in, fn_live, _) = ms_compile_ssa_module_to_exe_with_ffi(move module, true, true, pre_inlined, pre_stats, "", [], mut phases)?
+            let (linked, stats, _, fn_in, fn_live, _) = ms_compile_ssa_module_to_exe_with_ffi(move module, true, true, pre_inlined, pre_stats, "", [], mut phases, MsTelemetry {})?
             assert fn_in == 3
             assert stats.bounds_proved_elided == 1
             if pre_inlined { assert phases.opt_ns == 0 }
@@ -329,13 +329,13 @@ test "mseries preserves live function order and bytes across emission waves" {
     let mir_stats = MirOptStats {}
     let calls: Vec<str> = []
     let live: u64 = 0
-    let emitted = ms_emit_module(move m.funcs, pre_opted, "chain_0", false, defined, mut stats, mut calls, mut mir_stats, mut live)?
+    let emitted = ms_emit_module(move m.funcs, pre_opted, "chain_0", false, defined, mut stats, mut calls, mut mir_stats, mut live, MsTelemetry {})?
     assert live == 4097 && emitted.len() == live
     assert calls.is_empty()
     let reference = ms_dt_chain(4096)
     let i: u64 = 0
     for f in move reference.funcs {
-        let (slot, _) = ms_emit_func(move f, false, false, defined)
+        let (slot, _) = ms_emit_func(move f, false, false, defined, MsTelemetry {})
         let .Ok { mf, .. } = move slot else { fail ms_build_fail("serial emission failed") }
         assert emitted[i].name == mf.name
         assert std.bytes.eq(emitted[i].code.view_of(), mf.code.view_of())
@@ -354,7 +354,9 @@ test "mseries keeps local calls and addresses as edges and imports only external
     let defined = Map.with_capacity<str, bool>(2)
     defined.insert("helper", true)
     defined.insert("callback", true)
-    let (_, summary, calls, _, err) = ms_func_to_mir(move f, false, false, defined)
+    let dump = ""
+    let (_, summary, calls, _, err) = ms_func_to_mir(move f, false, false, defined, "unmatched", mut dump)
+    assert dump.is_empty()
     assert err is .None
     assert summary.edges.len() == 2
     assert summary.edges[0] == "helper" && summary.edges[1] == "callback"
@@ -395,7 +397,10 @@ priv fn ms_dt_varied_module() -> SsaModule {
 test "mseries func_to_mir consumes SSA and summarizes edges before emit" {
     let defined = Map.with_capacity<str, bool>(1)
     defined.insert("helper", true)
-    let (mir_opt, summary, calls, _stats, err) = ms_func_to_mir(move ms_dt_prune_entry(), true, false, defined)
+    let dump = ""
+    let (mir_opt, summary, calls, _stats, err) = ms_func_to_mir(move ms_dt_prune_entry(), true, false, defined, "entry", mut dump)
+    assert dump.contains("mseries-dump blood_entry_prune")
+    assert dump.contains("SSA blocks=1 insts=1")
     assert err is Option.None
     assert summary.name == "blood_entry_prune"
     assert summary.edges.len() == 1 && summary.edges[0] == "helper"
@@ -403,6 +408,56 @@ test "mseries func_to_mir consumes SSA and summarizes edges before emit" {
     match move mir_opt {
         Option.Some(mir) => assert mir.name == "blood_entry_prune",
         Option.None => assert false,
+    }
+}
+
+test "mseries formats allocated blocks and counts calls without Nops" {
+    let mir = ssa_lower_to_mir(ms_dt_prune_entry())?
+    mir_regalloc_linear(mut mir)
+    let before = mir_count_insts(mir)
+    mir.blocks[0].insts.push(.Nop)
+    assert mir_count_insts(mir) == before
+    assert mir_count_calls(mir) == 1
+    let listing = mir_format_func(mir)
+    assert listing.contains("func blood_entry_prune\nbb0:")
+    assert listing.contains("  CallDirect helper")
+    assert listing.contains("  Ret")
+    assert !listing.contains("Nop")
+    mir.blocks[0].insts.push(.CallIndirect { target: .Phys { id: 9 }, arg_count: 0, has_ret: false })
+    assert mir_count_calls(mir) == 2
+    assert mir_format_func(mir).contains("CallIndirect x9")
+}
+
+priv fn ms_dt_metric(name: str, code_bytes: u64) -> MsFuncMetric {
+    MsFuncMetric {
+        name: name.clone(), code_bytes, mir_insts: 3, blocks: 1,
+        frame_bytes: 16, slots: 2, saved_gprs: 1, calls: 0
+    }
+}
+
+test "mseries hot report ranks by size then name and truncates after sorting" {
+    let rows: Vec<MsFuncMetric> = [ms_dt_metric("z", 24), ms_dt_metric("a", 8), ms_dt_metric("b", 24), ms_dt_metric("x", 32)]
+    let report = ms_format_hot_report(move rows, 3)
+    let lines = report.lines()
+    assert lines.len() == 4
+    assert lines[0].starts_with("mseries-hot-report rank\tcode_bytes")
+    assert lines[1] == "1\t32\t3\t1\t16\t2\t1\t0\tx"
+    assert lines[2] == "2\t24\t3\t1\t16\t2\t1\t0\tb"
+    assert lines[3] == "3\t24\t3\t1\t16\t2\t1\t0\tz"
+}
+
+priv fn ms_dt_link(telemetry: MsTelemetry, optimize: bool) -> MachoLinked fails { MSeriesBuildError } {
+    let phases = MSeriesPhaseStats {}
+    let (linked, _, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(
+        move ms_dt_chain(3), true, optimize, false, SsaOptStats {}, "", [], mut phases, telemetry)?
+    linked
+}
+
+test "mseries dumps and hot reports preserve linked Mach-O bytes" {
+    for optimize in [false, true] {
+        let plain = ms_dt_link(MsTelemetry {}, optimize)?
+        let traced = ms_dt_link(MsTelemetry { dump_filter: "chain_0", hot_n: 8 }, optimize)?
+        assert std.bytes.eq(plain.bytes.view_of(), traced.bytes.view_of())
     }
 }
 

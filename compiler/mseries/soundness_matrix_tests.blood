@@ -1,0 +1,659 @@
+/// End-to-end ARM64 soundness torture tests: each builds an SSA module, compiles it
+/// through the full optimized pipeline (`compile_ssa_module_to_exe(move m, true, true)`),
+/// executes the generated Mach-O on Apple Silicon, and checks the exact exit value.
+namespace blood.mseries
+
+priv fn snd_i(mut insts: Vec<SsaInst>, mut next: u32, ty: SsaTy, op: SsaOp) -> SsaVal {
+    let id = next
+    next += 1
+    insts.push(SsaInst { dst: Option.Some(SsaVal { id: id }), ty: ty, op: op.clone(), facts: SsaFacts {} })
+    SsaVal { id: id }
+}
+
+priv fn snd_i_facts(mut insts: Vec<SsaInst>, mut next: u32, ty: SsaTy, op: SsaOp, facts: SsaFacts) -> SsaVal {
+    let id = next
+    next += 1
+    insts.push(SsaInst { dst: Option.Some(SsaVal { id: id }), ty: ty, op: op.clone(), facts: facts })
+    SsaVal { id: id }
+}
+
+priv fn snd_v(mut insts: Vec<SsaInst>, ty: SsaTy, op: SsaOp) {
+    insts.push(SsaInst { dst: Option.None, ty: ty, op: op.clone(), facts: SsaFacts {} })
+}
+
+priv fn snd_v_facts(mut insts: Vec<SsaInst>, ty: SsaTy, op: SsaOp, facts: SsaFacts) {
+    insts.push(SsaInst { dst: Option.None, ty: ty, op: op.clone(), facts: facts })
+}
+
+priv fn snd_c(mut insts: Vec<SsaInst>, mut next: u32, val: u64) -> SsaVal {
+    snd_i(mut insts, mut next, SsaTy.U64, SsaOp.ConstInt { val: val })
+}
+
+priv fn snd_c_ty(mut insts: Vec<SsaInst>, mut next: u32, ty: SsaTy, val: u64) -> SsaVal {
+    snd_i(mut insts, mut next, ty, SsaOp.ConstInt { val: val })
+}
+
+priv fn snd_cf(mut insts: Vec<SsaInst>, mut next: u32, bits: u64) -> SsaVal {
+    snd_i(mut insts, mut next, SsaTy.F64, SsaOp.ConstFloat { bits: bits })
+}
+
+priv fn snd_bin(mut insts: Vec<SsaInst>, mut next: u32, ty: SsaTy, op: SsaBinOp, lhs: SsaVal, rhs: SsaVal) -> SsaVal {
+    snd_i(mut insts, mut next, ty, SsaOp.Bin { op: op, lhs: lhs, rhs: rhs })
+}
+
+priv fn snd_slot(id: u32, ty: SsaTy, no_alias: bool) -> SsaSlot {
+    SsaSlot { id: SsaSlotId { id: id }, ty: ty, size: ssa_ty_size(ty), align: ssa_ty_align(ty), no_alias: no_alias }
+}
+
+priv fn snd_func(name: str, exported: bool, is_pure: bool, params: Vec<SsaBlockParam>, ret_ty: SsaTy, slots: Vec<SsaSlot>, blocks: Vec<SsaBlock>, next_val: u32) -> SsaFunc {
+    SsaFunc {
+        name: name.clone(),
+        abi: if exported { SsaAbi.CAbi } else { SsaAbi.Private },
+        exported: exported,
+        is_pure: is_pure,
+        params: params.clone(),
+        ret_ty: ret_ty,
+        slots: slots.clone(),
+        blocks: blocks.clone(),
+        next_val: next_val
+    }
+}
+
+priv fn snd_entry(insts: Vec<SsaInst>, slots: Vec<SsaSlot>, next_val: u32) -> SsaFunc {
+    let last = insts[insts.len() - 1]
+    let ret = match last.dst { Option.Some(v) => v, Option.None => SsaVal { id: 0 } }
+    let block = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: insts.clone(),
+        term: SsaTerm.Return { val: Option.Some(ret) }
+    }
+    snd_func("blood_entry", true, false, [], SsaTy.U64, slots, [block], next_val)
+}
+
+priv fn snd_module(f: SsaFunc) -> SsaModule {
+    SsaModule { entry_sym: "blood_entry", funcs: [f.clone()], data: [], imports: [] }
+}
+
+priv fn snd_module2(a: SsaFunc, b: SsaFunc) -> SsaModule {
+    SsaModule { entry_sym: "blood_entry", funcs: [a.clone(), b.clone()], data: [], imports: [] }
+}
+
+priv fn snd_arm64() -> bool {
+    std.os.macos() && (std.os.host_cpu() is std.os.CpuArch.Aarch64)
+}
+
+priv fn snd_run(name: str, move m: SsaModule) -> std.sys.Output fails { MSeriesBuildError, std.sys.IoError, std.os.Errno } {
+    let (linked, stats) = compile_ssa_module_to_exe(move m, true, true) ?? (fail MSeriesBuildError { msg: "snd compile failed" })
+    let _ = stats
+    provide { std.os.Libc, std.sys.FsSys, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir("/tmp", "blood-ms-soundness-$name")?
+        defer { let _ = try { std.os.remove_all(dir)?; true } catch { std.os.Errno { .. } => false } }
+        let exe = "$dir/snd_$name"
+        let staged = std.sys.AtomicFile.create(exe, 0o755u32)?
+        try { std.sys.AtomicFile.write_all(staged, linked.bytes.view_of())? } catch { e => { std.sys.AtomicFile.abort(move staged); fail e } }
+        std.sys.AtomicFile.commit(move staged)?
+        std.sys.Process.run_status(std.sys.command(exe))?
+    }
+}
+
+priv fn snd_expect(name: str, move m: SsaModule, want: u8) fails { MSeriesBuildError, std.sys.IoError, std.os.Errno } {
+    let out = snd_run(name, move m)?
+    match out.status {
+        std.sys.Exit.Code { code } => assert code == want,
+        _ => assert false,
+    }
+}
+
+priv fn snd_expect_trap(name: str, move m: SsaModule) fails { MSeriesBuildError, std.sys.IoError, std.os.Errno } {
+    let out = snd_run(name, move m)?
+    assert !(out.status is std.sys.Exit.Code { code: 0 })
+}
+
+test "soundness may-alias stores invalidate forwarding across params" {
+    if !snd_arm64() { return }
+    // helper(p, q): *p = 11; *q = 22; return *p  -- must be 22 when p and q alias.
+    let next: u32 = 2
+    let hinsts: Vec<SsaInst> = []
+    let c11 = snd_c(mut hinsts, mut next, 11)
+    let c22 = snd_c(mut hinsts, mut next, 22)
+    snd_v(mut hinsts, SsaTy.Unit, SsaOp.Store { ptr: SsaVal { id: 0 }, offset: 0, val: c11 })
+    snd_v(mut hinsts, SsaTy.Unit, SsaOp.Store { ptr: SsaVal { id: 1 }, offset: 0, val: c22 })
+    let loaded = snd_i(mut hinsts, mut next, SsaTy.U64, SsaOp.Load { ptr: SsaVal { id: 0 }, offset: 0 })
+    let hblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: hinsts, term: SsaTerm.Return { val: Option.Some(loaded) } }
+    let helper = snd_func("alias2", false, false,
+        [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }, SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.Ptr }],
+        SsaTy.U64, [], [hblock], next)
+    let enext: u32 = 0
+    let einst: Vec<SsaInst> = []
+    let a = snd_i(mut einst, mut enext, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    let b = snd_i(mut einst, mut enext, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    let _r = snd_i(mut einst, mut enext, SsaTy.U64, SsaOp.Call { sym: "alias2", args: [a, b], is_c_abi: false })
+    let entry = snd_entry(einst, [snd_slot(0, SsaTy.U64, false)], enext)
+    snd_expect("alias", snd_module2(helper, entry), 22)?
+}
+
+test "soundness VecStore VecLoad forwarding over no_alias slot and param" {
+    if !snd_arm64() { return }
+    // helper(p): *(vec*)p = splat9; *(vec*)(p+16) = *(vec*)p; return (u32)(p+16)[0] + (u32)(p+16)[1] == 18
+    let next: u32 = 1
+    let hinsts: Vec<SsaInst> = []
+    let p = SsaVal { id: 0 }
+    let c9 = snd_c_ty(mut hinsts, mut next, SsaTy.U32, 9)
+    let splat = snd_i(mut hinsts, mut next, SsaTy.Vec128 { lane: SsaLane.U32 }, SsaOp.VecSplat { src: c9 })
+    snd_v(mut hinsts, SsaTy.Unit, SsaOp.VecStore { ptr: p, offset: 0, val: splat })
+    let reloaded = snd_i(mut hinsts, mut next, SsaTy.Vec128 { lane: SsaLane.U32 }, SsaOp.VecLoad { ptr: p, offset: 0 })
+    snd_v(mut hinsts, SsaTy.Unit, SsaOp.VecStore { ptr: p, offset: 16, val: reloaded })
+    let l0 = snd_i(mut hinsts, mut next, SsaTy.U32, SsaOp.Load { ptr: p, offset: 16 })
+    let l1 = snd_i(mut hinsts, mut next, SsaTy.U32, SsaOp.Load { ptr: p, offset: 20 })
+    let z0 = snd_i(mut hinsts, mut next, SsaTy.U64, SsaOp.Cast { op: SsaCastOp.Zext, src: l0 })
+    let z1 = snd_i(mut hinsts, mut next, SsaTy.U64, SsaOp.Cast { op: SsaCastOp.Zext, src: l1 })
+    let hsum = snd_bin(mut hinsts, mut next, SsaTy.U64, SsaBinOp.Add, z0, z1)
+    let hblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: hinsts, term: SsaTerm.Return { val: Option.Some(hsum) } }
+    let helper = snd_func("vecp", false, false, [SsaBlockParam { val: p, ty: SsaTy.Ptr }], SsaTy.U64, [], [hblock], next)
+    // entry: no_alias vec slot splat7, forwarding round-trip, lane sum 28, plus helper 18 == 46
+    let enext: u32 = 0
+    let einst: Vec<SsaInst> = []
+    let c7 = snd_c_ty(mut einst, mut enext, SsaTy.U32, 7)
+    let splat7 = snd_i(mut einst, mut enext, SsaTy.Vec128 { lane: SsaLane.U32 }, SsaOp.VecSplat { src: c7 })
+    let va = snd_i(mut einst, mut enext, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    snd_v_facts(mut einst, SsaTy.Unit, SsaOp.VecStore { ptr: va, offset: 0, val: splat7 }, SsaFacts { no_alias: true })
+    let back = snd_i_facts(mut einst, mut enext, SsaTy.Vec128 { lane: SsaLane.U32 }, SsaOp.VecLoad { ptr: va, offset: 0 }, SsaFacts { no_alias: true })
+    snd_v_facts(mut einst, SsaTy.Unit, SsaOp.VecStore { ptr: va, offset: 0, val: back }, SsaFacts { no_alias: true })
+    let acc = snd_i(mut einst, mut enext, SsaTy.U32, SsaOp.SlotLoad { slot: SsaSlotId { id: 0 }, offset: 0 })
+    let lanesum = snd_bin(mut einst, mut enext, SsaTy.U32, SsaBinOp.Add, acc, acc)
+    lanesum = snd_bin(mut einst, mut enext, SsaTy.U32, SsaBinOp.Sub, lanesum, acc)
+    let lane_offs: Vec<u64> = [4, 8, 12]
+    for off in lane_offs {
+        let lane = snd_i(mut einst, mut enext, SsaTy.U32, SsaOp.SlotLoad { slot: SsaSlotId { id: 0 }, offset: off })
+        lanesum = snd_bin(mut einst, mut enext, SsaTy.U32, SsaBinOp.Add, lanesum, lane)
+    }
+    let va32 = snd_i(mut einst, mut enext, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 1 } })
+    let hres = snd_i(mut einst, mut enext, SsaTy.U64, SsaOp.Call { sym: "vecp", args: [va32], is_c_abi: false })
+    let lanes64 = snd_i(mut einst, mut enext, SsaTy.U64, SsaOp.Cast { op: SsaCastOp.Zext, src: lanesum })
+    let _total = snd_bin(mut einst, mut enext, SsaTy.U64, SsaBinOp.Add, lanes64, hres)
+    let entry = snd_entry(einst, [snd_slot(0, SsaTy.Vec128 { lane: SsaLane.U32 }, true), snd_slot(1, SsaTy.Agg { size: 32, align: 16 }, false)], enext)
+    snd_expect("vecfwd", snd_module2(helper, entry), 46)?
+}
+
+test "soundness trapping bounds check is not deleted between stores" {
+    if !snd_arm64() { return }
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let a = snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    let c11 = snd_c(mut insts, mut next, 11)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: a, offset: 0, val: c11 })
+    let idx = snd_c(mut insts, mut next, 5)
+    let len = snd_c(mut insts, mut next, 3)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.BoundsCheck { idx: idx, len: len, site: 1 })
+    let c22 = snd_c(mut insts, mut next, 22)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: a, offset: 0, val: c22 })
+    let _loaded = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Load { ptr: a, offset: 0 })
+    let entry = snd_entry(insts, [snd_slot(0, SsaTy.U64, false)], next)
+    snd_expect_trap("bounds-trap", snd_module(entry))?
+}
+
+test "soundness inlined invariant load stays below loop slot store" {
+    if !snd_arm64() { return }
+    // callee(p): return *p  with invariant_load facts; caller stores i=1..=10 then calls.
+    let cnext: u32 = 1
+    let cinsts: Vec<SsaInst> = []
+    let loaded = snd_i_facts(mut cinsts, mut cnext, SsaTy.U64, SsaOp.Load { ptr: SsaVal { id: 0 }, offset: 0 }, SsaFacts { invariant_load: true })
+    let cblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: cinsts, term: SsaTerm.Return { val: Option.Some(loaded) } }
+    let callee = snd_func("invload", false, true, [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }], SsaTy.U64, [], [cblock], cnext)
+    let next: u32 = 0
+    let einst: Vec<SsaInst> = []
+    let zero = snd_c(mut einst, mut next, 0)
+    let one = snd_c(mut einst, mut next, 1)
+    let ten = snd_c(mut einst, mut next, 10)
+    let p_sum = SsaVal { id: next }
+    next += 1
+    let p_i = SsaVal { id: next }
+    next += 1
+    let eblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: einst, term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero, one] } }
+    let hinsts: Vec<SsaInst> = []
+    let cond = snd_bin(mut hinsts, mut next, SsaTy.Bool, SsaBinOp.LeU, p_i, ten)
+    let hblock = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: p_sum, ty: SsaTy.U64 }, SsaBlockParam { val: p_i, ty: SsaTy.U64 }],
+        insts: hinsts,
+        term: SsaTerm.Branch { cond: cond, then_bb: SsaBlockId { id: 2 }, then_args: [], else_bb: SsaBlockId { id: 3 }, else_args: [], cold_else: false }
+    }
+    let binsts: Vec<SsaInst> = []
+    snd_v(mut binsts, SsaTy.Unit, SsaOp.SlotStore { slot: SsaSlotId { id: 0 }, offset: 0, val: p_i })
+    let pa = snd_i(mut binsts, mut next, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    let got = snd_i(mut binsts, mut next, SsaTy.U64, SsaOp.Call { sym: "invload", args: [pa], is_c_abi: false })
+    let nsum = snd_bin(mut binsts, mut next, SsaTy.U64, SsaBinOp.Add, p_sum, got)
+    let ni = snd_bin(mut binsts, mut next, SsaTy.U64, SsaBinOp.Add, p_i, one)
+    let bblock = SsaBlock { id: SsaBlockId { id: 2 }, params: [], insts: binsts, term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [nsum, ni] } }
+    let xblock = SsaBlock { id: SsaBlockId { id: 3 }, params: [], insts: [], term: SsaTerm.Return { val: Option.Some(p_sum) } }
+    let entry = snd_func("blood_entry", true, false, [], SsaTy.U64, [snd_slot(0, SsaTy.U64, false)], [eblock, hblock, bblock, xblock], next)
+    snd_expect("invload", snd_module2(callee, entry), 55)?
+}
+
+test "soundness 24 live values across loop calls hit exact mod-251 checksum" {
+    if !snd_arm64() { return }
+    // bump(x) = x * 3, pure helper called once per iteration with all 24 accumulators live.
+    let bnext: u32 = 1
+    let binsts0: Vec<SsaInst> = []
+    let three0 = snd_c(mut binsts0, mut bnext, 3)
+    let bres = snd_bin(mut binsts0, mut bnext, SsaTy.U64, SsaBinOp.Mul, SsaVal { id: 0 }, three0)
+    let bblock0 = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: binsts0, term: SsaTerm.Return { val: Option.Some(bres) } }
+    let bump = snd_func("bump3", false, true, [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 }], SsaTy.U64, [], [bblock0], bnext)
+    // Entry: acc_k = k for k in 0..24, consts 2 / 3 / 251 / 10, i0 = 1.
+    let next: u32 = 0
+    let einst: Vec<SsaInst> = []
+    let init: Vec<SsaVal> = []
+    let n24: u64 = 24
+    for k in 0..n24 {
+        init.push(snd_c(mut einst, mut next, k))
+    }
+    let c2 = snd_c(mut einst, mut next, 2)
+    let c3 = snd_c(mut einst, mut next, 3)
+    let c251 = snd_c(mut einst, mut next, 251)
+    let c10 = snd_c(mut einst, mut next, 10)
+    let i0 = snd_c(mut einst, mut next, 1)
+    let hparams: Vec<SsaBlockParam> = []
+    let hacc: Vec<SsaVal> = []
+    for _k in 0..n24 {
+        let v = SsaVal { id: next }
+        next += 1
+        hacc.push(v)
+        hparams.push(SsaBlockParam { val: v, ty: SsaTy.U64 })
+    }
+    let h_i = SsaVal { id: next }
+    next += 1
+    hparams.push(SsaBlockParam { val: h_i, ty: SsaTy.U64 })
+    let eargs: Vec<SsaVal> = []
+    for idx in 0..init.len() {
+        eargs.push(init[idx])
+    }
+    eargs.push(i0)
+    let eblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: einst, term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: eargs } }
+    // Header: exit block also takes the 24 accumulators so the checksum sees them.
+    let hinsts: Vec<SsaInst> = []
+    let cond = snd_bin(mut hinsts, mut next, SsaTy.Bool, SsaBinOp.LeU, h_i, c10)
+    let hblock = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: hparams,
+        insts: hinsts,
+        term: SsaTerm.Branch { cond: cond, then_bb: SsaBlockId { id: 2 }, then_args: [], else_bb: SsaBlockId { id: 3 }, else_args: [], cold_else: false }
+    }
+    // Body: t = bump(i) first (all acc live across the call), then acc_k = acc_k*2 + t + k.
+    let _ = c3
+    let binsts: Vec<SsaInst> = []
+    let t = snd_i(mut binsts, mut next, SsaTy.U64, SsaOp.Call { sym: "bump3", args: [h_i], is_c_abi: false })
+    let nacc: Vec<SsaVal> = []
+    for k in 0..n24 {
+        let dbl = snd_bin(mut binsts, mut next, SsaTy.U64, SsaBinOp.Mul, hacc[k], c2)
+        let with_t = snd_bin(mut binsts, mut next, SsaTy.U64, SsaBinOp.Add, dbl, t)
+        nacc.push(snd_bin(mut binsts, mut next, SsaTy.U64, SsaBinOp.Add, with_t, init[k]))
+    }
+    let ni = snd_bin(mut binsts, mut next, SsaTy.U64, SsaBinOp.Add, h_i, i0)
+    let bargs: Vec<SsaVal> = []
+    for idx in 0..nacc.len() {
+        bargs.push(nacc[idx])
+    }
+    bargs.push(ni)
+    let bblock = SsaBlock { id: SsaBlockId { id: 2 }, params: [], insts: binsts, term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: bargs } }
+    // Exit: checksum = sum(acc_k) mod 251, folded one lane at a time. Expected 230.
+    let xinsts: Vec<SsaInst> = []
+    let csum = snd_c(mut xinsts, mut next, 0)
+    for k in 0..n24 {
+        let s = snd_bin(mut xinsts, mut next, SsaTy.U64, SsaBinOp.Add, csum, hacc[k])
+        csum = snd_bin(mut xinsts, mut next, SsaTy.U64, SsaBinOp.RemU, s, c251)
+    }
+    let xblock = SsaBlock { id: SsaBlockId { id: 3 }, params: [], insts: xinsts, term: SsaTerm.Return { val: Option.Some(csum) } }
+    let entry = snd_func("blood_entry", true, false, [], SsaTy.U64, [], [eblock, hblock, bblock, xblock], next)
+    snd_expect("pressure24", snd_module2(bump, entry), 230)?
+}
+
+test "soundness large frame immediates survive scratch materialization" {
+    if !snd_arm64() { return }
+    // ident(p) = p escapes the 5120-byte slot so the frame stays materialized.
+    let iblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: [], term: SsaTerm.Return { val: Option.Some(SsaVal { id: 0 }) } }
+    let ident = snd_func("identp", false, true, [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }], SsaTy.Ptr, [], [iblock], 1)
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let raw = snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    let via_call = snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.Call { sym: "identp", args: [raw], is_c_abi: false })
+    let a = snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.BlackBox { src: via_call })
+    let cneg = snd_c(mut insts, mut next, 0xFFFF_FFFF_FFFF_FFFF)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: a, offset: 0, val: cneg })
+    let cbig = snd_c(mut insts, mut next, 0x1234_5678)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: a, offset: 5112, val: cbig })
+    let c42 = snd_c(mut insts, mut next, 42)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: a, offset: 8, val: c42 })
+    let c0 = snd_c(mut insts, mut next, 0)
+    snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: a, offset: 16, val: c0 })
+    let l0 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Load { ptr: a, offset: 0 })
+    let l1 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Load { ptr: a, offset: 5112 })
+    let l2 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Load { ptr: a, offset: 8 })
+    let l3 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Load { ptr: a, offset: 16 })
+    let c255 = snd_c(mut insts, mut next, 255)
+    let x1 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.And, l0, c255)
+    let x2 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.And, l1, c255)
+    let y1 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Xor, x1, x2)
+    let y2 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Xor, y1, l2)
+    let _y3 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Xor, y2, l3)
+    let slot = SsaSlot { id: SsaSlotId { id: 0 }, ty: SsaTy.Agg { size: 5120, align: 8 }, size: 5120, align: 8, no_alias: false }
+    let entry = snd_entry(insts, [slot], next)
+    snd_expect("bigframe", snd_module2(ident, entry), 173)?
+}
+
+test "soundness bitfield extraction checksum over 64-bit value" {
+    if !snd_arm64() { return }
+    // (x >> lsb) & mask for (0,8) (8,8) (12,5) (56,8) on 0xA5B4_C3D2_E1F0_1234, xor-folded == 130.
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let x = snd_c(mut insts, mut next, 0xA5B4_C3D2_E1F0_1234)
+    let lsbs: Vec<u64> = [0, 8, 12, 56]
+    let widths_mask: Vec<u64> = [255, 255, 31, 255]
+    let acc = x
+    let first = true
+    for idx in 0..lsbs.len() {
+        let cl = snd_c(mut insts, mut next, lsbs[idx])
+        let shifted = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.ShrU, x, cl)
+        let cm = snd_c(mut insts, mut next, widths_mask[idx])
+        let field = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.And, shifted, cm)
+        if first {
+            acc = field
+            first = false
+        } else {
+            acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Xor, acc, field)
+        }
+    }
+    let entry = snd_entry(insts, [], next)
+    snd_expect("bitfield", snd_module(entry), 130)?
+}
+
+test "soundness tbz tbnz and tst-rr branches count five hits" {
+    if !snd_arm64() { return }
+    // x = bit63|bit0. Cases: bit0!=0 hit, bit31==0 hit, bit63!=0 hit, bit31!=0 miss,
+    // (x & bit63)!=0 hit (TstRR), (x & bit30)==0 hit (TstRR). Total 5.
+    let next: u32 = 0
+    let einst: Vec<SsaInst> = []
+    let x = snd_c(mut einst, mut next, 0x8000_0000_0000_0001)
+    let zero = snd_c(mut einst, mut next, 0)
+    let one = snd_c(mut einst, mut next, 1)
+    let masks: Vec<u64> = [1, 0x8000_0000, 0x8000_0000_0000_0000, 0x8000_0000, 0x8000_0000_0000_0000, 0x4000_0000]
+    let nonzero: Vec<bool> = [true, false, true, true, true, false]
+    let mask_vals: Vec<SsaVal> = []
+    for idx in 0..masks.len() {
+        mask_vals.push(snd_c(mut einst, mut next, masks[idx]))
+    }
+    let cur_p = SsaVal { id: next }
+    next += 1
+    let eblock = SsaBlock { id: SsaBlockId { id: 0 }, params: [], insts: einst, term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero] } }
+    let blocks: Vec<SsaBlock> = [eblock]
+    let cur_res = cur_p
+    let nb: u32 = 1
+    let final_id: u32 = 0
+    for k in 0..masks.len() {
+        let test_id = nb
+        let inc_id = nb + 1
+        let skip_id = nb + 2
+        let following_id = nb + 3
+        nb += 3
+        let tinsts: Vec<SsaInst> = []
+        let andv = snd_bin(mut tinsts, mut next, SsaTy.U64, SsaBinOp.And, x, mask_vals[k])
+        let cmp_op = if nonzero[k] { SsaBinOp.Ne } else { SsaBinOp.Eq }
+        let cond = snd_bin(mut tinsts, mut next, SsaTy.Bool, cmp_op, andv, zero)
+        blocks.push(SsaBlock {
+            id: SsaBlockId { id: test_id },
+            params: [SsaBlockParam { val: cur_res, ty: SsaTy.U64 }],
+            insts: tinsts,
+            term: SsaTerm.Branch { cond: cond, then_bb: SsaBlockId { id: inc_id }, then_args: [cur_res], else_bb: SsaBlockId { id: skip_id }, else_args: [cur_res], cold_else: false }
+        })
+        let next_res = SsaVal { id: next }
+        next += 1
+        let iinsts: Vec<SsaInst> = []
+        let nv = snd_bin(mut iinsts, mut next, SsaTy.U64, SsaBinOp.Add, cur_res, one)
+        blocks.push(SsaBlock {
+            id: SsaBlockId { id: inc_id },
+            params: [SsaBlockParam { val: cur_res, ty: SsaTy.U64 }],
+            insts: iinsts,
+            term: SsaTerm.Jump { target: SsaBlockId { id: following_id }, args: [nv] }
+        })
+        blocks.push(SsaBlock {
+            id: SsaBlockId { id: skip_id },
+            params: [SsaBlockParam { val: cur_res, ty: SsaTy.U64 }],
+            insts: [],
+            term: SsaTerm.Jump { target: SsaBlockId { id: following_id }, args: [cur_res] }
+        })
+        cur_res = next_res
+        final_id = following_id
+    }
+    blocks.push(SsaBlock {
+        id: SsaBlockId { id: final_id },
+        params: [SsaBlockParam { val: cur_res, ty: SsaTy.U64 }],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(cur_res) }
+    })
+    let entry = snd_func("blood_entry", true, false, [], SsaTy.U64, [], blocks, next)
+    snd_expect("tbz-tst", snd_module(entry), 5)?
+}
+
+test "soundness unsigned division and remainder at 64-bit boundaries" {
+    if !snd_arm64() { return }
+    // Sum of MAX/3, MAX%3, MAX%7, BIG/10, BIG%10, MAX%100, 3000000026/1000000007,
+    // 3000000026%1000000007, folded mod 251 == 188.
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let vmax = snd_c(mut insts, mut next, 0xFFFF_FFFF_FFFF_FFFF)
+    let vbig = snd_c(mut insts, mut next, 0x8000_0000_0000_0001)
+    let c3 = snd_c(mut insts, mut next, 3)
+    let q1 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.DivU, vmax, c3)
+    let r1 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.RemU, vmax, c3)
+    let c7 = snd_c(mut insts, mut next, 7)
+    let r2 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.RemU, vmax, c7)
+    let c10 = snd_c(mut insts, mut next, 10)
+    let q3 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.DivU, vbig, c10)
+    let r3 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.RemU, vbig, c10)
+    let c100 = snd_c(mut insts, mut next, 100)
+    let r4 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.RemU, vmax, c100)
+    let cp = snd_c(mut insts, mut next, 1000000007)
+    let dvd = snd_c(mut insts, mut next, 3000000026)
+    let q5 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.DivU, dvd, cp)
+    let r5 = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.RemU, dvd, cp)
+    let parts: Vec<SsaVal> = [q1, r1, r2, q3, r3, r4, q5, r5]
+    let acc = parts[0]
+    for idx in 1..parts.len() {
+        acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, parts[idx])
+    }
+    let c251 = snd_c(mut insts, mut next, 251)
+    let _folded = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.RemU, acc, c251)
+    let entry = snd_entry(insts, [], next)
+    snd_expect("udiv", snd_module(entry), 188)?
+}
+
+priv fn snd_build_vec(mut insts: Vec<SsaInst>, mut next: u32, addr: SsaVal, _vec_ty: SsaTy, lane_ty: SsaTy, lanes: Vec<u64>, lane_size: u64) {
+    for idx in 0..lanes.len() {
+        let c = snd_c_ty(mut insts, mut next, lane_ty, lanes[idx])
+        snd_v(mut insts, lane_ty, SsaOp.Store { ptr: addr, offset: (idx * lane_size).to_i64(), val: c })
+    }
+}
+
+priv fn snd_weighted32(mut insts: Vec<SsaInst>, mut next: u32, mut acc: SsaVal, lane: SsaVal, weight: u64) {
+    let z = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Cast { op: SsaCastOp.Zext, src: lane })
+    let w = snd_c(mut insts, mut next, weight)
+    let p = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Mul, z, w)
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, p)
+}
+
+test "soundness neon zip1 zip2 and swizzle execute exact lanes" {
+    if !snd_arm64() { return }
+    // U32: zip1=[1,10,2,20], zip2=[3,30,4,40], swizzle tbl[1,2,3,0] of [1,2,3,4]=[2,3,4,1].
+    // U64 (2 lanes): zip1=[1,10], zip2=[2,20]. Weighted lane sum & 255 == 173.
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let vt32 = SsaTy.Vec128 { lane: SsaLane.U32 }
+    let vt64 = SsaTy.Vec128 { lane: SsaLane.U64 }
+    let vt8 = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let addrs: Vec<SsaVal> = []
+    let n10: u32 = 10
+    for sid in 0..n10 {
+        addrs.push(snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: sid } }))
+    }
+    let a1234: Vec<u64> = [1, 2, 3, 4]
+    let b1234: Vec<u64> = [10, 20, 30, 40]
+    snd_build_vec(mut insts, mut next, addrs[0], vt32, SsaTy.U32, a1234, 4)
+    snd_build_vec(mut insts, mut next, addrs[1], vt32, SsaTy.U32, b1234, 4)
+    let va = snd_i(mut insts, mut next, vt32, SsaOp.VecLoad { ptr: addrs[0], offset: 0 })
+    let vb = snd_i(mut insts, mut next, vt32, SsaOp.VecLoad { ptr: addrs[1], offset: 0 })
+    let z1 = snd_i(mut insts, mut next, vt32, SsaOp.VecBin { op: SsaVecBinOp.Zip1, lhs: va, rhs: vb })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[2], offset: 0, val: z1 })
+    let z2 = snd_i(mut insts, mut next, vt32, SsaOp.VecBin { op: SsaVecBinOp.Zip2, lhs: va, rhs: vb })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[3], offset: 0, val: z2 })
+    snd_build_vec(mut insts, mut next, addrs[4], vt64, SsaTy.U64, [1, 2], 8)
+    snd_build_vec(mut insts, mut next, addrs[5], vt64, SsaTy.U64, [10, 20], 8)
+    let wa = snd_i(mut insts, mut next, vt64, SsaOp.VecLoad { ptr: addrs[4], offset: 0 })
+    let wb = snd_i(mut insts, mut next, vt64, SsaOp.VecLoad { ptr: addrs[5], offset: 0 })
+    let wz1 = snd_i(mut insts, mut next, vt64, SsaOp.VecBin { op: SsaVecBinOp.Zip1, lhs: wa, rhs: wb })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[6], offset: 0, val: wz1 })
+    let wz2 = snd_i(mut insts, mut next, vt64, SsaOp.VecBin { op: SsaVecBinOp.Zip2, lhs: wa, rhs: wb })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[7], offset: 0, val: wz2 })
+    // Byte-index swizzle rotating 4 u32 lanes left by 1 lane ([1,2,3,4] -> [2,3,4,1]).
+    let tbl_bytes: Vec<u64> = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3]
+    let n16: u64 = 16
+    for i in 0..n16 {
+        let c = snd_c_ty(mut insts, mut next, SsaTy.U8, tbl_bytes[i])
+        snd_v(mut insts, SsaTy.Unit, SsaOp.Store { ptr: addrs[8], offset: i.to_i64(), val: c })
+    }
+    let tv = snd_i(mut insts, mut next, vt8, SsaOp.VecLoad { ptr: addrs[8], offset: 0 })
+    let sw = snd_i(mut insts, mut next, vt8, SsaOp.VecSwizzle { src: tv, table: va })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[9], offset: 0, val: sw })
+    let acc = snd_c(mut insts, mut next, 0)
+    let zip_slots: Vec<u32> = [2, 3, 9]
+    let n4: u64 = 4
+    for sidx in 0..zip_slots.len() {
+        let slot = zip_slots[sidx]
+        for idx in 0..n4 {
+            let lane = snd_i(mut insts, mut next, SsaTy.U32, SsaOp.SlotLoad { slot: SsaSlotId { id: slot }, offset: idx * 4 })
+            snd_weighted32(mut insts, mut next, mut acc, lane, idx + 1)
+        }
+    }
+    let zip64_slots: Vec<u32> = [6, 7]
+    let n2: u64 = 2
+    for sidx in 0..zip64_slots.len() {
+        let slot = zip64_slots[sidx]
+        for idx in 0..n2 {
+            let lane = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.SlotLoad { slot: SsaSlotId { id: slot }, offset: idx * 8 })
+            let w = snd_c(mut insts, mut next, idx + 1)
+            let p = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Mul, lane, w)
+            acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, p)
+        }
+    }
+    let c255 = snd_c(mut insts, mut next, 255)
+    let _folded = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.And, acc, c255)
+    let slots: Vec<SsaSlot> = [
+        snd_slot(0, vt32, true), snd_slot(1, vt32, true), snd_slot(2, vt32, true), snd_slot(3, vt32, true),
+        snd_slot(4, vt64, true), snd_slot(5, vt64, true), snd_slot(6, vt64, true), snd_slot(7, vt64, true),
+        snd_slot(8, vt8, true), snd_slot(9, vt32, true)
+    ]
+    let entry = snd_entry(insts, slots, next)
+    snd_expect("neonzip", snd_module(entry), 173)?
+}
+
+test "soundness vec ror imm dead and live source paths" {
+    if !snd_arm64() { return }
+    // ror16/ror8 on dead srcs + ror12/ror7 on live srcs (re-stored after), weighted lanes & 255 == 52.
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let vt32 = SsaTy.Vec128 { lane: SsaLane.U32 }
+    let addrs: Vec<SsaVal> = []
+    let n9: u32 = 9
+    for sid in 0..n9 {
+        addrs.push(snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: sid } }))
+    }
+    let lanes_a: Vec<u64> = [0x1234_5678, 0x9ABC_DEF0, 0x0F1E_2D3C, 0x8000_0001]
+    let lanes_b: Vec<u64> = [0x1234_5678, 0x9ABC_DEF0, 0x1111_1111, 0x8000_0001]
+    snd_build_vec(mut insts, mut next, addrs[0], vt32, SsaTy.U32, lanes_a, 4)
+    let va = snd_i(mut insts, mut next, vt32, SsaOp.VecLoad { ptr: addrs[0], offset: 0 })
+    let ra = snd_i(mut insts, mut next, vt32, SsaOp.VecRorImm { src: va, shift: 16 })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[1], offset: 0, val: ra })
+    snd_build_vec(mut insts, mut next, addrs[2], vt32, SsaTy.U32, lanes_b, 4)
+    let vb = snd_i(mut insts, mut next, vt32, SsaOp.VecLoad { ptr: addrs[2], offset: 0 })
+    let rb = snd_i(mut insts, mut next, vt32, SsaOp.VecRorImm { src: vb, shift: 12 })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[3], offset: 0, val: rb })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[4], offset: 0, val: vb })
+    let lanes_c: Vec<u64> = [0x1234_5678, 0x0000_0001, 0x8000_0000, 0x00FF_00FF]
+    snd_build_vec(mut insts, mut next, addrs[5], vt32, SsaTy.U32, lanes_c, 4)
+    let vc = snd_i(mut insts, mut next, vt32, SsaOp.VecLoad { ptr: addrs[5], offset: 0 })
+    let rc8 = snd_i(mut insts, mut next, vt32, SsaOp.VecRorImm { src: vc, shift: 8 })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[6], offset: 0, val: rc8 })
+    let vc2 = snd_i(mut insts, mut next, vt32, SsaOp.VecLoad { ptr: addrs[5], offset: 0 })
+    let rc7 = snd_i(mut insts, mut next, vt32, SsaOp.VecRorImm { src: vc2, shift: 7 })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[7], offset: 0, val: rc7 })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: addrs[8], offset: 0, val: vc2 })
+    let acc = snd_c(mut insts, mut next, 0)
+    let ror_slots: Vec<u32> = [1, 3, 4, 6, 7, 8]
+    let n4b: u64 = 4
+    for sidx in 0..ror_slots.len() {
+        let slot = ror_slots[sidx]
+        for idx in 0..n4b {
+            let lane = snd_i(mut insts, mut next, SsaTy.U32, SsaOp.SlotLoad { slot: SsaSlotId { id: slot }, offset: idx * 4 })
+            snd_weighted32(mut insts, mut next, mut acc, lane, idx + 1)
+        }
+    }
+    let c255 = snd_c(mut insts, mut next, 255)
+    let _folded = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.And, acc, c255)
+    let slots: Vec<SsaSlot> = [snd_slot(0, vt32, true), snd_slot(1, vt32, true), snd_slot(2, vt32, true), snd_slot(3, vt32, true), snd_slot(4, vt32, true), snd_slot(5, vt32, true), snd_slot(6, vt32, true), snd_slot(7, vt32, true), snd_slot(8, vt32, true)]
+    let entry = snd_entry(insts, slots, next)
+    snd_expect("vecror", snd_module(entry), 35)?
+}
+
+test "soundness float nan signed zero and fma edges" {
+    if !snd_arm64() { return }
+    // Weights: FNe(NaN,NaN)=1, -0.0==+0.0 -> 2, FMA(3,4,5)==17 -> 4; false checks weigh 8/16/32/64.
+    let next: u32 = 0
+    let insts: Vec<SsaInst> = []
+    let nan = snd_cf(mut insts, mut next, 0x7FF8_0000_0000_0000)
+    let one = snd_cf(mut insts, mut next, 0x3FF0_0000_0000_0000)
+    let negzero = snd_cf(mut insts, mut next, 0x8000_0000_0000_0000)
+    let poszero = snd_cf(mut insts, mut next, 0)
+    let zc = snd_c(mut insts, mut next, 0)
+    let acc = zc
+    let chk_ne = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FNe, nan, nan)
+    let w1 = snd_c(mut insts, mut next, 1)
+    let s1 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_ne, then_v: w1, else_v: zc })
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s1)
+    let chk_z = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FEq, negzero, poszero)
+    let w2 = snd_c(mut insts, mut next, 2)
+    let s2 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_z, then_v: w2, else_v: zc })
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s2)
+    let chk_eq = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FEq, nan, nan)
+    let w8 = snd_c(mut insts, mut next, 8)
+    let s8 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_eq, then_v: w8, else_v: zc })
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s8)
+    let chk_lt = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FLt, nan, one)
+    let w16 = snd_c(mut insts, mut next, 16)
+    let s16 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_lt, then_v: w16, else_v: zc })
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s16)
+    let chk_gt = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FGt, nan, one)
+    let w32 = snd_c(mut insts, mut next, 32)
+    let s32 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_gt, then_v: w32, else_v: zc })
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s32)
+    let chk_le = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FLe, nan, nan)
+    let w64 = snd_c(mut insts, mut next, 64)
+    let s64 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_le, then_v: w64, else_v: zc })
+    acc = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s64)
+    let vt64f = SsaTy.Vec128 { lane: SsaLane.F64 }
+    let f3 = snd_cf(mut insts, mut next, 0x4008_0000_0000_0000)
+    let f4 = snd_cf(mut insts, mut next, 0x4010_0000_0000_0000)
+    let f5 = snd_cf(mut insts, mut next, 0x4014_0000_0000_0000)
+    let sp3 = snd_i(mut insts, mut next, vt64f, SsaOp.VecSplat { src: f3 })
+    let sp4 = snd_i(mut insts, mut next, vt64f, SsaOp.VecSplat { src: f4 })
+    let sp5 = snd_i(mut insts, mut next, vt64f, SsaOp.VecSplat { src: f5 })
+    let fma = snd_i(mut insts, mut next, vt64f, SsaOp.VecFma { mul_l: sp3, mul_r: sp4, add: sp5 })
+    let fa = snd_i(mut insts, mut next, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } })
+    snd_v(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: fa, offset: 0, val: fma })
+    let lane0 = snd_i(mut insts, mut next, SsaTy.F64, SsaOp.SlotLoad { slot: SsaSlotId { id: 0 }, offset: 0 })
+    let f17 = snd_cf(mut insts, mut next, 0x4031_0000_0000_0000)
+    let chk_fma = snd_bin(mut insts, mut next, SsaTy.Bool, SsaBinOp.FEq, lane0, f17)
+    let w4 = snd_c(mut insts, mut next, 4)
+    let s4 = snd_i(mut insts, mut next, SsaTy.U64, SsaOp.Select { cond: chk_fma, then_v: w4, else_v: zc })
+    let _total = snd_bin(mut insts, mut next, SsaTy.U64, SsaBinOp.Add, acc, s4)
+    let entry = snd_entry(insts, [snd_slot(0, SsaTy.F64, true)], next)
+    snd_expect("floats", snd_module(entry), 7)?
+}
