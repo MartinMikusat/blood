@@ -942,6 +942,55 @@ pub fn trace_hitches(data: TraceFileData, filter: str, limit: u64 = 15u64) -> Ve
     move out
 }
 
+/// The polling thread records the watched thread's active span in watchdog.freeze.
+pub struct TraceWatchdogFreeze {
+    pub ts_ns: u64,
+    pub tid: u64,
+    pub stall_ns: u64,
+    pub in_flight_ns: u64,
+    pub active_name: str,
+    pub active_source: str,
+    pub active_line: u32,
+    pub active_auto: bool,
+}
+
+priv fn trace_watchdog_freezes(data: TraceFileData, filter: str = "") -> Vec<TraceWatchdogFreeze> {
+    let out: Vec<TraceWatchdogFreeze> = []
+    let sites = trace_site_lookup(data)
+    let catalog: Map<u32, TraceAutoFn> = Map.new()
+    let match_event = trace_name_matches("watchdog.freeze", filter)
+    for rec in data.manual_records.view_of() {
+        if rec.kind != TRACE_REC_INSTANT || (rec.flags & TRACE_FLAG_HITCH) == 0u8 { continue }
+        let .Some((name, cat)) = sites.lookup(rec.site_id) else { continue }
+        if name != "watchdog.freeze" || cat != "watchdog" { continue }
+        let id = (rec.arg1 & 0xffff_ffffu64).to_u32()
+        let active_auto = (rec.arg1 & std.rt.TRACE_WATCHDOG_AUTO_BIT) != 0u64
+        let active_line = 0u32
+        let (active_name, active_source): (str, str) = if rec.arg1 == 0u64 {
+            ("<idle>", "")
+        } else if active_auto {
+            if catalog.len() == 0u64 && !data.auto_catalog.is_empty() {
+                catalog = trace_catalog_lookup(data)
+            }
+            match catalog.get_view(id) {
+                .Some(hit) => {
+                    active_line = hit.line
+                    (hit.name.clone(), hit.file.clone())
+                }
+                .None => ("<auto:${prof_hex_u64(id.to_u64())}>", ""),
+            }
+        } else {
+            sites.lookup(id) ?? ("<site:$id>", "")
+        }
+        if !match_event && !trace_name_matches(active_name, filter) { continue }
+        out.push(TraceWatchdogFreeze {
+            ts_ns: rec.start_ns, tid: rec.tid, stall_ns: rec.arg0, in_flight_ns: rec.arg_meta,
+            active_name, active_source, active_line, active_auto,
+        })
+    }
+    move out
+}
+
 @derive(Copy)
 priv struct TraceHitchExcess {
     end_ns: u64,
@@ -978,6 +1027,13 @@ priv fn trace_hitch_part(
         let (name, _cat) = trace_record_name(sites, catalog, rec)
         if !trace_name_matches(name, filter) { continue }
         warnings += 1u64
+        if rec.kind == TRACE_REC_INSTANT && rec.dur_ns == 0u64 && rec.arg0 > 0u64 {
+            // Watchdog freeze instants store stall_ns in arg0 and always represent a critical stall.
+            criticals += 1u64
+            total_excess_ns = trace_add_sat(total_excess_ns, rec.arg0)
+            items.push(TraceHitchExcess { end_ns: rec.start_ns, excess_ns: rec.arg0 })
+            continue
+        }
         if rec.dur_ns >= 100_000_000u64 { criticals += 1u64 }
         let deadline = if rec.arg_meta > 0u64 { rec.arg_meta } else { 16_666_667u64 }
         let excess = if rec.dur_ns > deadline { rec.dur_ns - deadline } else { 0u64 }
@@ -1220,6 +1276,17 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
             text.push("  ${s.name} self_ns=${s.self_ns} total_ns=${s.total_ns} count=${s.count}\n")
         }
     }
+    let freezes = trace_watchdog_freezes(data, filter)
+    if !freezes.is_empty() {
+        text.push("WATCHDOG FREEZES:\n")
+        for f in freezes.view_of() {
+            text.push("  ts_ns=${f.ts_ns} tid=${f.tid} stall_ns=${f.stall_ns} active=${f.active_name}")
+            if f.active_auto && f.active_source != "" {
+                text.push(" (${f.active_source}:${f.active_line})")
+            }
+            text.push(" in_flight_ns=${f.in_flight_ns}\n")
+        }
+    }
     if hitch_summary.warnings > 0u64 {
         text.push("HITCHES: warnings=${hitch_summary.warnings} criticals=${hitch_summary.criticals} peak_ratio=${format_ms_per_s(hitch_summary.peak_ratio_ns_per_s)} (${hitch_summary.severity}) total_excess_ns=${hitch_summary.total_excess_ns}\n")
     }
@@ -1318,6 +1385,13 @@ pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
         }
         out.push_str("]}")
     }
+    out.push_str("],\"watchdog_freezes\":[")
+    let freezes = trace_watchdog_freezes(data, filter)
+    for i in 0..freezes.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let f = freezes[i]
+        out.push_str("{\"ts_ns\":${f.ts_ns},\"tid\":${f.tid},\"stall_ns\":${f.stall_ns},\"in_flight_ns\":${f.in_flight_ns},\"active_name\":${trace_js(f.active_name)},\"active_source\":${trace_js(f.active_source)},\"active_line\":${f.active_line},\"active_auto\":${f.active_auto}}")
+    }
     out.push_str("],\"hitch_summary\":")
     trace_hitch_summary_push(mut out, hitch_summary)
     out.push_str(",\"explicit_flows\":[")
@@ -1382,12 +1456,22 @@ priv fn trace_push_rec(mut spans: Vec<blood.drive_core.TimelineSpan>, sites: Map
         } else {
             blood.drive_core.TracePhase.Complete
         }
-        let args_json: str = if rec.kind == TRACE_REC_COUNTER {
-            "{\"value\":${rec.arg0},\"flags\":${rec.flags},\"depth\":${rec.depth}}"
-        } else if rec.flags != 0u8 {
-            "{\"flags\":${rec.flags},\"depth\":${rec.depth}}"
-        } else {
-            ""
+        let args_json: str = ""
+        if rec.auto || rec.kind == TRACE_REC_COUNTER || rec.flags != 0u8 ||
+            rec.arg0 != 0u64 || rec.arg1 != 0u64 || rec.arg_meta != 0u64 {
+            args_json.push("{\"flags\":${rec.flags},\"depth\":${rec.depth}")
+            if rec.kind == TRACE_REC_COUNTER { args_json.push(",\"value\":${rec.arg0}") }
+            if rec.arg0 != 0u64 { args_json.push(",\"arg0\":${rec.arg0}") }
+            if rec.arg1 != 0u64 { args_json.push(",\"arg1\":${rec.arg1}") }
+            if rec.arg_meta != 0u64 { args_json.push(",\"arg_meta\":${rec.arg_meta}") }
+            if (rec.flags & TRACE_FLAG_HITCH) != 0u8 { args_json.push(",\"hitch\":true") }
+            if (rec.flags & TRACE_FLAG_GPU) != 0u8 { args_json.push(",\"gpu\":true") }
+            if rec.auto {
+                if catalog.get_view(rec.site_id) is Option.Some(hit) {
+                    args_json.push(",\"file\":${trace_js(hit.file)},\"line\":${hit.line}")
+                }
+            }
+            args_json.push("}")
         }
         spans.push(blood.drive_core.TimelineSpan {
             name, cat, ph,
