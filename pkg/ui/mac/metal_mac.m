@@ -7287,7 +7287,7 @@ uint64_t ui_metal_render_frame(
             }
             // A late callback's site and flow IDs mean nothing to a newer capture. Skip only the
             // trace records: the permit and group releases below must always run.
-            bool trace_current = blood_trace_generation() == trace_gen;
+            bool trace_current = trace_gen != 0uLL && blood_trace_generation() == trace_gen;
             uint64_t end_ts_ns = 0uLL;
             if (done.status == MTLCommandBufferStatusCompleted) {
                 CFTimeInterval gs = done.GPUStartTime;
@@ -7327,7 +7327,7 @@ uint64_t ui_metal_render_frame(
                     if (sp) os_signpost_event_emit(sp, spid, "ui.metal.present", "presented_ns=%llu sub=%llu frame=%llu",
                                                    (unsigned long long)pt_ns, (unsigned long long)trace_psubmission_id,
                                                    (unsigned long long)trace_pframe_id);
-                    if (trace_pflow_id != 0uLL && blood_trace_generation() == trace_gen) {
+                    if (trace_pflow_id != 0uLL && trace_gen != 0uLL && blood_trace_generation() == trace_gen) {
                         ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
                     }
                 }

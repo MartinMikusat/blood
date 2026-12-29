@@ -1,5 +1,7 @@
-/// Offline conversion of little-endian BTR1 captures to completed OTLP spans.
+/// Offline conversion of little-endian BTR1 and BTRM captures to completed OTLP spans.
 namespace otel;
+
+pub const BTR_MAX_SPANS_CAP: u64 = 1_048_576u64;
 
 /// Selection runs before the span limit. When more than `max_spans` records are
 /// selected, the newest by `(start_ns, seq)` are kept, so a crash capture retains
@@ -10,6 +12,7 @@ pub struct BtrExportConfig {
     pub scope_version: str = "1",
     pub include_auto: bool = true,
     pub include_manual: bool = true,
+    /// Clamped to 1,048,576 spans. Excess selected records count toward dropped_spans.
     pub max_spans: u64 = 4096u64,
 }
 
@@ -59,12 +62,11 @@ priv struct BtrRecord {
 priv struct BtrIndex {
     priv sites: Map<u32, BtrSite>,
     priv catalog: Vec<BtrSite> = [],
-    priv records: Vec<std.Reverse<BtrRecord>> = [],
     priv total_enabled: u64 = 0,
     priv loss: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64],
 }
 
-priv fn read_sites(data: [u8], image: [u8], auto: bool, mut index: BtrIndex) fails { BtrDecodeError } {
+priv fn read_sites(data: [u8], image: [u8], auto: bool, mapped: bool, mut index: BtrIndex) fails { BtrDecodeError } {
     let prefix = if auto { 16u64 } else { 0u64 }
     let width = if auto { 12u64 } else { 8u64 }
     let at = prefix + 8u64
@@ -72,7 +74,7 @@ priv fn read_sites(data: [u8], image: [u8], auto: bool, mut index: BtrIndex) fai
     for i in 0..prefix {
         if data[i] != image[i] { fail BtrDecodeError.ImageIdMismatch }
     }
-    let count = std.bytes.load_u32_le(data, prefix).to_u64()
+    let count = if mapped { std.bytes.load_u64_le(data, prefix) } else { std.bytes.load_u32_le(data, prefix).to_u64() }
     if count > (data.len() - at) / width { fail BtrDecodeError.CountOverflow }
     for _i in 0..count {
         if width > data.len() - at { fail BtrDecodeError.Truncated }
@@ -151,9 +153,68 @@ priv fn check_rows(size: u64, count: u64, stride: u64) fails { BtrDecodeError } 
     if count * stride != size { fail BtrDecodeError.BadSection }
 }
 
-priv fn read_sections(bytes: [u8], config: BtrExportConfig) -> BtrIndex fails { BtrDecodeError } {
-    let index = BtrIndex { sites: Map.new<u32, BtrSite>() }
-    let newest: std.BinaryHeap<std.Reverse<BtrRecord>> = std.BinaryHeap.new()
+priv struct BtrRing {
+    priv base: u64,
+    priv tid: u64,
+    priv ring_idx: u64,
+    priv auto: bool,
+    priv count: u64,
+    priv capacity: Option<u64> = .None,
+}
+
+// Packed sections contain count rows. Mapped rings use count as the high-water
+// mark, so iterate by retained length to avoid incrementing a maximum sequence.
+priv fn read_ring(
+    bytes: [u8], ring: BtrRing, config: BtrExportConfig, mut index: BtrIndex,
+    mut newest: std.BinaryHeap<std.Reverse<BtrRecord>>,
+) fails { BtrDecodeError } {
+    let cap = if config.max_spans > BTR_MAX_SPANS_CAP { BTR_MAX_SPANS_CAP } else { config.max_spans }
+    let auto = ring.auto
+    let enabled = if auto { config.include_auto } else { config.include_manual }
+    let stride = if auto { 32u64 } else { 64u64 }
+    let skipped = 0u64
+    if ring.capacity is .Some(size) && ring.count > size {
+        skipped = ring.count - size
+        index.loss[1] = index.loss[1].saturating_add(skipped)
+    }
+    for i in 0..(ring.count - skipped) {
+        let slot = if ring.capacity is .Some(size) { (skipped + i) & (size - 1u64) } else { i }
+        let offset = ring.base + slot * stride
+        let seq = std.bytes.load_u64_le(bytes, offset)
+        if ring.capacity is .Some {
+            let expected = skipped + i + 1u64
+            if seq != expected {
+                let loss = if seq > expected { 1u64 } else { 2u64 }
+                index.loss[loss] = index.loss[loss].saturating_add(1u64)
+                continue
+            }
+        }
+        let tag = bytes[offset + 29u64]
+        if (auto && tag != 1u8) || (!auto && (tag < 2u8 || tag > 8u8)) {
+            fail BtrDecodeError.BadSection
+        }
+        if !enabled { continue }
+        index.total_enabled += 1u64
+        if cap == 0u64 { continue }
+        let record = BtrRecord {
+            start_ns: std.bytes.load_u64_le(bytes, offset + 8u64),
+            seq, offset, tid: ring.tid, ring_idx: ring.ring_idx,
+            dur_ns: std.bytes.load_u64_le(bytes, offset + 16u64),
+            depth: std.bytes.load_u16_le(bytes, offset + 30u64),
+            auto,
+        }
+        if newest.len() < cap {
+            newest.push(std.Reverse.new(record))
+        } else if newest.peek_view() is .Some(oldest) && record > oldest.value {
+            let _ = newest.replace_top(std.Reverse.new(record))
+        }
+    }
+}
+
+priv fn read_sections(
+    bytes: [u8], config: BtrExportConfig, mut index: BtrIndex,
+    mut newest: std.BinaryHeap<std.Reverse<BtrRecord>>,
+) fails { BtrDecodeError } {
     let ring_idx = 0u64
     let sections = std.bytes.load_u32_le(bytes, 80).to_u64()
     let at = 96u64
@@ -165,7 +226,7 @@ priv fn read_sections(bytes: [u8], config: BtrExportConfig) -> BtrIndex fails { 
         if size > bytes.len() - at { fail BtrDecodeError.Truncated }
         let data = bytes[at..at + size]
         if kind == 1u32 || kind == 2u32 {
-            read_sites(data, bytes[56u64..72u64], kind == 2u32, mut index)?
+            read_sites(data, bytes[56u64..72u64], kind == 2u32, false, mut index)?
         } else if kind == 3u32 {
             if size < 8u64 { fail BtrDecodeError.BadSection }
             check_rows(size - 8u64, std.bytes.load_u32_le(data, 0).to_u64(), 64)?
@@ -176,29 +237,8 @@ priv fn read_sections(bytes: [u8], config: BtrExportConfig) -> BtrIndex fails { 
             let tid = std.bytes.load_u64_le(data, 0)
             let count = std.bytes.load_u64_le(data, 8)
             check_rows(size - 16u64, count, stride)?
-            let enabled = if auto { config.include_auto } else { config.include_manual }
-            if enabled { index.total_enabled += count }
-            for i in 0..count {
-                let row = 16u64 + i * stride
-                let tag = data[row + 29u64]
-                if (auto && tag != 1u8) || (!auto && (tag < 2u8 || tag > 8u8)) {
-                    fail BtrDecodeError.BadSection
-                }
-                if !enabled || config.max_spans == 0u64 { continue }
-                let record = BtrRecord {
-                    start_ns: std.bytes.load_u64_le(data, row + 8u64),
-                    seq: std.bytes.load_u64_le(data, row),
-                    offset: at + row, tid, ring_idx,
-                    dur_ns: std.bytes.load_u64_le(data, row + 16u64),
-                    depth: std.bytes.load_u16_le(data, row + 30u64),
-                    auto,
-                }
-                if newest.len() < config.max_spans {
-                    newest.push(std.Reverse.new(record))
-                } else if newest.peek_view() is .Some(oldest) && record > oldest.value {
-                    let _ = newest.replace_top(std.Reverse.new(record))
-                }
-            }
+            let ring = BtrRing { base: at + 16u64, tid, ring_idx, auto, count }
+            read_ring(bytes, ring, config, mut index, mut newest)?
             // Count empty and disabled rings too, so filtering never changes IDs.
             ring_idx += 1u64
         } else if kind == 6u32 {
@@ -211,10 +251,86 @@ priv fn read_sections(bytes: [u8], config: BtrExportConfig) -> BtrIndex fails { 
         at += size
     }
     if at != bytes.len() { fail BtrDecodeError.BadSection }
-    index.records = newest.into_sorted_vec()
-    index.records.reverse()
-    move index
 }
+
+// === Section: Live mapped captures (btrm) ===
+
+priv fn btrm_capacity(size: u64) -> bool {
+    size > 0u64 && size <= 65_536u64 && (size & (size - 1u64)) == 0u64
+}
+
+priv fn btrm_sites(bytes: [u8], base: u64, mut index: BtrIndex) fails { BtrDecodeError } {
+    // Reservations can leave holes even before the published site count.
+    for k in 0..1024u64 {
+        let at = base + k * 128u64
+        if std.bytes.load_u64_le(bytes, at) != 1u64 { continue }
+        let id = std.bytes.load_u32_le(bytes, at + 8u64)
+        let n = std.bytes.load_u16_le(bytes, at + 12u64).to_u64()
+        let m = std.bytes.load_u16_le(bytes, at + 14u64).to_u64()
+        if id.to_u64() != k + 1u64 || n > 64u64 || m > 48u64 { fail BtrDecodeError.BadSection }
+        let name = std.text.from_utf8_slice(bytes[at + 16u64..at + 16u64 + n]) catch {
+            std.Malformed => fail BtrDecodeError.BadUtf8
+        }
+        let source = std.text.from_utf8_slice(bytes[at + 80u64..at + 80u64 + m]) catch {
+            std.Malformed => fail BtrDecodeError.BadUtf8
+        }
+        index.sites.insert(id, BtrSite { id, name: move name, source: move source, line: 0 })
+    }
+}
+
+priv fn read_btrm(
+    bytes: [u8], config: BtrExportConfig, mut index: BtrIndex,
+    mut newest: std.BinaryHeap<std.Reverse<BtrRecord>>,
+) fails { BtrDecodeError } {
+    let max_threads = std.bytes.load_u64_le(bytes, 80)
+    let manual_cap = std.bytes.load_u64_le(bytes, 88)
+    let auto_cap = std.bytes.load_u64_le(bytes, 96)
+    let catalog_bytes = std.bytes.load_u64_le(bytes, 112)
+    let thread_count = std.bytes.load_u64_le(bytes, 120)
+    let sites = std.bytes.load_u64_le(bytes, 168)
+    let catalog = std.bytes.load_u64_le(bytes, 176)
+    let catalog_cap = std.bytes.load_u64_le(bytes, 184)
+    let threads = std.bytes.load_u64_le(bytes, 192)
+    let stride = std.bytes.load_u64_le(bytes, 200)
+    if max_threads == 0u64 || max_threads > 256u64 { fail BtrDecodeError.CountOverflow }
+    if !btrm_capacity(manual_cap) || !btrm_capacity(auto_cap) { fail BtrDecodeError.BadSection }
+    if sites > bytes.len() || 131_072u64 > bytes.len() - sites { fail BtrDecodeError.Truncated }
+    if catalog > bytes.len() || catalog_cap > bytes.len() - catalog { fail BtrDecodeError.Truncated }
+    if sites < 4096u64 || catalog < sites + 131_072u64 || threads < catalog + catalog_cap ||
+        catalog_bytes > catalog_cap || catalog_cap > 524_288u64 {
+        fail BtrDecodeError.BadSection
+    }
+    let auto_offset = 4096u64 + manual_cap * 64u64
+    if stride < auto_offset + auto_cap * 32u64 { fail BtrDecodeError.BadSection }
+    if threads > bytes.len() || stride > (bytes.len() - threads) / max_threads {
+        fail BtrDecodeError.Truncated
+    }
+    btrm_sites(bytes, sites, mut index)?
+    if catalog_bytes > 0u64 {
+        read_sites(bytes[catalog..catalog + catalog_bytes], bytes[56u64..72u64], true, true, mut index)?
+    }
+    // The recorder includes dropped threads in incomplete records.
+    for i in 0..5u64 { index.loss[i] = std.bytes.load_u64_le(bytes, 128u64 + i * 8u64) }
+    let count = if thread_count < max_threads { thread_count } else { max_threads }
+    for i in 0..count {
+        let slot = threads + i * stride
+        let tid = std.bytes.load_u64_le(bytes, slot)
+        index.loss[0] = index.loss[0].saturating_add(std.bytes.load_u64_le(bytes, slot + 32u64))
+        index.loss[3] = index.loss[3].saturating_add(std.bytes.load_u64_le(bytes, slot + 40u64))
+        let manual = BtrRing {
+            base: slot + 4096u64, tid, ring_idx: i * 2u64, auto: false,
+            count: std.bytes.load_u64_le(bytes, slot + 16u64), capacity: .Some(manual_cap),
+        }
+        let auto = BtrRing {
+            base: slot + auto_offset, tid, ring_idx: i * 2u64 + 1u64, auto: true,
+            count: std.bytes.load_u64_le(bytes, slot + 24u64), capacity: .Some(auto_cap),
+        }
+        read_ring(bytes, manual, config, mut index, mut newest)?
+        read_ring(bytes, auto, config, mut index, mut newest)?
+    }
+}
+
+// === Section: OTLP conversion (record) ===
 
 // OTLP has only signed integers. Preserve larger unsigned values as decimal text.
 priv fn unsigned_attribute(key: str, value: u64) -> Attribute {
@@ -295,56 +411,54 @@ priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, co
     }
 }
 
-// Walk each ring in reverse exit order. Each depth's chain then lists candidate
-// parents in increasing exit sequence, even when timestamps are identical.
+// Stable integer passes group rings in reverse exit order. In post-order the
+// next exit one level up is the only possible parent, even for equal timestamps.
 priv fn link_parents(records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>) {
     let order: Vec<u64> = [i for i in 0..records.len() if records[i].value.auto]
-    order.sort_by(|a: u64, b: u64| -> std.Ordering {
-        let x = records[a].value
-        let y = records[b].value
-        x.ring_idx.cmp(y.ring_idx).then(y.seq.cmp(x.seq)).then(x.offset.cmp(y.offset))
-    })
-    let heads: Map<u16, u64> = Map.new()
-    let next = Vec.filled<Option<u64>>(records.len(), .None)
-    let ring_idx = 0u64
+    order.sort_by_key(|i: u64| -> u64 { std.u64.MAX - records[i].value.seq })
+    order.sort_by_key(|i: u64| -> u64 { records[i].value.ring_idx })
+    let frames: Vec<Option<u64>> = []
     for i in order {
         let child = records[i].value
-        if child.ring_idx != ring_idx {
-            heads.clear()
-            ring_idx = child.ring_idx
-        }
-        if child.depth > 0u16 {
+        let depth = child.depth.to_u64()
+        while frames.len() <= depth { frames.push(.None) }
+        if depth > 0u64 && frames[depth - 1u64] is .Some(p) {
+            let parent = records[p].value
             let end = child.start_ns.saturating_add(child.dur_ns)
-            let candidate = heads.lookup(child.depth - 1u16)
-            while candidate is .Some(p) {
-                let parent = records[p].value
-                if parent.tid == child.tid && parent.seq > child.seq &&
-                    parent.start_ns <= child.start_ns && end <= parent.start_ns.saturating_add(parent.dur_ns) {
-                    spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
-                    break
-                }
-                candidate = next[p]
+            if parent.ring_idx == child.ring_idx && parent.seq > child.seq &&
+                parent.start_ns <= child.start_ns && end <= parent.start_ns.saturating_add(parent.dur_ns) {
+                spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
             }
         }
-        next[i] = heads.lookup(child.depth)
-        heads.insert(child.depth, i)
+        frames[depth] = .Some(i)
     }
 }
 
-/// Validate the entire capture, including filtered and clipped sections, then keep the
-/// newest `config.max_spans` selected records in chronological order. Unknown section kinds
+/// Validate BTR1 or BTRM v1, including filtered and clipped sections, then keep the
+/// newest selected records up to the capped limit in chronological order. Unknown section kinds
 /// are skipped. Auto spans link to their enclosing retained span in the same ring. Point
 /// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
 pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
     if bytes.len() < 96u64 { fail BtrDecodeError.Truncated }
-    if std.bytes.load_u64_le(bytes, 0) != 0x31525442u64 { fail BtrDecodeError.BadMagic }
+    let magic = std.bytes.load_u64_le(bytes, 0)
+    let mapped = magic == 0x4d525442u64
+    if !mapped && magic != 0x31525442u64 { fail BtrDecodeError.BadMagic }
+    if mapped && bytes.len() < 4096u64 { fail BtrDecodeError.Truncated }
     if std.bytes.load_u32_le(bytes, 8) != 1u32 { fail BtrDecodeError.BadVersion }
-    if std.bytes.load_u32_le(bytes, 84) != 96u32 { fail BtrDecodeError.BadHeaderBytes }
+    if !mapped && std.bytes.load_u32_le(bytes, 84) != 96u32 { fail BtrDecodeError.BadHeaderBytes }
     let freq = std.bytes.load_u64_le(bytes, 24)
     if freq != 0u64 && freq != 1_000_000_000u64 { fail BtrDecodeError.BadClockFreq }
-    let index = read_sections(bytes, config)?
+    let index = BtrIndex { sites: Map.new<u32, BtrSite>() }
+    let newest: std.BinaryHeap<std.Reverse<BtrRecord>> = std.BinaryHeap.new()
+    if mapped {
+        read_btrm(bytes, config, mut index, mut newest)?
+    } else {
+        read_sections(bytes, config, mut index, mut newest)?
+    }
+    let sorted = newest.into_sorted_vec()
+    sorted.reverse()
     let catalog = catalog_sites(index.catalog)
-    let records = index.records.view_of()
+    let records = sorted.view_of()
     let dropped = index.total_enabled - records.len()
     let spans: Vec<SpanData> = []
     for entry in records {

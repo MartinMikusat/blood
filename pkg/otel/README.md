@@ -41,7 +41,7 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
   - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`, and `SeverityNumber.from_level` maps `std.log.Level` to its base OTLP severity. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
   - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
 - **Blood trace captures (`btr_bridge.blood`)**:
-  - `btr_to_otel(bytes, BtrExportConfig {})` converts a `.btr` v1 capture to a `BtrExport` (`resource`, `spans`, `dropped_spans`, `total_loss`) offline with `needs {}`. Pass its resource and spans to any trace encoder.
+  - `btr_to_otel(bytes, BtrExportConfig {})` converts `.btr` v1 and live pre-mapped `.btrm` v1 captures (including after SIGKILL) to a `BtrExport` (`resource`, `spans`, `dropped_spans`, `total_loss`) offline with `needs {}`. Pass its resource and spans to any trace encoder.
   - The whole capture is validated, even sections excluded by `include_auto`, `include_manual` or `max_spans`. Bad input fails with a typed `BtrDecodeError`. Unknown section kinds are skipped, and the header clock must be in nanoseconds.
   - `max_spans` (default 4096) keeps the newest records, output is chronological, and `dropped_spans` counts the rest.
   - Functions merged by safe ICF show up to three names and files joined with ` / `, plus ` (+N)`.

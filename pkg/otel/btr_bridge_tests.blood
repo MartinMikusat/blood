@@ -1,4 +1,4 @@
-/// Synthetic BTR1 captures independent of the runtime recorder and compiler.
+/// Synthetic BTR1 and BTRM captures independent of the runtime recorder and compiler.
 namespace otel;
 
 priv fn push_section(mut out: std.bytes.Bytes, kind: u32, size: u64) {
@@ -346,6 +346,28 @@ test "BTR1 links a zero-duration child to the first enclosing frame that exits a
     assert spans[1].parent_span_id == .Some(spans[2].context.span.span_id)
 }
 
+test "BTR1 links flat siblings by exit order and leaves earlier orphans unlinked" {
+    let rows: Vec<AutoRow> = []
+    for i in 0..500u64 {
+        rows.push(AutoRow { tid: 1, seq: i + 1u64, start_ns: 90, dur_ns: 0, depth: 1 })
+    }
+    for i in 0..500u64 {
+        let seq = 501u64 + i * 2u64
+        rows.push(AutoRow { tid: 1, seq, start_ns: 100, dur_ns: 0, depth: 1 })
+        rows.push(AutoRow { tid: 1, seq: seq + 1u64, start_ns: 100, dur_ns: 0, depth: 0 })
+    }
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: std.u64.MAX })?.spans
+    assert spans.len() == 1500u64
+    for i in 0..500u64 {
+        assert spans[i].parent_span_id is .None
+        let child = 500u64 + i * 2u64
+        assert spans[child].parent_span_id == .Some(spans[child + 1u64].context.span.span_id)
+        assert spans[child + 1u64].parent_span_id is .None
+    }
+}
+
 test "BTR1 shares a nonzero fallback trace ID for zero capture and flow metadata" {
     let rows: Vec<AutoRow> = [
         AutoRow { tid: 1, seq: 1, start_ns: 100, dur_ns: 1, depth: 0 },
@@ -458,4 +480,133 @@ test "BTR1 rejects corrupt headers, payloads, counts and strings with typed erro
     expect_capture_error(capture.view_of(), .Truncated)
     let whole = sample_capture()
     expect_capture_error(whole.view_of()[0u64..whole.len() - 1u64], .Truncated)
+}
+
+// === Section: Live mapped captures (mapped_capture) ===
+
+priv fn mapped_capture() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let catalog = 135_168u64
+    let thread = catalog + 64u64
+    let site = 4096u64 + 6u64 * 128u64
+    for _i in 0..(site / 8u64) { out.push_u64_le(0) }
+    out.put_u64_le(0, 0x4d525442)
+    out.put_u32_le(8, 1)
+    out.put_u32_le(12, 4)
+    out.put_u64_le(16, 1)
+    out.put_u64_le(24, 1_000_000_000)
+    out.put_u64_le(32, 1000)
+    out.put_u64_le(40, 9000)
+    out.put_u64_le(48, 123)
+    out.put_u64_le(56, 42)
+    out.put_u64_le(80, 1)
+    out.put_u64_le(88, 4)
+    out.put_u64_le(96, 2)
+    out.put_u64_le(104, 1)
+    out.put_u64_le(112, 45)
+    out.put_u64_le(120, 1)
+    for i in 0..5u64 { out.put_u64_le(128u64 + i * 8u64, i + 1u64) }
+    out.put_u64_le(168, 4096)
+    out.put_u64_le(176, catalog)
+    out.put_u64_le(184, 64)
+    out.put_u64_le(192, thread)
+    out.put_u64_le(200, 4416)
+    // Only the seventh slot is published.
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    while out.len() < site + 80u64 { out.push_byte(0) }
+    out.push_str("main")
+    out.push_u32_le(0)
+    while out.len() < catalog { out.push_u64_le(0) }
+    out.push_u64_le(42)
+    out.push_u64_le(0)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u32_le(23)
+    out.push_u16_le(4)
+    out.push_u16_le(5)
+    out.push_str("betab.src")
+    while out.len() < thread { out.push_byte(0) }
+    out.push_u64_le(11)
+    out.push_u64_le(1)
+    out.push_u64_le(6)
+    out.push_u64_le(2)
+    out.push_u64_le(6)
+    out.push_u64_le(7)
+    while out.len() < thread + 4096u64 { out.push_u64_le(0) }
+    // Sequences 1 and 2 wrapped out, 3 was overwritten and 4 never committed.
+    push_record(mut out, 5, 2, 0, 0)
+    push_record(mut out, 6, 2, 0, 0)
+    push_record(mut out, 7, 2, 0, 0)
+    push_record(mut out, 0, 2, 0, 0)
+    let auto = out.len()
+    push_record(mut out, 1, 1, 0, 0)
+    push_record(mut out, 2, 1, 0, 0)
+    out.put_u16_le(auto + 30u64, 1)
+    out.put_u64_le(auto + 40u64, 1000)
+    out.put_u64_le(auto + 48u64, 100)
+    out.into_vec()
+}
+
+test "BTRM recovers committed spans and loss through OTLP JSON and protobuf" {
+    let capture = mapped_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 4u64
+    assert exp.spans[0].name == "beta"
+    assert exp.spans[0].attributes.contains(Attribute.str("blood.trace.file", "b.src"))
+    assert exp.spans[1].parent_span_id == .Some(exp.spans[0].context.span.span_id)
+    assert exp.spans[2].name == "work"
+    assert exp.spans[2].attributes.contains(Attribute.str("blood.trace.category", "main"))
+    assert exp.spans[3].start_time_unix_nano == 9060u64
+    assert exp.dropped_spans == 0u64
+    assert exp.total_loss == 32u64
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.suppressed", 7))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.overwritten", 5))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.incomplete", 4))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.shadow_overflows", 11))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.dropped_sites", 5))
+    let json = encode_spans_json(exp.resource, exp.spans.view_of())
+    let doc = std.json.Doc.parse(json)?
+    assert json_span_count(doc) == .Some(4u64)
+    assert json.contains("\"name\":\"beta\"")
+    assert json.contains("\"name\":\"work\"")
+    let wire = encode_spans_proto(exp.resource, exp.spans.view_of())
+    let decoded = decode_export_trace_request(wire.view_of())?
+    assert decoded.resource_spans[0].resource == exp.resource
+    assert decoded.resource_spans[0].scope_spans[0].spans == exp.spans
+    let limited = btr_to_otel(capture.view_of(), BtrExportConfig { include_manual: false, max_spans: 1 })?
+    assert limited.total_loss == exp.total_loss
+    assert limited.dropped_spans == 1u64
+    assert limited.spans[0].context.span.span_id == exp.spans[1].context.span.span_id
+    assert limited.spans[0].parent_span_id is .None
+}
+
+test "BTRM bounds sections and rejects malformed capacities and catalog metadata" {
+    let capture = mapped_capture()
+    expect_capture_error(capture.view_of()[0u64..4095u64], .Truncated)
+    expect_capture_error(capture.view_of()[0u64..capture.len() - 1u64], .Truncated)
+    capture.put_u64_le(88, 3)
+    expect_capture_error(capture.view_of(), .BadSection)
+    capture.put_u64_le(88, 4)
+    capture.put_u64_le(56, 43)
+    expect_capture_error(capture.view_of(), .ImageIdMismatch)
+    capture.put_u64_le(56, 42)
+    capture.put_u64_le(135_184, 4_294_967_297)
+    expect_capture_error(capture.view_of(), .CountOverflow)
+    capture.put_u64_le(200, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .Truncated)
+    capture.put_u64_le(168, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .Truncated)
+}
+
+test "BTRM bounds maximum high water marks and saturates recorder loss" {
+    let capture = mapped_capture()
+    capture.put_u64_le(120, std.u64.MAX)
+    capture.put_u64_le(135_248, std.u64.MAX)
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.total_loss == std.u64.MAX
+    assert exp.spans.len() == 2u64
 }
