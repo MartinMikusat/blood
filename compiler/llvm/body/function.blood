@@ -199,29 +199,56 @@ pub fn trace_instrument_eligible(f: BirFunction, fn_sym: str, target: LlvmTarget
     weight >= LEAF_TIER2_MAX_WOPS || ((weight >= 48 || f.inline_never) && leaf_has_loop(f))
 }
 
-/// Insert the descriptor-retention inline-asm tether after any leading entry-block `phi` and
-/// `alloca` instructions so PHIs remain grouped at the top of the block and LLVM stack coloring
-/// keeps static allocas in the entry prologue.
-priv fn insert_trace_tether(body: str, sym: str) -> str {
-    let n = body.len()
-    if n == 0u64 || body == "}\n" { return body.clone() }
-    let tether = "  call void asm sideeffect \"\", \"r\"(ptr $sym)\n"
-    let pos: u64 = 0u64
-    while pos < n {
-        let line_end = pos
-        while line_end < n && body.byte(line_end) != '\n' {
-            line_end = line_end + 1u64
+priv fn push_rewritten_entry_phi(mut out: str, line: view str) {
+    let at = 0u64
+    while at < line.len() {
+        let hit = try { line.find_from("%entry_alloca", at)? } catch { NotFound {} => break }
+        let after = hit + 13u64
+        let next = if after < line.len() { line.byte(after) } else { 0u8 }
+        if next == 93u8 || (next == 32u8 && after + 1u64 < line.len() && line.byte(after + 1u64) == 93u8) {
+            out.push(line[at..hit])
+            out.push("%__tr_body")
+            at = after
+        } else {
+            out.push(line[at..after])
+            at = after
         }
-        let line = body[pos..line_end]
-        let is_prefix = line.contains(" = phi ") || line.contains(" = alloca ")
-        if !is_prefix { break }
-        pos = if line_end < n { line_end + 1u64 } else { n }
     }
-    if pos == 0u64 { return "$tether$body" }
+    out.push(line[at..line.len()])
+}
+
+/// ENTRY_ANCHOR and the typed stack cells precede this body. Splitting the
+/// prologue moves all outgoing edges of entry_alloca to __tr_body.
+priv fn insert_trace_guards(body: str, sym: str, cold: u64) -> str {
     let out = ""
-    out.push(body[0u64..pos])
-    out.push(tether)
-    out.push(body[pos..n])
+    let pos = 0u64
+    let exits = 0u64
+    let prologue = true
+    while pos < body.len() {
+        let end = try { body.find_from("\n", pos)? } catch { NotFound {} => body.len() }
+        let line = body[pos..end]
+        let phi = line.contains(" = phi ")
+        if prologue && !phi && !line.contains(" = alloca ") {
+            prologue = false
+            let desc = trace_descriptor_symbol(sym)
+            out.push("  %__tr_s = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
+            out.push("  %__tr_on = icmp ne i64 %__tr_s, 1\n")
+            out.push("  br i1 %__tr_on, label %__tr_en, label %__tr_body, !prof !$cold\n__tr_en:\n")
+            out.push("  call preserve_mostcc void @__blood_trace_enter(ptr $sym, ptr $desc)\n")
+            out.push("  br label %__tr_body\n__tr_body:\n")
+        }
+        if line.starts_with("  ret ") {
+            out.push("  br i1 %__tr_on, label %__tr_ex_$exits, label %__tr_ret_$exits, !prof !$cold\n__tr_ex_$exits:\n")
+            out.push("  call preserve_mostcc void @__blood_trace_exit(ptr $sym)\n")
+            out.push("  br label %__tr_ret_$exits\n__tr_ret_$exits:\n")
+            exits += 1
+        }
+        if phi && line.contains("%entry_alloca") {
+            push_rewritten_entry_phi(mut out, line)
+        } else { out.push(line) }
+        if end < body.len() { out.push("\n") }
+        pos = end + 1
+    }
     out
 }
 
@@ -231,9 +258,8 @@ priv fn instrument_trace_body(mut e: Emit, mut row: EmitRow, f: BirFunction, tar
     let prev = std.mem.replace<RowDef>(mut row.def, RowDef.Text)
     if move prev is RowDef.Fn { def: d } {
         if !d.cold && !(d.linkage is IrLinkage.AvailableExternally) {
-            d.attrs.push("\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\" \"instrument-function-exit-inlined\"=\"__cyg_profile_func_exit\" ")
-            let sym = trace_descriptor_symbol(d.sym)
-            d.body = insert_trace_tether(d.body, sym)
+            let cold = shared_node(mut e.md, "!{!\"branch_weights\", i32 1, i32 100000}")
+            d.body = insert_trace_guards(d.body, d.sym, cold)
             e.trace_descs.push(d.sym.clone())
         }
         row.def = RowDef.Fn { def: d }

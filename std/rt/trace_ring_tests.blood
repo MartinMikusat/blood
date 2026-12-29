@@ -1216,14 +1216,27 @@ test "trace global and thread layouts have unique aligned fields" {
         TG_SPARES, 2048,
     ]
     trace_test_assert_layout(global[0..78], TG_BYTES)
-    let thread: [u64; 50] = [
+    // Recording reads the hot words, so no counter or lock may share or neighbor their line.
+    let hot = [TG_MIN, TG_OFF, TG_TEXT_LOAD, TG_CATALOG_START, TG_CATALOG_END, TG_GEN, TG_LIVE_BASE]
+    let written = [
+        TG_FLOW, TG_DROPPED, TG_BUSY, TG_COUNT, TG_RETIRED_OVERWRITTEN, TG_RETIRED_SUPPRESSED,
+        TG_RETIRED_OVERFLOW, TG_DROPPED_THREADS, TG_REGISTRY, TG_LAST_HITCH_DUMP_NS,
+        TG_HITCH_WARNINGS, TG_HITCH_DUMPS, TG_REG_SEQ, TG_LIVE_RETIRED,
+    ]
+    assert TG_HOT % 128 == 0 && TG_HOT + 128 <= TG_PATH
+    for h in hot {
+        assert h >= TG_HOT && h + 8 <= TG_HOT + 128
+        for w in written { assert w + 128 <= h || h + 128 <= w }
+    }
+    let thread: [u64; 52] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
         TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
         TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8, TT_SUPPRESSED_PTR, 8,
-        TT_OVERFLOW_PTR, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144, TT_COPY, 524288,
+        TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
+        TT_COPY, 524288,
     ]
-    trace_test_assert_layout(thread[0..50], TT_BYTES)
+    trace_test_assert_layout(thread[0..52], TT_BYTES)
     // Registration zeroes everything below `TT_STATS`, so the cursors must stay there.
     assert TT_REG_GEN < TT_STATS && TT_MANUAL_NEXT < TT_STATS && TT_AUTO_NEXT < TT_STATS
     assert BTRM_CATALOG_OFF == 135_168
@@ -1235,6 +1248,93 @@ test "trace global and thread layouts have unique aligned fields" {
     assert TRACE_HEADER_FLAG_HITCH == 2u32
     assert TRACE_HEADER_FLAG_AUTO_CATALOG == 4u32
     assert TRACE_HEADER_FLAG_CATALOG_TRUNCATED == 8u32
+}
+
+priv fn trace_test_live_open(c_path: str) -> u64 {
+    let (p, _, _) = rt_str_parts(c_path)
+    trace_live_open(p)
+}
+
+priv fn trace_test_live_discard(live: u64, c_path: str) {
+    let (p, _, _) = rt_str_parts(c_path)
+    trace_live_discard(live, p)
+}
+
+test "live btrm preallocation yields a full zeroed file" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/fill.btrm"
+        let c_path = "${path}\0"
+        let live = trace_test_live_open(c_path)
+        assert live != 0
+        let bytes = std.sys.Fs.read(path)?
+        let dirty = 0u64
+        for b in bytes { if b != 0u8 { dirty = dirty + 1 } }
+        // Shared stores must reach the file at both ends of the mapping.
+        rt_store_u64(live, 0, 0x1122_3344)
+        rt_store_u64(live, BTRM_FILE_BYTES - 8, 0x5566_7788)
+        let after = std.sys.Fs.read(path)?
+        trace_test_live_discard(live, c_path)
+        assert bytes.len() == 3_145_728
+        assert dirty == 0
+        assert after.len() == 3_145_728
+        assert trace_test_rd64(after, 0) == 0x1122_3344
+        assert trace_test_rd64(after, BTRM_FILE_BYTES - 8) == 0x5566_7788
+    }
+}
+
+test "seqlock snapshots racing a wrapping writer accept no torn record" {
+    if std.os.target_os() >= 2 { return }
+    let t = trace_map(TT_BYTES)
+    assert t != 0
+    trace_route(t, 0)
+    // A tiny ring keeps the writer lapping the reader inside single slots.
+    rt_store_u64(t, TT_MANUAL_CAP, 4)
+    let spawned = false
+    let joined = false
+    let accepted = 0u64
+    let torn = 0u64
+    let final_count = 0u64
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live } {
+            match std.sys.Thread.spawn(t, { move ring =>
+                for i: u64 in 1..400_001 {
+                    trace_publish(ring, i, i * 3, 7, TRACE_REC_INSTANT, TRACE_FLAG_NONE, 0, i * 5, i * 7, i * 11, i * 13)
+                }
+                true
+            }) {
+                .Ok(h) => {
+                    spawned = true
+                    loop {
+                        let hw = std.rt.atomic_load_at<u64>(t + TT_MANUAL_HW, .Acquire)
+                        let n = trace_snapshot_ring(t, hw, t + TT_MANUAL, t + TT_COPY, 4, 64)
+                        for r: u64 in 0..n {
+                            let rec = t + TT_COPY + r * 64
+                            let seq = rt_load_u64(rec, 0)
+                            let same = rt_load_u64(rec, 8) == seq && rt_load_u64(rec, 16) == seq * 3
+                                && rt_load_u64(rec, 32) == seq * 5 && rt_load_u64(rec, 40) == seq * 7
+                                && rt_load_u64(rec, 48) == seq * 11 && rt_load_u64(rec, 56) == seq * 13
+                            if !same { torn = torn + 1 }
+                        }
+                        accepted = accepted + n
+                        if hw == 400_000 {
+                            final_count = n
+                            break
+                        }
+                    }
+                    joined = std.sys.Thread.join(move h)
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    let _ = provide { RtSys } { RtSys.munmap(t, TT_BYTES) }
+    assert spawned && joined
+    assert torn == 0
+    // Once the writer is done, the whole ring is readable.
+    assert final_count == 4 && accepted >= 4
 }
 
 test "live btrm capture is on disk without any flush" {

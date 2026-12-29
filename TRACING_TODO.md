@@ -38,26 +38,24 @@
 
 ### P0 — Hot-Path & Startup Performance (Target: OFF <= 1–2%, Active <= 5–10%, `.btrm` startup < 1 ms)
 
-- [ ] **T1: Dedicated Steady-State Microbenchmark & Overhead Regression Gate**
-  - Add a deterministic steady-state benchmark measuring exact `ns/op` for: (a) disabled manual span, (b) active manual span (`Span.begin`/`end`, `Site.intern`), (c) active auto enter+exit suppressed vs published, (d) multi-thread contention / wrap throughput, and (e) `.btrm` open latency — separate from CLI startup/teardown.
-  - Acceptance: Repeatable before/after `ns/op` numbers and zero heap allocations on all hot paths.
+- [x] **T1: Dedicated Steady-State Microbenchmark & Overhead Regression Gate** *(Landed in Wave 12A — `bench/tracing/main.blood`, wired into `workspace.blood`)*
+  - Deterministic steady-state benchmark measuring `ns/op` + hard `allocs == 0` assertion for disabled manual span, active `.btr`/`.btrm` manual span, deadline span, flow start/end, compiler-emitted auto hooks (`OFF`, suppressed, published `.btr`/`.btrm`), and `.btrm` open+map latency.
 
-- [ ] **T2: Fast `.btrm` Physical Preallocation (`F_PREALLOCATE` / `fallocate` / 64 KiB fallback)**
-  - Replace 768 × 4 KiB `write()` syscalls in `trace_live_fill` with kernel physical preallocation (`fcntl(fd, F_PREALLOCATE, ...)` + `ftruncate` on macOS; `fallocate` on Linux; 64 KiB zero-chunk fallback if unsupported by filesystem), preserving 100% `SIGBUS`-free zero-filled physical blocks.
-  - Acceptance: `.btrm` startup overhead drops from ~10 ms to < 1 ms; all `.btrm` & `SIGKILL` tests pass under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`.
+- [x] **T2: Fast `.btrm` Physical Preallocation (`F_PREALLOCATE` / `posix_fallocate` / 16 KiB fallback)** *(Landed in Wave 12A — `std/rt/trace_ring.blood`)*
+  - Replaced 768 × 4 KiB `write()` syscalls with Darwin variadic `fcntl(fd, F_PREALLOCATE, req)` + `ftruncate`, Linux `posix_fallocate`, and 16 KiB zero-chunk fallback.
+  - Measured impact: `.btrm` open+map median dropped from **4,235 µs -> 914–1,360 µs (3.1–4.6× faster)**; `bgrep` `.btrm` overhead dropped from **+50.0% -> +19.2%**; all scrubbed runtime tests pass (42/42).
 
-- [ ] **T3: ARM64 Relaxed Per-Slot Seqlock Protocol + 128-Byte Cache-Line Isolation**
-  - Research & prove exact ARM64 memory ordering for single-writer overwrite rings (C11/LLVM atomic seqlock semantics: `.Relaxed` payload stores bounded by `.Release` fence/stores vs reader `.Acquire` fence/loads).
-  - Pad `TraceGlobal` (separate read-mostly `TG_OFF`/`TG_MIN`/`TG_TEXT_LOAD` from write-hot `TG_FLOW`/`TG_BUSY`/`TG_HITCH_*` by 128 B Apple Silicon cache lines) and cache `text_base` + `min_dur_ns` on thread-private `TraceThread`.
-  - Eliminate `trace_guard`/`trace_leave` on the non-reentrant `t >= 4096` fast path of `rt_trace_auto_enter` and `rt_trace_auto_exit`.
-  - Acceptance: Measurable drop in active `ns/call` (target <= 55 ns published, <= 40 ns suppressed), zero torn records under high-contention ARM64 stress.
+- [~] **T3: ARM64 Relaxed Per-Slot Seqlock Protocol + 128-Byte Cache-Line Isolation** *(Phase 1 landed in Wave 12A; Phase 2 in Wave 12B)*
+  - Phase 1: 128-byte-aligned read-mostly `TG_*` block isolated from write-hot counters, thread-private `TT_MIN_CACHE`, unguarded fast-path `rt_trace_auto_enter`/`exit`, and 400,000-record concurrent ARM64 stress test (0 torn records).
+  - Phase 2 (Wave 12B finding from ARM64 disassembly): `std.sync.fence(.Release)` emitted `dmb ish` (~18 ns stall on Apple M4), pushing `manual_span_btr` from 45 ns -> 64 ns. Replace with `dmb ish`-free C11 Release-Acquire (`stlr` on `slot=0` + payload words + `slot=seq` + `hw=seq`, reader `.Acquire` loads). Also add pre-interned `*_site` variants to `std.perf.trace` for deadline/flow/interval/counter hot loops.
 
-- [ ] **T4: Fast Disabled Hook Path & Calling Convention (`preserve_most` / Cold-Split / Direct Hook)**
-  - Independently research and benchmark on Apple M4 LLVM 23:
-    1. Does `preserve_mostcc` on `__cyg_profile_func_enter/exit` work with LLVM `EntryExitInstrumenter` and eliminate caller-saved register spills?
-    2. Can removing `noinline` on `__cyg_profile_func_enter/exit` (splitting the slow body into `@cold noinline` helpers) let LTO inline the 1-instruction `ROOT_TRACE_STATE == 1` check?
-    3. Eliminate the redundant `@__blood_trace_cat_state` `Acquire` load from the hot exit/enter path once registered (or merge into a single state word / check `ROOT_TRACE_STATE` tag bit!).
-  - Acceptance: Measurable drop in disabled (OFF) overhead across `bwc`, `bsort`, `bgrep`, and `blood` compiler.
+- [~] **T4: Fast Disabled Hook Path & Calling Convention (`preserve_mostcc` + inline guard)** *(Phase 1 landed in Wave 12A; Phase 2 in Wave 12B)*
+  - Phase 1: Replaced `EntryExitInstrumenter` (`noinline __cyg_profile_func_*` + prologue `asm sideeffect` tether) with inline single-load relaxed atomic guard + cold `!prof` branch weights (`1, 100000`) + `preserve_mostcc` `@__blood_trace_enter(ptr, ptr)` / `@__blood_trace_exit(ptr)` (`trace=v3`).
+  - Measured impact: `bgrep` OFF dropped from **+5.8% -> +0.2%**, ON `.btr` from **+27.6% -> +6.7%**; `bsort` OFF **+0.9% -> -0.5%**, ON `.btr` **+14.8% -> +4.7%**; `bwc` OFF **+5.0% -> +2.6%**, ON `.btr` **+13.8% -> +9.4%**.
+  - Phase 2 (Wave 12B findings from disassembly):
+    1. Encode OFF state in bit 0 of `ROOT_TRACE_STATE` (`1` never started, `g | 1` after `stop()`) so the inline guard lowers to a single ARM64 `tbnz` instruction and stays ~1–2 ns even after `stop()` (fixing the 23 ns `auto_hook_off` regression).
+    2. Relax `@__blood_trace_cat_state` fast-path check in `@__blood_trace_enter` (remove `ldapr` Acquire barrier per call) and drop the redundant catalog Acquire load in `@__blood_trace_exit`.
+    3. Fix directory-targeted `blood build --trace-instrument <dir>` silently dropping `trace_instrument` in `compiler/drive/session/checkout/workspace_paths.blood`.
 
 - [ ] **T5: Precision LLVM Effect Attributes & Descriptor Retention Without `asm sideeffect`**
   - Research & test Mach-O `regular,live_support` + ELF `!associated` with real `ld64` / `ld.lld` / `clang` to see if `asm sideeffect` tethers can be removed from hooked function prologues without losing dead-strip safety.
@@ -95,8 +93,12 @@
 - [ ] **T10: Offline NDJSON Export for DuckDB / `jq` Analytics (`blood profile --trace-file --ndjson PATH`)**
   - Add zero-overhead offline NDJSON renderer (matching PDF §6.1 schema: `ph`, `cat`, `name`, `ts_ns`, `dur_ns`, `tid`, `flow_id`, `hitch`, `depth`, `args`) so captures load directly into DuckDB (`read_ndjson`) and `jq`.
 
-- [ ] **T11: Independent Clock & Hardware Counter Research (Apple M4 ARM64)**
-  - Measure exact `ns/call` of `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` vs `mach_absolute_time()` vs `mrs cntvct_el0` (unordered vs `isb`) on this M4 host; document findings and decide whether opt-in fast clock or keeping `CLOCK_UPTIME_RAW` wins on accuracy vs overhead.
+- [x] **T11: Independent Clock & Hardware Counter Research (Apple M4 ARM64)** *(Completed 2026-12-29 08:08 CET)*
+  - Measured on Apple M4 (`CNTFRQ_EL0 = 1 GHz`, `mach_timebase = 125/3`):
+    - `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)`: **9.16 ns/call** (18.32 ns/pair) — *faster* than serialized `isb; mrs cntvct_el0` (**9.85 ns/call**).
+    - `mach_absolute_time()`: **5.30 ns/call** (Apple Privacy Manifest restricted API).
+    - `mrs cntvct_el0` (unordered): **0.27 ns/call** (can reorder across measured instructions).
+  - Verdict: Keep `CLOCK_UPTIME_RAW` as canonical clock (beats `isb; cntvct`, zero Privacy Manifest burden, exact `CACurrentMediaTime` / Metal `GPUStartTime` parity).
 
 - [ ] **T12: Multi-Thread Stress, TSan / Scrub Verification, and Final Whole-Branch Audit**
   - Run high-contention ARM64 ring-wrap / thread-churn / fork / `SIGKILL` stress tests under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, full 3-stage bootstrap, monorepo `blood check`, `check-examples`, lint ratchet, `kaizen --strict`, and multi-provider adversarial reviews.
@@ -105,4 +107,11 @@
 
 ## Research & Progress Log
 
-- **2026-12-29 08:02 CET:** Initialized `TRACING_TODO.md` after full 40-page review of `Low-Overhead macOS Runtime Tracing.pdf` and baseline overhead post-mortem. Starting independent research (LLVM `preserve_most` / `EntryExitInstrumenter`, ARM64 seqlock ordering, macOS `F_PREALLOCATE` / Linux `fallocate`) and Stage-1 compiler rebuild.
+- **2026-12-29 08:02 CET:** Initialized `TRACING_TODO.md` after full 40-page review of `Low-Overhead macOS Runtime Tracing.pdf` and baseline overhead post-mortem.
+- **2026-12-29 08:08 CET:** Completed independent Apple M4 clock research (T11) and verified LLVM 23 ARM64 / Linux x86_64 / Linux ARM64 inline guard + `preserve_mostcc` shrink-wrapping.
+- **2026-12-29 08:30 CET:** Landed & verified Wave 12A (T1 + T2 + T3 Phase 1 + T4 Phase 1; 42/42 scrubbed runtime tests, 10/10 LLVM trace tests, 8/8 E2E instrumentation tests, 0 new lint findings, 21/21 `kaizen --strict`):
+  - `bgrep` (10T): OFF **+5.8% -> +0.2%**, ON `.btr` **+27.6% -> +6.7%**, ON `.btrm` **+50.0% -> +19.2%**.
+  - `bsort`: OFF **+0.9% -> -0.5%**, ON `.btr` **+14.8% -> +4.7%**, ON `.btrm` **+11.6%**.
+  - `bwc`: OFF **+5.0% -> +2.6%**, ON `.btr` **+13.8% -> +9.4%**.
+  - `.btrm` open+map median: **4,235 µs -> 914–1,360 µs**.
+  - ARM64 disassembly caught 3 next-wave wins (`dmb ish` stall in `trace_publish`, bit-0 OFF tag for `stop()` -> single `tbnz`, and directory-targeted `blood build --trace-instrument <dir>` bug in `workspace_paths.blood`).

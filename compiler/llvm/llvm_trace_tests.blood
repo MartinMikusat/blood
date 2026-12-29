@@ -1,4 +1,4 @@
-/// Selective post-inline tracing, catalog records and runtime hooks.
+/// Selective inline tracing, catalog records and runtime hooks.
 namespace compiler;
 
 test "trace emitter identity is opt-in and idempotent" {
@@ -6,16 +6,16 @@ test "trace emitter identity is opt-in and idempotent" {
     let off = unit_emitter_id_trace(base, false)
     let on = unit_emitter_id_trace(base, true)
     assert off.tool_flags == base.tool_flags
-    assert on.tool_flags == "-O2;trace=v2"
+    assert on.tool_flags == "-O2;trace=v3"
     assert unit_emitter_id_trace(on, true).tool_flags == on.tool_flags
-    assert unit_emitter_id_trace(test_emitter_id(42, "")?, true).tool_flags == "trace=v2"
+    assert unit_emitter_id_trace(test_emitter_id(42, "")?, true).tool_flags == "trace=v3"
     let u = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
     u.function.blocks[0].loop_origin = .Some(0u32)
     u.function.inline_never = true
     let explicit = UnitInput { trace_instrument: false, ..u.clone() }
     let ir = emit_fn_unit(u)?
     assert emit_fn_unit(explicit)? == ir
-    assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_")
+    assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_") && !ir.contains("@__blood_trace_enter")
     let key = hash_hex(unit_input_key(u, base), 64)
     assert hash_hex(unit_input_key(u, off), 64) == key
     assert hash_hex(unit_input_key(u, on), 64) != key
@@ -33,7 +33,7 @@ test "trace drops effect promises on hooked definitions, cross-unit declarations
     assert plain.contains("memory(none)")
     leaf.trace_instrument = true
     let hooked = csa_def_line(emit_fn_unit(leaf)?, "define ", "$sym(")
-    assert hooked.contains("instrument-function-entry-inlined")
+    assert hooked.len() > 0 && !hooked.contains("instrument-function-")
 
     let caller = fixture_unit_input(w, 1, StepCount.Off, false)?
     let caller_sym = unit_sym_text(caller.self_sym.fn_sym)
@@ -117,7 +117,7 @@ test "trace skips small leaves, runtime symbols, cold, signal-safe, fork and imp
     caller.leaves = [UnitLeaf { sym, function: leaf }]
     for u in [small, cold, signal, forked, runtime, caller] {
         let ir = emit_fn_unit(u)?
-        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_")
+        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_") && !ir.contains("@__blood_trace_enter")
     }
     for name in ["@blood$$std$$rt$$worker", "@blood$$std$$perf$$trace", "@blood$$std.perf.trace", "@blood_rt_worker", "@__blood_worker", "@blood_trace_log", "@blood_restore_hook", "@blood_term_exit", "@blood_sys_write", "@blood_run_job", "@blood_win_exit", "@blood_watch_poll", "@priv.std_rt.worker"] {
         assert !trace_instrument_eligible(looped.function, name, .X86_64Linux)
@@ -135,17 +135,18 @@ test "trace hooks belong to definitions and each anchored catalog record holds f
         let ir = emit_fn_unit(u)?
         let sym = unit_sym_text(u.self_sym.fn_sym)
         let desc = "@.trace_d_${sym_ident(sym)}"
-        let found = false
-        for line in ir.split("\n") {
-            if line.starts_with("attributes #0") { assert !line.contains("instrument-function-") }
-            if line.starts_with("define ") && line.contains("$sym(") {
-                assert line.contains("\"instrument-function-entry-inlined\"=\"__cyg_profile_func_enter\"")
-                assert line.contains("\"instrument-function-exit-inlined\"=\"__cyg_profile_func_exit\"")
-                found = true
-            }
-        }
-        assert found
-        assert ir.contains("call void asm sideeffect \"\", \"r\"(ptr $desc)")
+        assert !ir.contains("instrument-function-")
+        assert !ir.contains("asm sideeffect")
+        assert std.text.count(ir, "@__blood_rt_root = external") == 1
+        assert ir.contains("declare hidden preserve_mostcc void @__blood_trace_enter(ptr, ptr) cold noinline")
+        assert ir.contains("declare hidden preserve_mostcc void @__blood_trace_exit(ptr) cold noinline")
+        assert std.text.count(ir, "load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 288) monotonic, align 8") == 1
+        assert ir.contains("%__tr_on = icmp ne i64 %__tr_s, 1")
+        assert ir.contains("!{!\"branch_weights\", i32 1, i32 100000}")
+        assert ir.contains("br i1 %__tr_on, label %__tr_en, label %__tr_body, !prof !")
+        assert ir.contains("call preserve_mostcc void @__blood_trace_enter(ptr $sym, ptr $desc)")
+        assert ir.contains("br i1 %__tr_on, label %__tr_ex_0, label %__tr_ret_0, !prof !")
+        assert ir.contains("call preserve_mostcc void @__blood_trace_exit(ptr $sym)")
         assert ir.contains("constant { i32, i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $sym to i64), i64 ptrtoint (ptr $desc to i64)) to i32)")
         assert ir.contains("demo.work\\00") && ir.contains("demo.blood\\00")
         assert !ir.contains("!associated") && !ir.contains("no_dead_strip") && !ir.contains("live_support")
@@ -170,27 +171,28 @@ test "Windows and WebAssembly omit trace attributes, descriptors and runtime hoo
     for target in ["x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm32-wasip1"] {
         let u = UnitInput { target: target.clone(), ..base.clone() }
         let ir = emit_fn_unit(u)?
-        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_")
+        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_") && !ir.contains("@__blood_trace_enter")
         let rt = RtInput { target: target.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, trace_instrument: true }
-        assert !unit_rt_ir(rt)?.contains("__cyg_profile_func_")
+        assert !unit_rt_ir(rt)?.contains("@__blood_trace_enter")
     }
 }
 
 test "trace runtime retains guarded hooks and registers the native catalog per trace state" {
     for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
         let rt = RtInput { target: target.clone(), arena_capacity_bytes: 0, unchecked_bounds: false }
-        assert !unit_rt_ir(rt)?.contains("__cyg_profile_func_")
+        assert !unit_rt_ir(rt)?.contains("@__blood_trace_enter")
         rt.trace_instrument = true
         let ir = unit_rt_ir(rt)?
         for hook in ["enter", "exit"] {
-            assert ir.contains("define hidden void @__cyg_profile_func_$hook(ptr %fn, ptr %caller) noinline #0")
             assert ir.contains("declare hidden void @blood_rt_trace_auto_$hook(i64)")
             assert ir.contains("call void @blood_rt_trace_auto_$hook(i64 %addr)")
         }
-        assert ir.contains("@llvm.used = appending global [2 x ptr] [ptr @__cyg_profile_func_enter, ptr @__cyg_profile_func_exit], section \"llvm.metadata\"")
+        assert ir.contains("@llvm.used = appending global [2 x ptr] [ptr @__blood_trace_enter, ptr @__blood_trace_exit], section \"llvm.metadata\"")
         assert ir.contains("load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 288) monotonic, align 8")
-        let enter = extract_ir_fn(ir, "define hidden void @__cyg_profile_func_enter(")
-        let leave = extract_ir_fn(ir, "define hidden void @__cyg_profile_func_exit(")
+        let enter = extract_ir_fn(ir, "define hidden preserve_mostcc void @__blood_trace_enter(")
+        let leave = extract_ir_fn(ir, "define hidden preserve_mostcc void @__blood_trace_exit(")
+        assert enter.contains("@__blood_trace_enter(ptr %fn, ptr %desc) cold noinline #0")
+        assert leave.contains("@__blood_trace_exit(ptr %fn) cold noinline #0")
         assert leave.contains("icmp uge i64 %state, 4096")
         assert leave.contains("and i64 %state, 7")
         assert leave.contains("%idle = icmp eq i64 %tag, 0")
@@ -227,20 +229,33 @@ test "trace runtime retains guarded hooks and registers the native catalog per t
     }
 }
 
-test "trace tether is inserted after leading phi and alloca lines and at byte 0 otherwise" {
-    let tether = "  call void asm sideeffect \"\", \"r\"(ptr @.trace_d_demo)\n"
-    let with_prefix = "  %p = phi i32 [ 0, %entry ]\n  %a = alloca i32\n  ret void\n"
-    assert insert_trace_tether(with_prefix, "@.trace_d_demo") == "  %p = phi i32 [ 0, %entry ]\n  %a = alloca i32\n$tether  ret void\n"
-    let alloca_first = "  %a = alloca i32\n  %p = phi i32 [ 0, %entry ]\n  ret void\n"
-    assert insert_trace_tether(alloca_first, "@.trace_d_demo") == "  %a = alloca i32\n  %p = phi i32 [ 0, %entry ]\n$tether  ret void\n"
-    assert insert_trace_tether("  ret void\n", "@.trace_d_demo") == "$tether  ret void\n"
-    assert insert_trace_tether("  %a = alloca i32\n", "@.trace_d_demo") == "  %a = alloca i32\n$tether"
-    assert insert_trace_tether("", "@.trace_d_demo") == ""
-    assert insert_trace_tether("}\n", "@.trace_d_demo") == "}\n"
+test "trace splits entry after allocas and guards each return with the same decision" {
+    let prefix = "  %slot = alloca i32\n"
+    let body = "$prefix  br i1 %cond, label %join, label %other\nother:\n  ret i32 2\njoin:\n"
+    body.push("  %a = phi i32 [ 1, %entry_alloca ]\n  %b = phi i32 [ 0, %entry_alloca]\n  ret i32 %a\n}\n")
+    let traced = insert_trace_guards(body, "@demo", 2)
+    assert traced.starts_with("$prefix  %__tr_s = load atomic")
+    assert traced.contains("%a = phi i32 [ 1, %__tr_body ]")
+    assert traced.contains("%b = phi i32 [ 0, %__tr_body]")
+    assert std.text.count(traced, "br i1 %__tr_on") == 3
+    assert std.text.count(traced, ", !prof !2") == 3
+    assert std.text.count(traced, "call preserve_mostcc void @__blood_trace_exit(ptr @demo)") == 2
+    assert traced.contains("__tr_ret_0:\n  ret i32 2\n")
+    assert traced.contains("__tr_ret_1:\n  ret i32 %a\n")
+    let direct = insert_trace_guards("  ret void\n}\n", "@demo", 2)
+    assert direct.contains("__tr_body:\n  br i1 %__tr_on, label %__tr_ex_0")
+    assert direct.ends_with("__tr_ret_0:\n  ret void\n}\n")
+    for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let ir = "target triple = \"$target\"\n@__blood_rt_root = external global [1024 x i8], align 64\n"
+        ir.push("@.trace_d_demo = private constant i8 0\ndeclare hidden preserve_mostcc void @__blood_trace_enter(ptr, ptr) cold noinline\n")
+        ir.push("declare hidden preserve_mostcc void @__blood_trace_exit(ptr) cold noinline\n")
+        ir.push("define i32 @demo(i1 %cond) {\n$ENTRY_ANCHOR$traced!2 = !{!\"branch_weights\", i32 1, i32 100000}\n")
+        provide { std.os.Libc } { ir_judge(ir_judge_cc(), "trace_phi", ir)? }
+    }
 }
 
 test "trace instrumentation and runtime hook symbols are reserved from user exports" {
-    assert blood.is_internal_export_hook("__cyg_profile_func_enter")
-    assert blood.is_internal_export_hook("__cyg_profile_func_exit")
+    assert !blood.export_name_ok("__blood_trace_enter")
+    assert !blood.export_name_ok("__blood_trace_exit")
     assert blood.is_internal_export_hook("blood_trace_generation")
 }
