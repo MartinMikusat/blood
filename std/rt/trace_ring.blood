@@ -18,6 +18,8 @@ pub const TRACE_FLAG_GPU: u8 = 8u8;
 pub const TRACE_HEADER_FLAG_CRASH: u32 = 1u32;
 pub const TRACE_HEADER_FLAG_HITCH: u32 = 2u32;
 pub const TRACE_HEADER_FLAG_AUTO_CATALOG: u32 = 4u32;
+/// The auto catalog exceeded the live file's fixed region, so only its leading entries were kept.
+pub const TRACE_HEADER_FLAG_CATALOG_TRUNCATED: u32 = 8u32;
 pub const TRACE_CLOCK_UNKNOWN: u32 = 0u32;
 pub const TRACE_CLOCK_UPTIME_RAW: u32 = 1u32;
 pub const TRACE_CLOCK_MONOTONIC: u32 = 2u32;
@@ -179,10 +181,31 @@ priv shareable extern service TraceSys {
     fn rename_path(src: u64, dst: u64) -> i32 = "rename"
     fn unlink_path(path: u64) -> i32 = "unlink"
     fn close(fd: i32) -> i32 = "close"
-    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    fn read_fd(fd: i32, ptr: u64, len: u64) -> i64 = "read"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
     @c_symbol("blood_rt_trace_exit") fn exit_cb() -> std.ffi.CFn<u64>
     @c_symbol("blood_rt_trace_tls_dtor") fn destructor() -> std.ffi.CFn<u64>
     @c_symbol("blood_rt_trace_atfork_child") fn child() -> std.ffi.CFn<u64>
+}
+
+/// Open the NUL-terminated `path`, retrying `EINTR`. A negative result is a failure.
+priv fn trace_open(path: u64, mode: i32) -> i32 {
+    loop {
+        let fd = provide { TraceSys } { TraceSys.open_path(path, mode, 420u32) }
+        if fd >= 0 || rt_posix_errno(0) != std.os.EINTR { return fd }
+    }
+}
+
+/// Write the NUL-terminated `<TG_PATH>.tmp.<pid>` into the 4096-byte buffer at `base`.
+priv fn trace_tmp_path(g: u64, base: u64) -> bool {
+    let n = prof_cstr_len_bounded(g + TG_PATH, 4096)
+    if n >= 4096 { return false }
+    rt_memcpy(base, 0, g + TG_PATH, 0, n)
+    let path = ProfWriter { fd: -1, base, cap: 4096, pos: n, total: n, ok: true }
+    prof_w_str(mut path, ".tmp.")
+    prof_w_u64(mut path, rt_load_u64(g, TG_PID))
+    prof_w_byte(mut path, 0)
+    path.ok
 }
 
 /// Little-endian `u32` at `base + off`, read as four `u8` loads so load-command
@@ -378,33 +401,99 @@ priv fn trace_live_path(path: u64, n: u64) -> bool {
     n >= 5 && rt_memcmp(path + n - 5, rt_slice_ptr(b".btrm"), 5) == 0
 }
 
-/// Create and map the capture file at the NUL-terminated `path`, or return `0`.
-priv fn trace_live_open(path: u64) -> u64 {
-    // Truncating a file that another process still maps would fault its next record, so an
-    // existing capture is unlinked and its writer keeps the old inode.
-    let _ = provide { TraceSys } { TraceSys.unlink_path(path) }
-    let mode = std.os.O_RDWR | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
-    let fd: i32 = -1
-    while fd < 0 {
-        fd = provide { TraceSys } { TraceSys.open_path(path, mode, 420u32) }
-        if fd < 0 && rt_posix_errno(0) != std.os.EINTR { return 0 }
+/// Whether the file at `path` is a live capture owned by a running process other than `our_pid`.
+priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
+    // `O_NONBLOCK` keeps a FIFO at the target path from blocking startup.
+    let fd = trace_open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC)
+    if fd < 0 { return false }
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    let want = 56u64
+    let got = 0u64
+    while got < want {
+        let n = provide { TraceSys } { TraceSys.read_fd(fd, base + got, want - got) }
+        if n > 0 {
+            got = got + n.to_u64()
+        } else if n == 0 || rt_posix_errno(0) != std.os.EINTR {
+            break
+        }
     }
+    let _ = provide { TraceSys } { TraceSys.close(fd) }
+    if got < want || rt_load_u64(base, 0) != BTRM_MAGIC { return false }
+    let pid = rt_load_u64(base, 48)
+    // Zero and negative values would address process groups.
+    if pid == 0 || pid > 0x7fff_ffffu64 || pid == our_pid { return false }
+    provide { TraceSys } { TraceSys.kill(pid.to_i32(), 0) } == 0 || rt_posix_errno(0) == std.os.EPERM
+}
+
+/// Rewrite the `n`-byte `<stem>.btrm` in `TG_PATH` to `<stem>.<pid>.btrm` when another live
+/// process owns it, such as a parent whose environment this process inherited.
+priv fn trace_live_dest(g: u64, n: u64) -> bool {
+    let pid = rt_load_u64(g, TG_PID)
+    if !trace_live_foreign(g + TG_PATH, pid) { return true }
+    let path = ProfWriter { fd: -1, base: g + TG_PATH, cap: 4096, pos: n - 5, total: n - 5, ok: true }
+    prof_w_byte(mut path, '.')
+    prof_w_u64(mut path, pid)
+    prof_w_str(mut path, ".btrm")
+    prof_w_byte(mut path, 0)
+    path.ok
+}
+
+/// Write every byte of the file. A sparse file would raise `SIGBUS` on a full disk when a
+/// record first touches a hole, so the blocks are reserved before anything maps them.
+priv fn trace_live_fill(fd: i32) -> bool {
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    let off = 0u64
+    while off < BTRM_FILE_BYTES {
+        if !prof_write_all(fd, base, 4096) { return false }
+        off = off + 4096
+    }
+    true
+}
+
+/// Create, preallocate and map the temporary capture file at the NUL-terminated `path`.
+/// Returns `0` and leaves no file behind on failure.
+priv fn trace_live_open(path: u64) -> u64 {
+    // The name carries our PID, so an existing file is debris from a dead process.
+    let _ = provide { TraceSys } { TraceSys.unlink_path(path) }
+    let fd = trace_open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC)
+    if fd < 0 { return 0 }
     let live = 0u64
-    if provide { TraceSys } { TraceSys.ftruncate(fd, BTRM_FILE_BYTES.to_i64()) } == 0 {
+    if trace_live_fill(fd) {
         let p = provide { RtSys } {
             RtSys.mmap(0, BTRM_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
         }
         if p != MAP_FAILED { live = p }
     }
     let _ = provide { TraceSys } { TraceSys.close(fd) }
+    if live == 0 { let _ = provide { TraceSys } { TraceSys.unlink_path(path) } }
     live
+}
+
+/// Drop a capture that never reached its final name.
+priv fn trace_live_discard(live: u64, path: u64) {
+    let _ = provide { RtSys } { RtSys.munmap(live, BTRM_FILE_BYTES) }
+    let _ = provide { TraceSys } { TraceSys.unlink_path(path) }
+}
+
+/// Atomically set header flag `bits`, keeping the version and every flag already set.
+/// Async-signal-safe.
+priv fn trace_live_or_flags(live: u64, bits: u32) {
+    let at = live + BTRM_VERSION
+    let mask = bits.to_u64() << 32
+    loop {
+        let old = trace_load(at)
+        if (old & mask) == mask || trace_claim(at, old, old | mask) { return () }
+        spin_loop_hint()
+    }
 }
 
 /// Fill the header of a zeroed mapping from the configured `g`. The magic goes last, so a
 /// reader never accepts a partial header.
 priv fn trace_live_init(g: u64, live: u64) {
     rt_store_u64(live, BTRM_VERSION, 1)
-    rt_store_u64(live, 16, 1)
+    rt_store_u64(live, 16, rt_load_u64(g, TG_CLOCK))
     rt_store_u64(live, 24, 1_000_000_000)
     rt_store_u64(live, 32, rt_load_u64(g, TG_MONO))
     rt_store_u64(live, 40, rt_load_u64(g, TG_WALL))
@@ -464,14 +553,24 @@ priv fn trace_live_site(live: u64, idx: u64, p: u64) {
     let _ = trace_inc(live + BTRM_SITE_COUNT)
 }
 
+/// Wait until the thread that interned site `idx` has published it, so no record names a site
+/// the file lacks. Bounded, because that thread may be descheduled or interrupted by this one.
+priv fn trace_live_site_wait(live: u64, idx: u64) {
+    let entry = live + BTRM_SITES_OFF + idx * 128
+    let spins = 0u64
+    while spins < 4096 && std.rt.atomic_load_at<u64>(entry, .Acquire) == 0 {
+        spin_loop_hint()
+        spins = spins + 1
+    }
+}
+
 /// Write the registered auto catalog, if any, keeping as many whole entries as fit.
 /// The caller is the only catalog writer: it holds `TG_BUSY` or has not published `g` yet.
 priv fn trace_live_catalog(g: u64, live: u64) {
     let start = std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire)
     let end = std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire)
     if start == 0 || end <= start { return () }
-    // Hide an earlier catalog while it is replaced.
-    std.rt.atomic_store_at<u64>(live + BTRM_VERSION, 1, .Release)
+    // Zero bytes hide an earlier catalog while it is replaced.
     std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
     let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
     let base = live + BTRM_CATALOG_OFF
@@ -498,8 +597,8 @@ priv fn trace_live_catalog(g: u64, live: u64) {
     rt_store_u64(base, 16, count)
     std.rt.atomic_store_at<u64>(live + BTRM_TEXT_LOAD, text_base, .Release)
     std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, pos, .Release)
-    let word = 1 | (TRACE_HEADER_FLAG_AUTO_CATALOG.to_u64() << 32)
-    std.rt.atomic_store_at<u64>(live + BTRM_VERSION, word, .Release)
+    let cut = if count < total { TRACE_HEADER_FLAG_CATALOG_TRUNCATED } else { 0u32 }
+    trace_live_or_flags(live, TRACE_HEADER_FLAG_AUTO_CATALOG | cut)
 }
 
 /// Point the recording cursors of `t` at shared slot `live`, or at its private rings for `0`.
@@ -574,6 +673,19 @@ priv fn trace_hitch_ns(p: u64) -> u64 {
     }
 }
 
+/// Give up on configuring `g`. A reused `prev` stays allocated but off, because its `atexit`,
+/// `atfork` and TLS-key registrations outlive the failure and the next session needs them.
+priv fn trace_abandon(prev: u64, g: u64) -> u64 {
+    if g == prev {
+        trace_store(g + TG_OFF, 1)
+        return g
+    }
+    let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) }
+    1
+}
+
+/// Configure a capture in `prev`, or in a new state when `prev` is not one. Returns `1` when
+/// tracing is unavailable, or a state with `TG_OFF` set when only this capture failed.
 priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump_ns: u64) -> u64 {
     if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
     let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
@@ -582,10 +694,6 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     if g != prev {
         rt_store_u64(g, TG_IMAGE, 0x31525442)
         rt_store_u64(g, TG_IMAGE + 8, 0)
-    }
-    if g != prev && !trace_hooks(g) {
-        let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) }
-        return 1
     }
     rt_memcpy(g, TG_PATH, path, 0, n)
     rt_store_u8(g, TG_PATH + n, 0)
@@ -605,13 +713,28 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     trace_store(g + TG_LAST_HITCH_DUMP_NS, 0)
     trace_store(g + TG_HITCH_WARNINGS, 0)
     trace_store(g + TG_HITCH_DUMPS, 0)
+    let tmp = ProfOutBuf { bytes: [0u8; 4096] }
+    let tmp_path = prof_out_buf_addr(tmp)
+    let live = 0u64
+    // Reserve the file before `trace_hooks`, whose process registrations cannot be undone.
     if trace_live_path(g + TG_PATH, n) {
-        let live = trace_live_open(g + TG_PATH)
-        if live == 0 {
-            if g != prev { let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) } }
-            return 1
-        }
+        if trace_live_dest(g, n) && trace_tmp_path(g, tmp_path) { live = trace_live_open(tmp_path) }
+        if live == 0 { return trace_abandon(prev, g) }
+    }
+    if g != prev && !trace_hooks(g) {
+        if live != 0 { trace_live_discard(live, tmp_path) }
+        return trace_abandon(prev, g)
+    }
+    if live != 0 {
+        // The header needs the image ID and base that `trace_hooks` found.
         trace_live_init(g, live)
+        // Only a complete capture replaces the previous one, whose writer keeps the old inode.
+        if provide { TraceSys } { TraceSys.rename_path(tmp_path, g + TG_PATH) } != 0 {
+            trace_live_discard(live, tmp_path)
+            // The hooks are registered by now, so even a new state is kept for reuse.
+            trace_store(g + TG_OFF, 1)
+            return g
+        }
         trace_store(g + TG_LIVE_BASE, live)
     }
     // Publish the new epoch before the capture becomes visible as active.
@@ -656,7 +779,7 @@ priv fn trace_global() -> u64 {
                 trace_store(at, 1)
                 return 0
             }
-            return if ready == 1 { 0u64 } else { ready }
+            return if ready == 1 || trace_load(ready + TG_OFF) != 0 { 0u64 } else { ready }
         }
         if g != tag {
             let _ = trace_claim(at, g, 1)
@@ -677,13 +800,15 @@ pub fn rt_trace_set_image_id(lo: u64, hi: u64) {
     rt_store_u64(g, TG_IMAGE + 8, hi)
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
-        rt_store_u64(live, BTRM_IMAGE, lo)
-        rt_store_u64(live, BTRM_IMAGE + 8, hi)
-        // The catalog payload repeats the image ID.
-        if trace_load(live + BTRM_CATALOG_BYTES) != 0 {
-            rt_store_u64(live, BTRM_CATALOG_OFF, lo)
-            rt_store_u64(live, BTRM_CATALOG_OFF + 8, hi)
-        }
+        // The catalog repeats the image ID, so hide it until both copies agree. Release stores
+        // keep the new IDs from becoming visible before the catalog is hidden.
+        let bytes = trace_load(live + BTRM_CATALOG_BYTES)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_IMAGE, lo, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_IMAGE + 8, hi, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_OFF, lo, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_OFF + 8, hi, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, bytes, .Release)
     }
     trace_store(g + TG_BUSY, 0)
 }
@@ -744,6 +869,9 @@ priv fn trace_register(g: u64) -> u64 {
         let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_OVERWRITTEN, lost, .SeqCst)
         let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_SUPPRESSED, suppressed, .SeqCst)
         let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_OVERFLOW, overflow, .SeqCst)
+        // Publish the losses before the shared counters they came from are zeroed below. A kill
+        // in between then counts them twice instead of losing them.
+        if live != 0 { trace_live_sync(g, live) }
         zero_bytes(t, TT_STATS)
     }
     let tid = pool_tid()
@@ -759,7 +887,6 @@ priv fn trace_register(g: u64) -> u64 {
         trace_store(shared + BTRM_SLOT_OVERFLOW, 0)
         trace_store(shared + BTRM_SLOT_TID, tid)
         trace_store(shared + BTRM_SLOT_ALIVE, 1)
-        trace_live_sync(g, live)
         if idx == count { trace_store(live + BTRM_THREAD_COUNT, count + 1) }
     }
     let reg_gen = trace_inc(g + TG_REG_SEQ)
@@ -818,7 +945,8 @@ pub fn rt_trace_atfork_child() {
 priv fn trace_atfork_child() { rt_trace_atfork_child() }
 
 /// Test sessions own a quiescent runtime. Retain mappings and OS registrations
-/// across sessions. Zero high water makes every old payload unreachable.
+/// across sessions. Zero high water makes every old payload unreachable. The linked auto catalog
+/// also stays: its table is registered once per process and serves every later session.
 pub fn rt_trace_test_disable() {
     rt_trace_thread_exit()
     let g = trace_load(root_at(ROOT_TRACE_STATE))
@@ -846,9 +974,6 @@ pub fn rt_trace_test_disable() {
     trace_store(g + TG_RETIRED_SUPPRESSED, 0)
     trace_store(g + TG_RETIRED_OVERFLOW, 0)
     trace_store(g + TG_DROPPED_THREADS, 0)
-    trace_store(g + TG_TEXT_LOAD, 0)
-    trace_store(g + TG_CATALOG_START, 0)
-    trace_store(g + TG_CATALOG_END, 0)
     trace_store(g + TG_COUNT, 0)
     trace_store(g + TG_FLOW, 0)
     trace_store(g + TG_DROPPED, 0)
@@ -873,7 +998,7 @@ pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
         trace_store(at, 1)
         return false
     }
-    trace_claim(at, tag, g) && trace_ready(g)
+    trace_claim(at, tag, g) && trace_ready(g) && trace_load(g + TG_OFF) == 0
 }
 
 /// Change the active test capture's thresholds without resetting its counters.
@@ -983,6 +1108,8 @@ priv fn trace_intern(np: u64, nn: u64, cp: u64, cn: u64) -> u32 {
         if rt_load_u64(p, 8) == hash && rt_load_u64(p, 16) == lengths
             && (nn == 0 || rt_memcmp(p + 24, np, nn) == 0)
             && (cn == 0 || rt_memcmp(p + 88, cp, cn) == 0) {
+            let live = trace_load(g + TG_LIVE_BASE)
+            if live != 0 { trace_live_site_wait(live, idx) }
             return (idx + 1).to_u32()
         }
         i = i + 1
@@ -1507,13 +1634,8 @@ priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
     let mode = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
     // Do not truncate a pre-existing link to the last good snapshot.
     if !crash { mode = mode | std.os.O_EXCL }
-    let fd: i32 = -1
-    while fd < 0 {
-        fd = provide { TraceSys } { TraceSys.open_path(path, mode, 420u32) }
-        if fd < 0 && rt_posix_errno(0) != std.os.EINTR {
-            return false
-        }
-    }
+    let fd = trace_open(path, mode)
+    if fd < 0 { return false }
     let buf = ProfOutBuf { bytes: [0u8; 4096] }
     let base = prof_out_buf_addr(buf)
     let w = ProfWriter { fd, base, cap: 4096, pos: 0, total: 0, ok: true }
@@ -1540,6 +1662,7 @@ priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
         // Records already sit in the shared file, so there is nothing to write or rename.
+        trace_live_or_flags(live, flags)
         trace_live_sync(g, live)
         return true
     }
@@ -1547,14 +1670,7 @@ priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
     defer trace_store(g + TG_BUSY, 0)
     let tmp = ProfOutBuf { bytes: [0u8; 4096] }
     let base = prof_out_buf_addr(tmp)
-    let n = prof_cstr_len_bounded(g + TG_PATH, 4096)
-    if n >= 4096 { return false }
-    rt_memcpy(base, 0, g + TG_PATH, 0, n)
-    let path = ProfWriter { fd: -1, base, cap: 4096, pos: n, total: n, ok: true }
-    prof_w_str(mut path, ".tmp.")
-    prof_w_u64(mut path, rt_load_u64(g, TG_PID))
-    prof_w_byte(mut path, 0)
-    if !path.ok || !trace_claim(g + TG_REGISTRY, 0, 1) { return false }
+    if !trace_tmp_path(g, base) || !trace_claim(g + TG_REGISTRY, 0, 1) { return false }
     trace_write(g, base, flags.to_u64(), false)
 }
 
@@ -1569,6 +1685,7 @@ pub fn rt_trace_flush_crash() {
     if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return () }
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
+        trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH)
         trace_live_sync(g, live)
         return ()
     }

@@ -28,6 +28,15 @@ priv fn trace_test_rd64(bytes: Vec<u8>, off: u64) -> u64 {
     b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
 }
 
+/// Forget the registered catalog, which outlives a session, before its test table is freed.
+priv fn trace_test_drop_catalog() {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) { return () }
+    trace_store(g + TG_CATALOG_START, 0)
+    trace_store(g + TG_CATALOG_END, 0)
+    trace_store(g + TG_TEXT_LOAD, 0)
+}
+
 /// Assert the Mach-O UUID parser rejects `base` and leaves the `BTR1` fallback in `dst`.
 priv fn trace_test_assert_uuid_rejected(base: u64, dst: u64) {
     rt_store_u64(dst, 0, 0x31525442)
@@ -710,6 +719,7 @@ test "trace ring auto catalog shares one text base with the auto records" {
         blood_rt_trace_auto_enter(fn_hi)
         blood_rt_trace_auto_exit(fn_hi)
         assert rt_trace_flush_now()
+        trace_test_drop_catalog()
         rt_free_host(table)
         let raw = try std.sys.Fs.read(path)
         std.r#test.TempDir.close(move td)?
@@ -829,6 +839,7 @@ test "auto catalog text_load_addr header field matches lowest registered functio
         assert busy == 0
         assert rt_trace_register_catalog(table, table + 32)
         assert rt_trace_flush_now()
+        trace_test_drop_catalog()
         rt_free_host(table)
         let bytes = std.sys.Fs.read(path)?
         assert bytes.len() >= 96 && trace_test_rd64(bytes, 0) == 0x31525442
@@ -1123,7 +1134,7 @@ test "live btrm capture is on disk without any flush" {
         assert trace_test_rd64(bytes, 0) == 0x4d525442
         assert trace_test_ascii_at(bytes, 0, "BTRM")
         assert trace_test_rd32(bytes, 8) == 1 && trace_test_rd32(bytes, 12) == 0
-        assert trace_test_rd64(bytes, 16) == 1
+        assert trace_test_rd64(bytes, 16) == (if std.os.linux() { 2u64 } else { 1u64 })
         assert trace_test_rd64(bytes, 24) == 1_000_000_000
         assert trace_test_rd64(bytes, 32) == rt_load_u64(g, TG_MONO)
         assert trace_test_rd64(bytes, 40) == rt_load_u64(g, TG_WALL)
@@ -1264,6 +1275,7 @@ test "live btrm capture serializes a catalog registered after it starts" {
         rt_store_u64(table, 8, 80u64 | (42u64 << 32))
         let registered = rt_trace_register_catalog(table, table + 16)
         rt_trace_set_image_id(123, 456)
+        trace_test_drop_catalog()
         rt_free_host(table)
         assert registered
         let bytes = std.sys.Fs.read(path)?
@@ -1280,6 +1292,76 @@ test "live btrm capture serializes a catalog registered after it starts" {
         assert trace_test_ascii_at(bytes, cat + 36, "demo_fn")
         assert trace_test_ascii_at(bytes, cat + 43, "demo.blood")
         assert trace_test_rd64(bytes, cat + 53) == 0
+    }
+}
+
+test "linked auto catalog survives a stop and a crash flush keeps its header flag" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable("${std.r#test.TempDir.path(td)}/first.btr", 0)
+        let table = rt_alloc_host(128)
+        assert table != 0
+        zero_bytes(table, 128)
+        rt_memcpy(table, 64, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(table, 80, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        rt_store_u64(table, 0, 32u64 | (64u64 << 32))
+        rt_store_u64(table, 8, 80u64 | (42u64 << 32))
+        let registered = rt_trace_register_catalog(table, table + 16)
+        rt_trace_test_disable()
+        let restarted = rt_trace_test_enable(path, 0)
+        trace_test_drop_catalog()
+        rt_free_host(table)
+        assert registered && restarted
+        let before = std.sys.Fs.read(path)?
+        assert trace_test_rd32(before, 12) == TRACE_HEADER_FLAG_AUTO_CATALOG
+        assert trace_test_rd64(before, 72) == table + 32
+        assert trace_test_rd64(before, 112) == 24 + 12 + 7 + 10
+        assert trace_test_rd64(before, 135_168 + 16) == 1
+        assert trace_test_ascii_at(before, 135_168 + 36, "demo_fn")
+
+        rt_trace_flush_crash()
+        let after = std.sys.Fs.read(path)?
+        assert trace_test_rd32(after, 8) == 1
+        assert trace_test_rd32(after, 12) == (TRACE_HEADER_FLAG_CRASH | TRACE_HEADER_FLAG_AUTO_CATALOG)
+    }
+}
+
+test "live btrm capture leaves another live process's file alone" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    let parent = provide { RtProfPosix } { RtProfPosix.getppid() }
+    // A parent outside this PID namespace reads as zero.
+    if parent <= 0 { return }
+    let owner = parent.to_u64()
+    let pid = (provide { RtProfPosix } { RtProfPosix.getpid() }).to_u64()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let path = "$dir/live.btrm"
+        let header: Vec<u8> = Vec.filled(64, 0u8)
+        header[0] = 0x42u8
+        header[1] = 0x54u8
+        header[2] = 0x52u8
+        header[3] = 0x4du8
+        for i: u64 in 0..8 { header[48 + i] = ((owner >> (i * 8)) & 255).to_u8() }
+        std.sys.Fs.write(path, header)?
+        assert rt_trace_test_enable(path, 0)
+        let kept = std.sys.Fs.read(path)?
+        assert kept.len() == 64 && trace_test_rd64(kept, 48) == owner
+        let ours = std.sys.Fs.read("${dir}/live.${pid}.btrm")?
+        assert ours.len() == 3_145_728
+        assert trace_test_rd64(ours, 0) == 0x4d525442 && trace_test_rd64(ours, 48) == pid
+        assert !std.sys.Fs.exists("${dir}/live.${pid}.btrm.tmp.${pid}")?
+
+        // A failed open leaves tracing off, and the next session still starts.
+        assert !rt_trace_test_enable("$dir/missing/live.btrm", 0)
+        assert !rt_trace_is_active()
+        assert rt_trace_test_enable("$dir/next.btrm", 0)
     }
 }
 
