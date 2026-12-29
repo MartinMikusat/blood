@@ -2831,3 +2831,182 @@ test "Darwin CCall expands iovecs and narrows nfds values and inout cells" {
     }
     assert stored
 }
+
+test "nullable HandlePtr writeback zeroes Option destination before storing tag and pointer" {
+    let u64_ty = compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 }
+    let handle_enum = compiler.UnitEnumDef {
+        def: 1,
+        hash: Option.None,
+        group: [],
+        variants: [
+            compiler.BirVariantDef { name: "Raw", fields: [compiler.BirField { name: "addr", ty: 1 }], field_ranges: [Option.None] },
+        ],
+        repr: compiler.BirRepr.Default,
+    }
+    let opt_enum = compiler.UnitEnumDef {
+        def: 2,
+        hash: Option.None,
+        group: [],
+        variants: [
+            compiler.BirVariantDef { name: "None", fields: [], field_ranges: [] },
+            compiler.BirVariantDef { name: "Some", fields: [compiler.BirField { name: "value", ty: 2 }], field_ranges: [Option.None] },
+        ],
+        repr: compiler.BirRepr.Default,
+    }
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        u64_ty,
+        .Enum { def: 1 },
+        .Enum { def: 2 },
+    ]
+    let sig = compiler.CSignature {
+        symbol: "dummy_out",
+        kind: .Plain,
+        params: [.HandlePtr { nullable: true }],
+        ret: .Void,
+        errno: false,
+        variadic_from: Option.None,
+        callbacks: [],
+    }
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.CCall { dst: 1, errno: .None, sig, args: [.ByValue { reg: 0, convention: .Inout }] }),
+    ]
+    let block = compiler.BirBlock {
+        id: 0, label: "entry", insts, term: .Return { value: 1, origin: .None }, loop_origin: .None,
+    }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [], return_type: 0, slots: [], reg_types: [3, 0], blocks: [block],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+    }
+    let input = compiler.UnitInput {
+        target: "aarch64-apple-darwin", self_sym: b2s_test_syms()?, function: f,
+        steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types, structs: [], enums: [handle_enum, opt_enum], callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: [],
+    }
+    let data: Vec<SsaData> = []
+    let fn_ssa = lower_unit_input_to_ssa(input, "b2s.nullable_handle_ptr_writeback", false, mut data)?
+    let cell = std.u32.MAX
+    let raw = std.u32.MAX
+    let is_zero: Vec<bool> = Vec.filled(fn_ssa.next_val.to_u64(), false)
+    let store_ptrs: Vec<u32> = []
+    let store_vals: Vec<u32> = []
+    let store_offs: Vec<i64> = []
+    let store_idx: Vec<u64> = []
+    let idx = 0u64
+    for inst in fn_ssa.blocks[0].insts {
+        if inst.op is .ConstInt { val: 0 } && inst.dst is .Some(v) { is_zero[v.id.to_u64()] = true }
+        if inst.op is .Call { sym, args, .. } && sym == "dummy_out" { cell = args[0].id }
+        if inst.op is .Load { ptr, offset: 0 } && ptr.id == cell && inst.ty == SsaTy.Ptr && inst.dst is .Some(v) { raw = v.id }
+        if inst.op is .Store { ptr, offset, val } {
+            store_ptrs.push(ptr.id)
+            store_vals.push(val.id)
+            store_offs.push(offset)
+            store_idx.push(idx)
+        }
+        idx += 1
+    }
+    let dst_ptr = std.u32.MAX
+    for j in 0..store_vals.len() {
+        if store_vals[j] == raw { dst_ptr = store_ptrs[j] }
+    }
+    assert raw != std.u32.MAX && dst_ptr != std.u32.MAX
+    let tag_idx = std.u64.MAX
+    let payload_idx = std.u64.MAX
+    for j in 0..store_vals.len() {
+        if store_ptrs[j] != dst_ptr { continue }
+        if store_vals[j] == raw { payload_idx = store_idx[j] }
+        if store_offs[j] == 0 && !is_zero[store_vals[j].to_u64()] && tag_idx == std.u64.MAX { tag_idx = store_idx[j] }
+    }
+    let zero_before_tag = false
+    for j in 0..store_vals.len() {
+        if store_ptrs[j] == dst_ptr && is_zero[store_vals[j].to_u64()] && store_idx[j] < tag_idx {
+            zero_before_tag = true
+        }
+    }
+    assert tag_idx < payload_idx
+    assert zero_before_tag
+}
+
+test "non-nullable HandlePtr writebacks trap before mutating any caller place" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U64 }]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "a", ty: 1, kind: .Local },
+        compiler.BirSlot { id: 1, name: "b", ty: 1, kind: .Local },
+    ]
+    let sig = compiler.CSignature {
+        symbol: "dummy_two",
+        kind: .Plain,
+        params: [.HandlePtr { nullable: false }, .HandlePtr { nullable: false }],
+        ret: .Void,
+        errno: false,
+        variadic_from: Option.None,
+        callbacks: [],
+    }
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.CCall { dst: 0, errno: .None, sig, args: [
+            .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Inout },
+            .ByPlace { place: compiler.BirPlace { root: 1, projections: [] }, convention: .Inout },
+        ] }),
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [0], 0, 0, "b2s.handle_ptr_two_pass")?
+    let dst_ptrs: Set<u32> = Set.new()
+    let check_count = 0u64
+    let last_check = 0u64
+    let first_dst_store = std.u64.MAX
+    let dst_stores = 0u64
+    let idx = 0u64
+    for inst in f.blocks[0].insts {
+        if inst.op is .SlotAddr { slot } && (slot.id == 0 || slot.id == 1) && inst.dst is .Some(v) {
+            let _ = dst_ptrs.insert(v.id)
+        }
+        if inst.op is .BoundsCheck { trap_kind, .. } && trap_kind == std.rt.TRAP_ASSERTION_FAILED {
+            check_count += 1
+            last_check = idx
+        }
+        if inst.op is .Store { ptr, .. } && dst_ptrs.contains(ptr.id) {
+            dst_stores += 1
+            if idx < first_dst_store { first_dst_store = idx }
+        }
+        idx += 1
+    }
+    assert check_count == 2 && dst_stores == 2
+    assert last_check < first_dst_store
+}
+
+test "ByPlace thin view widening of a pointer-slot root uses the slot address" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Scalar { scalar: .U64 },
+        .View { elem: 1 },
+        .View { elem: 2 },
+        .Fn { params: [compiler.BirFnParam { ty: 3, convention: .Read }], ret: 0 },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "x", ty: 2, kind: .ParamBorrow },
+    ]
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.CallFn { dst: 1, callee: 0, args: [
+            .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Read },
+        ] }),
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [4, 0], 0, 1, "b2s.by_place_thin_widen")?
+    let slot_addr_vals: Set<u32> = Set.new()
+    let slot_load_vals: Set<u32> = Set.new()
+    let called = false
+    for inst in f.blocks[0].insts {
+        if inst.op is .SlotAddr { slot } && slot.id == 0 && inst.dst is .Some(v) {
+            let _ = slot_addr_vals.insert(v.id)
+        }
+        if inst.op is .SlotLoad { slot } && slot.id == 0 && inst.dst is .Some(v) {
+            let _ = slot_load_vals.insert(v.id)
+        }
+        if inst.op is .CallIndirect { args, .. } {
+            assert args.len() == 2
+            assert slot_addr_vals.contains(args[0].id)
+            assert !slot_load_vals.contains(args[0].id)
+            called = true
+        }
+    }
+    assert called
+}

@@ -47,6 +47,37 @@ priv fn read_uleb128_at(bytes: Vec<u8>, at_in: u64) -> (u64, u64) {
     }
 }
 
+/// Finds `want` in the export trie at `trie_off`, returning the terminal's
+/// address when the accumulated prefix matches. Node child counts are the
+/// single `u8` Mach-O encodes; edge labels are NUL-terminated strings and
+/// child offsets are ULEB128 from the trie start.
+priv fn trie_find_export(bytes: Vec<u8>, trie_off: u64, node_off: u64, prefix: str, want: str) -> Option<u64> {
+    let term: (u64, u64) = read_uleb128_at(bytes, trie_off + node_off)
+    let term_size: u64 = term.0
+    let after_term: u64 = term.1
+    if term_size > 0 && prefix == want {
+        let flags: (u64, u64) = read_uleb128_at(bytes, after_term)
+        let _ = flags.0
+        let addr: (u64, u64) = read_uleb128_at(bytes, flags.1)
+        return .Some(addr.0)
+    }
+    let count_at: u64 = after_term + term_size
+    let child_count: u64 = bytes[count_at].to_u64()
+    let pos: u64 = count_at + 1
+    let ci: u64 = 0
+    while ci < child_count {
+        let edge_end: u64 = pos
+        while bytes[edge_end] != 0u8 { edge_end += 1 }
+        let edge: [u8] = bytes.view_of()[pos..edge_end]
+        let child: (u64, u64) = read_uleb128_at(bytes, edge_end + 1)
+        let found: Option<u64> = trie_find_export(bytes, trie_off, child.0, "${prefix}${std.text.from_utf8_lossy(edge)}", want)
+        if found is .Some(_) { return found }
+        pos = child.1
+        ci += 1
+    }
+    .None
+}
+
 /// The 21-bit signed page immediate an `ADRP` word carries.
 priv fn adrp_imm21(word: u32) -> i64 {
     let immlo: u64 = ((word >> 29) & 3).to_u64()
@@ -207,22 +238,17 @@ test "macho chained fixups header tlv flag and export trie leaf child count" {
     let second_off: u64 = trie_off + root_child.0
     let second_term: (u64, u64) = read_uleb128_at(bytes, second_off)
     assert second_term.0 == 0
-    let child_count: (u64, u64) = read_uleb128_at(bytes, second_term.1)
-    assert child_count.0 == 3
-    let edge_at: u64 = child_count.1
-    let leaf_i: u64 = 0
-    while leaf_i < child_count.0 {
-        let edge_byte: u64 = 0
-        while bytes[edge_at + edge_byte] != 0u8 { edge_byte += 1 }
-        let child_off: (u64, u64) = read_uleb128_at(bytes, edge_at + edge_byte + 1)
-        let leaf_off: u64 = trie_off + child_off.0
-        let leaf_term: (u64, u64) = read_uleb128_at(bytes, leaf_off)
-        let after_leaf_term: u64 = leaf_term.1
-        let leaf_child_count_at: u64 = after_leaf_term + leaf_term.0
-        assert bytes[leaf_child_count_at] == 0u8
-        edge_at = child_off.1
-        leaf_i += 1
-    }
+    // The node under the shared `_` edge has the three distinct first label
+    // bytes (`_` of _mh_execute_header, `h` of helper, `m` of main), as one `u8`.
+    assert bytes[second_term.1] == 3u8
+    let syms: Vec<str> = binfmt.dyld_exported_symbols(linked.bytes.view_of(), file) ?? (fail MachoTestFail.Bad)
+    assert syms.len() == 3
+    assert syms.contains("_helper")
+    assert syms.contains("_main")
+    assert syms.contains("__mh_execute_header")
+    assert trie_find_export(bytes.clone(), trie_off, 0, "", "__mh_execute_header") == .Some(0u64)
+    let helper_addr: u64 = trie_find_export(bytes.clone(), trie_off, 0, "", "_helper") ?? (fail MachoTestFail.Bad)
+    assert helper_addr > 0
 }
 
 /// A `_main` that branches to `_helper` through one relocation spelled `symbol`.
@@ -392,6 +418,110 @@ test "macho imports bind with the macho leading underscore" {
     assert bytes_contain(bytes.clone(), "___getdirentries64")
     assert bytes_contain(bytes.clone(), "___error")
     assert bytes_contain(bytes.clone(), "_malloc")
+}
+
+/// `exit` and `_exit` are distinct C symbols (`_exit` and `__exit` in
+/// Mach-O) with different termination semantics: they must produce two
+/// import binds, and each relocation must target its own stub.
+test "macho exit and _exit imports bind to distinct stubs" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [
+            MachoImport { dylib_index: 1u32, name: "exit" },
+            MachoImport { dylib_index: 1u32, name: "_exit" },
+        ]
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0x9400_0000u32, 0x9400_0000u32, 0xD65F_03C0u32])
+            relocs: [
+                MachoReloc { offset: 0u64, kind: .Branch26, symbol: "exit", addend: 0i64 },
+                MachoReloc { offset: 4u64, kind: .Branch26, symbol: "_exit", addend: 0i64 },
+            ]
+            exported: true
+        }]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let stubs: binfmt.Section64 = section_offset(file, "__TEXT", "__stubs") ?? (fail MachoTestFail.Bad)
+    let got: binfmt.Section64 = section_offset(file, "__DATA_CONST", "__got") ?? (fail MachoTestFail.Bad)
+    assert stubs.size == 24
+    assert got.size == 16
+    assert bytes_contain(linked.bytes.clone(), "__exit")
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    let stubs_base: u64 = 0x100000000u64 + stubs.offset.to_u64()
+    // Imports sort by Mach-O spelling, so `__exit` (the `_exit` import) owns
+    // stub 0 and `_exit` (the `exit` import) owns stub 1.
+    let bl_exit: u32 = word_at(linked.bytes, main_off)
+    assert branch_imm26(bl_exit) == (((stubs_base + 12).to_i64() - main_vm.to_i64()) / 4)
+    let bl__exit: u32 = word_at(linked.bytes, main_off + 4)
+    assert branch_imm26(bl__exit) == (((stubs_base).to_i64() - (main_vm + 4).to_i64()) / 4)
+}
+
+/// 280 exported functions across several prefixes: every export must
+/// round-trip through the trie with its exact address. A flat root child
+/// count would need two ULEB128 bytes past 127 children and corrupt the
+/// trie; the prefix trie keeps every child count a single `u8`.
+test "macho export trie round trips past 255 exports" {
+    let prefixes: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+    let main_marker: u32 = 0xD280_0000u32 | (5000u64 * 32).to_u32()
+    let funcs: Vec<MachoFunc> = [MachoFunc {
+        name: "_main"
+        code: words_bytes([main_marker, 0xD65F_03C0u32])
+        relocs: []
+        exported: false
+    }]
+    let i: u64 = 0
+    while i < 280 {
+        let pi: u64 = i % 6
+        let marker: u32 = 0xD280_0000u32 | ((i + 1000) * 32).to_u32()
+        funcs.push(MachoFunc {
+            name: "_exp${prefixes[pi]}${i}"
+            code: words_bytes([marker, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        })
+        i += 1
+    }
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: funcs
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let syms: Vec<str> = binfmt.dyld_exported_symbols(linked.bytes.view_of(), file) ?? (fail MachoTestFail.Bad)
+    assert syms.len() == 282
+    let trie_range: (u32, u32) = file.export_trie ?? (fail MachoTestFail.Bad)
+    let trie_off: u64 = trie_range.0.to_u64()
+    let bytes: Vec<u8> = linked.bytes.clone()
+    assert trie_find_export(bytes.clone(), trie_off, 0, "", "__mh_execute_header") == .Some(0u64)
+    let main_addr: u64 = trie_find_export(bytes.clone(), trie_off, 0, "", "_main") ?? (fail MachoTestFail.Bad)
+    let main_want: u64 = find_text_word(bytes.clone(), file, main_marker) ?? (fail MachoTestFail.Bad)
+    assert main_addr == main_want
+    let k: u64 = 0
+    while k < 280 {
+        let pi: u64 = k % 6
+        let want: str = "_exp${prefixes[pi]}${k}"
+        assert syms.contains(want.clone())
+        let marker: u32 = 0xD280_0000u32 | ((k + 1000) * 32).to_u32()
+        let want_off: u64 = find_text_word(bytes.clone(), file, marker) ?? (fail MachoTestFail.Bad)
+        let got_addr: u64 = trie_find_export(bytes.clone(), trie_off, 0, "", want) ?? (fail MachoTestFail.Bad)
+        assert got_addr == want_off
+        k += 1
+    }
 }
 
 priv fn island_fixture() -> MachoLinkInput {

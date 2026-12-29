@@ -122,9 +122,10 @@ priv fn norm_sym(name: str) -> str {
 /// `___chkstk_darwin`, `__tlv_bootstrap`), which keeps its underscores as
 /// is. [[c_name]] cannot decide this: it preserves any leading `_`, which
 /// left `_NSGetExecutablePath` bound as `_NSGetExecutablePath` and dyld
-/// reported it missing. Defined symbols keep using [[c_name]]; only the
-/// emitted import bind and undefined-symbol names use this spelling, so
-/// relocation resolution ([[norm_sym]]) is unchanged.
+/// reported it missing. Defined symbols keep using [[c_name]] plus
+/// [[norm_sym]]; imports are deduplicated and resolved by this exact
+/// spelling instead, so `exit` (`_exit`) and `_exit` (`__exit`) stay two
+/// distinct binds with different termination semantics.
 priv fn import_name(name: str) -> str {
     if name == "__getdirentries64" || name == "__error" || name == "__chkstk_darwin" { return "_${name}" }
     if name.starts_with("__") { return name.clone() }
@@ -203,67 +204,126 @@ priv fn put_linkedit_data(mut b: std.bytes.Bytes, at: u64, cmd: u32, dataoff: u6
 
 priv fn dylib_cmd_size(path: str) -> u64 { round_up(24 + path.len() + 1, 8) }
 
-/// The exports trie: a root with one shared `_` edge, then one terminal
-/// child per exported label (`flags = 0`, address = file offset from the
-/// image base), each child offset a ULEB128 from the trie start.
+/// The exports trie: a root with one shared `_` edge, then a byte-at-a-time
+/// prefix trie over the sorted labels (`exports` arrives sorted, labels
+/// unique). A node covers the sorted range sharing its consumed prefix;
+/// its children are the distinct next bytes in that range, so every child
+/// count is at most 255 and is emitted as the single `u8` Mach-O expects
+/// (never ULEB128, whose two-byte form at 128+ children corrupts the trie).
+/// A label ending at a node is that node's terminal (`flags = 0`, address =
+/// file offset from the image base). Node offsets are ULEB128 from the trie
+/// start, computed to a fixed point from the actual encoded sizes.
 priv fn build_exports_trie(exports: Vec<Export>) -> Vec<u8> {
     let count: u64 = exports.len()
-    let root_child: u64 = 0
-    let child_offs: Vec<u64> = Vec.with_capacity(count)
+    if count == 0 { return [0u8, 0u8] }
+    // Node tables in BFS order: children get higher indices than parents and
+    // each node's flat child entries are contiguous in `children`.
+    let node_lo: Vec<u64> = [0u64]
+    let node_hi: Vec<u64> = [count]
+    let node_depth: Vec<u64> = [0u64]
+    let node_term: Vec<bool> = [false]
+    let node_addr: Vec<u64> = [0u64]
+    let child_start: Vec<u64> = [0u64]
+    let child_count: Vec<u64> = [0u64]
+    let children: Vec<u64> = []
+    let child_bytes: Vec<u8> = []
+    let proc: u64 = 0
+    while proc < node_lo.len() {
+        let depth: u64 = node_depth[proc]
+        let hi: u64 = node_hi[proc]
+        let range_lo: u64 = node_lo[proc]
+        if range_lo < hi && exports[range_lo].label.len() == depth {
+            node_term[proc] = true
+            node_addr[proc] = exports[range_lo].addr
+            range_lo += 1
+        }
+        child_start[proc] = children.len()
+        let first_child: u64 = children.len()
+        let gi: u64 = range_lo
+        while gi < hi {
+            let label_bytes: [u8] = exports[gi].label
+            let edge_byte: u8 = label_bytes[depth]
+            let g_end: u64 = gi + 1
+            while g_end < hi {
+                let lb2: [u8] = exports[g_end].label
+                if lb2.len() <= depth || lb2[depth] != edge_byte { break }
+                g_end += 1
+            }
+            children.push(node_lo.len())
+            child_bytes.push(edge_byte)
+            node_lo.push(gi)
+            node_hi.push(g_end)
+            node_depth.push(depth + 1)
+            node_term.push(false)
+            node_addr.push(0u64)
+            child_start.push(0u64)
+            child_count.push(0u64)
+            gi = g_end
+        }
+        child_count[proc] = children.len() - first_child
+        proc += 1
+    }
+    let nnodes: u64 = node_lo.len()
+    let node_offs: Vec<u64> = Vec.with_capacity(nnodes)
     let init: u64 = 0
-    while init < count { child_offs.push(0); init += 1 }
+    while init < nnodes { node_offs.push(0); init += 1 }
+    let total_size: u64 = 0
     let iter: u64 = 0
-    while iter < 32 {
-        let new_root_child: u64 = 1 + 1 + 2 + uleb_len(root_child)
-        let prefix_size: u64 = 1 + uleb_len(count)
-        let idx: u64 = 0
-        while idx < count {
-            prefix_size += exports[idx].label.len() + 1 + uleb_len(child_offs[idx])
-            idx += 1
-        }
-        let at: u64 = new_root_child + prefix_size
-        let new_offs: Vec<u64> = Vec.with_capacity(count)
-        let k: u64 = 0
-        while k < count {
+    while iter < 128 {
+        let new_root: u64 = 1 + 1 + 1 + 1 + uleb_len(node_offs[0])
+        let new_offs: Vec<u64> = Vec.with_capacity(nnodes)
+        let at: u64 = new_root
+        let ni: u64 = 0
+        while ni < nnodes {
             new_offs.push(at)
-            let terminal_size: u64 = 1 + uleb_len(exports[k].addr)
-            at += uleb_len(terminal_size) + terminal_size + 1
-            k += 1
+            let term_size: u64 = if node_term[ni] { 1 + uleb_len(node_addr[ni]) } else { 0 }
+            at += uleb_len(term_size) + term_size + 1
+            let cs: u64 = child_start[ni]
+            let cc: u64 = child_count[ni]
+            let ci: u64 = 0
+            while ci < cc {
+                at += 1 + 1 + uleb_len(node_offs[children[cs + ci]])
+                ci += 1
+            }
+            ni += 1
         }
-        let stable: bool = new_root_child == root_child
-        let same: bool = stable
+        total_size = at
+        let same: bool = new_offs[0] == node_offs[0]
         let m: u64 = 0
-        while m < count {
-            if new_offs[m] != child_offs[m] { same = false }
+        while m < nnodes {
+            if new_offs[m] != node_offs[m] { same = false }
             m += 1
         }
-        root_child = new_root_child
-        child_offs = new_offs
+        node_offs = new_offs
         if same { break }
         iter += 1
     }
-    let out: Vec<u8> = Vec.with_capacity(root_child + 64)
+    let out: Vec<u8> = Vec.with_capacity(total_size)
     out.push(0)
     out.push(1)
     out.push(95)
     out.push(0)
-    push_uleb128(mut out, root_child)
-    out.push(0)
-    push_uleb128(mut out, count)
-    let j: u64 = 0
-    while j < count {
-        let label_bytes: [u8] = exports[j].label
-        let i: u64 = 0
-        while i < label_bytes.len { out.push(label_bytes[i]); i += 1 }
-        out.push(0)
-        push_uleb128(mut out, child_offs[j])
-        j += 1
-    }
-    for e in exports {
-        push_uleb128(mut out, 1 + uleb_len(e.addr))
-        out.push(0)
-        push_uleb128(mut out, e.addr)
-        out.push(0)
+    push_uleb128(mut out, node_offs[0])
+    let ni: u64 = 0
+    while ni < nnodes {
+        if node_term[ni] {
+            push_uleb128(mut out, 1 + uleb_len(node_addr[ni]))
+            out.push(0)
+            push_uleb128(mut out, node_addr[ni])
+        } else {
+            out.push(0)
+        }
+        out.push(child_count[ni].to_u8())
+        let cs: u64 = child_start[ni]
+        let cc: u64 = child_count[ni]
+        let ci: u64 = 0
+        while ci < cc {
+            out.push(child_bytes[cs + ci])
+            out.push(0)
+            push_uleb128(mut out, node_offs[children[cs + ci]])
+            ci += 1
+        }
+        ni += 1
     }
     out
 }
@@ -303,14 +363,16 @@ priv fn adrp_word(rd: u64, pc: u64, target: u64) -> u32 {
 /// [[emit_macho_body]] builds once — `func_addr`, then `imp_idx`, then `other_addr` (data,
 /// bss, tlvs, then `HEADER_NAME`, the same priority the linear scan used): a defined
 /// symbol, a stub target for a branch to an import, a GOT slot for a page reference to an
-/// import, or a TLV descriptor for a TLV page reference. Keying by [[norm_sym]] makes each
-/// lookup `O(1)`, so emitting `R` relocations costs `O(R)` probes over `O(N)` tables.
-/// `key` is the borrowed [[norm_key]] slice of the relocation's spelling, so every probe
-/// hashes and compares bytes in place and a link allocates no key string per relocation.
-priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, key: [u8], kind: MachoRelocKind) -> Option<u64> {
+/// import, or a TLV descriptor for a TLV page reference. Local tables are keyed by
+/// [[norm_sym]], so each lookup is `O(1)`; `imp_idx` is keyed by the exact [[import_name]]
+/// spelling instead, so `exit` and `_exit` never share a bucket. `key` is the borrowed
+/// [[norm_key]] slice of the relocation's spelling and `imp_key` the borrowed
+/// [[import_name]] bytes, so every probe hashes and compares bytes in place and a link
+/// allocates no key string per relocation.
+priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, key: [u8], imp_key: [u8], kind: MachoRelocKind) -> Option<u64> {
     match func_addr.lookup_bytes(key) {
         Option.Some(addr) => Option.Some(addr),
-        Option.None => match imp_idx.lookup_bytes(key) {
+        Option.None => match imp_idx.lookup_bytes(imp_key) {
             Option.Some(idx) => {
                 let page_branch: bool = kind == .Branch26 || kind == .AdrpPage21 || kind == .AddPageOff12
                 let slot: u64 = if page_branch { stub_off + 12 * idx } else { got_off + 8 * idx }
@@ -358,12 +420,16 @@ priv fn macho_func_addresses(funcs: Vec<MachoFunc>, func_offs: Vec<u64>) -> std.
     addresses
 }
 
+// Keyed by the exact Mach-O import spelling ([[import_name]]), not [[norm_sym]]:
+// `exit` binds `_exit` and `_exit` binds `__exit`, distinct symbols that
+// [[norm_sym]] would merge into one bucket. Reverse insertion keeps the
+// first definition for each spelling, as in [[macho_func_addresses]].
 priv fn macho_import_indices(imports: Vec<MachoImport>) -> std.Map<str, u64> {
     let indices: std.Map<str, u64> = std.Map.with_capacity<str, u64>(imports.len())
     let i: u64 = imports.len()
     while i > 0 {
         i -= 1
-        indices.insert(norm_sym(imports[i].name), i)
+        indices.insert(import_name(imports[i].name), i)
     }
     indices
 }
@@ -393,7 +459,9 @@ priv fn patch_func_relocs_in_place(mut f: MachoFunc, func_off: u64, func_addr: s
     while ri < f.relocs.len() {
         let r: MachoReloc = f.relocs[ri]
         if r.offset % 4 != 0 || r.offset + 4 > f.code.len() { return Option.Some("relocation outside function code") }
-        let base_target: u64 = match resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), r.kind) {
+        let imp_name: str = import_name(r.symbol)
+        let imp_key: [u8] = imp_name
+        let base_target: u64 = match resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), imp_key, r.kind) {
             Option.Some(addr) => addr,
             Option.None => return Option.Some("unknown relocation symbol ${r.symbol}"),
         }
@@ -454,11 +522,21 @@ priv fn place_branch_islands(funcs: Vec<MachoFunc>, imports: Vec<MachoImport>, s
                 if r.kind != .Branch26 { continue }
                 // Other sections have no address yet. Reserve a veneer for them
                 // and let final resolution diagnose undefined symbols as usual.
-                if resolve_target(addresses, indices, other, stub_off, 0, norm_key(r.symbol), r.kind) is .Some(addr) {
+                let imp_name: str = import_name(r.symbol)
+                let imp_key: [u8] = imp_name
+                let resolved: Option<u64> = resolve_target(addresses, indices, other, stub_off, 0, norm_key(r.symbol), imp_key, r.kind)
+                if resolved is .Some(addr) {
                     let delta: i64 = addr.to_i64() + r.addend - pc - r.offset.to_i64()
                     if delta >= -span.to_i64() && delta < span.to_i64() { continue }
                 }
-                branches.push(IslandBranch { symbol: norm_sym(r.symbol), addend: r.addend, site: cur + r.offset })
+                // Group veneers by the resolved target (or, when unresolved, by both the
+                // local bucket and the exact import spelling) so `exit` and `_exit`
+                // never share a veneer while `helper` and `_helper` still do.
+                let branch_sym: str = match resolved {
+                    Option.Some(addr) => "t:${addr}",
+                    Option.None => "${norm_sym(r.symbol)}|${imp_name}",
+                }
+                branches.push(IslandBranch { symbol: branch_sym, addend: r.addend, site: cur + r.offset })
             }
             cur += funcs[i].code.len()
             i += 1
@@ -551,7 +629,7 @@ priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64)
         let have: bool = false
         let hi: u64 = 0
         while hi < imports.len() {
-            if eq_name(imports[hi].name, "__tlv_bootstrap") { have = true; break }
+            if import_name(imports[hi].name) == "__tlv_bootstrap" { have = true; break }
             hi += 1
         }
         if !have { imports.push(MachoImport { dylib_index: 1, name: "__tlv_bootstrap" }) }
@@ -565,7 +643,7 @@ priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64)
         if imp.name.is_empty() || imp.name.contains("\0") { fail bad("invalid import name") }
         if eff_imports.len() > 0 {
             let last: u64 = eff_imports.len() - 1
-            if eff_imports[last].dylib_index == imp.dylib_index && eq_name(eff_imports[last].name, imp.name) { continue }
+            if eff_imports[last].dylib_index == imp.dylib_index && import_name(eff_imports[last].name) == import_name(imp.name) { continue }
         }
         eff_imports.push(move imp)
     }
@@ -720,13 +798,13 @@ priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<M
         var_scan_main += 1
     }
     let exports: Vec<Export> = []
-    exports.push(Export { label: "mh_execute_header", addr: 0 })
+    exports.push(Export { label: "_mh_execute_header", addr: 0 })
     exports.push(Export { label: "main", addr: func_offs[main_idx] })
     var_scan_main = 0
     while var_scan_main < funcs.len() {
         if funcs[var_scan_main].exported {
             let label: str = label_of(funcs[var_scan_main].name)
-            if label != "main" && label != "mh_execute_header" {
+            if label != "main" && label != "_mh_execute_header" {
                 exports.push(Export { label: label, addr: func_offs[var_scan_main] })
             }
         }
@@ -1157,7 +1235,9 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
                 let r: MachoReloc = funcs[i].relocs[reloc_scan]
                 if r.offset % 4 != 0 || r.offset + 4 > funcs[i].code.len() { fail bad("relocation outside function code") }
                 let at_off: u64 = func_offs[i] + r.offset
-                let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
+                let imp_name: str = import_name(r.symbol)
+                let imp_key: [u8] = imp_name
+                let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), imp_key, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
                 let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
                 let pc_vm: u64 = BASE_VM + at_off
                 let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)

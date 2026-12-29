@@ -1810,32 +1810,63 @@ priv fn b2s_load_c_handle(
     }
 }
 
-priv fn b2s_c_writeback(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, item: B2sCOut, site: u64) fails { BirLowerError } {
-    match item {
-        .Nfds { cell, dst } => {
-            let src = b2s_load_at(mut insts, mut next_val, .U32, cell, 0)
-            let word = b2s_emit(mut insts, mut next_val, .U64, .Cast { op: .Zext, src }, SsaFacts {})
-            b2s_store_at(mut insts, dst, 0, word)
-        }
-        .Handle { cell, dst, ty, nullable } => {
-            let raw = b2s_load_at(mut insts, mut next_val, .Ptr, cell, 0)
-            let offset = if nullable {
-                let .Some((lay, .Some(inner))) = b2s_c_option_layout(mut ctx, ty) else {
-                    fail BirLowerError { unit: ctx.unit.clone(), msg: "nullable C handle output requires a tagged Option" }
+priv fn b2s_c_writebacks(
+    mut ctx: B2sCtx,
+    mut insts: Vec<SsaInst>,
+    mut next_val: u32,
+    outputs: Vec<B2sCOut>,
+    site: u64,
+) fails { BirLowerError } {
+    // Pass 1: load scratch cells and check non-null handles / nullable layouts
+    // before any caller place is modified, so a trap leaves no partial writes.
+    let raws: Vec<SsaVal> = []
+    for item in outputs {
+        match item {
+            .Nfds { cell, .. } => raws.push(b2s_load_at(mut insts, mut next_val, .U32, cell, 0)),
+            .Handle { cell, ty, nullable, .. } => {
+                let raw = b2s_load_at(mut insts, mut next_val, .Ptr, cell, 0)
+                if nullable {
+                    match b2s_c_option_layout(mut ctx, ty) {
+                        Option.Some((_, Option.Some(_))) => ()
+                        _ => fail BirLowerError { unit: ctx.unit.clone(), msg: "nullable C handle output requires a tagged Option" }
+                    }
+                } else {
+                    b2s_check_nonzero(mut insts, mut next_val, raw, site)
                 }
-                let null_p = b2s_const_int(mut insts, mut next_val, .Ptr, 0)
-                let present = b2s_bin(mut insts, mut next_val, .Bool, .Ne, raw, null_p)
-                let tag_ty = b2s_scalar_ty(lay.tag)
-                let one = b2s_const_int(mut insts, mut next_val, tag_ty, 1)
-                let zero = b2s_const_int(mut insts, mut next_val, tag_ty, 0)
-                let tag = b2s_pick(mut insts, mut next_val, tag_ty, present, one, zero)
-                b2s_store_at(mut insts, dst, 0, tag)
-                lay.payload_offset.to_i64() + b2s_handle_addr_off(mut ctx, inner)
-            } else {
-                b2s_check_nonzero(mut insts, mut next_val, raw, site)
-                b2s_handle_addr_off(mut ctx, ty)
+                raws.push(raw)
             }
-            b2s_store_at(mut insts, dst, offset, raw)
+        }
+    }
+    // Pass 2: write all caller places.
+    let wi = 0u64
+    for item in outputs {
+        let raw = raws[wi]
+        wi += 1
+        match item {
+            .Nfds { dst, .. } => {
+                let word = b2s_emit(mut insts, mut next_val, .U64, .Cast { op: .Zext, src: raw }, SsaFacts {})
+                b2s_store_at(mut insts, dst, 0, word)
+            }
+            .Handle { dst, ty, nullable, .. } => {
+                if nullable {
+                    let .Some((lay, .Some(inner))) = b2s_c_option_layout(mut ctx, ty) else {
+                        fail BirLowerError { unit: ctx.unit.clone(), msg: "nullable C handle output requires a tagged Option" }
+                    }
+                    b2s_zero(mut insts, mut next_val, dst, lay.total.size)
+                    let null_p = b2s_const_int(mut insts, mut next_val, .Ptr, 0)
+                    let present = b2s_bin(mut insts, mut next_val, .Bool, .Ne, raw, null_p)
+                    let tag_ty = b2s_scalar_ty(lay.tag)
+                    let one = b2s_const_int(mut insts, mut next_val, tag_ty, 1)
+                    let zero = b2s_const_int(mut insts, mut next_val, tag_ty, 0)
+                    let tag = b2s_pick(mut insts, mut next_val, tag_ty, present, one, zero)
+                    b2s_store_at(mut insts, dst, 0, tag)
+                    let offset = lay.payload_offset.to_i64() + b2s_handle_addr_off(mut ctx, inner)
+                    b2s_store_at(mut insts, dst, offset, raw)
+                } else {
+                    let offset = b2s_handle_addr_off(mut ctx, ty)
+                    b2s_store_at(mut insts, dst, offset, raw)
+                }
+            }
         }
     }
 }
@@ -2329,7 +2360,18 @@ priv fn b2s_load_abi_args_for(
                 let raw_ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 let have_depth = b2s_thin_depth(ctx, bir_ty)
                 if want_depth > have_depth {
-                    out.push(b2s_wrap_thin_ptr(mut ctx, mut insts, mut next_val, raw_ptr, want_depth - have_depth))
+                    let widened = false
+                    if place.projections.len() == 0 && have_depth > 0 {
+                        let root_idx = b2s_bir_slot_index(ctx, place.root)?
+                        if b2s_is_ptr_slot(ctx, root_idx) {
+                            let slot_addr = b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotAddr { slot: b2s_slot(root_idx) }, SsaFacts {})
+                            out.push(b2s_wrap_thin_ptr(mut ctx, mut insts, mut next_val, slot_addr, want_depth - have_depth))
+                            widened = true
+                        }
+                    }
+                    if !widened {
+                        out.push(b2s_wrap_thin_ptr(mut ctx, mut insts, mut next_val, raw_ptr, want_depth - have_depth))
+                    }
                     continue
                 }
                 let (ptr, eff_ty) = b2s_peel_thin_ptr(ctx, mut insts, mut next_val, raw_ptr, bir_ty, want_depth)
@@ -5161,7 +5203,7 @@ priv fn b2s_lower_op(
                 let ev = b2s_load_at(mut insts, mut next_val, SsaTy.I32, ep, 0)
                 b2s_store_reg(ctx, mut insts, mut next_val, ereg, ev)?
             }
-            for item in outputs { b2s_c_writeback(mut ctx, mut insts, mut next_val, item, site)? }
+            b2s_c_writebacks(mut ctx, mut insts, mut next_val, outputs, site)?
             if cstr_result is .Some(raw) { b2s_nullable_str(mut ctx, mut insts, mut next_val, dst, raw, site)? }
             for tmp in cstr_tmps {
                 b2s_call_void(mut insts, "free", [tmp], true)

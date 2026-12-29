@@ -136,6 +136,7 @@ test "verify_mir bounds AddrSlot offsets to the slot and its end" {
     let f = fixture("addr_slot_bounds")
     f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
     f.blocks.push(mk_block(0, [MInst.AddrSlot { dst: dst, slot: 0, offset: 8 }], MTerm.Ret))
+    mir_layout_frame(mut f)
     verify_mir(f, true)?
     f.blocks[0].insts[0] = MInst.AddrSlot { dst: dst, slot: 0, offset: 9 }
     assert (try verify_mir(f, true)).is_err()
@@ -350,16 +351,32 @@ test "a vector live across a direct call spills and reloads all 128 bits" {
     assert f.blocks[0].insts[3] is .VLoadSlot { slot: 0, .. }
 }
 
-test "a scalar float never evicts a vector from V0..V7" {
+test "a scalar argument transfer leaves the pending vector argument intact" {
+    let f = fixture("mixed_args")
+    f.next_vfreg = 1
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.VLoad { dst: v, base: .Phys { id: 0 }, offset: 0 },
+        MInst.FMovFromGpr { dst: .Phys { id: 0 }, src: .Phys { id: 1 }, is_f32: false },
+        MInst.VMov { dst: .Phys { id: 1 }, src: v },
+        MInst.CallDirect { sym: "mixed", arg_count: 2, has_ret: false },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    match f.blocks[0].insts[2] {
+        .VMov { src: .Phys { id }, .. } => assert id >= 16 && id <= 28
+        _ => fail MirVerifyError { func: "mixed_args", msg: "missing vector transfer" }
+    }
+}
+
+test "a vector spills when only ABI and scalar callee-saved registers remain" {
     // 21 live scalar F64 intervals fill the scalar pools (V16..V28 + V8..V15).
     let ivs: Vec<MInterval> = []
     for i in 0..21 {
         ivs.push(MInterval { vreg: i.to_u32(), start: i.to_u32(), end: 1000, weight: 10 })
     }
-    // One short-lived cold Vec128: first free in VEC_ANY_FPRS is V0.
+    // Neither cold interval can evict a hotter scalar.
     ivs.push(MInterval { vreg: 21, start: 21, end: 30, weight: 0, is_vec: true })
-    // A 22nd colder scalar F64 triggers eviction; it must spill rather than
-    // steal the vector's V0..V7 register and clobber an argument register.
     ivs.push(MInterval { vreg: 22, start: 22, end: 1000, weight: 1 })
     let used: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
     let out = alloc_intervals(move ivs, CALLER_FPRS, CALLEE_FPRS, mut used)
@@ -367,13 +384,52 @@ test "a scalar float never evicts a vector from V0..V7" {
         if !out[j].is_vec && !out[j].spill {
             assert out[j].phys >= 8 && out[j].phys <= 28
         }
-        if out[j].vreg == 21 {
-            assert !out[j].spill && out[j].phys < 8
-        }
-        if out[j].vreg == 22 {
+        if out[j].vreg >= 21 {
             assert out[j].spill
         }
     }
+}
+
+test "a spilled movemask gets a frame offset even without a later reload" {
+    let f = fixture("mask_spill")
+    f.next_vreg = 18
+    let insts: Vec<MInst> = []
+    for i in 0..17 {
+        insts.push(MInst.Load { width: .B8, dst: .Virt { id: i.to_u32() }, base: .Phys { id: 0 }, offset: 0 })
+    }
+    insts.push(MInst.VMovemask { dst: .Virt { id: 17 }, src: .Phys { id: 0 }, lane: .U8 })
+    for i in 0..17 {
+        insts.push(MInst.CmpRI { lhs: .Virt { id: i.to_u32() }, imm: 0 })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.blocks[0].insts[18] is .StoreSlot { slot: 0, .. }
+    assert f.slots[0].offset < 0
+    f.slots[0].offset = 0
+    assert (try verify_mir(f, true)).is_err()
+}
+
+test "a call at a backward branch target clobbers both register classes" {
+    let f = fixture("header_call")
+    f.next_vreg = 1
+    f.next_vfreg = 1
+    let addr = MReg.Virt { id: 0 }
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [], MTerm.Br { target: 2 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false },
+        MInst.VStore { src: v, base: addr, offset: 0 },
+    ], MTerm.Ret))
+    f.blocks.push(mk_block(2, [
+        MInst.Mov { dst: addr, src: .Phys { id: 0 } },
+        MInst.VLoad { dst: v, base: .Phys { id: 1 }, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert reg_in_pool(gpr_id(dest_gpr(f, 2, 0)), CALLEE_GPRS)
+    assert f.blocks[2].insts[2] is .VStoreSlot { slot: 0, .. }
+    assert f.blocks[1].insts[1] is .VLoadSlot { slot: 0, .. }
 }
 
 test "a spilled vector FMA shares its result scratch with the addend" {
