@@ -273,6 +273,10 @@ test "trace generation advances per capture and reads zero while disabled" {
         let first = rt_trace_generation()
         assert first != 0 && rt_trace_generation() == first
         assert blood_trace_generation() == first
+        // The PID half keeps a forked child's epochs apart from its parent's.
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert (first >> 32) == rt_load_u64(g, TG_PID)
+        assert (first & 0xffff_ffffu64) != 0
         rt_trace_test_disable()
         assert rt_trace_generation() == 0
         assert rt_trace_test_enable(path, 0)
@@ -434,6 +438,85 @@ test "trace ring atfork child resets active state cleanly" {
         assert tls_get(TLS_TRACE_STATE) == 0
         assert tls_get(TLS_TRACE_DEPTH) == 0
         assert tls_get(TLS_TRACE_STACK) == 0
+    }
+}
+
+/// Recreate the TLS a thread keeps when its slot is retired behind its back, one frame deep.
+priv fn trace_test_cache_slot(t: u64, reg_gen: u64) {
+    tls_set(TLS_TRACE_DEPTH, 1)
+    tls_set(TLS_TRACE_STACK, t + TT_STACK)
+    tls_set(TLS_TRACE_GEN, reg_gen)
+    tls_set(TLS_TRACE_STATE, t)
+}
+
+test "trace ring rejects a cached slot that was retired or reclaimed" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let site = rt_trace_intern_site("trace_test.aba", "cat")
+        assert site != 0
+        rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 1, 0, TRACE_FLAG_NONE, 0)
+        rt_trace_auto_enter(42)
+        let t = tls_get(TLS_TRACE_STATE)
+        let reg_gen = tls_get(TLS_TRACE_GEN)
+        assert t >= 4096 && reg_gen != 0
+        assert trace_load(t + TT_REG_GEN) == reg_gen
+        assert rt_trace_thread_ptr() == t
+
+        // Retired, not yet reclaimed.
+        trace_store(t + TT_ALIVE, 0)
+        assert rt_trace_thread_ptr() == 0
+        assert tls_get(TLS_TRACE_STATE) == 0
+        assert tls_get(TLS_TRACE_STACK) == 0
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert tls_get(TLS_TRACE_GEN) == 0
+
+        // Reclaimed at the same address by a new registration.
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let new_gen = trace_inc(g + TG_REG_SEQ)
+        assert new_gen != reg_gen
+        trace_store(t + TT_REG_GEN, new_gen)
+        trace_store(t + TT_ALIVE, 1)
+        let manual = trace_load(t + TT_MANUAL_HW)
+        let automatic = trace_load(t + TT_AUTO_HW)
+        let suppressed = trace_load(t + TT_SUPPRESSED)
+        assert manual == 1
+
+        // A stale exit nested in another hook must also leave that hook's guard bit set.
+        trace_test_cache_slot(t, reg_gen)
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        rt_trace_auto_exit(42)
+        let after = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags)
+        assert after == (flags | TLS_FLAG_TRACE_ACTIVE)
+        assert tls_get(TLS_TRACE_STATE) == 0
+
+        trace_test_cache_slot(t, reg_gen)
+        rt_trace_auto_exit(42)
+        assert tls_get(TLS_TRACE_STATE) == 0
+
+        // A stale thread exit must not retire the new owner.
+        trace_test_cache_slot(t, reg_gen)
+        rt_trace_thread_exit()
+        assert trace_load(t + TT_ALIVE) == 1
+
+        // A manual hook registers a fresh slot instead of writing to the reclaimed one.
+        trace_test_cache_slot(t, reg_gen)
+        rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 2, 0, TRACE_FLAG_NONE, 0)
+        let fresh = tls_get(TLS_TRACE_STATE)
+        assert fresh >= 4096 && fresh != t
+        assert tls_get(TLS_TRACE_GEN) == trace_load(fresh + TT_REG_GEN)
+        assert tls_get(TLS_TRACE_GEN) > new_gen
+        assert trace_load(fresh + TT_MANUAL_HW) == 1
+
+        assert trace_load(t + TT_REG_GEN) == new_gen
+        assert trace_load(t + TT_MANUAL_HW) == manual
+        assert trace_load(t + TT_AUTO_HW) == automatic
+        assert trace_load(t + TT_SUPPRESSED) == suppressed
     }
 }
 

@@ -78,10 +78,11 @@ static inline uint32_t ui_trace_intern_cstr(const char *name, const char *cat) {
 __attribute__((weak, visibility("hidden")))
 uint64_t blood_trace_generation(void) { return 0uLL; }
 // Site IDs are valid for one capture, so each slot packs the capture generation above the ID.
+// The generation's high half is the PID, so fold it in: a forked child must not reuse cached IDs.
 // A zero `trace_gen` means tracing is off and does no string or intern work.
 static inline uint32_t ui_trace_site_cached(_Atomic uint64_t *slot, uint64_t trace_gen, const char *name, const char *cat) {
     if (trace_gen == 0uLL) return 0u;
-    uint32_t gen32 = (uint32_t)trace_gen;
+    uint32_t gen32 = (uint32_t)(trace_gen ^ (trace_gen >> 32));
     if (gen32 == 0u) gen32 = 1u;
     uint64_t cached = atomic_load_explicit(slot, memory_order_relaxed);
     if ((uint32_t)(cached >> 32) == gen32 && (uint32_t)cached != 0u) return (uint32_t)cached;

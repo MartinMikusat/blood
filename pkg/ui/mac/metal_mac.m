@@ -65,10 +65,11 @@ void blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64
 __attribute__((weak, visibility("hidden")))
 uint64_t blood_trace_generation(void) { return 0uLL; }
 // Site IDs are valid for one capture, so each slot packs the capture generation above the ID.
+// The generation's high half is the PID, so fold it in: a forked child must not reuse cached IDs.
 // A zero `trace_gen` means tracing is off and does no string or intern work.
 static inline uint32_t ui_trace_site_cached(_Atomic uint64_t *slot, uint64_t trace_gen, const char *name, const char *cat) {
     if (trace_gen == 0uLL) return 0u;
-    uint32_t gen32 = (uint32_t)trace_gen;
+    uint32_t gen32 = (uint32_t)(trace_gen ^ (trace_gen >> 32));
     if (gen32 == 0u) gen32 = 1u;
     uint64_t cached = atomic_load_explicit(slot, memory_order_relaxed);
     if ((uint32_t)(cached >> 32) == gen32 && (uint32_t)cached != 0u) return (uint32_t)cached;
@@ -7284,6 +7285,9 @@ uint64_t ui_metal_render_frame(
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
             }
+            // A late callback's site and flow IDs mean nothing to a newer capture. Skip only the
+            // trace records: the permit and group releases below must always run.
+            bool trace_current = blood_trace_generation() == trace_gen;
             uint64_t end_ts_ns = 0uLL;
             if (done.status == MTLCommandBufferStatusCompleted) {
                 CFTimeInterval gs = done.GPUStartTime;
@@ -7292,13 +7296,15 @@ uint64_t ui_metal_render_frame(
                     uint64_t gs_ns = (uint64_t)(gs * 1e9);
                     uint64_t dur_ns = (uint64_t)((ge - gs) * 1e9);
                     end_ts_ns = gs_ns + dur_ns;
-                    ui_trace_interval(trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                    if (trace_current) {
+                        ui_trace_interval(trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                    }
                     if (sp) os_signpost_event_emit(sp, spid, "ui.metal.gpu_exec", "gpu_ns=%llu sub=%llu frame=%llu",
                                                    (unsigned long long)dur_ns, (unsigned long long)trace_submission_id,
                                                    (unsigned long long)trace_frame_id);
                 }
             }
-            if (end_flow_on_gpu) {
+            if (end_flow_on_gpu && trace_current) {
                 ui_trace_event_at(trace_site_gpu, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
             }
             dispatch_group_leave(slot_done);
@@ -7321,7 +7327,7 @@ uint64_t ui_metal_render_frame(
                     if (sp) os_signpost_event_emit(sp, spid, "ui.metal.present", "presented_ns=%llu sub=%llu frame=%llu",
                                                    (unsigned long long)pt_ns, (unsigned long long)trace_psubmission_id,
                                                    (unsigned long long)trace_pframe_id);
-                    if (trace_pflow_id != 0uLL) {
+                    if (trace_pflow_id != 0uLL && blood_trace_generation() == trace_gen) {
                         ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
                     }
                 }

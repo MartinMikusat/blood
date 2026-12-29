@@ -200,13 +200,14 @@ test "BTR1 clamps timestamps and loss arithmetic at both limits" {
 @derive(std.Copy)
 priv struct AutoRow {
     priv tid: u64,
+    priv ring_idx: u64 = 0,
     priv seq: u64,
     priv start_ns: u64,
     priv dur_ns: u64,
     priv depth: u16,
 }
 
-// One auto ring per row, plus one catalog entry for address 7 per `(name, file)` pair.
+// Adjacent rows with the same thread and ring share a record section.
 priv fn auto_capture(rows: [AutoRow], entries: [(str, str)]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_u64_le(0x31525442)
@@ -217,27 +218,40 @@ priv fn auto_capture(rows: [AutoRow], entries: [(str, str)]) -> Vec<u8> {
     out.push_u64_le(0)
     out.push_u64_le(0)
     out.push_u64_le(123)
-    for i in 0..16u64 { out.push_byte(i.to_u8()) }
     out.push_u64_le(0)
-    out.push_u32_le(rows.len().to_u32() + 1u32)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(0)
     out.push_u32_le(96)
     out.push_u64_le(0)
-    for row in rows {
-        push_section(mut out, 5, 48)
-        out.push_u64_le(row.tid)
-        out.push_u64_le(1)
-        out.push_u64_le(row.seq)
-        out.push_u64_le(row.start_ns)
-        out.push_u64_le(row.dur_ns)
-        out.push_u32_le(7)
-        out.push_byte(0)
-        out.push_byte(1)
-        out.push_u16_le(row.depth)
+    let sections = 1u32
+    let first = 0u64
+    while first < rows.len() {
+        let end = first + 1u64
+        while end < rows.len() && rows[end].tid == rows[first].tid && rows[end].ring_idx == rows[first].ring_idx {
+            end += 1u64
+        }
+        push_section(mut out, 5, 16u64 + 32u64 * (end - first))
+        out.push_u64_le(rows[first].tid)
+        out.push_u64_le(end - first)
+        for row in rows[first..end] {
+            out.push_u64_le(row.seq)
+            out.push_u64_le(row.start_ns)
+            out.push_u64_le(row.dur_ns)
+            out.push_u32_le(7)
+            out.push_byte(0)
+            out.push_byte(1)
+            out.push_u16_le(row.depth)
+        }
+        sections += 1u32
+        first = end
     }
+    out.put_u32_le(80, sections)
     let size = 24u64
     for i in 0..entries.len() { size += 12u64 + entries[i].0.len() + entries[i].1.len() }
     push_section(mut out, 2, size)
-    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u64_le(0)
     out.push_u64_le(entries.len())
     for i in 0..entries.len() {
         out.push_u32_le(7)
@@ -303,6 +317,49 @@ test "BTR1 wall anchors separate trace identifiers of runs that reuse a PID" {
     }
 }
 
+test "BTR1 isolates rings that reuse a thread ID and restart the sequence" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 7, seq: 1, start_ns: 110, dur_ns: 1, depth: 1 },
+        AutoRow { tid: 7, seq: 2, start_ns: 100, dur_ns: 20, depth: 0 },
+        AutoRow { tid: 7, ring_idx: 1, seq: 1, start_ns: 110, dur_ns: 1, depth: 1 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    assert spans[1].context.span.span_id != spans[2].context.span.span_id
+    assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+    assert spans[2].parent_span_id is .None
+    let newest = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 1 })?
+    assert newest.spans[0] == spans[2]
+    assert newest.dropped_spans == 2u64
+}
+
+test "BTR1 links a zero-duration child to the first enclosing frame that exits after it" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 1, start_ns: 100, dur_ns: 0, depth: 0 },
+        AutoRow { tid: 1, seq: 2, start_ns: 100, dur_ns: 0, depth: 1 },
+        AutoRow { tid: 1, seq: 3, start_ns: 100, dur_ns: 10, depth: 0 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    assert spans[1].parent_span_id == .Some(spans[2].context.span.span_id)
+}
+
+test "BTR1 shares a nonzero fallback trace ID for zero capture and flow metadata" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 1, start_ns: 100, dur_ns: 1, depth: 0 },
+        AutoRow { tid: 1, seq: 2, start_ns: 110, dur_ns: 1, depth: 0 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    capture.put_u64_le(48, 0)
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    let trace_id = spans[0].context.span.trace_id
+    assert trace_id.hi() != 0u64 || trace_id.lo() != 0u64
+    assert spans[1].context.span.trace_id == trace_id
+}
+
 test "BTR1 rebuilds auto span parents from depth and enclosure on one thread" {
     // Children finish first, so they are recorded before their parents.
     let rows: Vec<AutoRow> = [
@@ -310,9 +367,9 @@ test "BTR1 rebuilds auto span parents from depth and enclosure on one thread" {
         AutoRow { tid: 1, seq: 2, start_ns: 110, dur_ns: 40, depth: 1 },
         AutoRow { tid: 1, seq: 3, start_ns: 160, dur_ns: 20, depth: 1 },
         AutoRow { tid: 1, seq: 4, start_ns: 100, dur_ns: 100, depth: 0 },
-        AutoRow { tid: 2, seq: 1, start_ns: 130, dur_ns: 5, depth: 1 },
         AutoRow { tid: 1, seq: 5, start_ns: 190, dur_ns: 20, depth: 1 },
         AutoRow { tid: 1, seq: 6, start_ns: 195, dur_ns: 1, depth: 3 },
+        AutoRow { tid: 2, seq: 1, start_ns: 130, dur_ns: 5, depth: 1 },
     ]
     let entries: Vec<(str, str)> = []
     let capture = auto_capture(rows.view_of(), entries.view_of())

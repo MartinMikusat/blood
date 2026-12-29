@@ -54,8 +54,11 @@ priv const TG_HITCH_DUMPS: u64 = 2280
 priv const TG_TEXT_LOAD: u64 = 2288
 priv const TG_CATALOG_START: u64 = 2296
 priv const TG_CATALOG_END: u64 = 2304
-// Capture epoch. Each `trace_configure` bumps it, and disabling keeps it.
+// Capture epoch: the mapping process's PID above a 32-bit capture count, so a forked child's
+// epochs differ from its parent's. Each `trace_configure` bumps it, and disabling keeps it.
 priv const TG_GEN: u64 = 2312
+// Last thread registration generation handed out. Never reset while the mapping lives.
+priv const TG_REG_SEQ: u64 = 2320
 priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
 priv const TG_PATH: u64 = 4096
 priv const TG_SITES: u64 = 8192
@@ -78,6 +81,8 @@ priv const TT_AUTO_HW: u64 = 48
 priv const TT_MANUAL_NEXT: u64 = 56
 priv const TT_AUTO_NEXT: u64 = 64
 priv const TT_OVERFLOW_ADDR: u64 = 72
+// Generation of the registration that owns this slot, published before `TT_ALIVE`.
+priv const TT_REG_GEN: u64 = 80
 priv const TT_STATS: u64 = 128
 priv const TT_STACK: u64 = 4096
 priv const TT_MANUAL: u64 = 8192
@@ -383,7 +388,10 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     trace_store(g + TG_HITCH_WARNINGS, 0)
     trace_store(g + TG_HITCH_DUMPS, 0)
     // Publish the new epoch before the capture becomes visible as active.
-    let _ = trace_inc(g + TG_GEN)
+    let count = if g != prev { 0u64 } else { trace_load(g + TG_GEN) & 0xffff_ffffu64 }
+    // Wrap within the low half and skip zero, leaving the PID half intact.
+    let next = if count == 0xffff_ffffu64 { 1u64 } else { count + 1 }
+    trace_store(g + TG_GEN, (pid << 32) | next)
     trace_store(g + TG_OFF, 0)
     g
 }
@@ -444,16 +452,27 @@ pub fn rt_trace_set_image_id(lo: u64, hi: u64) {
 }
 
 // The root pointer is the process epoch. A child invalidates it without TLS.
+// Callers may run outside `trace_guard` or nested in another hook, so a stale slot clears only
+// the cached words and never the guard bit, which belongs to whichever frame set it.
 priv fn rt_trace_thread_ptr() -> u64 {
     let t = tls_get(TLS_TRACE_STATE)
     if t == 0 { return 0 }
     let epoch = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Acquire)
-    if epoch == 1 || (t >= 4096 && rt_load_u64(t, TT_OWNER) != epoch) {
+    if epoch == 1 || (t >= 4096 && !trace_slot_current(t, epoch)) {
         trace_clear_tls()
-        trace_leave()
         return 0
     }
     t
+}
+
+// Whether the cached slot still belongs to this thread's registration. The OS destructor can
+// retire a slot while TLS still caches it, and another thread may then reclaim the same address.
+// `TT_ALIVE` is read before `TT_REG_GEN`: a reclaimed slot seen alive also shows its new generation.
+@inline(always)
+priv fn trace_slot_current(t: u64, epoch: u64) -> bool {
+    rt_load_u64(t, TT_OWNER) == epoch
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) != 0
+        && std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Acquire) == tls_get(TLS_TRACE_GEN)
 }
 
 priv fn trace_register(g: u64) -> u64 {
@@ -489,6 +508,8 @@ priv fn trace_register(g: u64) -> u64 {
     }
     rt_store_u64(t, TT_OWNER, g)
     rt_store_u64(t, TT_TID, pool_tid())
+    let reg_gen = trace_inc(g + TG_REG_SEQ)
+    std.rt.atomic_store_at<u64>(t + TT_REG_GEN, reg_gen, .Release)
     trace_store(t + TT_ALIVE, 1)
     trace_store(slot, t)
     if idx == count { trace_store(g + TG_COUNT, count + 1) }
@@ -507,6 +528,7 @@ priv fn trace_thread(g: u64) -> u64 {
     }
     tls_set(TLS_TRACE_DEPTH, 0)
     tls_set(TLS_TRACE_STACK, t + TT_STACK)
+    tls_set(TLS_TRACE_GEN, rt_load_u64(t, TT_REG_GEN))
     tls_set(TLS_TRACE_STATE, t)
     t
 }
@@ -515,6 +537,7 @@ priv fn trace_clear_tls() {
     tls_set(TLS_TRACE_STATE, 0)
     tls_set(TLS_TRACE_STACK, 0)
     tls_set(TLS_TRACE_DEPTH, 0)
+    tls_set(TLS_TRACE_GEN, 0)
 }
 
 pub fn rt_trace_thread_exit() {
@@ -622,15 +645,10 @@ pub fn rt_trace_is_active() -> bool {
 /// Epoch of the active capture, or `0` while tracing is off. Site and flow IDs are valid only
 /// within one epoch, so cached IDs must be dropped when it changes.
 pub fn rt_trace_generation() -> u64 {
-    let g = trace_load(root_at(ROOT_TRACE_STATE))
-    if g == 0 {
-        // Nothing has read `BLOOD_TRACE_OUT` yet. Callers gate all tracing on this result, so
-        // returning 0 without initializing could keep an environment capture off forever.
-        if !rt_trace_is_active() { return 0 }
-        g = trace_load(root_at(ROOT_TRACE_STATE))
-    }
-    if !trace_ready(g) || std.rt.atomic_load_at<u64>(g + TG_OFF, .Acquire) != 0 { return 0 }
-    std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
+    if !trace_guard() { return 0 }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { 0u64 } else { std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) }
 }
 
 pub fn rt_trace_next_flow_id() -> u64 {
