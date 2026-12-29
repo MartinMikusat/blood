@@ -1,7 +1,7 @@
 /// Offline conversion of little-endian BTR1 and BTRM captures to completed OTLP spans.
 namespace otel;
 
-pub const BTR_MAX_SPANS_CAP: u64 = 1_048_576u64;
+pub const BTR_MAX_SPANS_CAP: u64 = 65_536u64;
 
 /// Selection runs before the span limit. When more than `max_spans` records are
 /// selected, the newest by `(start_ns, seq)` are kept, so a crash capture retains
@@ -12,7 +12,7 @@ pub struct BtrExportConfig {
     pub scope_version: str = "1",
     pub include_auto: bool = true,
     pub include_manual: bool = true,
-    /// Clamped to 1,048,576 spans. Excess selected records count toward dropped_spans.
+    /// Requests above BTR_MAX_SPANS_CAP set blood.trace.max_spans_clamped to the effective limit.
     pub max_spans: u64 = 4096u64,
 }
 
@@ -412,36 +412,51 @@ priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, co
     }
 }
 
-// Stable integer passes group rings in reverse exit order. In post-order the
-// next exit one level up is the only possible parent, even for equal timestamps.
+// Reverse exit order puts the smallest later sequence at the head of each chain.
+// Bound the search so even long runs of orphaned siblings cost linear time.
 priv fn link_parents(records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>) {
     let order: Vec<u64> = [i for i in 0..records.len() if records[i].value.auto]
+    if order.is_empty() { return }
     order.sort_by_key(|i: u64| -> u64 { std.u64.MAX - records[i].value.seq })
     order.sort_by_key(|i: u64| -> u64 { records[i].value.ring_idx })
-    let frames: Vec<Option<u64>> = []
+    let heads: Vec<Option<u64>> = []
+    let prev_at_depth: Vec<Option<u64>> = []
+    prev_at_depth.reserve(records.len())
+    for _i in 0..records.len() { prev_at_depth.push(.None) }
     for i in order {
         let child = records[i].value
         let depth = child.depth.to_u64()
         let need = depth + 1u64
-        if frames.len() < need {
-            frames.reserve(need - frames.len())
-            while frames.len() < need { frames.push(.None) }
+        if heads.len() < need {
+            heads.reserve(need - heads.len())
+            while heads.len() < need { heads.push(.None) }
         }
-        if depth > 0u64 && frames[depth - 1u64] is .Some(p) {
-            let parent = records[p].value
+        if heads[depth] is .Some(previous) && records[previous].value.ring_idx == child.ring_idx {
+            prev_at_depth[i] = .Some(previous)
+        }
+        heads[depth] = .Some(i)
+        if depth > 0u64 {
+            let candidate = heads[depth - 1u64]
             let end = child.start_ns.saturating_add(child.dur_ns)
-            if parent.ring_idx == child.ring_idx && parent.seq > child.seq &&
-                parent.start_ns <= child.start_ns && end <= parent.start_ns.saturating_add(parent.dur_ns) {
-                spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
+            for _step in 0..64u64 {
+                let .Some(p) = candidate else { break }
+                let parent = records[p].value
+                if parent.ring_idx != child.ring_idx { break }
+                if parent.seq > child.seq && parent.start_ns <= child.start_ns &&
+                    end <= parent.start_ns.saturating_add(parent.dur_ns) {
+                    spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
+                    break
+                }
+                candidate = prev_at_depth[p]
             }
         }
-        frames[depth] = .Some(i)
     }
 }
 
 /// Validate BTR1 or BTRM v1, including filtered and clipped sections, then keep the
 /// newest selected records up to the capped limit in chronological order. Unknown section kinds
-/// are skipped. Auto spans link to their enclosing retained span in the same ring. Point
+/// are skipped. Auto spans search the next 64 exits one level up in the same ring
+/// and link to the first enclosing span with a later sequence. Point
 /// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
 pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
     if bytes.len() < 96u64 { fail BtrDecodeError.Truncated }
@@ -479,6 +494,9 @@ pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { Bt
     resource.attributes.push(unsigned_attribute("process.pid", std.bytes.load_u64_le(bytes, 48)))
     resource.attributes.push(Attribute.str("blood.trace.image_id", std.enc.hex_str(bytes[56u64..72u64])))
     resource.attributes.push(Attribute.bool("blood.trace.crash", (bytes[12] & 1u8) != 0u8))
+    if config.max_spans > BTR_MAX_SPANS_CAP {
+        resource.attributes.push(Attribute.int("blood.trace.max_spans_clamped", BTR_MAX_SPANS_CAP.to_i64()))
+    }
     let keys: [str; 5] = [
         "blood.trace.loss.suppressed", "blood.trace.loss.overwritten", "blood.trace.loss.incomplete",
         "blood.trace.loss.shadow_overflows", "blood.trace.loss.dropped_sites",
