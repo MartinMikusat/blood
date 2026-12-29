@@ -1,0 +1,289 @@
+/// Offline conversion of little-endian BTR1 captures to completed OTLP spans.
+namespace otel;
+
+/// Selection runs before the span limit, in capture order.
+pub struct BtrExportConfig {
+    pub service_name: str = "blood",
+    pub scope_name: str = "blood.trace",
+    pub scope_version: str = "1",
+    pub include_auto: bool = true,
+    pub include_manual: bool = true,
+    pub max_spans: u64 = 4096u64,
+}
+
+/// Export clipping is independent of loss reported by the recorder.
+pub struct BtrExport {
+    pub resource: Resource,
+    pub spans: Vec<SpanData>,
+    pub dropped_spans: u64,
+    pub total_loss: u64,
+}
+
+@derive(std.Copy, std.Eq, std.Show)
+pub enum BtrDecodeError {
+    Truncated,
+    BadMagic,
+    BadVersion,
+    BadHeaderBytes,
+    ImageIdMismatch,
+    BadSection,
+    BadUtf8,
+    CountOverflow,
+}
+
+priv struct BtrSite {
+    priv id: u32,
+    priv name: str,
+    priv source: str,
+    priv line: u32,
+}
+
+@derive(Copy)
+priv struct BtrRecord {
+    priv offset: u64,
+    priv tid: u64,
+    priv auto: bool,
+}
+
+priv struct BtrIndex {
+    priv sites: Map<u32, BtrSite>,
+    priv catalog: Vec<BtrSite> = [],
+    priv records: Vec<BtrRecord> = [],
+    priv dropped: u64 = 0u64,
+    priv loss: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64],
+}
+
+priv fn read_sites(data: [u8], image: [u8], auto: bool, mut index: BtrIndex) fails { BtrDecodeError } {
+    let prefix = if auto { 16u64 } else { 0u64 }
+    let width = if auto { 12u64 } else { 8u64 }
+    let at = prefix + 8u64
+    if data.len() < at { fail BtrDecodeError.BadSection }
+    for i in 0..prefix {
+        if data[i] != image[i] { fail BtrDecodeError.ImageIdMismatch }
+    }
+    let count = std.bytes.load_u32_le(data, prefix).to_u64()
+    if count > (data.len() - at) / width { fail BtrDecodeError.CountOverflow }
+    for _i in 0..count {
+        if width > data.len() - at { fail BtrDecodeError.Truncated }
+        let id = std.bytes.load_u32_le(data, at)
+        let line = if auto { std.bytes.load_u32_le(data, at + 4u64) } else { 0u32 }
+        at += width
+        let n = std.bytes.load_u16_le(data, at - 4u64).to_u64()
+        let m = std.bytes.load_u16_le(data, at - 2u64).to_u64()
+        if n + m > data.len() - at { fail BtrDecodeError.Truncated }
+        let name = std.text.from_utf8_slice(data[at..at + n]) catch {
+            std.Malformed => fail BtrDecodeError.BadUtf8
+        }
+        at += n
+        let source = std.text.from_utf8_slice(data[at..at + m]) catch {
+            std.Malformed => fail BtrDecodeError.BadUtf8
+        }
+        at += m
+        let site = BtrSite { id, name: move name, source: move source, line }
+        if auto { index.catalog.push(move site) } else { index.sites.insert(id, move site) }
+    }
+    if at != data.len() { fail BtrDecodeError.BadSection }
+}
+
+// Match the profiler's safe-ICF display and use the first lexical source location.
+priv fn catalog_sites(catalog: Vec<BtrSite>) -> Map<u32, BtrSite> {
+    let order: Vec<u64> = [i for i in 0..catalog.len()]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        if catalog[a].id != catalog[b].id { return catalog[a].id.cmp(catalog[b].id) }
+        let name = catalog[a].name.cmp(catalog[b].name)
+        if !(name is std.Ordering.Equal) { return name }
+        let file = catalog[a].source.cmp(catalog[b].source)
+        if !(file is std.Ordering.Equal) { return file }
+        catalog[a].line.cmp(catalog[b].line)
+    })
+    let sites: Map<u32, BtrSite> = Map.new()
+    let pos = 0u64
+    while pos < order.len() {
+        let first = order[pos]
+        let id = catalog[first].id
+        let name = catalog[first].name.clone()
+        let distinct = 1u64
+        pos += 1u64
+        while pos < order.len() && catalog[order[pos]].id == id {
+            let current = order[pos]
+            if catalog[current].name != catalog[order[pos - 1u64]].name {
+                distinct += 1u64
+                if distinct <= 3u64 {
+                    name.push(" / ")
+                    name.push(catalog[current].name)
+                }
+            }
+            pos += 1u64
+        }
+        if distinct > 3u64 { name.push(" (+${distinct - 3u64})") }
+        sites.insert(id, BtrSite {
+            id, name: move name, source: catalog[first].source.clone(), line: catalog[first].line,
+        })
+    }
+    move sites
+}
+
+priv fn check_rows(size: u64, count: u64, stride: u64) fails { BtrDecodeError } {
+    if count > size / stride { fail BtrDecodeError.CountOverflow }
+    if count * stride != size { fail BtrDecodeError.BadSection }
+}
+
+priv fn read_sections(bytes: [u8], cfg: BtrExportConfig) -> BtrIndex fails { BtrDecodeError } {
+    let index = BtrIndex { sites: Map.new<u32, BtrSite>() }
+    let sections = std.bytes.load_u32_le(bytes, 80).to_u64()
+    let at = 96u64
+    for _section in 0..sections {
+        if bytes.len() - at < 16u64 { fail BtrDecodeError.Truncated }
+        let kind = std.bytes.load_u32_le(bytes, at)
+        let size = std.bytes.load_u64_le(bytes, at + 8u64)
+        at += 16u64
+        if size > bytes.len() - at { fail BtrDecodeError.BadSection }
+        let data = bytes[at..at + size]
+        if kind == 1u32 || kind == 2u32 {
+            read_sites(data, bytes[56u64..72u64], kind == 2u32, mut index)?
+        } else if kind == 3u32 {
+            if size < 8u64 { fail BtrDecodeError.BadSection }
+            check_rows(size - 8u64, std.bytes.load_u32_le(data, 0).to_u64(), 64)?
+        } else if kind == 4u32 || kind == 5u32 {
+            if size < 16u64 { fail BtrDecodeError.BadSection }
+            let auto = kind == 5u32
+            let stride = if auto { 32u64 } else { 64u64 }
+            let tid = std.bytes.load_u64_le(data, 0)
+            let count = std.bytes.load_u64_le(data, 8)
+            check_rows(size - 16u64, count, stride)?
+            let enabled = if auto { cfg.include_auto } else { cfg.include_manual }
+            for i in 0..count {
+                let row = 16u64 + i * stride
+                let tag = data[row + 29u64]
+                if (auto && tag != 1u8) || (!auto && (tag < 2u8 || tag > 8u8)) {
+                    fail BtrDecodeError.BadSection
+                }
+                if enabled {
+                    if index.records.len() < cfg.max_spans {
+                        index.records.push(BtrRecord { offset: at + row, tid, auto })
+                    } else {
+                        index.dropped += 1u64
+                    }
+                }
+            }
+        } else if kind == 6u32 {
+            if size != 40u64 { fail BtrDecodeError.BadSection }
+            for i in 0..5u64 { index.loss[i] = std.bytes.load_u64_le(data, i * 8u64) }
+        } else {
+            fail BtrDecodeError.BadSection
+        }
+        at += size
+    }
+    if at != bytes.len() { fail BtrDecodeError.BadSection }
+    move index
+}
+
+// OTLP has only signed integers. Preserve larger unsigned values as decimal text.
+priv fn unsigned_attribute(key: str, value: u64) -> Attribute {
+    if value > std.i64.MAX.to_u64() { return Attribute.str(key, "$value") }
+    Attribute.int(key, value.to_i64())
+}
+
+priv fn record_context(bytes: [u8], record: BtrRecord, flow: u64) -> TraceContext {
+    let pid = std.bytes.load_u64_le(bytes, 48)
+    let hi = std.hash.mix64(std.bytes.load_u64_le(bytes, 56) ^ std.hash.mix64(pid))
+    let lo = std.hash.mix64(std.bytes.load_u64_le(bytes, 64) ^ std.hash.mix64(flow))
+    let seq = std.bytes.load_u64_le(bytes, record.offset)
+    let thread = std.hash.mix64(record.tid)
+    let seed = if record.auto { std.hash.mix64(thread ^ 1u64) } else { std.hash.mix64(thread) }
+    let ids = IdGenerator.seeded(seed ^ seq)
+    let trace_id = match std.log.TraceId.from_u64s(hi, lo) {
+        .Some(id) => id,
+        .None => {
+            let fallback = IdGenerator.seeded(0)
+            fallback.next_trace_id()
+        },
+    }
+    TraceContext { span: std.log.SpanContext {
+        trace_id, span_id: ids.next_span_id(), flags: TRACE_FLAG_SAMPLED,
+    } }
+}
+
+priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, cfg: BtrExportConfig) -> SpanData {
+    let at = record.offset
+    let mono = std.bytes.load_u64_le(bytes, 32)
+    let wall = std.bytes.load_u64_le(bytes, 40)
+    let ts = std.bytes.load_u64_le(bytes, at + 8u64)
+    let start = if ts >= mono { wall.saturating_add(ts - mono) } else { wall.saturating_sub(mono - ts) }
+    let id = std.bytes.load_u32_le(bytes, at + 24u64)
+    let flags = bytes[at + 28u64]
+    let kind = bytes[at + 29u64]
+    let flow = if record.auto { 0u64 } else { std.bytes.load_u64_le(bytes, at + 32u64) }
+    let duration = if kind == 1u8 || kind == 2u8 || kind == 7u8 {
+        std.bytes.load_u64_le(bytes, at + 16u64)
+    } else { 0u64 }
+    let attrs: Vec<Attribute> = [
+        Attribute.int("blood.trace.kind", kind.to_i64()),
+        unsigned_attribute("blood.trace.tid", record.tid),
+    ]
+    let name = match sites.get_view(id) {
+        .Some(site) => {
+            if record.auto {
+                attrs.push(Attribute.str("blood.trace.file", site.source))
+                attrs.push(Attribute.int("blood.trace.line", site.line.to_i64()))
+            } else {
+                attrs.push(Attribute.str("blood.trace.category", site.source))
+            }
+            site.name.clone()
+        },
+        .None => if record.auto { "fn_$id" } else { "site_$id" },
+    }
+    if flow != 0u64 { attrs.push(unsigned_attribute("blood.trace.flow_id", flow)) }
+    if kind == 8u8 {
+        attrs.push(unsigned_attribute("blood.trace.value", std.bytes.load_u64_le(bytes, at + 40u64)))
+    }
+    if (flags & 8u8) != 0u8 { attrs.push(Attribute.bool("blood.trace.gpu", true)) }
+    if (flags & 4u8) != 0u8 { attrs.push(Attribute.bool("blood.trace.unwound", true)) }
+    if !record.auto && (flags & 1u8) != 0u8 {
+        attrs.push(unsigned_attribute("blood.trace.deadline_ns", std.bytes.load_u64_le(bytes, at + 56u64)))
+    }
+    let status: SpanStatus = if (flags & 2u8) != 0u8 {
+        attrs.push(Attribute.bool("blood.trace.hitch", true))
+        .Error("deadline hitch")
+    } else { .Unset }
+    SpanData {
+        context: record_context(bytes, record, flow), name: move name, kind: .Internal,
+        start_time_unix_nano: start, end_time_unix_nano: start.saturating_add(duration),
+        attributes: move attrs, status: move status, scope: Scope.new(cfg.scope_name, cfg.scope_version),
+    }
+}
+
+/// Validate the entire capture, including filtered and clipped sections. Point
+/// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
+pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
+    if bytes.len() < 96u64 { fail BtrDecodeError.Truncated }
+    if std.bytes.load_u64_le(bytes, 0) != 0x31525442u64 { fail BtrDecodeError.BadMagic }
+    if std.bytes.load_u32_le(bytes, 8) != 1u32 { fail BtrDecodeError.BadVersion }
+    if std.bytes.load_u32_le(bytes, 84) != 96u32 { fail BtrDecodeError.BadHeaderBytes }
+    let index = read_sections(bytes, config)?
+    let catalog = catalog_sites(index.catalog)
+    let spans: Vec<SpanData> = []
+    for record in index.records.view_of() {
+        if record.auto {
+            spans.push(record_span(bytes, record, catalog, config))
+        } else {
+            spans.push(record_span(bytes, record, index.sites, config))
+        }
+    }
+    let resource = Resource.with_service_name(config.service_name)
+    resource.attributes.push(unsigned_attribute("process.pid", std.bytes.load_u64_le(bytes, 48)))
+    resource.attributes.push(Attribute.str("blood.trace.image_id", std.enc.hex_str(bytes[56u64..72u64])))
+    resource.attributes.push(Attribute.bool("blood.trace.crash", (bytes[12] & 1u8) != 0u8))
+    let keys: [str; 5] = [
+        "blood.trace.loss.suppressed", "blood.trace.loss.overwritten", "blood.trace.loss.incomplete",
+        "blood.trace.loss.shadow_overflows", "blood.trace.loss.dropped_sites",
+    ]
+    let total = 0u64
+    for i in 0..5u64 {
+        total = total.saturating_add(index.loss[i])
+        resource.attributes.push(unsigned_attribute(keys[i], index.loss[i]))
+    }
+    BtrExport {
+        resource: move resource, spans: move spans, dropped_spans: index.dropped, total_loss: total,
+    }
+}
