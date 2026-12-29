@@ -131,7 +131,7 @@ static inline uint32_t ui_trace_site_cached(UiTraceSiteSlot *slot, uint64_t trac
     }
     {
         id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
-                                    (uint64_t)(uintptr_t)cat, (uint64_t)strlen(cat));
+                                    (uint64_t)(uintptr_t)(cat ? cat : ""), cat ? (uint64_t)strlen(cat) : 0uLL);
         // Publish even a zero ID: (gen, 0) is a cached miss, so a full table or weak stub
         // is not re-interned (and does not inflate dropped_sites) every frame.
         atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);

@@ -76,15 +76,6 @@ uint64_t blood_trace_refresh_period_ns(void) {
     uint64_t ns = atomic_load_explicit(&g_ui_refresh_period_ns, memory_order_relaxed);
     return ns != 0uLL ? ns : 16666667uLL;
 }
-#ifndef BLOOD_TRACE_FLAG_DROPPED
-#define BLOOD_TRACE_FLAG_DROPPED 16u
-#endif
-#ifndef BLOOD_TRACE_REC_INSTANT
-#define BLOOD_TRACE_REC_INSTANT 3u
-#endif
-#ifndef BLOOD_TRACE_REC_FLOW_STEP
-#define BLOOD_TRACE_REC_FLOW_STEP 5u
-#endif
 __attribute__((weak, visibility("hidden")))
 void blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
     (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
@@ -127,15 +118,6 @@ typedef struct {
     _Atomic uint32_t id;
     _Atomic uint32_t lock;
 } UiTraceSiteSlot;
-// Packed display timing: target timestamp shifted left one bit, occlusion in bit 0, so a
-// reader always observes a consistent (target_ns, occluded) pair from one atomic load.
-static inline uint64_t ui_display_packed(uint64_t target_ns, bool occluded) {
-    return (target_ns << 1) | (occluded ? 1uLL : 0uLL);
-}
-#if !TARGET_OS_SIMULATOR
-static inline uint64_t ui_display_target_ns(uint64_t packed) { return packed >> 1; }
-static inline bool ui_display_occluded(uint64_t packed) { return (packed & 1uLL) != 0uLL; }
-#endif
 // The ID when `slot` holds `trace_gen`, else 0. The acquire load of `id` keeps the re-check after
 // it, and pairs with the writer's release store: seeing a newer ID implies seeing `gen` change.
 static inline uint32_t ui_trace_site_load(UiTraceSiteSlot *slot, uint64_t trace_gen) {
@@ -7742,10 +7724,8 @@ uint64_t ui_metal_render_frame(
                         blood_trace_event_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
                     }
                 }
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
-            } else {
-                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             }
+            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             // The completion handler still owns the in-flight permit. A caller
             // timing a headless frame must not count a timeout as a receipt.
             if (!completed) m->dropped_frames++;

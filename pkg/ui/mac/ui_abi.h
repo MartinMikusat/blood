@@ -119,6 +119,22 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx);
+// Packed display timing shared by the macOS shell, the Metal renderer, and the iOS host:
+// target timestamp shifted left one bit, occlusion in bit 0, so a reader always observes a
+// consistent (target_ns, occluded) pair from a single atomic load.
+static inline __attribute__((unused)) uint64_t ui_display_packed(uint64_t target_ns, bool occluded) {
+    return (target_ns << 1) | (occluded ? 1uLL : 0uLL);
+}
+static inline __attribute__((unused)) uint64_t ui_display_target_ns(uint64_t packed) { return packed >> 1; }
+static inline __attribute__((unused)) bool ui_display_occluded(uint64_t packed) { return (packed & 1uLL) != 0uLL; }
+// Refresh periods outside [1 ms, 100 ms] are clamped, so a link reporting zero or a bogus
+// duration can neither stall nor spin the frame deadlines.
+static inline __attribute__((unused)) uint64_t ui_clamp_refresh_period_ns(uint64_t ns) {
+    if (ns < 1000000uLL) return 1000000uLL;
+    if (ns > 100000000uLL) return 100000000uLL;
+    return ns;
+}
+
 // Shell -> renderer display timing (main thread writes, any thread reads): latest
 // CADisplayLink target timestamp (mach_absolute_time ns, 0 = unknown) and window
 // occlusion (1 = occluded). Stored in atomics on UiMetal; never touches AppKit.
@@ -134,12 +150,14 @@ bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint6
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
+#define BLOOD_TRACE_REC_INSTANT        3u
 #define BLOOD_TRACE_REC_FLOW_START     4u
 #define BLOOD_TRACE_REC_FLOW_STEP      5u
 #define BLOOD_TRACE_REC_FLOW_END       6u
 #define BLOOD_TRACE_FLAG_NONE          0u
 #define BLOOD_TRACE_FLAG_DEADLINE      1u
 #define BLOOD_TRACE_FLAG_GPU           8u
+#define BLOOD_TRACE_FLAG_DROPPED      16u
 #if defined(__APPLE__)
 extern uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) __attribute__((visibility("hidden")));
 extern uint64_t blood_trace_next_flow_id(void) __attribute__((visibility("hidden")));
@@ -190,13 +208,6 @@ static inline void ui_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_
     if (site_id != 0u) blood_trace_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta);
 #else
     (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
-#endif
-}
-static inline void ui_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
-#if defined(__APPLE__)
-    if (site_id != 0u) blood_trace_event_at(site_id, kind, ts_ns, flow_id, arg0, arg1, flags, arg_meta);
-#else
-    (void)site_id; (void)kind; (void)ts_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
 #endif
 }
 static inline void ui_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {

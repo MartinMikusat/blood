@@ -216,12 +216,6 @@ static uint64_t ios_mono_ns(void) {
     return (uint64_t)(((__uint128_t)mach_absolute_time() * numer) / denom);
 }
 
-static uint64_t ios_clamp_refresh_period_ns(uint64_t ns) {
-    if (ns < 1000000uLL) return 1000000uLL;
-    if (ns > 100000000uLL) return 100000000uLL;
-    return ns;
-}
-
 // Clean targetTimestamp -> host uptime ns, matching shell_display_link_ns in
 // shell_mac.m: 0 when non-finite, non-positive, behind now, or >100ms ahead
 // (stale/post-sleep/mock timestamps), so the renderer keeps its last deadline.
@@ -241,14 +235,14 @@ static uint64_t ios_link_refresh_period_ns(CADisplayLink *link, UIScreen *screen
         if (isfinite(duration) && duration > 0.0) {
             double period_d = duration * 1e9;
             if (isfinite(period_d) && period_d > 0.0 && period_d < 0x1p63)
-                return ios_clamp_refresh_period_ns((uint64_t)llround(period_d));
+                return ui_clamp_refresh_period_ns((uint64_t)llround(period_d));
         }
     }
     double fps = screen ? (double)screen.maximumFramesPerSecond : 0.0;
     if (isfinite(fps) && fps > 0.0 && fps < 1e9) {
         double period_d = 1e9 / fps;
         if (isfinite(period_d) && period_d > 0.0 && period_d < 0x1p63)
-            return ios_clamp_refresh_period_ns((uint64_t)llround(period_d));
+            return ui_clamp_refresh_period_ns((uint64_t)llround(period_d));
     }
     return 0uLL;
 }
