@@ -190,23 +190,24 @@
 
 ### Steady-State Microbenchmark (`bench/tracing/main.blood`, 0 Heap Allocs)
 
-| Operation | Baseline (`bc8212ca2`) | Final (`feat/runtime-tracing`) | Improvement |
+| Operation | Baseline (`bc8212ca2`) | Final Wave 36 (`feat/runtime-tracing`) | Improvement |
 |---|---:|---:|---:|
-| `manual_span_off` | 3 ns | 0–1 ns | **>= 3× faster** (0 allocs) |
+| `manual_span_off` | 3 ns | 0 ns | **Zero-cost OFF** (0 allocs) |
 | `auto_hook_off` | 10 ns | 1 ns | **10× faster** (`adrp+ldr+tbz`, 0 allocs) |
-| `auto_suppressed` (with full atomic slot pinning) | 32 ns | 13–15 ns | **2.1–2.5× faster** (0 allocs) |
-| `auto_published_btr` / `.btrm` (full seqlock + pinning) | 51 / 48 ns | 21–26 ns | **2.0–2.4× faster** (0 allocs) |
-| `manual_span_btr` / `.btrm` | 45 / 35 ns | 39–42 ns | 0 allocs, full Dekker quiescence |
-| `btrm_open_us` (3 MiB `.btrm` prealloc + mmap) | 4,235 µs | 828–970 µs | **4.4–5.1× faster** |
+| `auto_suppressed` (full atomic slot pinning) | 32 ns | 11 ns | **2.9× faster** (5.5 ns/hook, 0 allocs) |
+| `auto_published_btr` / `.btrm` (full seqlock + pinning) | 51 / 48 ns | 18 / 20 ns | **2.4–2.8× faster** (9 ns/hook, 0 allocs) |
+| `manual_span_btr` / `.btrm` | 45 / 35 ns | 39 / 38 ns | 0 allocs, full Dekker quiescence |
+| `manual_deadline_site` / `flow_site_start_end` | — | 40 ns / 43–47 ns | 0 allocs, generation-safe `Site` |
+| `btrm_open_us` (3 MiB `.btrm` prealloc + mmap) | 4,235 µs | 456–1,131 µs | **3.7–9.3× faster** |
 
 ### End-to-End Workloads & 44 MB Self-Traced Compiler (Warmed Apple M4 ARM64)
 
-| Workload | Baseline OFF / ON | Final OFF / ON | Binary Size Delta (Baseline -> Final) |
+| Workload | Baseline OFF / ON | Final Wave 36 OFF / ON | Binary Size Delta (Baseline -> Final) |
 |---|---:|---:|---:|
-| `bwc` (11-run median) | +5.0% / +13.8% | -3.9% to +3.5% / +4.0% (`.btr`) | +49 KB -> **+16 KB (-67%)** |
-| `bsort` (11-run median) | +0.9% / +14.8% | +1.8% / -1.2% (`.btr`) | +49 KB -> **+16 KB (-67%)** |
-| `bgrep` (10T, 11-run median) | +5.8% / +27.6% `.btr` / +50.0% `.btrm` | ~0% / +4.2–8.2% `.btr` / +8.5% `.btrm` | +0.1 MB -> **+0.1 MB** |
-| 44 MB self-traced compiler (`lint std/rt/`, isolated warmed `--db`) | 17,112 funcs hooked; +3.0 MiB (`+7.1%`) | 6,451 funcs (**-62.3%**); **+0.69%** OFF / **+9.96–11.76%** ON (45M calls, 0 incomplete/overflow/dropped_sites) | +3.0 MiB -> **+1.16 MiB (+2.74%)** |
+| `bwc` (11-run median) | +5.0% / +13.8% | +0.4% / -2.4% (`.btr`) / +13.3% (`.btrm`) | +49 KB -> **+16 KB (-67%)** |
+| `bsort` (11-run median) | +0.9% / +14.8% | -2.2% / -1.2%–+1.8% (`.btr`) | +49 KB -> **+16 KB (-67%)** |
+| `bgrep` (10T, 11-run median) | +5.8% / +27.6% `.btr` / +50.0% `.btrm` | ~0% / ~0–4.2% `.btr` / +5.2% `.btrm` | +0.1 MB -> **+0.1 MB** |
+| 44 MB self-traced compiler (`lint std/rt/`, isolated warmed `--db`) | 17,112 funcs hooked; +3.0 MiB (`+7.1%`) | 6,451 funcs (**-62.3%**); **~0%** OFF (`2.570 s` vs `2.855 s` plain) / **+2.9% vs OFF** (`2.644 s`, 45.1M calls, 0 overwritten/incomplete/overflow/dropped_sites) | +3.0 MiB -> **+1.16 MiB (+2.74%)** |
 
 ### 40-Page Research Parity Summary (`Low-Overhead macOS Runtime Tracing.pdf` + Compiler Instrumentation Spec)
 
