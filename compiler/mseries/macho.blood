@@ -77,6 +77,15 @@ priv fn c_name(name: str) -> str {
     if name.starts_with("_") { name.clone() } else { "_${name}" }
 }
 
+/// Length of [[c_name]] of `name` without allocating it: `name.len()` when it
+/// already carries the leading `_`, one more otherwise. Every `Sym.name` is
+/// built through [[c_name]], [[import_name]], or [[HEADER_NAME]], so it always
+/// starts with `_` today; the `+ 1` arm keeps the length (and thus the string
+/// table layout) correct for any future spelling that does not.
+priv fn sym_name_len(name: str) -> u64 {
+    if name.starts_with("_") { name.len() } else { name.len() + 1 }
+}
+
 /// Whether two spellings name the same symbol, with or without `_`.
 /// Compares the [[norm_key]] buckets in place, so a pass over a symbol table costs no
 /// string allocations, unlike spelling both names through [[c_name]] first.
@@ -322,6 +331,14 @@ priv fn func_order_bucket(f: MachoFunc, entry_sym: str) -> u8 {
     1u8
 }
 
+/// One function's precomputed [[func_order_bucket]] plus its index in the
+/// unsorted input, so sorting costs one bucket computation per function
+/// (`O(N)`) instead of two per comparison (`O(N log N)`).
+priv struct FuncOrder {
+    priv bucket: u8
+    priv idx: u64
+}
+
 priv const BRANCH_ISLAND_LIMIT: u64 = 120 * 1024 * 1024
 
 priv struct IslandBranch {
@@ -432,14 +449,36 @@ priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64)
     let min_major: u16 = inp.min_macos_major
     let min_minor: u16 = inp.min_macos_minor
     if entry_sym.is_empty() || entry_sym.contains("\0") { fail bad("invalid entry symbol") }
-    let funcs: Vec<MachoFunc> = inp.funcs
-    if funcs.is_empty() { fail bad("no functions to link") }
-    funcs.sort_by(|a: MachoFunc, b: MachoFunc| -> Ordering {
-        let ab: u8 = func_order_bucket(a, entry_sym)
-        let bb: u8 = func_order_bucket(b, entry_sym)
-        if ab != bb { return if ab < bb { Ordering.Less } else { Ordering.Greater } }
-        std.Ord.cmp(a.name, b.name)
+    let funcs_in: Vec<MachoFunc> = inp.funcs
+    if funcs_in.is_empty() { fail bad("no functions to link") }
+    // Precompute each function's bucket once, sort the (bucket, index) pairs by
+    // (bucket, name) — the exact order the old per-comparison comparator produced
+    // for duplicate-free inputs — then move the functions into that order with
+    // no `MachoFunc` clones.
+    let order: Vec<FuncOrder> = Vec.with_capacity(funcs_in.len())
+    let oi: u64 = 0
+    while oi < funcs_in.len() {
+        order.push(FuncOrder { bucket: func_order_bucket(funcs_in[oi], entry_sym), idx: oi })
+        oi += 1
+    }
+    order.sort_by(|a: FuncOrder, b: FuncOrder| -> Ordering {
+        if a.bucket != b.bucket { return if a.bucket < b.bucket { Ordering.Less } else { Ordering.Greater } }
+        std.Ord.cmp(funcs_in[a.idx].name, funcs_in[b.idx].name)
     })
+    let slots: Vec<Option<MachoFunc>> = Vec.filled<Option<MachoFunc>>(funcs_in.len(), Option.None)
+    let si: u64 = 0
+    for f in move funcs_in {
+        slots[si] = Option.Some(move f)
+        si += 1
+    }
+    let funcs: Vec<MachoFunc> = Vec.with_capacity(slots.len())
+    for ord in order {
+        let taken: Option<MachoFunc> = std.mem.replace(mut slots[ord.idx], Option.None)
+        match move taken {
+            Option.Some(f) => funcs.push(move f),
+            Option.None => ()
+        }
+    }
     let data: Vec<MachoData> = inp.data
     data.sort_by(|a: MachoData, b: MachoData| -> Ordering { std.Ord.cmp(a.name, b.name) })
     let bss: Vec<MachoBss> = inp.bss
@@ -692,7 +731,7 @@ priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<M
     let nsyms: u64 = syms.len()
     let str_offs: Vec<u64> = Vec.with_capacity(nsyms)
     let soff: u64 = 1
-    for s in syms { str_offs.push(soff); soff += c_name(s.name).len() + 1 }
+    for s in syms { str_offs.push(soff); soff += sym_name_len(s.name) + 1 }
     let strings_size: u64 = soff
     let symtab_off: u64 = round_up(trie_off + trie_size, 8)
     let indirect_off: u64 = symtab_off + 16 * nsyms
@@ -833,6 +872,51 @@ priv fn put_starts_segment(mut b: std.bytes.Bytes, at: u64, size: u64, segment_o
     b.put_u16_le(at + 20, page_count.to_u16())
 }
 
+/// Ad-hoc signing with page hashes computed in parallel on large images.
+/// Byte-identical to [[binfmt.sign_adhoc]]: same plan, same patched header,
+/// same per-page SHA-256 digests appended in page order; only the hashing of
+/// disjoint page ranges runs concurrently. Small images keep the serial path.
+priv fn sign_adhoc_fast(move image: Vec<u8>, ident: str) -> Vec<u8> fails { MachoError } {
+    if image.len() < 512 * 1024 {
+        let signed = try { binfmt.sign_adhoc(move image, ident)? } catch { _ => fail bad("ad-hoc code signing failed") }
+        return signed.image
+    }
+    let bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move image)
+    let plan: binfmt.AdhocSignPlan = try { binfmt.plan_adhoc(bytes.view_of(), bytes.len(), ident)? } catch { _ => fail bad("ad-hoc code signing failed") }
+    bytes.truncate(plan.sig_off)
+    plan.patch_header(mut bytes)
+    let n_pages: u64 = plan.pages
+    let digests: Vec<u8> = Vec.filled<u8>(n_pages * 32, 0u8)
+    if n_pages > 0 {
+        let src: [u8] = bytes.view_of()
+        let pages_per_chunk: u64 = 64
+        let chunk_elems: u64 = pages_per_chunk * 32
+        let all: [u8] = digests.view_of_mut()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_for_chunks_mut<u8>(mut all, chunk_elems, |c: u64, mut part: [u8]| -> () {
+                let lo_page: u64 = c * pages_per_chunk
+                let j: u64 = 0
+                while j < part.len() {
+                    let page: u64 = lo_page + j / 32
+                    let start: u64 = page * binfmt.CS_PAGE_BYTES
+                    let stop: u64 = if src.len - start > binfmt.CS_PAGE_BYTES { start + binfmt.CS_PAGE_BYTES } else { src.len }
+                    let digest: [u8; 32] = std.crypto.sha256(src[start..stop])
+                    let k: u64 = 0
+                    while k < 32 { part[j + k] = digest[k]; k += 1 }
+                    j += 32
+                }
+            })
+        }
+    }
+    let cd: Vec<u8> = plan.start_code_directory()
+    cd.push_bytes(digests.view_of())
+    if cd.len() != plan.cd_len { fail bad("ad-hoc code signing failed") }
+    let sb: Vec<u8> = binfmt.encode_superblob_header(plan.blob_len)
+    bytes.push_bytes(sb.view_of())
+    bytes.push_bytes(cd.view_of())
+    bytes.into_vec()
+}
+
 priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, got_off: u64, thread_bss_off: u64, chained_off: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, data_seg_off: u64, trie: Vec<u8>, trie_off: u64, syms: Vec<Sym>, str_offs: Vec<u64>, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, entry_off: u64, text_size: u64) -> MachoLinked fails { MachoError } {
     let nimp: u64 = eff_imports.len()
     let i: u64 = 0
@@ -924,8 +1008,15 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
         b.put_u32_le(at, str_offs[i].to_u32())
         b.put_u32_le(at + 4, syms[i].word)
         b.put_u64_le(at + 8, syms[i].value)
-        let sname: str = c_name(syms[i].name)
-        b.copy_from_str(strings_off + str_offs[i], sname, 0, sname.len())
+        // `Sym.name` already carries the leading `_` (see [[sym_name_len]]), so the
+        // common path copies it in place with no per-symbol allocation.
+        let sname: str = syms[i].name
+        if sname.starts_with("_") {
+            b.copy_from_str(strings_off + str_offs[i], sname, 0, sname.len())
+        } else {
+            let spelled: str = c_name(sname)
+            b.copy_from_str(strings_off + str_offs[i], spelled, 0, spelled.len())
+        }
         i += 1
     }
     i = 0
@@ -993,7 +1084,7 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
         i += 1
     }
     let image: Vec<u8> = b.into_vec()
-    let signed = try { binfmt.sign_adhoc(move image, SIGN_IDENT)? } catch { _ => fail bad("ad-hoc code signing failed") }
-    MachoLinked { bytes: signed.image, text_bytes: text_size, entry_vm: BASE_VM + entry_off }
+    let signed_bytes: Vec<u8> = sign_adhoc_fast(move image, SIGN_IDENT)?
+    MachoLinked { bytes: signed_bytes, text_bytes: text_size, entry_vm: BASE_VM + entry_off }
 }
 

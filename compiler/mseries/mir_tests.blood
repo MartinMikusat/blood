@@ -297,7 +297,7 @@ test "integer accumulator updates coalesce across independent comparisons and co
     assert !scan.seen[3]
 }
 
-test "integer updates preserve intervening writes and terminator uses" {
+test "integer updates preserve intervening writes and rewrite terminator uses" {
     let f = fixture("blocked_updates")
     f.next_vreg = 3
     let acc = MReg.Virt { id: 0 }
@@ -314,7 +314,10 @@ test "integer updates preserve intervening writes and terminator uses" {
     let scan = scan_func(f)
     coalesce_updates(mut f, mut scan)
     assert f.blocks[0].insts[2] is .Mov
-    assert f.blocks[0].insts[4] is .Mov
+    assert dest_gpr(f, 0, 3) == acc
+    assert f.blocks[0].insts[4] is .Nop
+    assert f.blocks[0].term is MTerm.Cbnz { reg: MReg.Virt { id: 0 }, .. }
+    assert !scan.seen[2]
 }
 
 test "floating updates cross integer comparisons but preserve reads of the old accumulator" {
@@ -340,6 +343,95 @@ test "floating updates cross integer comparisons but preserve reads of the old a
     assert f.blocks[0].insts[3] is .FAlu { dst: .Virt { id: 2 }, .. }
     assert f.blocks[0].insts[5] is .FUnary { op: .FMov, .. }
     assert scan.seen_f[2]
+}
+
+test "integer accumulator updates coalesce into loop exit reads" {
+    let f = fixture("loop_exit_updates")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let step = MReg.Virt { id: 1 }
+    let tmp = MReg.Virt { id: 2 }
+    let exit_acc = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.MovImm { dst: step, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: acc, rhs: step },
+        MInst.CmpRR { lhs: tmp, rhs: step },
+        MInst.Mov { dst: acc, src: tmp },
+    ], MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.Mov { dst: exit_acc, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 0 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 }, .. }
+    assert f.blocks[1].insts[1] is .CmpRR { lhs: .Virt { id: 0 }, .. }
+    assert f.blocks[1].insts[2] is .Nop
+    assert f.blocks[2].insts[0] is .Mov { dst: .Virt { id: 3 }, src: .Virt { id: 0 } }
+    assert !scan.seen[2]
+    assert scan.hi[0] >= scan.hi[2]
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "integer updates reject exit blocks with multiple predecessors" {
+    let f = fixture("multi_pred_exit")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let step = MReg.Virt { id: 1 }
+    let tmp = MReg.Virt { id: 2 }
+    let exit_acc = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.MovImm { dst: step, imm: 1 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: acc, rhs: step },
+        MInst.CmpRR { lhs: tmp, rhs: step },
+        MInst.Mov { dst: acc, src: tmp },
+    ], MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.Mov { dst: exit_acc, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[1].insts[2] is .Mov
+    assert f.blocks[2].insts[0] is .Mov { dst: .Virt { id: 3 }, src: .Virt { id: 2 } }
+    assert scan.seen[2]
+}
+
+test "integer updates reject exit blocks that redefine the accumulator before reading the temporary" {
+    let f = fixture("exit_acc_redefined")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let step = MReg.Virt { id: 1 }
+    let tmp = MReg.Virt { id: 2 }
+    let exit_acc = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.MovImm { dst: step, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: acc, rhs: step },
+        MInst.CmpRR { lhs: tmp, rhs: step },
+        MInst.Mov { dst: acc, src: tmp },
+    ], MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.MovImm { dst: acc, imm: 7 },
+        MInst.Mov { dst: exit_acc, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[1].insts[2] is .Mov
+    assert f.blocks[2].insts[1] is .Mov { dst: .Virt { id: 3 }, src: .Virt { id: 2 } }
+    assert scan.seen[2]
 }
 
 test "a back edge extends a loop-carried interval across the whole body" {

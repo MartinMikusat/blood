@@ -2244,6 +2244,73 @@ priv fn optp_const_key(inst: SsaInst) -> Option<OptpConstKey> {
     }
 }
 
+// Match the single-instruction MOVZ, MOVN (including W writes), and ORR cases.
+priv fn optp_costly_const(key: OptpConstKey) -> bool {
+    let bits = key.bits
+    if key.floating { return bits != 0 }
+    if bits <= 0xFFFF { return false }
+    let zeros: u64 = 0
+    let full: u64 = 0
+    for i in 0..4 {
+        let part = (bits >> (16 * i)).to_u16()
+        if part == 0 { zeros += 1 }
+        if part == 0xFFFF { full += 1 }
+    }
+    if zeros >= 3 || full >= 3 || (bits <= 0xFFFF_FFFF && full > 0) { return false }
+    a64_logical_bits(bits) is .None
+}
+
+priv fn optp_has_loop_const(f: SsaFunc) -> bool {
+    for b in 1..f.blocks.len() {
+        for inst in f.blocks[b].insts {
+            if optp_const_key(inst) is .Some(key) {
+                if optp_costly_const(key) { return true }
+            }
+        }
+    }
+    false
+}
+
+// Keep the original SSA destination. The unique entry dominates every use,
+// including uses outside the loop. Later copies fold in the normal cleanup.
+priv fn optp_hoist_loop_consts(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let n = f.blocks.len()
+    if n < 2 || !optp_has_loop_const(f) { return 0 }
+    let succs = optp_succs(f, optp_block_indices(f))
+    let preds = optp_preds_from(n, succs)
+    let tree = optp_dom(n, succs, preds)
+    let cold = inl_cold_mask(f.blocks)
+    let count: u64 = 0
+    for h in tree.rpo {
+        let .Some(info) = optp_natural_loop(f, h, preds, tree, true) else { continue }
+        let pre = info.0
+        let in_loop = info.1
+        let moved: Map<OptpConstKey, SsaVal> = Map.new()
+        for b in tree.rpo {
+            if !in_loop[b] || cold[b] { continue }
+            let i: u64 = 0
+            while i < f.blocks[b].insts.len() {
+                let at = i
+                i += 1
+                let .Some(dst) = f.blocks[b].insts[at].dst else { continue }
+                let .Some(key) = optp_const_key(f.blocks[b].insts[at]) else { continue }
+                if moved.lookup(key) is .Some(src) {
+                    f.blocks[b].insts[at].op = .Copy { src: src }
+                    stats.copy_propagated += 1
+                    continue
+                }
+                if moved.len() >= 4 || !optp_costly_const(key) { continue }
+                let inst = f.blocks[b].insts.try_remove(at) ?? break
+                f.blocks[pre].insts.push(move inst)
+                moved.insert(key, dst)
+                i = at
+                count += 1
+            }
+        }
+    }
+    count
+}
+
 // Replay the dominator DFS timestamps. Only first definitions push keys,
 // so leaving a subtree never removes an ancestor's binding.
 priv fn optp_dom_const_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
@@ -2633,42 +2700,37 @@ priv fn optp_natural_loop(
     h: u64,
     preds: Vec<Vec<u64>>,
     tree: OptpDomTree,
+    allow_branch: bool,
 ) -> Option<(u64, Vec<bool>)> {
-    if h == 0 || preds[h].len() != 2 { return Option.None }
+    if h == 0 || preds[h].len() < 2 { return Option.None }
     let pre = tree.idom[h]
-    if pre >= tree.n || pre == h { return Option.None }
-    let latch = tree.n
-    let backedges: u64 = 0
+    if pre >= tree.n || pre == h || !optp_dominates(tree, pre, h) { return Option.None }
+    let work: Vec<u64> = []
+    let entry = false
     for p in preds[h] {
-        if optp_dominates(tree, h, p) {
-            latch = p
-            backedges += 1
-        }
+        if p == pre { entry = true }
+        else if optp_dominates(tree, h, p) { work.push(p) }
+        else { return Option.None }
     }
-    if backedges != 1 || latch >= tree.n || latch == pre { return Option.None }
-    if preds[h][0] != pre && preds[h][1] != pre { return Option.None }
+    if !entry || work.is_empty() { return Option.None }
     let header_id = f.blocks[h].id
     match f.blocks[pre].term {
         SsaTerm.Jump { target, .. } => if target != header_id { return Option.None }
+        SsaTerm.Branch { .. } if allow_branch => ()
         _ => return Option.None
     }
     let n = f.blocks.len()
     let in_loop: Vec<bool> = Vec.filled(n, false)
     in_loop[h] = true
-    if latch != h {
-        in_loop[latch] = true
-        let work: Vec<u64> = [latch]
-        let at: u64 = 0
-        while at < work.len() {
-            let b = work[at]
-            at += 1
-            for p in preds[b] {
-                if p == h || in_loop[p] { continue }
-                if !tree.reachable[p] { continue }
-                if !optp_dominates(tree, h, p) { return Option.None }
-                in_loop[p] = true
-                work.push(p)
-            }
+    for latch in work { in_loop[latch] = true }
+    while !work.is_empty() {
+        let b = work.pop() ?? break
+        if b == h { continue }
+        for p in preds[b] {
+            if in_loop[p] || !tree.reachable[p] { continue }
+            if !optp_dominates(tree, h, p) { return Option.None }
+            in_loop[p] = true
+            work.push(p)
         }
     }
     Option.Some((pre, in_loop))
@@ -2753,7 +2815,7 @@ priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree)
     }
     for h in tree.rpo {
         if h == 0 || preds[h].len() != 2 { continue }
-        let collected = optp_natural_loop(f, h, preds, tree)
+        let collected = optp_natural_loop(f, h, preds, tree, false)
         if collected is Option.Some(info) {
             let pre = info.0
             let in_loop = info.1
@@ -3983,7 +4045,19 @@ priv fn optp_unroll_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
     let h_id = f.blocks[h].id
     let orig_params = f.blocks[h].params.clone()
     let orig_insts = f.blocks[h].insts.clone()
-    let width: u64 = if orig_insts.len() <= 8 && orig_params.len() <= 4 { 4 } else { 2 }
+    let width: u64 = if orig_insts.len() <= 12 && orig_params.len() <= 4 { 4 } else { 2 }
+    // Calls are already excluded by eligibility. Keep costly bodies at two copies.
+    for inst in orig_insts {
+        match inst.op {
+            .Store | .SlotStore | .VecStore => width = 2
+            .Bin { op, .. } => {
+                if op == .DivS || op == .DivU || op == .RemS || op == .RemU || op == .FDiv {
+                    width = 2
+                }
+            }
+            _ => ()
+        }
+    }
     let param_vals = optp_u2_param_vals(orig_params)
     let .Branch { then_args, else_args, else_bb, .. } = f.blocks[h].term.clone() else { return }
     optp_refresh_next_val(mut f)
@@ -4014,14 +4088,26 @@ priv fn optp_unroll_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
         dst: .Some(group), ty: .U64, op: .ConstInt { val: width }, facts: SsaFacts {}
     }]
     let full = optp_has_group(mut f, mut guard_insts, info.limit, inputs[info.iv_k], group)
+    let setup_id = SsaBlockId { id: if info.guarded { next_id + 3 } else { next_id + 4 } }
     let guard = SsaBlock {
         id: guard_id, params: guard_params, insts: guard_insts,
         term: .Branch {
-            cond: full, then_bb: body_id, then_args: inputs.clone(),
-            else_bb: tail_id, else_args: inputs, cold_else: false
+            cond: full, then_bb: setup_id, then_args: [],
+            else_bb: tail_id, else_args: inputs.clone(), cold_else: false
         }
     }
     if info.guarded { f.blocks[h] = guard } else { f.blocks.push(guard) }
+
+    // Only the full-group edge proves limit >= iv + width >= width.
+    let last_start = ssa_alloc_val(mut f)
+    f.blocks.push(SsaBlock {
+        id: setup_id, params: [],
+        insts: [SsaInst {
+            dst: .Some(last_start), ty: .U64, facts: SsaFacts {},
+            op: .Bin { op: .Sub, lhs: info.limit, rhs: group }
+        }],
+        term: .Jump { target: body_id, args: inputs }
+    })
 
     let body: Vec<SsaInst> = []
     let carried = optp_u2_param_vals(body_params)
@@ -4034,7 +4120,11 @@ priv fn optp_unroll_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
         carried = back
         if copy_i + 1 == width { exit_args = done }
     }
-    let again = optp_has_group(mut f, mut body, info.limit, carried[info.iv_k], group)
+    let again = ssa_alloc_val(mut f)
+    body.push(SsaInst {
+        dst: .Some(again), ty: .Bool, facts: SsaFacts {},
+        op: .Bin { op: .LeU, lhs: carried[info.iv_k], rhs: last_start }
+    })
     f.blocks.push(SsaBlock {
         id: body_id, params: body_params, insts: body,
         term: .Branch {
@@ -4155,9 +4245,11 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
         let _ = ssa_prune_block_params(mut f, mut stats)
     }
     let sr = ssa_strength_reduce(mut f, mut stats)
+    // Local CSE starts by folding constants along the dominator tree.
+    let hoisted = optp_hoist_loop_consts(mut f, mut stats)
     let cse = ssa_local_cse(mut f, mut stats)
     let licm = ssa_licm(mut f, mut stats)
-    if sr + cse + licm > 0 {
+    if sr + hoisted + cse + licm > 0 {
         let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)

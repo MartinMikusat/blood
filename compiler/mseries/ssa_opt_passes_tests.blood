@@ -1733,6 +1733,24 @@ priv fn optp_t_count_in_block(f: SsaFunc, bi: u64, loads: bool) -> u64 {
     n
 }
 
+test "mseries hoists a shared wide loop constant through a conditional entry" {
+    let f = optp_t_counted_loop()
+    let bits: u64 = 0x9e37_79b9_7f4a_7c15
+    f.blocks[1].insts[0].op = .ConstInt { val: bits }
+    f.blocks[1].insts.push(optp_t_inst(13, .U64, .ConstInt { val: bits }))
+    f.blocks[1].insts.push(optp_t_inst(14, .U64, .ConstInt { val: 0x1234_0000 }))
+    f.next_val = 15
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    assert optp_hoist_loop_consts(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    let .Some(.ConstInt { val }) = optp_u2_def_op(f, 0, SsaVal { id: 8 }) else { assert false }
+    assert val == bits
+    let .Some(.Copy { src }) = optp_t_find_op(f, 13) else { assert false }
+    assert src.id == 8
+    assert optp_u2_def_op(f, 1, SsaVal { id: 14 }) is .Some
+}
+
 test "mseries unrolls a tiny loop four times and keeps a scalar remainder loop" {
     let f = optp_t_counted_loop()
     verify_ssa_func(f, true)?
@@ -1749,10 +1767,35 @@ test "mseries unrolls a tiny loop four times and keeps a scalar remainder loop" 
     assert then_bb.id == 5 && else_bb.id == 2
 }
 
-test "mseries unrolls a nine instruction loop into guard u2 post tail exit" {
+test "mseries unrolls twelve instructions four ways with a precomputed last start" {
+    let f = optp_t_counted_loop()
+    for i in 0..8 {
+        f.blocks[1].insts.push(optp_t_inst(f.next_val, .U64, .ConstInt { val: i }))
+        f.next_val += 1
+    }
+    let stats = SsaOptStats {}
+    assert optp_unroll_counted_loops(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    let body = optp_t_block_idx(f, 3)
+    let setup = optp_t_block_idx(f, 6)
+    assert body < f.blocks.len() && setup < f.blocks.len()
+    assert optp_t_count_in_block(f, body, false) == 8
+    for inst in f.blocks[body].insts {
+        if inst.op is .Bin { op, .. } { assert op != SsaBinOp.Sub }
+    }
+    let .Branch { cond, then_args, .. } = f.blocks[body].term else { assert false }
+    let .Some(.Bin { op, lhs, rhs }) = optp_u2_def_op(f, body, cond) else { assert false }
+    assert op == SsaBinOp.LeU && lhs == then_args[0]
+    let .Some(.Bin { op: sub, lhs: end, rhs: group }) = optp_u2_def_op(f, setup, rhs) else { assert false }
+    assert sub == SsaBinOp.Sub && end.id == 1
+    let .Some(.ConstInt { val }) = optp_t_find_op(f, group.id) else { assert false }
+    assert val == 4
+}
+
+test "mseries unrolls a thirteen instruction loop into guard setup u2 post tail exit" {
     let f = optp_t_counted_loop()
     // Cross the size threshold with dead constants that cleanup will remove.
-    for i in 0..5 {
+    for i in 0..9 {
         f.blocks[1].insts.push(optp_t_inst(f.next_val, .U64, .ConstInt { val: i }))
         f.next_val += 1
     }
@@ -1761,8 +1804,8 @@ test "mseries unrolls a nine instruction loop into guard u2 post tail exit" {
     let unrolled = optp_unroll_counted_loops(mut f, mut stats)
     assert unrolled == 1
     verify_ssa_func(f, true)?
-    // Guard (old loop id), u2, post_u2, tail appended after entry/guard/exit.
-    assert f.blocks.len() == 6
+    // The full-group edge computes the last valid start before entering u2.
+    assert f.blocks.len() == 7
     let guard_i = optp_t_block_idx(f, 1)
     let u2_i = optp_t_block_idx(f, 3)
     let post_i = optp_t_block_idx(f, 4)
@@ -1771,7 +1814,11 @@ test "mseries unrolls a nine instruction loop into guard u2 post tail exit" {
     assert post_i < f.blocks.len() && tail_i < f.blocks.len()
     assert f.blocks[guard_i].params.len() == 3
     let .Branch { then_bb: guard_then, else_bb: guard_else, .. } = f.blocks[guard_i].term else { assert false }
-    assert guard_then.id == 3 && guard_else.id == 5
+    assert guard_then.id == 6 && guard_else.id == 5
+    let setup_i = optp_t_block_idx(f, guard_then.id)
+    assert setup_i < f.blocks.len()
+    let .Jump { target, .. } = f.blocks[setup_i].term else { assert false }
+    assert target.id == 3
     // The unrolled body holds two iterations: at least one surviving load
     // (identical loads may CSE together) and four adds (sum and iv per copy).
     assert f.blocks[u2_i].params.len() == 3
