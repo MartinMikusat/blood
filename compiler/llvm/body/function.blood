@@ -197,12 +197,72 @@ priv const TRACE_MIN_WEIGHT: u64 = 160u64
 /// Skip small scanner and hash-probe loops unless explicitly marked @inline(never).
 priv const TRACE_MIN_LOOP_WEIGHT: u64 = 80u64
 
+@derive(Copy)
+priv struct TracePathFrame {
+    priv block: u64,
+    priv next_edge: u64,
+    priv end_edge: u64,
+}
+
+/// Longest entry path after dropping DFS backedges. Each path counts each
+/// block at most once, so its weight cannot exceed leaf_weight(f).
+priv fn trace_path_weight(f: BirFunction) -> u64 {
+    let nb = f.blocks.len()
+    if nb == 0 { return 0 }
+    if nb == 1 { return leaf_weight(f) }
+    let by_id = Map.new<u32, u64>()
+    for i in 0..nb { by_id.insert(f.blocks[i].id, i) }
+    let color = Vec.filled(nb, 0u8)
+    let memo = Vec.filled(nb, 0u64)
+    let edges = successors(f.blocks[0].term)
+    let stack: Vec<TracePathFrame> = [TracePathFrame { block: 0, next_edge: 0, end_edge: edges.len() }]
+    color[0] = 1u8
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let frame = stack[top]
+        let u = frame.block
+        if frame.next_edge < frame.end_edge {
+            stack[top].next_edge += 1
+            let .Some(s) = by_id.lookup(edges[frame.next_edge]) else { continue }
+            if color[s] == 1u8 { continue }
+            if color[s] == 2u8 {
+                if memo[s] > memo[u] { memo[u] = memo[s] }
+                continue
+            }
+            color[s] = 1u8
+            let start = edges.len()
+            term_push_succs(f.blocks[s].term, mut edges)
+            stack.push(TracePathFrame { block: s, next_edge: start, end_edge: edges.len() })
+            continue
+        }
+
+        // Until this block finishes, memo[u] holds its heaviest completed successor.
+        let weight = 1u64
+        for i in 0..f.blocks[u].insts.len() {
+            let shuffle = match f.blocks[u].insts[i].op {
+                BirOp.Copy { .. } => true
+                BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } => place.projections.len() == 0
+                _ => false
+            }
+            if !shuffle { weight += 1 }
+        }
+        memo[u] += weight
+        color[u] = 2u8
+        let _ = stack.pop() ?? break
+        if top > 0 {
+            let parent = stack[top - 1].block
+            if memo[u] > memo[parent] { memo[parent] = memo[u] }
+        }
+    }
+    memo[0]
+}
+
 /// Trace large bodies and substantial or explicitly non-inlined loops outside sensitive paths.
 pub fn trace_instrument_eligible(f: BirFunction, fn_sym: str, target: LlvmTarget) -> bool {
     if !trace_catalog_target(target) { return false }
     if f.signal_safe || f.cold || !(f.fork_role is ForkRole.Ordinary) { return false }
     if f.always_inline || f.inline_hint || is_trace_excluded_sym(fn_sym) { return false }
-    let weight = leaf_weight(f)
+    let weight = trace_path_weight(f)
     weight >= TRACE_MIN_WEIGHT || ((weight >= TRACE_MIN_LOOP_WEIGHT || f.inline_never) && leaf_has_loop(f))
 }
 
@@ -246,7 +306,10 @@ priv fn insert_trace_guards(body: str, sym: str, cold: u64) -> str {
             out.push("  br label %__tr_body\n__tr_body:\n")
         }
         if line.starts_with("  ret ") {
-            out.push("  br i1 %__tr_on, label %__tr_ex_$exits, label %__tr_ret_$exits, !prof !$cold\n__tr_ex_$exits:\n")
+            out.push("  %__tr_es_$exits = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
+            out.push("  %__tr_eoff_$exits = and i64 %__tr_es_$exits, 1\n")
+            out.push("  %__tr_eon_$exits = icmp eq i64 %__tr_eoff_$exits, 0\n")
+            out.push("  br i1 %__tr_eon_$exits, label %__tr_ex_$exits, label %__tr_ret_$exits, !prof !$cold\n__tr_ex_$exits:\n")
             out.push("  call preserve_mostcc void @__blood_trace_exit(ptr $sym)\n")
             out.push("  br label %__tr_ret_$exits\n__tr_ret_$exits:\n")
             exits += 1

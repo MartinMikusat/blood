@@ -59,11 +59,26 @@ priv struct BtrRecord {
     priv auto: bool,
 }
 
+// One hitch-flagged record, raw. Site names are resolved after every section is read,
+// so hitches stay correct whichever order site and ring sections appear in.
+@derive(std.Copy)
+priv struct BtrHitch {
+    priv start_ns: u64,
+    priv dur_ns: u64,
+    priv site_id: u32,
+    priv kind: u8,
+    priv auto: bool,
+    priv arg0: u64,
+    priv arg_meta: u64,
+}
+
 priv struct BtrIndex {
     priv sites: Map<u32, BtrSite>,
     priv catalog: Vec<BtrSite> = [],
     priv total_enabled: u64 = 0,
     priv loss: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64],
+    // Every valid hitch-flagged record in the capture, not just the exported selection.
+    priv hitches: Vec<BtrHitch> = [],
 }
 
 priv fn read_sites(data: [u8], image: [u8], auto: bool, mapped: bool, mut index: BtrIndex) fails { BtrDecodeError } {
@@ -211,6 +226,18 @@ priv fn read_ring(
         let tag = bytes[offset + 29u64]
         if (auto && tag != 1u8) || (!auto && (tag < 2u8 || tag > 8u8)) {
             fail BtrDecodeError.BadSection
+        }
+        // Hitches are rare, and the resource summary must describe the whole capture, so
+        // collect them before `include_*` and `max_spans` selection drop the record.
+        if (bytes[offset + 28u64] & 2u8) != 0u8 {
+            index.hitches.push(BtrHitch {
+                start_ns: std.bytes.load_u64_le(bytes, offset + 8u64),
+                dur_ns: std.bytes.load_u64_le(bytes, offset + 16u64),
+                site_id: std.bytes.load_u32_le(bytes, offset + 24u64),
+                kind: tag, auto,
+                arg0: if auto { 0u64 } else { std.bytes.load_u64_le(bytes, offset + 40u64) },
+                arg_meta: if auto { 0u64 } else { std.bytes.load_u64_le(bytes, offset + 56u64) },
+            })
         }
         if !enabled { continue }
         index.total_enabled += 1u64
@@ -433,36 +460,30 @@ priv fn hitch_severity(peak_ratio_ns_per_s: u64) -> str {
 // every hitch-flagged record is a warning, watchdog freeze instants
 // (`arg0` = stall_ns, zero duration) and spans of at least 100 ms are
 // criticals, and the peak is the largest excess past deadline inside any
-// sliding 1-second window over record end times.
-priv fn hitch_summary(bytes: [u8], records: [std.Reverse<BtrRecord>], manual: Map<u32, BtrSite>) -> (u64, u64, u64) {
+// sliding 1-second window over record end times. The inputs are every hitch in
+// the capture, so `max_spans` clipping never hides a warning or a critical.
+priv fn hitch_summary(hitches: [BtrHitch], manual: Map<u32, BtrSite>) -> (u64, u64, u64) {
     let warnings: u64 = 0u64
     let criticals: u64 = 0u64
     let items: Vec<BtrHitchExcess> = []
-    for entry in records {
-        let record = entry.value
-        let at = record.offset
-        let flags = bytes[at + 28u64]
-        if (flags & 2u8) == 0u8 { continue }
+    for i in 0..hitches.len() {
+        let hitch = hitches[i]
         warnings += 1u64
-        let kind = bytes[at + 29u64]
-        let arg0 = if record.auto { 0u64 } else { std.bytes.load_u64_le(bytes, at + 40u64) }
-        let arg_meta = if record.auto { 0u64 } else { std.bytes.load_u64_le(bytes, at + 56u64) }
-        if !record.auto && kind == 3u8 && record.dur_ns == 0u64 && arg0 > 0u64 {
-            let sid = std.bytes.load_u32_le(bytes, at + 24u64)
-            let is_wd = match manual.get_view(sid) {
+        if !hitch.auto && hitch.kind == 3u8 && hitch.dur_ns == 0u64 && hitch.arg0 > 0u64 {
+            let is_wd = match manual.get_view(hitch.site_id) {
                 .Some(site) => site.name == "watchdog.freeze" && site.source == "watchdog"
                 .None => false
             }
             if is_wd {
                 criticals += 1u64
-                items.push(BtrHitchExcess { end_ns: record.start_ns, excess_ns: arg0 })
+                items.push(BtrHitchExcess { end_ns: hitch.start_ns, excess_ns: hitch.arg0 })
                 continue
             }
         }
-        if record.dur_ns >= 100_000_000u64 { criticals += 1u64 }
-        let deadline = if arg_meta > 0u64 { arg_meta } else { 16_666_667u64 }
-        let excess = if record.dur_ns > deadline { record.dur_ns - deadline } else { 0u64 }
-        items.push(BtrHitchExcess { end_ns: record.start_ns.saturating_add(record.dur_ns), excess_ns: excess })
+        if hitch.dur_ns >= 100_000_000u64 { criticals += 1u64 }
+        let deadline = if hitch.arg_meta > 0u64 { hitch.arg_meta } else { 16_666_667u64 }
+        let excess = if hitch.dur_ns > deadline { hitch.dur_ns - deadline } else { 0u64 }
+        items.push(BtrHitchExcess { end_ns: hitch.start_ns.saturating_add(hitch.dur_ns), excess_ns: excess })
     }
     items.sort_by(|a: BtrHitchExcess, b: BtrHitchExcess| -> std.Ordering { a.end_ns.cmp(b.end_ns) })
     let peak_ratio_ns_per_s: u64 = 0u64
@@ -617,6 +638,8 @@ priv fn link_parents(records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>
 /// (down to depth - 64, floored at 0) in the same ring and link to the first
 /// enclosing span with a later sequence. Point
 /// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
+/// `blood.trace.hitch.*` summarizes every hitch-flagged record in the capture, so `max_spans`
+/// clipping can never hide a hitch or a watchdog freeze.
 pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
     btr_to_otel_read(bytes, [], config)?
 }
@@ -718,7 +741,7 @@ priv fn btr_to_otel_read(bytes: [u8], second: [u8], config: BtrExportConfig) -> 
         total = total.saturating_add(index.loss[i])
         resource.attributes.push(unsigned_attribute(keys[i], index.loss[i]))
     }
-    let (hitch_warnings, hitch_criticals, peak_ratio_ns_per_s) = hitch_summary(bytes, records, index.sites)
+    let (hitch_warnings, hitch_criticals, peak_ratio_ns_per_s) = hitch_summary(index.hitches.view_of(), index.sites)
     resource.attributes.push(unsigned_attribute("blood.trace.hitch.warnings", hitch_warnings))
     resource.attributes.push(unsigned_attribute("blood.trace.hitch.criticals", hitch_criticals))
     resource.attributes.push(unsigned_attribute("blood.trace.hitch.peak_ratio_ns_per_s", peak_ratio_ns_per_s))

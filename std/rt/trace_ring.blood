@@ -869,7 +869,8 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     if g != reused {
         rt_store_u64(g, TG_IMAGE, 0x31525442)
         rt_store_u64(g, TG_IMAGE + 8, 0)
-        trace_store(g + TG_REFRESH_NS, DEFAULT_REFRESH_PERIOD_NS)
+        let seeded_refresh = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_REFRESH_NS), .Acquire)
+        trace_store(g + TG_REFRESH_NS, if seeded_refresh != 0 { seeded_refresh } else { DEFAULT_REFRESH_PERIOD_NS })
     }
     rt_memcpy(g, TG_PATH, path, 0, n)
     rt_store_u8(g, TG_PATH + n, 0)
@@ -1182,6 +1183,8 @@ pub fn rt_trace_test_disable() {
         let t = trace_load(g + TG_THREADS + i * 8)
         if t != 0 {
             trace_store(g + TG_THREADS + i * 8, 0)
+            std.rt.atomic_store_at<u64>(t + TT_ALIVE, 0, .Release)
+            std.rt.atomic_store_at<u64>(t + TT_OWNER, 0, .Release)
             zero_bytes(t, TT_STATS)
             // A late hook or OS destructor must find private memory, never a detached mapping.
             trace_route(t, 0)
@@ -1240,27 +1243,32 @@ pub fn rt_trace_test_set_hitch_ratio(ratio_dump_ns: u64) {
 }
 
 /// Set the display refresh period that deadline spans with a zero deadline inherit, clamped to
-/// 1..100 ms. It lives in the trace mapping, so it survives a stop and restart, but a call made
-/// before the process's first capture has no effect.
+/// 1..100 ms. Always stored process-globally, so a call before the first capture takes effect
+/// and is inherited by later captures; a mapped `TraceGlobal` is updated too.
 pub fn rt_trace_set_refresh_period_ns(ns: u64) {
     if trace_guard() {
         // Read the environment first, so a call made before any span still reaches its capture.
         let _ = trace_global()
         trace_leave()
     }
-    let g = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
-    if !trace_ready(g) { return () }
     let period = if ns < MIN_REFRESH_PERIOD_NS { MIN_REFRESH_PERIOD_NS }
         else if ns > MAX_REFRESH_PERIOD_NS { MAX_REFRESH_PERIOD_NS }
         else { ns }
-    trace_store(g + TG_REFRESH_NS, period)
+    std.rt.atomic_store_at<u64>(root_at(ROOT_TRACE_REFRESH_NS), period, .Release)
+    let g = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
+    if trace_ready(g) { std.rt.atomic_store_at<u64>(g + TG_REFRESH_NS, period, .Release) }
 }
 
-/// Display refresh period in nanoseconds, or the 60 Hz default before the first capture.
+/// Display refresh period in nanoseconds, or the 60 Hz default when never set.
 pub fn rt_trace_refresh_period_ns() -> u64 {
     let g = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
-    if !trace_ready(g) { return DEFAULT_REFRESH_PERIOD_NS }
-    std.rt.atomic_load_at<u64>(g + TG_REFRESH_NS, .Relaxed)
+    if trace_ready(g) {
+        let period = std.rt.atomic_load_at<u64>(g + TG_REFRESH_NS, .Acquire)
+        if period != 0 { return period }
+    }
+    let stored = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_REFRESH_NS), .Acquire)
+    if stored != 0 { return stored }
+    DEFAULT_REFRESH_PERIOD_NS
 }
 
 /// `(warnings, criticals, dumps, refresh_period_ns, ratio_ns_per_s, peak_ratio_ns_per_s)` for the
@@ -1425,11 +1433,12 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
     std.rt.atomic_store_at<u64>(hw_ptr, seq, .Release)
 }
 
-pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
     if site_id == 0 || !trace_guard() { return 0 }
     defer trace_leave()
     let g = trace_global()
     if g == 0 { return 0 }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
     let t = trace_thread(g)
     if t == 0 { return 0 }
     let start = monotonic_ns()
@@ -1446,6 +1455,19 @@ pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, f
         std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
     }
     start
+}
+
+pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    let _ = (flow_id, arg0, arg1, flags)
+    trace_manual_begin_gen(0, site_id)
+}
+
+/// Like `rt_trace_manual_begin`, but returns `0` without pushing onto the active-span stack
+/// unless `expected_gen` is the active generation. A zero `expected_gen` never begins.
+pub fn rt_trace_manual_begin_gen(expected_gen: u64, site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    let _ = (flow_id, arg0, arg1, flags)
+    if expected_gen == 0 { return 0 }
+    trace_manual_begin_gen(expected_gen, site_id)
 }
 
 /// Reset the capture's watchdog, critical count, peak ratio and rolling window.
@@ -1684,6 +1706,7 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
             if fn_addr != 0 && std.rt.atomic_load_at<u64>(wt + TT_AUTO_DEPTH, .Acquire) == auto_depth {
                 active_site = trace_auto_rel(g, fn_addr) | TRACE_WATCHDOG_AUTO_BIT
                 start = trace_start_ns(g, auto_start)
+                if start == std.u64.MAX { start = 0 }
             }
         }
     }
@@ -1699,11 +1722,12 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     true
 }
 
-priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
+priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
     if site == 0 || kind == TRACE_REC_AUTO_SPAN || !trace_guard() { return () }
     defer trace_leave()
     let g = trace_global()
     if g == 0 { return () }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return () }
     let t = trace_thread(g)
     if t == 0 { return () }
     let ts = start
@@ -1734,20 +1758,36 @@ priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u6
 pub fn rt_trace_manual_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
     if false { trace_root_c_hooks() }
     if start_ns != 0 {
-        trace_manual(site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+        trace_manual_gen(0, site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+    }
+}
+
+/// Like `rt_trace_manual_end`, but drops the span unless `expected_gen` is the active
+/// generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_end_gen(expected_gen: u64, site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if false { trace_root_c_hooks() }
+    if expected_gen != 0 && start_ns != 0 {
+        trace_manual_gen(expected_gen, site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
     }
 }
 
 pub fn rt_trace_manual_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
-    trace_manual(site_id, kind, 0, 0, flow_id, arg0, arg1, flags, arg_meta)
+    trace_manual_gen(0, site_id, kind, 0, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// Like `rt_trace_manual_event`, but drops the event unless `expected_gen` is the active
+/// generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_event_gen(expected_gen: u64, site: u32, kind: u8, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
+    if expected_gen == 0 { return () }
+    trace_manual_gen(expected_gen, site, kind, 0, 0, flow, a, b, flags, meta)
 }
 
 pub fn rt_trace_manual_event_at(site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
-    trace_manual(site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+    trace_manual_gen(0, site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
 }
 
 pub fn rt_trace_manual_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
-    trace_manual(site_id, TRACE_REC_ASYNC_INTERVAL, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+    trace_manual_gen(0, site_id, TRACE_REC_ASYNC_INTERVAL, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
 }
 
 // === Section: Auto catalog (trace_catalog) ===
@@ -1863,7 +1903,7 @@ priv fn trace_auto_push(t: u64, depth: u64, fn_addr: u64, stamp: u64) {
     std.rt.atomic_store_at<u64>(frame + 8, stamp, .Relaxed)
     tls_set(TLS_TRACE_DEPTH, depth + 1)
     // The watchdog samples this depth twice for best-effort attribution.
-    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth + 1, .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth + 1, .Release)
 }
 
 @overflow(wrap)
@@ -1886,6 +1926,7 @@ pub fn rt_trace_auto_enter(fn_addr: u64, tick: u64 = 0) {
 
 // Both cold hooks inherit the active bit and release it on every return.
 @cold
+@overflow(wrap)
 priv fn trace_auto_enter_cold(cached: u64, fn_addr: u64, tick: u64) {
     defer trace_leave()
     let t = cached
@@ -1957,7 +1998,7 @@ pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
             let delta = if tick >= first { tick - first } else { 0u64 }
             if delta < rt_load_u64(t, TT_MIN_CACHE) {
                 tls_set(TLS_TRACE_DEPTH, depth)
-                std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Relaxed)
+                std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Release)
                 trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
                 tls_set(TLS_FLAGS, tls_flags)
                 return ()
@@ -2007,7 +2048,7 @@ priv fn trace_auto_exit_slow(t: u64, fn_addr: u64, tick: u64, packed: u64) {
                 let owner = rt_load_u64(t, TT_OWNER)
                 if owner < 4096 { return () }
                 start = trace_start_ns(owner, stamp)
-                if (stamp & TICK_TAG) != 0 && start == 0 {
+                if (stamp & TICK_TAG) != 0 && (start == 0 || start == std.u64.MAX || start > now) {
                     trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
                     return ()
                 }
