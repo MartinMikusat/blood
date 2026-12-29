@@ -59,6 +59,32 @@ pub fn main() -> u8 {
 }
 """
 
+priv const TI_SIGKILL_APP_SRC: str = """
+namespace app;
+
+@inline(never)
+priv fn heavy_work(n: u64) -> u64 {
+    let acc = 0u64
+    for i in 0..n {
+        acc = acc.wrapping_add(i.wrapping_mul(2654435761u64))
+        if acc % 7u64 == 0u64 { acc = acc.wrapping_mul(3u64).wrapping_add(1u64) }
+        let _ = std.u64.black_box(acc)
+    }
+    acc
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.SystemStdio, std.sys.Clock.Live } {
+        let span = std.perf.trace.Span.begin("before.kill", "capture")
+        let _ = std.u64.black_box(heavy_work(2_000_000u64))
+        std.perf.trace.Span.end(move span)
+        let out = std.io.StdoutWriter.with_capacity(0u64)
+        out.write_byte(82u8)?
+        while std.u64.black_box(1u64) != 0u64 { std.time.sleep(std.time.millis(10)) }
+    }
+}
+"""
+
 priv const TI_MINIMAL_APP_SRC: str = """
 namespace app;
 
@@ -73,10 +99,10 @@ priv fn ti_stage_crash_app(dir: str, mounted: bool) needs { std.sys.Fs } fails {
     tgt_write("$dir/app/src/main.blood", TI_CRASH_APP_SRC)?
 }
 
-priv fn ti_stage_app(dir: str, mounted: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn ti_stage_app(dir: str, mounted: bool, source: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }" } else { "Workspace { members: [\"std\", \"app\"] }" })?
     tgt_write("$dir/app/package.blood", "Package {\n    name: \"app\"\n    src: \"src\"\n}\n")?
-    tgt_write("$dir/app/src/main.blood", TI_APP_SRC)?
+    tgt_write("$dir/app/src/main.blood", source)?
 }
 
 // A std-free app: it closes without naming `std`, so `--trace-instrument` can
@@ -163,7 +189,7 @@ test "drive build: --release --trace-instrument captures resolved auto-catalog s
         let dir = build_scratch()?
         defer { std.os.remove_all(dir) ?? () }
         let (lib, id, mounted) = drive_stage_std(dir)?
-        ti_stage_app(dir, mounted)?
+        ti_stage_app(dir, mounted, TI_APP_SRC)?
         let exe = "$dir/app-traced"
         k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: false, trace_instrument: true }, mut lib, id)?
         let trace_path = "$dir/traced.btr"
@@ -191,7 +217,7 @@ test "drive build: --dev --trace-instrument declines dev_arm64 and captures reso
         let dir = build_scratch()?
         defer { std.os.remove_all(dir) ?? () }
         let (lib, id, mounted) = drive_stage_std(dir)?
-        ti_stage_app(dir, mounted)?
+        ti_stage_app(dir, mounted, TI_APP_SRC)?
         let exe_dev = "$dir/app-traced-dev"
         k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe_dev.clone(), dev: true, trace_instrument: true }, mut lib, id)?
         let trace_dev = "$dir/traced-dev.btr"
@@ -225,7 +251,7 @@ test "blood run: --release --trace-instrument captures resolved spans in a works
         let dir = build_scratch()?
         defer { std.os.remove_all(dir) ?? () }
         let (lib, id, mounted) = drive_stage_std(dir)?
-        ti_stage_app(dir, mounted)?
+        ti_stage_app(dir, mounted, TI_APP_SRC)?
         let trace_path = "$dir/run.btr"
         let disk = blood.drive_core.system_disk()
         let inv = rt_parse(["run", "--release", "--trace-instrument", "app.main"])?
@@ -262,6 +288,57 @@ test "drive build: fatal bounds trap flushes crash-flagged .btr with pre-trap au
         let .Some(decoded) = ti_decode(trace_path)? else { assert false; return }
         assert (decoded.header.flags & 1u32) != 0u32
         ti_assert_heavy_resolved(decoded)
+    }
+}
+
+@timeout(secs: 180)
+test "drive build: SIGKILL leaves committed manual and resolved auto spans in the mapped capture" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        ti_stage_app(dir, mounted, TI_SIGKILL_APP_SRC)?
+        let exe = "$dir/kill-traced"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: false, trace_instrument: true }, mut lib, id)?
+        let trace_path = "$dir/killed.btrm"
+        let cmd = std.sys.command(exe)
+        cmd.env = .Some(["BLOOD_TRACE_OUT=$trace_path"])
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        let pid = child.pid().to_i32()
+        let buf = std.bytes.Bytes.new()
+        let got = child.read_stdout_within(mut buf, 10_000_000_000u64) ?? 0u64
+        if got == 0u64 || pid <= 0i32 {
+            child.abort()
+            assert false
+            return
+        }
+        // POSIX kill(pid, SIGKILL) bypasses the crash handler and all exit hooks.
+        let sent: i32 = provide { std.sys.ProcSys } {
+            std.sys.ProcSys.send_signal(pid, std.sys.SIGKILL) ?? -1i32
+        }
+        if sent != 0i32 {
+            child.abort()
+            assert false
+            return
+        }
+        let status = child.wait()?
+        assert status == std.sys.Exit.Signal { number: 9u8 }
+        let raw = std.sys.Fs.read(trace_path)?
+        assert raw.len() >= 4096u64 && std.bytes.load_u64_le(raw.view_of(), 0u64) == 0x4d525442u64
+        let .Ok(decoded) = decode_trace_file(raw) else { assert false; return }
+        assert decoded.header.pid == pid.to_u64()
+        ti_assert_heavy_resolved(decoded)
+        let recovered = false
+        for site in decoded.manual_sites.view_of() {
+            if site.name != "before.kill" || site.cat != "capture" { continue }
+            for rec in decoded.manual_records.view_of() {
+                if rec.site_id == site.site_id && rec.kind == TRACE_REC_MANUAL_SPAN && rec.dur_ns > 0u64 {
+                    recovered = true
+                }
+            }
+        }
+        assert recovered
     }
 }
 

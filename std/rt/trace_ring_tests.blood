@@ -1031,6 +1031,241 @@ test "ELF64 build ID requires a readable load covering the entire note" {
     rt_free_host(dst)
 }
 
+/// Assert the `(offset, bytes)` pairs in `fields` are word-aligned, disjoint and end by `total`.
+priv fn trace_test_assert_layout(fields: [u64], total: u64) {
+    assert fields.len() % 2 == 0
+    let i = 0u64
+    while i < fields.len() {
+        let lo = fields[i]
+        let hi = lo + fields[i + 1]
+        assert lo % 8 == 0 && hi > lo && hi <= total
+        let j = i + 2
+        while j < fields.len() {
+            assert hi <= fields[j] || fields[j] + fields[j + 1] <= lo
+            j = j + 2
+        }
+        i = i + 2
+    }
+}
+
+test "trace global and thread layouts have unique aligned fields" {
+    let global: [u64; 78] = [
+        TG_MONO, 8, TG_WALL, 8, TG_PID, 8, TG_BASE, 8, TG_MIN, 8, TG_FLOW, 8, TG_DROPPED, 8,
+        TG_BUSY, 8, TG_KEY, 8, TG_COUNT, 8, TG_CLOCK, 8, TG_IMAGE, 16, TG_FREQ, 8, TG_OFF, 8,
+        TG_THREADS, 2048, TG_RETIRED_OVERWRITTEN, 8, TG_RETIRED_SUPPRESSED, 8,
+        TG_RETIRED_OVERFLOW, 8, TG_DROPPED_THREADS, 8, TG_REGISTRY, 8, TG_LOSS, 32,
+        TG_HITCH_DUMP_NS, 8, TG_HITCH_COOLDOWN_NS, 8, TG_LAST_HITCH_DUMP_NS, 8,
+        TG_HITCH_WARNINGS, 8, TG_HITCH_DUMPS, 8, TG_TEXT_LOAD, 8, TG_CATALOG_START, 8,
+        TG_CATALOG_END, 8, TG_GEN, 8, TG_REG_SEQ, 8, TG_LIVE_BASE, 8, TG_LIVE_RETIRED, 8,
+        TG_PATH, 4096, TG_SITES, 131072, TG_SNAPSHOT, 2048, TG_IDS, 8192, TG_INDEX, 8192,
+        TG_SPARES, 2048,
+    ]
+    trace_test_assert_layout(global[0..78], TG_BYTES)
+    let thread: [u64; 50] = [
+        TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
+        TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
+        TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
+        TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8, TT_SUPPRESSED_PTR, 8,
+        TT_OVERFLOW_PTR, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144, TT_COPY, 524288,
+    ]
+    trace_test_assert_layout(thread[0..50], TT_BYTES)
+    // Registration zeroes everything below `TT_STATS`, so the cursors must stay there.
+    assert TT_REG_GEN < TT_STATS && TT_MANUAL_NEXT < TT_STATS && TT_AUTO_NEXT < TT_STATS
+    assert BTRM_CATALOG_OFF == 135_168
+    assert BTRM_THREADS_OFF == 659_456
+    assert BTRM_SLOT_AUTO == 69_632
+    assert BTRM_THREAD_STRIDE == 135_168
+    assert BTRM_THREADS_OFF + BTRM_MAX_THREADS * BTRM_THREAD_STRIDE <= BTRM_FILE_BYTES
+}
+
+test "live btrm capture is on disk without any flush" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable(path, 0)
+        rt_trace_set_image_id(123, 456)
+        let site = rt_trace_intern_site("live.span", "cat")
+        assert site != 0
+        let flow = rt_trace_next_flow_id()
+        let start = rt_trace_manual_begin(site, flow, 1, 2, TRACE_FLAG_NONE)
+        rt_trace_manual_end(site, start, flow, 1, 2, TRACE_FLAG_NONE, 9)
+        rt_trace_manual_event(site, TRACE_REC_FLOW_START, flow, 3, 4, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event(site, TRACE_REC_FLOW_END, flow, 5, 6, TRACE_FLAG_NONE, 0)
+        rt_trace_auto_enter(0x30000)
+        rt_trace_auto_enter(0x30010)
+        rt_trace_auto_exit(0x30010)
+        rt_trace_auto_exit(0x30000)
+
+        // No flush: these are the bytes a reader finds after `SIGKILL`.
+        let bytes = std.sys.Fs.read(path)?
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert bytes.len() == 3_145_728
+        assert trace_test_rd64(bytes, 0) == 0x4d525442
+        assert trace_test_ascii_at(bytes, 0, "BTRM")
+        assert trace_test_rd32(bytes, 8) == 1 && trace_test_rd32(bytes, 12) == 0
+        assert trace_test_rd64(bytes, 16) == 1
+        assert trace_test_rd64(bytes, 24) == 1_000_000_000
+        assert trace_test_rd64(bytes, 32) == rt_load_u64(g, TG_MONO)
+        assert trace_test_rd64(bytes, 40) == rt_load_u64(g, TG_WALL)
+        assert trace_test_rd64(bytes, 48) == rt_load_u64(g, TG_PID)
+        assert trace_test_rd64(bytes, 56) == 123 && trace_test_rd64(bytes, 64) == 456
+        assert trace_test_rd64(bytes, 72) == rt_load_u64(g, TG_BASE)
+        assert trace_test_rd64(bytes, 80) == 16
+        assert trace_test_rd64(bytes, 88) == 1024
+        assert trace_test_rd64(bytes, 96) == 2048
+        assert trace_test_rd64(bytes, 104) == 1
+        assert trace_test_rd64(bytes, 112) == 0
+        assert trace_test_rd64(bytes, 120) == 1
+        assert trace_test_rd64(bytes, 168) == 4096
+        assert trace_test_rd64(bytes, 176) == 135_168
+        assert trace_test_rd64(bytes, 184) == 524_288
+        assert trace_test_rd64(bytes, 192) == 659_456
+        assert trace_test_rd64(bytes, 200) == 135_168
+
+        let entry = 4096 + (site.to_u64() - 1) * 128
+        assert trace_test_rd64(bytes, entry) == 1
+        assert trace_test_rd32(bytes, entry + 8) == site
+        assert trace_test_rd32(bytes, entry + 12) == (9u32 | (3u32 << 16))
+        assert trace_test_ascii_at(bytes, entry + 16, "live.span")
+        assert trace_test_ascii_at(bytes, entry + 80, "cat")
+
+        let slot = 659_456u64
+        assert trace_test_rd64(bytes, slot) == pool_tid()
+        assert trace_test_rd64(bytes, slot + 8) == 1
+        assert trace_test_rd64(bytes, slot + 16) == 3
+        assert trace_test_rd64(bytes, slot + 24) == 2
+        assert trace_test_rd64(bytes, slot + 32) == 0
+        assert trace_test_rd64(bytes, slot + 40) == 0
+        let manual = slot + 4096
+        for i: u64 in 0..3 {
+            let rec = manual + i * 64
+            assert trace_test_rd64(bytes, rec) == i + 1
+            assert trace_test_rd32(bytes, rec + 24) == site
+            assert trace_test_rd64(bytes, rec + 32) == flow
+            assert trace_test_rd64(bytes, rec + 40) == i * 2 + 1
+            assert trace_test_rd64(bytes, rec + 48) == i * 2 + 2
+        }
+        assert trace_test_rd64(bytes, manual + 8) == start
+        assert bytes[manual + 29] == TRACE_REC_MANUAL_SPAN
+        assert bytes[manual + 64 + 29] == TRACE_REC_FLOW_START
+        assert bytes[manual + 128 + 29] == TRACE_REC_FLOW_END
+        assert trace_test_rd64(bytes, manual + 56) == 9
+        assert trace_test_rd64(bytes, manual + 192) == 0
+        // The inner span exits first.
+        let automatic = slot + 69_632
+        assert trace_test_rd64(bytes, automatic) == 1
+        assert trace_test_rd32(bytes, automatic + 24) == 0x30010
+        assert bytes[automatic + 29] == TRACE_REC_AUTO_SPAN
+        assert trace_test_rd64(bytes, automatic + 32) == 2
+        assert trace_test_rd32(bytes, automatic + 56) == 0x30000
+        assert trace_test_rd64(bytes, automatic + 64) == 0
+    }
+}
+
+test "live btrm capture wraps its rings and recycles thread slots" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable(path, 10_000_000_000)
+        let site = rt_trace_intern_site("live.recycle", "cat")
+        assert site != 0
+        let (p, _, _) = rt_str_parts("é")
+        assert blood_trace_intern(p, 1, p, 0) == 0
+        for i: u64 in 0..1025 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0)
+        }
+        rt_trace_auto_enter(42)
+        rt_trace_auto_exit(42)
+        rt_trace_thread_exit()
+        let wrapped = std.sys.Fs.read(path)?
+        let slot = 659_456u64
+        assert trace_test_rd64(wrapped, slot + 8) == 0
+        assert trace_test_rd64(wrapped, slot + 16) == 1025
+        assert trace_test_rd64(wrapped, slot + 32) == 1
+        assert trace_test_rd64(wrapped, slot + 4096) == 1025
+        assert trace_test_rd64(wrapped, slot + 4096 + 64) == 2
+        assert trace_test_rd64(wrapped, slot + 4096 + 1023 * 64) == 1024
+
+        // Fifteen more registrations fill the table, and the next one reuses the first slot.
+        for i: u64 in 0..16 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 7000 + i, 0, TRACE_FLAG_NONE, 0)
+            if i < 15 { rt_trace_thread_exit() }
+        }
+        assert rt_trace_flush_now()
+        rt_trace_flush_crash()
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd64(bytes, 0) == 0x4d525442
+        assert trace_test_rd64(bytes, 120) == 16
+        assert trace_test_rd64(bytes, 128) == 1
+        assert trace_test_rd64(bytes, 136) == 1025
+        assert trace_test_rd64(bytes, 144) == 0
+        assert trace_test_rd64(bytes, 152) == 0
+        assert trace_test_rd64(bytes, 160) == 1
+        assert trace_test_rd64(bytes, slot + 8) == 1
+        assert trace_test_rd64(bytes, slot + 16) == 1
+        assert trace_test_rd64(bytes, slot + 32) == 0
+        assert trace_test_rd64(bytes, slot + 4096) == 1
+        assert trace_test_rd64(bytes, slot + 4096 + 40) == 7015
+
+        // A later snapshot capture records into private rings again.
+        let snapshot = "${std.r#test.TempDir.path(td)}/after.btr"
+        assert rt_trace_test_enable(snapshot, 0)
+        let again = rt_trace_intern_site("after", "cat")
+        rt_trace_manual_event(again, TRACE_REC_INSTANT, 0, 1, 0, TRACE_FLAG_NONE, 0)
+        assert rt_trace_flush_now()
+        let parsed = trace_test_parse(std.sys.Fs.read(snapshot)?)
+        assert parsed.walk_ok && parsed.manual_records == 1
+        // Stopping the live capture only retired its thread.
+        let stopped = std.sys.Fs.read(path)?
+        assert trace_test_rd64(stopped, 0) == 0x4d525442
+        assert trace_test_rd64(stopped, 104) == 1
+        assert trace_test_rd64(stopped, slot + 8) == 0
+        assert trace_test_rd64(stopped, slot + 16) == 1
+    }
+}
+
+test "live btrm capture serializes a catalog registered after it starts" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable(path, 0)
+        let table = rt_alloc_host(128)
+        assert table != 0
+        zero_bytes(table, 128)
+        rt_memcpy(table, 64, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(table, 80, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        rt_store_u64(table, 0, 32u64 | (64u64 << 32))
+        rt_store_u64(table, 8, 80u64 | (42u64 << 32))
+        let registered = rt_trace_register_catalog(table, table + 16)
+        rt_trace_set_image_id(123, 456)
+        rt_free_host(table)
+        assert registered
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd32(bytes, 8) == 1
+        assert trace_test_rd32(bytes, 12) == TRACE_HEADER_FLAG_AUTO_CATALOG
+        assert trace_test_rd64(bytes, 72) == table + 32
+        assert trace_test_rd64(bytes, 112) == 24 + 12 + 7 + 10
+        let cat = 135_168u64
+        assert trace_test_rd64(bytes, cat) == 123 && trace_test_rd64(bytes, cat + 8) == 456
+        assert trace_test_rd64(bytes, cat + 16) == 1
+        assert trace_test_rd32(bytes, cat + 24) == 0
+        assert trace_test_rd32(bytes, cat + 28) == 42
+        assert trace_test_rd32(bytes, cat + 32) == (7u32 | (10u32 << 16))
+        assert trace_test_ascii_at(bytes, cat + 36, "demo_fn")
+        assert trace_test_ascii_at(bytes, cat + 43, "demo.blood")
+        assert trace_test_rd64(bytes, cat + 53) == 0
+    }
+}
+
 test "macOS flight recorder populates real Mach-O LC_UUID image id in .btr header" {
     defer rt_trace_test_disable()
     if std.os.target_os() != 1 { return }

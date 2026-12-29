@@ -1,4 +1,4 @@
-/// Offline inspect-only `blood profile --trace-file PATH` for the `.btr` v1 binary trace format
+/// Offline `blood profile --trace-file PATH` for `.btr` snapshots and `.btrm` mapped captures
 /// (see locked `btr_v1_spec.md`): strict bounds-checked decoding (never traps on corrupt input),
 /// per-site aggregation, hitches, explicit flows vs inferred overlaps, all loss counters, and
 /// TTY / `--json` / Perfetto / folded renderers. Perfetto output goes through the canonical
@@ -30,7 +30,7 @@ pub const TRACE_FLAG_HITCH: u8 = 2u8
 pub const TRACE_FLAG_UNWOUND: u8 = 4u8
 pub const TRACE_FLAG_GPU: u8 = 8u8
 
-/// Typed `.btr` decode failures; decoding never traps on truncated/corrupt input.
+/// Typed decode failures for both trace formats.
 @derive(Eq, Show)
 pub enum TraceDecodeError {
     Truncated { what: str, offset: u64, need: u64, have: u64 },
@@ -47,7 +47,7 @@ pub enum TraceDecodeError {
 pub fn trace_decode_error_text(e: TraceDecodeError) -> str {
     match e {
         .Truncated { what, offset, need, have } => "truncated .btr: $what at offset $offset needs $need bytes, have $have"
-        .BadMagic => "bad .btr magic (expected BTR1)"
+        .BadMagic => "bad trace magic (expected BTR1 or BTRM)"
         .BadVersion { version } => "unsupported .btr version $version (expected 1)"
         .BadHeaderBytes { header_bytes } => "bad .btr header_bytes $header_bytes (expected 96)"
         .ImageIdMismatch => "build/catalog mismatch: SEC_AUTO_CATALOG image_id != header image_id"
@@ -125,7 +125,7 @@ pub struct TraceLoss {
     dropped_sites: u64 = 0u64,
 }
 
-/// Fully decoded `.btr` v1 file.
+/// Shared analysis input for snapshots and mapped captures.
 pub struct TraceFileData {
     header: TraceHeader,
     manual_sites: Vec<TraceSite>,
@@ -256,29 +256,83 @@ priv fn trace_missing_auto_catalog(data: TraceFileData) -> bool {
     data.auto_records.len() > 0u64 && data.auto_catalog.len() == 0u64
 }
 
-/// Decodes a complete `.btr` v1 buffer with strict bounds checks; never traps on bad input.
-pub fn decode_trace_file(data: Vec<u8>) -> Result<TraceFileData, TraceDecodeError> {
-    let out = TraceFileData {
-        header: TraceHeader { flags: 0u32, clock_domain: 0u32, clock_freq_hz: 0u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 0u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+priv fn trace_catalog_into(data: Vec<u8>, cur: u64, pend: u64, off: u64, mapped: bool, mut out: TraceFileData) -> Result<(), TraceDecodeError> {
+    let kind = TRACE_SEC_AUTO_CATALOG
+    let payload = pend - cur
+    if payload < 24u64 { return .Err(.BadSection { kind, offset: off }) }
+    match trace_need(pend, cur, 24u64, "auto catalog") { .Err(e) => return .Err(e), .Ok(()) => {} }
+    let cat_image: Vec<u8> = [data[cur + i] for i in 0..16u64]
+    if cat_image != out.header.image_id { return .Err(.ImageIdMismatch) }
+    // BTR1 has a u32 count plus padding. BTRM uses the entire word.
+    let count = if mapped { std.bytes.load_u64_le(data.view_of(), cur + 16u64) } else { std.bytes.load_u32_le(data.view_of(), cur + 16u64).to_u64() }
+    if count > (payload - 24u64) / 12u64 { return .Err(.CountOverflow { what: "auto catalog", count }) }
+    let c: u64 = cur + 24u64
+    for _i in 0..count {
+        match trace_need(pend, c, 12u64, "catalog entry") { .Err(e) => return .Err(e), .Ok(()) => {} }
+        let fn_rel: u32 = match trace_u32(data, c, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let line: u32 = match trace_u32(data, c + 4u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let nl: u64 = match trace_u16(data, c + 8u64, pend) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let fl: u64 = match trace_u16(data, c + 10u64, pend) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
+        let name: str = match trace_str(data, c + 12u64, nl, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let file: str = match trace_str(data, c + 12u64 + nl, fl, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        out.auto_catalog.push(TraceAutoFn { fn_rel, line, name, file })
+        c += 12u64 + nl + fl
+    }
+    if c != pend { return .Err(.BadSection { kind, offset: off }) }
+    .Ok(())
+}
+
+// Both callers bound the complete record before inspecting its sequence word.
+priv fn trace_record_into(data: Vec<u8>, c: u64, seq: u64, tid: u64, is_auto: bool, mut out: TraceFileData) {
+    let start_ns: u64 = std.bytes.load_u64_le(data.view_of(), c + 8u64)
+    let dur_ns: u64 = std.bytes.load_u64_le(data.view_of(), c + 16u64)
+    let sid: u32 = std.bytes.load_u32_le(data.view_of(), c + 24u64)
+    let fl: u8 = data[c + 28u64]
+    let kd: u8 = data[c + 29u64]
+    let depth: u16 = std.bytes.load_u16_le(data.view_of(), c + 30u64)
+    let rec = TraceRecord { seq, start_ns, dur_ns, site_id: sid, flags: fl, kind: kd, depth, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid, auto: is_auto }
+    if !is_auto {
+        rec.flow_id = std.bytes.load_u64_le(data.view_of(), c + 32u64)
+        rec.arg0 = std.bytes.load_u64_le(data.view_of(), c + 40u64)
+        rec.arg1 = std.bytes.load_u64_le(data.view_of(), c + 48u64)
+        rec.arg_meta = std.bytes.load_u64_le(data.view_of(), c + 56u64)
+        out.manual_records.push(move rec)
+    } else {
+        out.auto_records.push(move rec)
+    }
+}
+
+// Both formats share the first 80 bytes through text_load_addr.
+priv fn trace_data(data: Vec<u8>, section_count: u32) -> TraceFileData {
+    let bytes = data.view_of()
+    TraceFileData {
+        header: TraceHeader {
+            flags: std.bytes.load_u32_le(bytes, 12u64),
+            clock_domain: std.bytes.load_u32_le(bytes, 16u64),
+            clock_freq_hz: std.bytes.load_u64_le(bytes, 24u64),
+            anchor_mono_ns: std.bytes.load_u64_le(bytes, 32u64),
+            anchor_wall_ns: std.bytes.load_u64_le(bytes, 40u64),
+            pid: std.bytes.load_u64_le(bytes, 48u64),
+            image_id: [bytes[56u64 + i] for i in 0..16u64],
+            text_load_addr: std.bytes.load_u64_le(bytes, 72u64),
+            section_count,
+        },
         manual_sites: [], auto_catalog: [], threads: [], manual_records: [], auto_records: [], loss: TraceLoss {},
     }
+}
+
+/// Decodes a BTR1 snapshot or a BTRM mapped capture from a stable byte buffer.
+pub fn decode_trace_file(data: Vec<u8>) -> Result<TraceFileData, TraceDecodeError> {
+    let magic = match trace_u64(data, 0u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
+    if magic == 0x4d525442u64 { return decode_btrm_file(data) }
+    if magic != 0x31525442u64 { return .Err(.BadMagic) }
     match trace_need(data.len(), 0u64, 96u64, "header") { .Err(e) => return .Err(e), .Ok(()) => {} }
-    let magic: Vec<u8> = [data[i] for i in 0..8u64]
-    if magic != [0x42u8, 0x54u8, 0x52u8, 0x31u8, 0u8, 0u8, 0u8, 0u8] { return .Err(.BadMagic) }
     let version: u32 = match trace_u32(data, 8u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if version != 1u32 { return .Err(.BadVersion { version }) }
     let header_bytes: u32 = match trace_u32(data, 84u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     if header_bytes != TRACE_HEADER_BYTES { return .Err(.BadHeaderBytes { header_bytes }) }
     let section_count: u32 = match trace_u32(data, 80u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.flags = match trace_u32(data, 12u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.clock_domain = match trace_u32(data, 16u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.clock_freq_hz = match trace_u64(data, 24u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.anchor_mono_ns = match trace_u64(data, 32u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.anchor_wall_ns = match trace_u64(data, 40u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.pid = match trace_u64(data, 48u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.image_id = [data[56u64 + i] for i in 0..16u64]
-    out.header.text_load_addr = match trace_u64(data, 72u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
-    out.header.section_count = section_count
+    let out = trace_data(data, section_count)
     let off: u64 = 96u64
     for _si in 0..section_count.to_u64() {
         match trace_need(data.len(), off, 16u64, "section header") { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -309,25 +363,7 @@ pub fn decode_trace_file(data: Vec<u8>) -> Result<TraceFileData, TraceDecodeErro
             }
             if c != pend { return .Err(.BadSection { kind, offset: off }) }
         } else if kind == TRACE_SEC_AUTO_CATALOG {
-            if payload < 24u64 { return .Err(.BadSection { kind, offset: off }) }
-            match trace_need(pend, cur, 24u64, "auto catalog") { .Err(e) => return .Err(e), .Ok(()) => {} }
-            let cat_image: Vec<u8> = [data[cur + i] for i in 0..16u64]
-            if cat_image != out.header.image_id { return .Err(.ImageIdMismatch) }
-            let count: u32 = match trace_u32(data, cur + 16u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-            if trace_mul_sat(count.to_u64(), 12u64) > payload - 24u64 { return .Err(.CountOverflow { what: "auto catalog", count: count.to_u64() }) }
-            let c: u64 = cur + 24u64
-            for _i in 0..count.to_u64() {
-                match trace_need(pend, c, 12u64, "catalog entry") { .Err(e) => return .Err(e), .Ok(()) => {} }
-                let fn_rel: u32 = match trace_u32(data, c, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let line: u32 = match trace_u32(data, c + 4u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let nl: u64 = match trace_u16(data, c + 8u64, pend) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
-                let fl: u64 = match trace_u16(data, c + 10u64, pend) { .Ok(v) => v.to_u64(), .Err(e) => return .Err(e) }
-                let name: str = match trace_str(data, c + 12u64, nl, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let file: str = match trace_str(data, c + 12u64 + nl, fl, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                out.auto_catalog.push(TraceAutoFn { fn_rel, line, name, file })
-                c += 12u64 + nl + fl
-            }
-            if c != pend { return .Err(.BadSection { kind, offset: off }) }
+            match trace_catalog_into(data, cur, pend, off, false, mut out) { .Err(e) => return .Err(e), .Ok(()) => {} }
         } else if kind == TRACE_SEC_THREADS {
             if payload < 8u64 { return .Err(.BadSection { kind, offset: off }) }
             match trace_need(pend, cur, 8u64, "threads") { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -360,23 +396,7 @@ pub fn decode_trace_file(data: Vec<u8>) -> Result<TraceFileData, TraceDecodeErro
             for _i in 0..rcount {
                 match trace_need(pend, c, stride, "record") { .Err(e) => return .Err(e), .Ok(()) => {} }
                 let seq: u64 = match trace_u64(data, c, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let start_ns: u64 = match trace_u64(data, c + 8u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let dur_ns: u64 = match trace_u64(data, c + 16u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let sid: u32 = match trace_u32(data, c + 24u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                match trace_need(pend, c + 28u64, 4u64, "record tail") { .Err(e) => return .Err(e), .Ok(()) => {} }
-                let fl: u8 = data[c + 28u64]
-                let kd: u8 = data[c + 29u64]
-                let depth: u16 = match trace_u16(data, c + 30u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                let rec = TraceRecord { seq, start_ns, dur_ns, site_id: sid, flags: fl, kind: kd, depth, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid, auto: is_auto }
-                if !is_auto {
-                    rec.flow_id = match trace_u64(data, c + 32u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                    rec.arg0 = match trace_u64(data, c + 40u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                    rec.arg1 = match trace_u64(data, c + 48u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                    rec.arg_meta = match trace_u64(data, c + 56u64, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                    out.manual_records.push(move rec)
-                } else {
-                    out.auto_records.push(move rec)
-                }
+                trace_record_into(data, c, seq, tid, is_auto, mut out)
                 c += stride
             }
             if c != pend { return .Err(.BadSection { kind, offset: off }) }
@@ -392,6 +412,126 @@ pub fn decode_trace_file(data: Vec<u8>) -> Result<TraceFileData, TraceDecodeErro
         off = pend
     }
     if off != data.len() { return .Err(.Truncated { what: "trailing bytes", offset: off, need: 0u64, have: data.len() - off }) }
+    .Ok(move out)
+}
+
+// === Section: Pre-mapped flight recorder (btrm) ===
+
+priv fn btrm_valid_cap(cap: u64) -> bool {
+    cap > 0u64 && cap <= 65536u64 && (cap & (cap - 1u64)) == 0u64
+}
+
+priv fn btrm_sites_into(data: Vec<u8>, sites: u64, mut out: TraceFileData) -> Result<(), TraceDecodeError> {
+    let bytes = data.view_of()
+    // A publisher may stop between reserving a site and publishing its fields.
+    for k in 0..1024u64 {
+        let slot = sites + k * 128u64
+        if std.bytes.load_u64_le(bytes, slot) != 1u64 { continue }
+        let site_id = std.bytes.load_u32_le(bytes, slot + 8u64)
+        let nl = std.bytes.load_u16_le(bytes, slot + 12u64).to_u64()
+        let cl = std.bytes.load_u16_le(bytes, slot + 14u64).to_u64()
+        if site_id.to_u64() != k + 1u64 || nl > 64u64 || cl > 48u64 {
+            return .Err(.BadSection { kind: TRACE_SEC_MANUAL_SITES, offset: slot })
+        }
+        let name = match trace_str(data, slot + 16u64, nl, slot + 80u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let cat = match trace_str(data, slot + 80u64, cl, slot + 128u64) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        out.manual_sites.push(TraceSite { site_id, name, cat })
+    }
+    .Ok(())
+}
+
+priv fn btrm_ring_into(data: Vec<u8>, base: u64, cap: u64, hw: u64, is_auto: bool, mut thread: TraceThreadInfo, mut out: TraceFileData) {
+    let stride = if is_auto { 32u64 } else { 64u64 }
+    // Iterate by count so even MAX as a high-water mark needs no hw + 1.
+    let skipped = if hw > cap { hw - cap } else { 0u64 }
+    thread.overwritten = trace_add_sat(thread.overwritten, skipped)
+    for i in 0..(hw - skipped) {
+        let expected = skipped + i + 1u64
+        let entry = base + ((expected - 1u64) & (cap - 1u64)) * stride
+        let seq = std.bytes.load_u64_le(data.view_of(), entry)
+        if seq == expected {
+            trace_record_into(data, entry, seq, thread.tid, is_auto, mut out)
+            if is_auto { thread.auto_records += 1u64 } else { thread.manual_records += 1u64 }
+        } else if seq > expected {
+            thread.overwritten = trace_add_sat(thread.overwritten, 1u64)
+        } else {
+            thread.incomplete += 1u64
+        }
+    }
+}
+
+priv fn decode_btrm_file(data: Vec<u8>) -> Result<TraceFileData, TraceDecodeError> {
+    match trace_need(data.len(), 0u64, 4096u64, "mapped header") { .Err(e) => return .Err(e), .Ok(()) => {} }
+    let bytes = data.view_of()
+    let version = std.bytes.load_u32_le(bytes, 8u64)
+    if version != 1u32 { return .Err(.BadVersion { version }) }
+    let max_threads = std.bytes.load_u64_le(bytes, 80u64)
+    let manual_cap = std.bytes.load_u64_le(bytes, 88u64)
+    let auto_cap = std.bytes.load_u64_le(bytes, 96u64)
+    let catalog_bytes = std.bytes.load_u64_le(bytes, 112u64)
+    let thread_count = std.bytes.load_u64_le(bytes, 120u64)
+    let sites = std.bytes.load_u64_le(bytes, 168u64)
+    let catalog = std.bytes.load_u64_le(bytes, 176u64)
+    let catalog_cap = std.bytes.load_u64_le(bytes, 184u64)
+    let threads = std.bytes.load_u64_le(bytes, 192u64)
+    let stride = std.bytes.load_u64_le(bytes, 200u64)
+    if max_threads == 0u64 || max_threads > 256u64 {
+        return .Err(.CountOverflow { what: "mapped threads", count: max_threads })
+    }
+    if !btrm_valid_cap(manual_cap) { return .Err(.BadSection { kind: TRACE_SEC_MANUAL_RECORDS, offset: 88u64 }) }
+    if !btrm_valid_cap(auto_cap) { return .Err(.BadSection { kind: TRACE_SEC_AUTO_RECORDS, offset: 96u64 }) }
+    match trace_need(bytes.len(), sites, 131072u64, "mapped sites") { .Err(e) => return .Err(e), .Ok(()) => {} }
+    match trace_need(bytes.len(), catalog, catalog_cap, "mapped catalog") { .Err(e) => return .Err(e), .Ok(()) => {} }
+    if sites < 4096u64 || catalog < sites + 131072u64 {
+        return .Err(.BadSection { kind: TRACE_SEC_MANUAL_SITES, offset: sites })
+    }
+    if catalog_bytes > catalog_cap || threads < catalog + catalog_cap {
+        return .Err(.BadSection { kind: TRACE_SEC_AUTO_CATALOG, offset: catalog })
+    }
+    let auto_offset = 4096u64 + manual_cap * 64u64
+    if stride < auto_offset + auto_cap * 32u64 {
+        return .Err(.BadSection { kind: TRACE_SEC_THREADS, offset: 200u64 })
+    }
+    match trace_need(bytes.len(), threads, trace_mul_sat(max_threads, stride), "mapped threads") {
+        .Err(e) => return .Err(e)
+        .Ok(()) => {}
+    }
+
+    let out = trace_data(data, 0u32)
+    match btrm_sites_into(data, sites, mut out) { .Err(e) => return .Err(e), .Ok(()) => {} }
+    if catalog_bytes > 0u64 {
+        match trace_catalog_into(data, catalog, catalog + catalog_bytes, catalog, true, mut out) {
+            .Err(e) => return .Err(e)
+            .Ok(()) => {}
+        }
+    }
+    // BTR1 includes dropped threads in the incomplete total.
+    out.loss = TraceLoss {
+        suppressed: std.bytes.load_u64_le(bytes, 128u64),
+        overwritten: std.bytes.load_u64_le(bytes, 136u64),
+        incomplete: std.bytes.load_u64_le(bytes, 144u64),
+        shadow_overflows: std.bytes.load_u64_le(bytes, 152u64),
+        dropped_sites: std.bytes.load_u64_le(bytes, 160u64),
+    }
+    let count = if thread_count < max_threads { thread_count } else { max_threads }
+    for i in 0..count {
+        let slot = threads + i * stride
+        let thread = TraceThreadInfo {
+            tid: std.bytes.load_u64_le(bytes, slot),
+            flags: std.bytes.load_u64_le(bytes, slot + 8u64),
+            manual_records: 0u64, auto_records: 0u64,
+            suppressed: std.bytes.load_u64_le(bytes, slot + 32u64),
+            overwritten: 0u64, incomplete: 0u64,
+            shadow_overflows: std.bytes.load_u64_le(bytes, slot + 40u64),
+        }
+        btrm_ring_into(data, slot + 4096u64, manual_cap, std.bytes.load_u64_le(bytes, slot + 16u64), false, mut thread, mut out)
+        btrm_ring_into(data, slot + auto_offset, auto_cap, std.bytes.load_u64_le(bytes, slot + 24u64), true, mut thread, mut out)
+        out.loss.suppressed = trace_add_sat(out.loss.suppressed, thread.suppressed)
+        out.loss.overwritten = trace_add_sat(out.loss.overwritten, thread.overwritten)
+        out.loss.incomplete = trace_add_sat(out.loss.incomplete, thread.incomplete)
+        out.loss.shadow_overflows = trace_add_sat(out.loss.shadow_overflows, thread.shadow_overflows)
+        out.threads.push(thread)
+    }
     .Ok(move out)
 }
 
