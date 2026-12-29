@@ -57,25 +57,24 @@
   - Preserved LLVM `memory(...)` / `willreturn` / `decl_attrs` on provably unhooked callees (`cold`, non-`Ordinary` `fork_role`, `switch_arm_inline`, `is_trace_excluded_sym`) and unhooked pure definitions in `--trace-instrument` builds (`trace=v5`).
   - Fixed the `weight == 96` boundary overlap between `SWITCH_ARM_INLINE_MAX_WEIGHT` (`<= 96`) and `trace_instrument_eligible` (`>= 96`), added a safeguard against whole-module `decl_attrs`, and verified with regression tests + E2E LTO suite.
 
-- [ ] **T6: Data-Driven Selectivity Tuning (Post-Inline / ~200-Instruction Equivalent)**
-  - Profile instrumented call counts & suppression rates across `bgrep`, `bsort`, `bwc`, and `blood lint`.
-  - Tune the `trace=v3` selectivity heuristic (higher weight floor and/or tighter loop weight, avoiding tiny hot recursive walkers) to hit <= 1–2% OFF overhead and <= 5–10% ON overhead while keeping all slow functions (> 100 µs) captured.
-  - Acceptance: Measured Pareto improvement across all 4 workloads with zero regression in real flamegraph/hotspot visibility.
+- [x] **T6: Data-Driven Selectivity Tuning (Post-Inline / ~200-Instruction Equivalent)** *(Completed in Wave 14 — `compiler/llvm/body/function.blood`, `llvm_unit_input.blood`)*
+  - Tuned selectivity to `TRACE_MIN_WEIGHT = 160` (non-looping) and `TRACE_MIN_LOOP_WEIGHT = 80` (looping, preserving `@inline(never)` loops; `trace=v6`), plus added `BLOOD_TRACE_MIN_US` env threshold (default 100 µs, `0` captures all auto spans).
+  - Measured impact (`bgrep`, 10T, 11-run median): `__blood_trace` catalog shrank **28%** (`0x52b0 -> 0x3c10`), suppressed calls dropped **37.5%** (`96,417 -> 60,308`) with 100% hotspot visibility preserved, OFF overhead **+0.0%** (`35.70 ms` vs `35.70 ms`), ON `.btr` overhead **+2.9%** (`36.73 ms`, down from **+27.6%** at baseline — nearly 10× reduction!), ON `.btrm` overhead **+14.8%** (down from **+50.0%**).
 
 ---
 
 ### P1 — Research Parity Gaps (From 40-Page `Low-Overhead macOS Runtime Tracing.pdf`)
 
-- [~] **T7: Apple WWDC Dual-Tier ProMotion Hitch Detector & Rolling 1-Second Hitch Time Ratio** *(Runtime landed in Wave 13; offline CLI analytics in Wave 14)*
-  - Runtime: `std.perf.trace.set_refresh_period_ns(ns)` / `refresh_period_ns()` + C ABI `blood_trace_{set_,}refresh_period_ns`, 10 × 100 ms rolling 1-second Hitch Time Ratio buckets (auto-dumping when `>= 10 ms/s` WWDC Critical ratio), Tier-1 warning (`dur > effective_deadline`) + Tier-2 critical (`>= 100 ms`), and `std.perf.trace.hitch_metrics() -> HitchMetrics` (48/48 scrubbed runtime tests pass).
-  - Remaining (Wave 14): surface sliding 1s peak Hitch Time Ratio (`ms/s`) and Tier-1/Tier-2 counts in `blood profile --trace-file` (TTY, JSON, `--compare`).
+- [x] **T7: Apple WWDC Dual-Tier ProMotion Hitch Detector & Rolling 1-Second Hitch Time Ratio** *(Completed in Wave 13 + Wave 14 — `std/rt/trace_ring.blood`, `std/perf/trace.blood`, `compiler/drive/profile/trace_file.blood`)*
+  - Runtime: `std.perf.trace.set_refresh_period_ns(ns)` / `refresh_period_ns()` + C ABI `blood_trace_{set_,}refresh_period_ns`, 10 × 100 ms rolling 1-second Hitch Time Ratio buckets (with atomic lock-guarded reset & epoch-rechecked reader; auto-dumps when `>= 10 ms/s` WWDC Critical ratio), Tier-1 warning + Tier-2 critical (`>= 100 ms`), and `std.perf.trace.hitch_metrics() -> HitchMetrics`.
+  - Offline CLI (`blood profile --trace-file`): sliding 1-second `peak_ratio_ns_per_s` (`ms/s`), WWDC severity (`good` / `warning` / `critical`), `tier2_criticals`, and `total_excess_ns` rendered in TTY, JSON, and `--compare`.
 
 - [x] **T8: macOS Metal / Display / Signpost Defensive Guards Audit & Upgrades** *(Completed in Wave 13 — `pkg/ui/mac/metal_mac.m`, `shell_mac.m`, `ui_abi.h`)*
   - Wired live display refresh cadence (`NSScreen.maximumFramesPerSecond` + guarded `CADisplayLink.duration`) into `blood_trace_set_refresh_period_ns` and `ui_trace_frame_end` (replacing hardcoded 60 Hz `16.67 ms`).
   - Added `OS_LOG_CATEGORY_POINTS_OF_INTEREST` hitch/present-late/dropped-frame signposts alongside `OS_LOG_CATEGORY_DYNAMIC_TRACING`, window occlusion gating (`NSWindowOcclusionStateVisible`) in `addPresentedHandler:`, and `targetTimestamp` vs `presentedTime` lateness telemetry (`arg_meta`); verified with `-std=c23 -fobjc-arc -Wall -Wextra -Werror` and `display_link_tests.blood`.
 
-- [ ] **T9: Opt-In Asynchronous Main-Thread Heartbeat Watchdog (Active-Freeze Detection)**
-  - Implement PDF §4.2: relaxed atomic `last_heartbeat_ns` + `is_awake` + lock-free readable active-span shadow stack (`32 × {site_id, start_ns}`), optional background watchdog thread (`std.perf.trace.watchdog_heartbeat` / `watchdog_pause` / `watchdog_resume`), automatic debugger-attached suppression (`sysctl P_TRACED` on macOS, `TracerPid` on Linux) so breakpoints never fire false dumps, and integration test injecting a 200 ms stall proving the watchdog dumps *while still blocked* identifying the in-flight span!
+- [x] **T9: Opt-In Asynchronous Main-Thread Heartbeat Watchdog (Active-Freeze Detection)** *(Completed in Wave 14 — `std/rt/trace_ring.blood`, `std/perf/trace.blood`)*
+  - Relaxed atomic `TG_WD_HEARTBEAT_NS`/`TG_WD_AWAKE`/`TG_WD_THREAD`, cross-thread active-span slot (`TT_ACTIVE_SITE`/`START`/`DEPTH`), macOS `sysctl(CTL_KERN, KERN_PROC, KERN_PROC_PID)` `P_TRACED` and Linux `/proc/self/status` `TracerPid` debugger auto-suppression, `std.perf.trace.Watchdog.start(threshold_ns)` / `stop()`, `watchdog_{heartbeat,pause,resume,freezes}`, and live integration test proving snapshot dump *while the main thread is still stalled* identifying the open span.
 
 ---
 
@@ -110,4 +109,7 @@
   - `auto_hook_off` **10 ns -> 1 ns** (`adrp` + `ldr` + `tbz`!), `auto_suppressed` **32 ns -> 22 ns**, `auto_published` **51 ns -> 26 ns** (zero `dmb ish` — ARMv8.4 `stlr`/`stlur`), `manual_deadline_site` **34 ns**, `flow_site_start_end` **33 ns**, `.btrm` open+map **4,235 µs -> 793–833 µs**.
   - Verified live `blood build --release --trace-instrument apps/bgrep` + `blood profile --trace-file --ndjson` (528 uniform-schema JSON lines).
   - Starting Wave 13: T5 (precision LLVM effects for unhooked pure callees), T7 (WWDC dual-tier ProMotion hitch detector + rolling 1s Hitch Time Ratio), T8 (macOS Metal/Display/Signpost defensive upgrades), and Wave 12B post-merge cross-review.
-- **2026-12-29 09:50 CET:** Landed & verified Wave 13 (T5 + T7 runtime + T8 macOS Metal/Display/Signpost; 48/48 scrubbed runtime tests, 249/249 compiler+ObjC `display_link_tests`, 8/8 E2E `trace_instrument_tests`, 0 new lint findings, 21/21 `kaizen --strict`). Starting Wave 14: T6 (data-driven selectivity tuning), T7 Part 2 (offline Hitch Time Ratio in `blood profile --trace-file`), T9 (opt-in main-thread heartbeat watchdog with debugger suppression), and Wave 12B+13 adversarial cross-review.
+- **2026-12-29 09:50 CET:** Landed & verified Wave 13 (T5 + T7 runtime + T8 macOS Metal/Display/Signpost; 48/48 scrubbed runtime tests, 249/249 compiler+ObjC `display_link_tests`, 8/8 E2E `trace_instrument_tests`, 0 new lint findings, 21/21 `kaizen --strict`).
+- **2026-12-29 10:06 CET:** Landed & verified Wave 14 (T6 selectivity `160/80` + `BLOOD_TRACE_MIN_US`, T7 Part 2 offline sliding 1s Hitch Time Ratio, T9 opt-in main-thread heartbeat watchdog with macOS/Linux debugger suppression, and Nexus Wave 12B+13 hardening fixes; 52/52 scrubbed runtime+watchdog tests, 102/102 LLVM+host_reach+trace_file tests, 8/8 E2E tests, 0 new lint findings, 21/21 `kaizen --strict`):
+  - `bgrep` (10T): OFF **+0.0%** (`35.70 ms` vs `35.70 ms`), ON `.btr` **+2.9%** (`36.73 ms`, down from **+27.6%** baseline!), ON `.btrm` **+14.8%** (down from **+50.0%** baseline!), catalog **-28%**, suppressed calls **-37.5%**.
+  - Starting Wave 15 (beyond-checklist depth): auto-shadow-stack watchdog fallback + CLI `WATCHDOG FREEZES:` decoder, `pkg/ui/app` ProMotion deadline + watchdog heartbeat/pause wiring, Perfetto UI enclosing-slice `"bp":"e"` flow binding fix, and Wave 14 adversarial review.

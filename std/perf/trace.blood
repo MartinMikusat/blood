@@ -23,7 +23,7 @@ pub fn hitch_stats() -> (u64, u64) {
 pub struct HitchMetrics {
     /// Spans that missed their deadline.
     pub warnings: u64
-    /// Missed spans that also lasted at least the snapshot threshold, 100 ms by default.
+    /// Missed spans over the snapshot threshold plus watchdog freezes.
     pub criticals: u64
     /// Automatic snapshot attempts.
     pub dumps: u64
@@ -76,6 +76,68 @@ pub fn start_to_path(path: str, auto_min_ns: u64 = 100_000) -> bool needs { std.
 pub fn stop() needs { std.sys.Fs } {
     if !std.sys.allows_native_watch() { return () }
     std.rt.rt_trace_test_disable()
+}
+
+/// Mark progress on the main thread and arm monitoring for this capture.
+pub fn watchdog_heartbeat() { std.rt.rt_trace_watchdog_heartbeat() }
+
+/// Suspend monitoring before an intentional idle wait.
+pub fn watchdog_pause() { std.rt.rt_trace_watchdog_pause() }
+
+/// Reset the heartbeat on the main thread after an idle wait.
+pub fn watchdog_resume() { std.rt.rt_trace_watchdog_resume() }
+
+/// Returns whether the operating system reports a debugger attached.
+pub fn debugger_attached() -> bool { std.rt.rt_trace_debugger_attached() }
+
+/// Returns the number of freezes that passed the shared snapshot cooldown.
+pub fn watchdog_freezes() -> u64 { std.rt.rt_trace_watchdog_freezes() }
+
+/// A dedicated polling thread. Stop it before tearing down the capture.
+pub linear struct Watchdog {
+    priv thread: std.sys.Thread<()>
+    priv done: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv linear struct WatchdogArgs {
+    priv done: std.sync.Shared<std.sync.WaitFlag>
+    priv threshold_ns: u64
+}
+
+priv fn watchdog_run(move args: WatchdogArgs) {
+    let WatchdogArgs { done, threshold_ns } = move args
+    let interval = std.num.max(1_000_000u64, std.num.min(threshold_ns / 4, 10_000_000u64))
+    done.with(|flag: std.sync.WaitFlag| {
+        while !flag.wait_timeout(interval) {
+            let _ = std.rt.rt_trace_watchdog_poll(threshold_ns, false)
+        }
+    })
+    std.sync.Shared.release(move done)
+}
+
+/// Start polling for missed heartbeats. Monitoring begins with the first heartbeat.
+pub fn Watchdog.start(threshold_ns: u64 = 100_000_000) -> Option<Watchdog> needs { std.sys.Threads } {
+    if threshold_ns == 0 { return .None }
+    let done = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let args = WatchdogArgs { done: done.share(), threshold_ns }
+    match std.sys.Thread.spawn(move args, watchdog_run) {
+        .Ok(thread) => .Some(Watchdog { thread: move thread, done: move done }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let WatchdogArgs { done: child, .. } = move arg
+            std.sync.Shared.release(move child)
+            std.sync.Shared.release(move done)
+            .None
+        }
+    }
+}
+
+/// Wake the polling thread immediately and wait for any snapshot in progress.
+pub fn Watchdog.stop(move w: Watchdog) {
+    let Watchdog { thread, done } = move w
+    done.with(|flag: std.sync.WaitFlag| { flag.notify_all() })
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release(move done)
 }
 
 /// A name and category interned for reuse within a capture.

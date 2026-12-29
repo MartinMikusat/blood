@@ -79,6 +79,10 @@ priv const TG_HITCH_CRITICALS: u64 = 2816
 priv const TG_HITCH_RATIO_PEAK_NS: u64 = 2824
 priv const TG_HITCH_LOCK: u64 = 2832
 priv const TG_HITCH_BUCKETS: u64 = 2944
+priv const TG_WD_HEARTBEAT_NS: u64 = 3200
+priv const TG_WD_AWAKE: u64 = 3208
+priv const TG_WD_THREAD: u64 = 3216
+priv const TG_WD_FREEZES: u64 = 3224
 priv const HITCH_BUCKET_COUNT: u64 = 10
 priv const HITCH_BUCKET_NS: u64 = 100_000_000
 priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
@@ -126,6 +130,9 @@ priv const TT_OVERFLOW_PTR: u64 = 256
 // Copy of `TG_MIN` from registration, so an exit hook filters without reading shared state.
 // A capture sets its threshold before any thread registers in it.
 priv const TT_MIN_CACHE: u64 = 264
+priv const TT_ACTIVE_SITE: u64 = 272
+priv const TT_ACTIVE_START: u64 = 280
+priv const TT_ACTIVE_DEPTH: u64 = 288
 priv const TT_STACK: u64 = 4096
 priv const TT_MANUAL: u64 = 8192
 priv const TT_AUTO: u64 = TT_MANUAL + 262144
@@ -207,6 +214,7 @@ priv shareable extern service TraceSys {
     fn close(fd: i32) -> i32 = "close"
     fn read_fd(fd: i32, ptr: u64, len: u64) -> i64 = "read"
     fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    @target(os = "macos") fn sysctl_kinfo(mib: u64, namelen: u32, oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> i32 = "sysctl"
     fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
     // Variadic in C: Darwin ARM64 passes the third argument on the stack.
     @target(os = "macos") fn fcntl_ptr(fd: i32, cmd: i32, ...arg: u64) -> i32 = "fcntl"
@@ -806,18 +814,21 @@ priv fn trace_clock() -> u32 {
     else { TRACE_CLOCK_UNKNOWN }
 }
 
-priv fn trace_hitch_ns(p: u64) -> u64 {
-    if p == 0 || rt_load_u8(p, 0) == 0 { return DEFAULT_HITCH_DUMP_NS }
-    let limit = std.u64.MAX / 1_000_000
-    loop (i: u64 = 0, ms: u64 = 0) {
+// Both environment durations use a scale of at least 1000, so the next digit fits.
+priv fn trace_env_ns(p: u64, scale: u64, fallback: u64) -> u64 {
+    if p == 0 || rt_load_u8(p, 0) == 0 { return fallback }
+    let limit = std.u64.MAX / scale
+    loop (i: u64 = 0, value: u64 = 0) {
         let b = rt_load_u8(p, i)
-        if b == 0 { break ms * 1_000_000 }
-        if b < '0' || b > '9' { break DEFAULT_HITCH_DUMP_NS }
-        let next = ms * 10 + (b - '0').to_u64()
-        if next > limit { break DEFAULT_HITCH_DUMP_NS }
+        if b == 0 { break value * scale }
+        if b < '0' || b > '9' { break fallback }
+        let next = value * 10 + (b - '0').to_u64()
+        if next > limit { break fallback }
         continue(i + 1, next)
     }
 }
+
+priv fn trace_min_ns(p: u64) -> u64 { trace_env_ns(p, 1_000, 100_000) }
 
 /// Give up on configuring `g`. A `reused` mapping stays allocated but off, because its `atexit`,
 /// `atfork` and TLS-key registrations outlive the failure and the next session needs them.
@@ -906,7 +917,8 @@ priv fn trace_from_env() -> u64 {
     let n = 0u64
     while n < 4096 && rt_load_u8(path, n) != 0 { n = n + 1 }
     let hitch = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_HITCH_MS\0")) }
-    trace_configure(0, path, n, 100_000, trace_hitch_ns(hitch))
+    let minimum = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_MIN_US\0")) }
+    trace_configure(0, path, n, trace_min_ns(minimum), trace_env_ns(hitch, 1_000_000, DEFAULT_HITCH_DUMP_NS))
 }
 
 // `ROOT_TRACE_STATE` encodes "off" in bit 0, so an inline guard skips both off states with one test:
@@ -1052,6 +1064,9 @@ priv fn trace_register(g: u64) -> u64 {
     let shared = if live != 0 { live + BTRM_THREADS_OFF + idx * BTRM_THREAD_STRIDE } else { 0u64 }
     trace_route(t, shared)
     rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SITE, 0, .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_START, 0, .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, 0, .Relaxed)
     if live != 0 {
         // Zero high water hides the previous owner's records before the slot changes hands.
         trace_store(shared + BTRM_SLOT_MANUAL_HW, 0)
@@ -1389,16 +1404,42 @@ pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, f
     if site_id == 0 || !trace_guard() { return 0 }
     defer trace_leave()
     let g = trace_global()
-    if g == 0 || trace_thread(g) == 0 { return 0 }
-    monotonic_ns()
+    if g == 0 { return 0 }
+    let t = trace_thread(g)
+    if t == 0 { return 0 }
+    let start = monotonic_ns()
+    let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SITE, site_id.to_u64(), .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_START, start, .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Relaxed)
+    start
 }
 
-/// Forget the capture's critical count, peak ratio and rolling window.
+/// Reset the capture's watchdog, critical count, peak ratio and rolling window.
 priv fn trace_hitch_reset(g: u64) {
+    trace_store(g + TG_WD_AWAKE, 0)
+    trace_store(g + TG_WD_HEARTBEAT_NS, 0)
+    trace_store(g + TG_WD_THREAD, 0)
+    trace_store(g + TG_WD_FREEZES, 0)
     trace_store(g + TG_HITCH_CRITICALS, 0)
     trace_store(g + TG_HITCH_RATIO_PEAK_NS, 0)
-    zero_bytes(g + TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16)
-    trace_store(g + TG_HITCH_LOCK, 0)
+    let locked = false
+    let tries = 0u64
+    while tries < 1024 {
+        if trace_claim(g + TG_HITCH_LOCK, 0, 1) {
+            locked = true
+            break
+        }
+        tries = tries + 1
+    }
+    let i = 0u64
+    while i < HITCH_BUCKET_COUNT {
+        let bucket = g + TG_HITCH_BUCKETS + i * 16
+        trace_store(bucket + 8, 0)
+        trace_store(bucket, 0)
+        i = i + 1
+    }
+    if locked { trace_store(g + TG_HITCH_LOCK, 0) }
 }
 
 /// Excess nanoseconds in the ten 100 ms buckets ending at `epoch`: the hitch time ratio in ns/s.
@@ -1408,7 +1449,11 @@ priv fn trace_hitch_rolling(g: u64, epoch: u64) -> u64 {
     while i < HITCH_BUCKET_COUNT {
         let bucket = g + TG_HITCH_BUCKETS + i * 16
         let at = trace_load(bucket)
-        if at <= epoch && epoch - at < HITCH_BUCKET_COUNT { sum = sum + trace_load(bucket + 8) }
+        if at <= epoch && epoch - at < HITCH_BUCKET_COUNT {
+            let excess = trace_load(bucket + 8)
+            // Recheck epoch so an unlocked reader never pairs a stale tag with a reused bucket.
+            if trace_load(bucket) == at { sum = sum + excess }
+        }
         i = i + 1
     }
     sum
@@ -1446,13 +1491,130 @@ priv fn trace_hitch(g: u64, now: u64, elapsed: u64, excess: u64) {
         let ratio = trace_load(g + TG_HITCH_RATIO_DUMP_NS)
         if ratio == 0 || rolling < ratio { return () }
     }
+    if trace_claim_dump(g, now) { trace_hitch_dump(g) }
+}
+
+priv fn trace_claim_dump(g: u64, now: u64) -> bool {
     let at = g + TG_LAST_HITCH_DUMP_NS
     let prev = std.rt.atomic_load_at<u64>(at, .Acquire)
-    if prev != 0 && (now < prev || now - prev < trace_load(g + TG_HITCH_COOLDOWN_NS)) { return () }
-    if std.rt.atomic_cas_at<u64>(at, prev, now, .AcqRel, .Acquire).1 {
-        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_DUMPS, 1, .Relaxed)
-        let _ = trace_flush_with_flags(g, TRACE_HEADER_FLAG_HITCH)
+    if prev != 0 && (now < prev || now - prev < trace_load(g + TG_HITCH_COOLDOWN_NS)) { return false }
+    std.rt.atomic_cas_at<u64>(at, prev, now, .AcqRel, .Acquire).1
+}
+
+priv fn trace_hitch_dump(g: u64) {
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_DUMPS, 1, .Relaxed)
+    let _ = trace_flush_with_flags(g, TRACE_HEADER_FLAG_HITCH)
+}
+
+// === Section: Heartbeat watchdog (rt_trace_watchdog) ===
+
+// Darwin kinfo_proc followed by its size_t length and CTL_KERN/KERN_PROC/KERN_PROC_PID query.
+@repr(C)
+priv struct TraceKinfo {
+    priv words: [u64; 81]
+    priv len: u64
+    priv mib: [i32; 4]
+}
+
+@overflow(trap)
+priv fn trace_kinfo_addr(buf: TraceKinfo) -> u64 = @intrinsic("atomic_addr");
+
+@repr(C)
+priv struct TraceStatus { priv bytes: [u8; 4096] }
+
+@overflow(trap)
+priv fn trace_status_addr(buf: TraceStatus) -> u64 = @intrinsic("atomic_addr");
+
+/// Check for a tracer only after a missed heartbeat. Query failures count as detached.
+pub fn rt_trace_debugger_attached() -> bool {
+    if std.os.target() is .MacOs {
+        let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+        let buf = TraceKinfo { words: [0u64; 81], len: 648, mib: [1i32, 14i32, 1i32, pid] }
+        let base = trace_kinfo_addr(buf)
+        let rc = provide { TraceSys } { TraceSys.sysctl_kinfo(base + 656, 4, base, base + 648, 0, 0) }
+        // kp_proc.p_flag at byte 32, P_TRACED.
+        return rc == 0 && (trace_read_u32_le(base, 32) & 0x800) != 0
     }
+    if std.os.target() is .Linux {
+        let fd = trace_open(rt_slice_ptr(b"/proc/self/status\0"), std.os.O_RDONLY | std.os.O_CLOEXEC)
+        if fd < 0 { return false }
+        let buf = TraceStatus { bytes: [0u8; 4096] }
+        let base = trace_status_addr(buf)
+        let n = provide { TraceSys } { TraceSys.read_fd(fd, base, 4096) }
+        let _ = provide { TraceSys } { TraceSys.close(fd) }
+        if n <= 0 { return false }
+        let end = n.to_u64()
+        let i = 0u64
+        while i + 10 <= end {
+            if rt_memcmp(base + i, rt_slice_ptr(b"TracerPid:"), 10) == 0 {
+                i += 10
+                while i < end && (rt_load_u8(base, i) == ' ' || rt_load_u8(base, i) == 9) { i += 1 }
+                // A decimal PID is nonzero if any digit after leading zeros is nonzero.
+                while i < end && rt_load_u8(base, i) == '0' { i += 1 }
+                return i < end && rt_load_u8(base, i) >= '1' && rt_load_u8(base, i) <= '9'
+            }
+            while i < end && rt_load_u8(base, i) != 10 { i += 1 }
+            i += 1
+        }
+    }
+    false
+}
+
+pub fn rt_trace_watchdog_heartbeat() {
+    if !trace_guard() { return () }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return () }
+    let t = trace_thread(g)
+    if t == 0 { return () }
+    std.rt.atomic_store_at<u64>(g + TG_WD_THREAD, t, .Release)
+    std.rt.atomic_store_at<u64>(g + TG_WD_HEARTBEAT_NS, monotonic_ns(), .Release)
+    std.rt.atomic_store_at<u64>(g + TG_WD_AWAKE, 1, .Release)
+}
+
+pub fn rt_trace_watchdog_pause() {
+    let g = trace_global()
+    if g != 0 { std.rt.atomic_store_at<u64>(g + TG_WD_AWAKE, 0, .Release) }
+}
+
+pub fn rt_trace_watchdog_resume() { rt_trace_watchdog_heartbeat() }
+
+pub fn rt_trace_watchdog_freezes() -> u64 {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) { return 0 }
+    std.rt.atomic_load_at<u64>(g + TG_WD_FREEZES, .Relaxed)
+}
+
+/// Publish on the polling thread so the watched thread can remain blocked throughout the dump.
+pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || threshold_ns == 0 || std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0 { return false }
+    let hb = std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire)
+    if hb == 0 { return false }
+    let now = monotonic_ns()
+    if now <= hb || now - hb < threshold_ns { return false }
+    if !ignore_debugger && rt_trace_debugger_attached() { return false }
+    let site = rt_trace_intern_site("watchdog.freeze", "watchdog")
+    if site == 0 || !trace_guard() { return false }
+    defer trace_leave()
+    if trace_global() != g { return false }
+    let t = trace_thread(g)
+    if t == 0 { return false }
+    // The main thread may have resumed during the debugger query or thread registration.
+    if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
+        || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb
+        || !trace_claim_dump(g, now) { return false }
+    let wt = std.rt.atomic_load_at<u64>(g + TG_WD_THREAD, .Acquire)
+    if wt == 0 { return false }
+    let active_site = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_SITE, .Relaxed)
+    let start = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_START, .Relaxed)
+    let dur = if start != 0 && now >= start { now - start } else { 0u64 }
+    trace_publish(t, now, 0, site, TRACE_REC_INSTANT, TRACE_FLAG_HITCH, tls_get(TLS_TRACE_DEPTH),
+        0, now - hb, active_site, dur)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_WD_FREEZES, 1, .Relaxed)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_CRITICALS, 1, .Relaxed)
+    trace_hitch_dump(g)
+    true
 }
 
 priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
@@ -1469,6 +1631,12 @@ priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u6
     let excess = 0u64
     if kind == TRACE_REC_MANUAL_SPAN {
         let now = monotonic_ns()
+        let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
+        if depth > 0 { std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth - 1, .Relaxed) }
+        if depth <= 1 {
+            std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SITE, 0, .Relaxed)
+            std.rt.atomic_store_at<u64>(t + TT_ACTIVE_START, 0, .Relaxed)
+        }
         if now >= start { elapsed = now - start }
         if (flags & TRACE_FLAG_DEADLINE) != 0u8 {
             let deadline = if meta != 0 { meta } else { std.rt.atomic_load_at<u64>(g + TG_REFRESH_NS, .Relaxed) }

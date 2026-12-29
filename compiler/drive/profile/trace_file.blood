@@ -170,6 +170,17 @@ pub struct TraceHitch {
     pub culprits: Vec<TraceHitchCulprit>,
 }
 
+/// WWDC hitch summary: Tier-1 warnings (all hitches), Tier-2 criticals (>= 100 ms),
+/// and the peak excess past deadline over any sliding 1-second window (`ms/s`).
+/// `severity` is `trace_hitch_severity(peak_ratio_ns_per_s)`.
+pub struct TraceHitchSummary {
+    pub warnings: u64,
+    pub criticals: u64,
+    pub total_excess_ns: u64,
+    pub peak_ratio_ns_per_s: u64,
+    pub severity: str,
+}
+
 /// One explicit causal chain keyed by `flow_id`.
 pub struct TraceFlow {
     flow_id: u64,
@@ -931,6 +942,82 @@ pub fn trace_hitches(data: TraceFileData, filter: str, limit: u64 = 15u64) -> Ve
     move out
 }
 
+@derive(Copy)
+priv struct TraceHitchExcess {
+    end_ns: u64,
+    excess_ns: u64,
+}
+
+priv fn trace_hitch_severity(peak_ratio_ns_per_s: u64) -> str {
+    if peak_ratio_ns_per_s >= 10_000_000u64 {
+        "critical"
+    } else if peak_ratio_ns_per_s >= 5_000_000u64 {
+        "warning"
+    } else {
+        "good"
+    }
+}
+
+priv fn format_ms_per_s(ns_per_s: u64) -> str {
+    let ms_x100 = ns_per_s / 10_000u64
+    let whole = ms_x100 / 100u64
+    let frac = ms_x100 % 100u64
+    let frac_s = if frac < 10u64 { "0$frac" } else { "$frac" }
+    "$whole.$frac_s ms/s"
+}
+
+priv fn trace_hitch_part(
+    sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>, records: Vec<TraceRecord>, filter: str,
+) -> (u64, u64, u64, Vec<TraceHitchExcess>) {
+    let warnings: u64 = 0u64
+    let criticals: u64 = 0u64
+    let total_excess_ns: u64 = 0u64
+    let items: Vec<TraceHitchExcess> = []
+    for rec in records.view_of() {
+        if rec.flags & TRACE_FLAG_HITCH == 0u8 { continue }
+        let (name, _cat) = trace_record_name(sites, catalog, rec)
+        if !trace_name_matches(name, filter) { continue }
+        warnings += 1u64
+        if rec.dur_ns >= 100_000_000u64 { criticals += 1u64 }
+        let deadline = if rec.arg_meta > 0u64 { rec.arg_meta } else { 16_666_667u64 }
+        let excess = if rec.dur_ns > deadline { rec.dur_ns - deadline } else { 0u64 }
+        total_excess_ns = trace_add_sat(total_excess_ns, excess)
+        items.push(TraceHitchExcess { end_ns: trace_add_sat(rec.start_ns, rec.dur_ns), excess_ns: excess })
+    }
+    (warnings, criticals, total_excess_ns, move items)
+}
+
+priv fn trace_hitch_summary(data: TraceFileData, filter: str = "") -> TraceHitchSummary {
+    let sites = trace_site_lookup(data)
+    let catalog = trace_catalog_lookup(data)
+    let (manual_warnings, manual_criticals, manual_total, items) = trace_hitch_part(sites, catalog, data.manual_records, filter)
+    let (auto_warnings, auto_criticals, auto_total, auto_items) = trace_hitch_part(sites, catalog, data.auto_records, filter)
+    for item in auto_items.view_of() { items.push(item) }
+    items.sort_by(|a: TraceHitchExcess, b: TraceHitchExcess| -> std.Ordering { a.end_ns.cmp(b.end_ns) })
+    let peak_ratio_ns_per_s: u64 = 0u64
+    let window_excess_ns: u64 = 0u64
+    let left: u64 = 0u64
+    for right in 0..items.len() {
+        window_excess_ns = trace_add_sat(window_excess_ns, items[right].excess_ns)
+        while items[right].end_ns - items[left].end_ns > 1_000_000_000u64 {
+            window_excess_ns = if window_excess_ns >= items[left].excess_ns { window_excess_ns - items[left].excess_ns } else { 0u64 }
+            left += 1u64
+        }
+        if window_excess_ns > peak_ratio_ns_per_s { peak_ratio_ns_per_s = window_excess_ns }
+    }
+    TraceHitchSummary {
+        warnings: trace_add_sat(manual_warnings, auto_warnings),
+        criticals: trace_add_sat(manual_criticals, auto_criticals),
+        total_excess_ns: trace_add_sat(manual_total, auto_total),
+        peak_ratio_ns_per_s,
+        severity: trace_hitch_severity(peak_ratio_ns_per_s),
+    }
+}
+
+priv fn trace_hitch_summary_push(mut out: std.bytes.Bytes, summary: TraceHitchSummary) {
+    out.push_str("{\"warnings\":${summary.warnings},\"criticals\":${summary.criticals},\"total_excess_ns\":${summary.total_excess_ns},\"peak_ratio_ns_per_s\":${summary.peak_ratio_ns_per_s},\"severity\":${trace_js(summary.severity)}}")
+}
+
 /// Explicit causal chains from `flow_id` + flow records (nesting `depth` preserved on records).
 pub fn trace_flows(data: TraceFileData) -> Vec<TraceFlow> {
     let sites = trace_site_lookup(data)
@@ -1105,6 +1192,7 @@ priv fn trace_hex_id(data: TraceFileData) -> str {
 pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     let stats = trace_aggregate(data, filter)
     let hitches = trace_hitches(data, filter, limit)
+    let hitch_summary = trace_hitch_summary(data, filter)
     let loss_total: u64 = trace_loss_total(data.loss)
     let text = if data.header.section_count == 0u32 {
         "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} format=btrm records=${data.manual_records.len() + data.auto_records.len()}\n"
@@ -1131,6 +1219,9 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
             let s = self_stats[i]
             text.push("  ${s.name} self_ns=${s.self_ns} total_ns=${s.total_ns} count=${s.count}\n")
         }
+    }
+    if hitch_summary.warnings > 0u64 {
+        text.push("HITCHES: warnings=${hitch_summary.warnings} criticals=${hitch_summary.criticals} peak_ratio=${format_ms_per_s(hitch_summary.peak_ratio_ns_per_s)} (${hitch_summary.severity}) total_excess_ns=${hitch_summary.total_excess_ns}\n")
     }
     if hitches.len() > 0u64 {
         text.push("hitches:\n")
@@ -1171,6 +1262,7 @@ priv fn trace_json_sites(mut out: std.bytes.Bytes, stats: Vec<TraceSiteStat>, li
 pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
     let stats = trace_aggregate(data, filter)
     let hitches = trace_hitches(data, filter, limit)
+    let hitch_summary = trace_hitch_summary(data, filter)
     let flows = trace_flows(data)
     let overlaps = trace_overlaps(data)
     let out = std.bytes.Bytes.new()
@@ -1226,7 +1318,9 @@ pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
         }
         out.push_str("]}")
     }
-    out.push_str("],\"explicit_flows\":[")
+    out.push_str("],\"hitch_summary\":")
+    trace_hitch_summary_push(mut out, hitch_summary)
+    out.push_str(",\"explicit_flows\":[")
     for i in 0..trace_cap(flows.len(), limit) {
         if i > 0u64 { out.push_byte(',') }
         let end_json: str = match flows[i].end_ns { .Some(v) => "$v", .None => "null" }
@@ -1480,6 +1574,8 @@ pub struct TraceCompareReport {
     pub flow_rows: Vec<TraceFlowCompareRow> = []
     pub base_hitch_total: u64,
     pub cand_hitch_total: u64,
+    pub base_hitches: TraceHitchSummary,
+    pub cand_hitches: TraceHitchSummary,
     pub base_loss_total: u64,
     pub cand_loss_total: u64,
 }
@@ -1639,6 +1735,8 @@ pub fn trace_compare(base: TraceFileData, cand: TraceFileData, filter: str, limi
         flow_rows: trace_compare_flows(trace_flow_stats(base, filter), trace_flow_stats(cand, filter), limit),
         base_hitch_total,
         cand_hitch_total,
+        base_hitches: trace_hitch_summary(base, filter),
+        cand_hitches: trace_hitch_summary(cand, filter),
         base_loss_total: trace_loss_total(base.loss),
         cand_loss_total: trace_loss_total(cand.loss),
     }
@@ -1650,6 +1748,9 @@ pub fn render_trace_compare_text(report: TraceCompareReport, baseline: str, cand
     let loss_delta = trace_diff_i64(report.cand_loss_total, report.base_loss_total)
     let text = "trace compare: baseline=$baseline candidate=$candidate\n"
     text.push("hitches: base=${report.base_hitch_total} cand=${report.cand_hitch_total} delta=${trace_signed_i64(hitch_delta)}\n")
+    if report.base_hitches.warnings > 0u64 || report.cand_hitches.warnings > 0u64 {
+        text.push("HITCHES: warnings=${report.base_hitches.warnings} -> ${report.cand_hitches.warnings} criticals=${report.base_hitches.criticals} -> ${report.cand_hitches.criticals} peak_ratio=${format_ms_per_s(report.base_hitches.peak_ratio_ns_per_s)} -> ${format_ms_per_s(report.cand_hitches.peak_ratio_ns_per_s)} (${report.base_hitches.severity} -> ${report.cand_hitches.severity}) total_excess_ns=${report.base_hitches.total_excess_ns} -> ${report.cand_hitches.total_excess_ns}\n")
+    }
     text.push("loss: base=${report.base_loss_total} cand=${report.cand_loss_total} delta=${trace_signed_i64(loss_delta)}\n")
     if report.rows.len() < report.total_sites {
         text.push("spans (showing ${report.rows.len()} of ${report.total_sites} sites):\n")
@@ -1689,6 +1790,10 @@ pub fn render_trace_compare_json(report: TraceCompareReport, baseline: str, cand
     out.push_u64(report.cand_hitch_total)
     out.push_str(",\"delta\":")
     out.push_i64(trace_diff_i64(report.cand_hitch_total, report.base_hitch_total))
+    out.push_str("},\"hitch_summary\":{\"base\":")
+    trace_hitch_summary_push(mut out, report.base_hitches)
+    out.push_str(",\"cand\":")
+    trace_hitch_summary_push(mut out, report.cand_hitches)
     out.push_str("},\"loss\":{\"baseline\":")
     out.push_u64(report.base_loss_total)
     out.push_str(",\"candidate\":")
