@@ -182,6 +182,7 @@
   - Removed redundant `.SeqCst` `TG_OFF` load (invariantly implied by `.SeqCst` `ROOT_TRACE_STATE == g`) and redundant `.Acquire` `TT_ALIVE` barrier (already ordered by the preceding `.SeqCst` `casal` on `TT_REG_GEN`) in `trace_writer_enter`, and moved cold TLS-clear calls off the `rt_trace_auto_{enter,exit}` fast paths.
   - Verified via ARM64 disassembly: **ZERO callee-saved register spills** (`stp x29, x30` only) on BOTH `rt_trace_auto_enter` (down from 4 spills `x19..x22`) AND `rt_trace_auto_exit`, and **6 fewer acquire barriers per auto enter+exit pair**.
   - Interleaved A/B (3 pairs, Apple M4): `auto_suppressed` **16–20 ns -> 13–14 ns (-22%, 6.5 ns/hook with full atomic slot pinning)**, `auto_published_btr` **25–27 ns -> 21–25 ns (-15%)**, `manual_deadline_site` **51–53 ns -> 47–48 ns (-8%)**, `flow_site_start_end` **57–62 ns -> 55–57 ns** (all 0 allocs).
+- **2026-12-29 15:06 CET:** Landed & verified Wave 36 (`trace_manual_admit` + `@cold trace_manual_admit_cold` unifying manual span/event/flow admission in `std/rt/trace_ring.blood`; 83/83 scrubbed `trace_ring` tests pass, 0 new lint findings, 21/21 `kaizen --strict`), removing 12 redundant acquire barriers per manual span while preserving `trace_leave()` flag hygiene and generation checks.
 
 ---
 

@@ -1771,20 +1771,50 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
     std.rt.atomic_store_at<u64>(hw_ptr, seq, .Release)
 }
 
-@overflow(wrap)
-priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
-    if site_id == 0 || !trace_guard() { return 0 }
-    defer trace_leave()
-    // A cached slot names its capture. `trace_writer_enter` rechecks both.
+@cold
+priv fn trace_manual_admit_cold(expected_gen: u64) -> (u64, u64) {
     let t = rt_trace_thread_ptr()
     let g = if t >= 4096 { std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) } else { trace_global() }
-    if g < 4096 { return 0 }
-    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
+    if g < 4096 { return (0, 0) }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return (0, 0) }
     if t < 4096 { t = trace_thread(g) }
-    if t == 0 || !trace_writer_enter(g, t) { return 0 }
+    if t == 0 || !trace_writer_enter(g, t) { return (0, 0) }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Relaxed) != expected_gen {
+        trace_writer_leave(t)
+        return (0, 0)
+    }
+    (g, t)
+}
+
+/// Pin the calling thread's slot for manual recording and verify `expected_gen`.
+/// Pair a non-zero `(g, t)` result with `trace_writer_leave(t)`.
+@inline(always)
+@overflow(wrap)
+priv fn trace_manual_admit(expected_gen: u64) -> (u64, u64) {
+    let t = tls_get(TLS_TRACE_STATE)
+    if t >= 4096 {
+        let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+        if g >= 4096 && trace_writer_enter(g, t) {
+            if expected_gen == 0 || std.rt.atomic_load_at<u64>(g + TG_GEN, .Relaxed) == expected_gen {
+                return (g, t)
+            }
+            trace_writer_leave(t)
+            return (0, 0)
+        }
+    }
+    trace_manual_admit_cold(expected_gen)
+}
+
+@overflow(wrap)
+priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
+    if site_id == 0 { return 0 }
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return 0 }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    defer trace_leave()
+    let (g, t) = trace_manual_admit(expected_gen)
+    if g == 0 { return 0 }
     defer trace_writer_leave(t)
-    // Registration may have waited across a restart. Teardown now waits for this writer.
-    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
     let start = monotonic_ns()
     let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
     // Count only stored spans so an untracked end cannot displace an open span.
@@ -2109,18 +2139,14 @@ priv fn trace_manual_remove(t: u64, site: u64, start: u64) {
 }
 
 priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
-    if site == 0 || kind == TRACE_REC_AUTO_SPAN || !trace_guard() { return () }
+    if site == 0 || kind == TRACE_REC_AUTO_SPAN { return () }
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
     defer trace_leave()
-    // A cached slot names its capture. `trace_writer_enter` rechecks both.
-    let t = rt_trace_thread_ptr()
-    let g = if t >= 4096 { std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) } else { trace_global() }
-    if g < 4096 { return () }
-    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return () }
-    if t < 4096 { t = trace_thread(g) }
-    if t == 0 || !trace_writer_enter(g, t) { return () }
+    let (g, t) = trace_manual_admit(expected_gen)
+    if g == 0 { return () }
     defer trace_writer_leave(t)
-    // Registration may have waited across a restart. Teardown now waits for this writer.
-    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return () }
     let ts = start
     let elapsed = dur
     let out_flags = flags
