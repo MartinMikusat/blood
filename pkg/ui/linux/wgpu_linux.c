@@ -44,7 +44,7 @@ UI_LINUX_DEP_LIB("wgpu_native");
 
 // Weak hidden default no-ops so binaries that do not link `std/rt/trace_ring.blood` link cleanly;
 // strong `@c_fn("blood_trace_*")` definitions from `std/rt/trace_ring.blood` override these
-// automatically at link time. Cached site IDs stay 0 while tracing is off, so every span below
+// automatically at link time. Site IDs resolve to 0 while tracing is off, so every span below
 // is a guarded no-op with no allocation.
 #define BLOOD_TRACE_REC_FLOW_START 4u
 #define BLOOD_TRACE_REC_FLOW_END   6u
@@ -75,12 +75,18 @@ static inline uint32_t ui_trace_intern_cstr(const char *name, const char *cat) {
     uint64_t cat_len = cat ? (uint64_t)strlen(cat) : 0uLL;
     return blood_trace_intern((uint64_t)(uintptr_t)name, name_len, (uint64_t)(uintptr_t)(cat ? cat : ""), cat_len);
 }
-static inline uint32_t ui_trace_site_cached(_Atomic uint32_t *slot, const char *name, const char *cat) {
-    uint32_t id = atomic_load_explicit(slot, memory_order_relaxed);
-    if (id == 0u) {
-        id = ui_trace_intern_cstr(name, cat);
-        if (id != 0u) atomic_store_explicit(slot, id, memory_order_relaxed);
-    }
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_generation(void) { return 0uLL; }
+// Site IDs are valid for one capture, so each slot packs the capture generation above the ID.
+// A zero `trace_gen` means tracing is off and does no string or intern work.
+static inline uint32_t ui_trace_site_cached(_Atomic uint64_t *slot, uint64_t trace_gen, const char *name, const char *cat) {
+    if (trace_gen == 0uLL) return 0u;
+    uint32_t gen32 = (uint32_t)trace_gen;
+    if (gen32 == 0u) gen32 = 1u;
+    uint64_t cached = atomic_load_explicit(slot, memory_order_relaxed);
+    if ((uint32_t)(cached >> 32) == gen32 && (uint32_t)cached != 0u) return (uint32_t)cached;
+    uint32_t id = ui_trace_intern_cstr(name, cat);
+    if (id != 0u) atomic_store_explicit(slot, ((uint64_t)gen32 << 32) | (uint64_t)id, memory_order_relaxed);
     return id;
 }
 static inline uint64_t ui_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
@@ -1501,15 +1507,16 @@ uint64_t ui_gpu_render_scene(
     if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
     uint64_t t0 = now_ns();
 
-    static _Atomic uint32_t site_acquire = 0u;
-    static _Atomic uint32_t site_prepare = 0u;
-    static _Atomic uint32_t site_present = 0u;
-    static _Atomic uint32_t site_frame = 0u;
-    uint32_t site_acquire_id = ui_trace_site_cached(&site_acquire, "ui.gpu.acquire", "ui.gpu");
-    uint32_t site_prepare_id = ui_trace_site_cached(&site_prepare, "ui.gpu.prepare", "ui.gpu");
-    uint32_t site_present_id = ui_trace_site_cached(&site_present, "ui.gpu.present", "ui.gpu");
-    uint32_t site_frame_id = ui_trace_site_cached(&site_frame, "ui.gpu.frame", "ui.gpu");
-    uint64_t trace_flow_id = blood_trace_next_flow_id();
+    static _Atomic uint64_t site_acquire = 0uLL;
+    static _Atomic uint64_t site_prepare = 0uLL;
+    static _Atomic uint64_t site_present = 0uLL;
+    static _Atomic uint64_t site_frame = 0uLL;
+    uint64_t trace_gen = blood_trace_generation();
+    uint32_t site_acquire_id = ui_trace_site_cached(&site_acquire, trace_gen, "ui.gpu.acquire", "ui.gpu");
+    uint32_t site_prepare_id = ui_trace_site_cached(&site_prepare, trace_gen, "ui.gpu.prepare", "ui.gpu");
+    uint32_t site_present_id = ui_trace_site_cached(&site_present, trace_gen, "ui.gpu.present", "ui.gpu");
+    uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.gpu.frame", "ui.gpu");
+    uint64_t trace_flow_id = trace_gen != 0uLL ? blood_trace_next_flow_id() : 0uLL;
     uint64_t trace_frame_id = (uint64_t)g->frame_ix;
     uint64_t acquire_start_ns = ui_trace_begin(site_acquire_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU);
     ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_START, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);

@@ -31,6 +31,7 @@ pub struct WindowSlot<WinId, Msg> {
     priv opened_this_turn: bool = false
     priv trace_input_flow: u64 = 0u64
     priv trace_input_ns: u64 = 0u64
+    priv trace_input_gen: u64 = 0u64
     priv focused: bool = false
     priv has_change: bool = false
     priv last_info: Option<ui.WindowInfo> = .None
@@ -157,13 +158,26 @@ priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool
     lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
 }
 
-/// Closes a flow whose update will never reach a frame (window closed or turn aborted).
-priv fn trace_cancel_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>) {
-    let fid = lw.trace_input_flow
+/// Clears the slot's pending flow and returns its ID, or 0 if it was not started in capture `gen`.
+priv fn trace_take_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, gen: u64) -> u64 {
+    let fid = if gen != 0u64 && lw.trace_input_gen == gen { lw.trace_input_flow } else { 0u64 }
     lw.trace_input_flow = 0u64
     lw.trace_input_ns = 0u64
-    if fid != 0u64 && std.perf.trace.is_active() {
-        std.perf.trace.flow_end("ui.input.to_frame", "ui", fid)
+    lw.trace_input_gen = 0u64
+    fid
+}
+
+/// Closes a flow whose update will never reach a frame (window closed, turn aborted, or app quit).
+priv fn trace_cancel_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>) {
+    let fid = trace_take_slot_flow(mut lw, std.perf.trace.generation())
+    if fid != 0u64 { std.perf.trace.flow_end("ui.input.to_frame", "ui", fid) }
+}
+
+priv fn Runner.trace_cancel_all_flows<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let ix: u64 = 0u64
+    while ix < r.live.len() {
+        trace_cancel_slot_flow(mut r.live[ix])
+        ix += 1u64
     }
 }
 
@@ -173,14 +187,14 @@ priv fn trace_cancel_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>
 priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> std.perf.trace.Span {
     let fid = 0u64
     let coalesced = false
+    let gen = std.perf.trace.generation()
     if slot is .Some(ix) {
-        if std.perf.trace.is_active() {
+        // Drop a flow left over from a capture that stopped before its draw.
+        if r.live[ix].trace_input_gen != gen { let _ = trace_take_slot_flow(mut r.live[ix], gen) }
+        if gen != 0u64 {
             fid = r.live[ix].trace_input_flow
             coalesced = fid != 0u64
             if !coalesced { fid = std.perf.trace.next_flow_id() }
-        } else {
-            // Drop a flow left over from a capture that stopped before its draw.
-            trace_cancel_slot_flow(mut r.live[ix])
         }
     }
     let sp = std.perf.trace.Span.begin_flow("ui.input.update", "ui", fid)
@@ -190,6 +204,7 @@ priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: O
         } else if slot is .Some(ix) {
             r.live[ix].trace_input_flow = fid
             r.live[ix].trace_input_ns = std.perf.now_ns()
+            r.live[ix].trace_input_gen = gen
             std.perf.trace.flow_start("ui.input.to_frame", "ui", fid)
         }
     }
@@ -200,17 +215,13 @@ priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: O
 /// update-to-frame lag as an interval.
 priv fn trace_begin_draw<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>) -> std.perf.trace.Span {
     let sp = std.perf.trace.Span.begin_deadline("ui.frame.step", "ui", 16_666_667u64)
-    let fid = lw.trace_input_flow
+    let input_ns = lw.trace_input_ns
+    let fid = trace_take_slot_flow(mut lw, std.perf.trace.generation())
     if fid != 0u64 {
-        let input_ns = lw.trace_input_ns
-        lw.trace_input_flow = 0u64
-        lw.trace_input_ns = 0u64
-        if std.perf.trace.is_active() {
-            let now = std.perf.now_ns()
-            let lag_ns = if now >= input_ns { now - input_ns } else { 0u64 }
-            std.perf.trace.flow_end("ui.input.to_frame", "ui", fid)
-            std.perf.trace.interval("ui.update.lag", "ui", input_ns, lag_ns, fid, 0u64, 0u64, false)
-        }
+        let now = std.perf.now_ns()
+        let lag_ns = if now >= input_ns { now - input_ns } else { 0u64 }
+        std.perf.trace.flow_end("ui.input.to_frame", "ui", fid)
+        std.perf.trace.interval("ui.update.lag", "ui", input_ns, lag_ns, fid, 0u64, 0u64, false)
     }
     move sp
 }
@@ -2265,11 +2276,7 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
 /// pruned at the start of `poll_and_begin_route`.
 pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     let _ = r.sh.finish_probe()
-    let ti: u64 = 0u64
-    while ti < r.live.len() {
-        trace_cancel_slot_flow(mut r.live[ti])
-        ti += 1u64
-    }
+    r.trace_cancel_all_flows()
     if r.shell_commit is .Close { seq } {
         carry_close_seq(mut r, seq)
     }
@@ -2670,7 +2677,11 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
         match move pump {
             .Done => {
                 if r.is_post_route() { break }
-                if r.should_exit() { clean = true; return false }
+                if r.should_exit() {
+                    r.trace_cancel_all_flows()
+                    clean = true
+                    return false
+                }
                 if r.take_shell_dirty() {
                     if shell_retries < 4u8 {
                         shell_retries += 1u8
@@ -2687,7 +2698,11 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                         continue
                     }
                 }
-                if r.check_quit_after_step() { clean = true; return false }
+                if r.check_quit_after_step() {
+                    r.trace_cancel_all_flows()
+                    clean = true
+                    return false
+                }
                 if r.open_count() == 0u64 { r.sample_clock() }
                 let qp = r.maybe_queue_quit()
                 if !(qp is .Done) {
@@ -2761,7 +2776,11 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
-                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    if r.check_quit_after_step() {
+                        r.trace_cancel_all_flows()
+                        clean = true
+                        return 0u8
+                    }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp

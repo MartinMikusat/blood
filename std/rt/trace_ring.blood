@@ -54,6 +54,8 @@ priv const TG_HITCH_DUMPS: u64 = 2280
 priv const TG_TEXT_LOAD: u64 = 2288
 priv const TG_CATALOG_START: u64 = 2296
 priv const TG_CATALOG_END: u64 = 2304
+// Capture epoch. Each `trace_configure` bumps it, and disabling keeps it.
+priv const TG_GEN: u64 = 2312
 priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
 priv const TG_PATH: u64 = 4096
 priv const TG_SITES: u64 = 8192
@@ -196,7 +198,10 @@ priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
     let e_phentsize = trace_read_u32_le(base, 54) & 0xffffu64
     let e_phnum = trace_read_u32_le(base, 56) & 0xffffu64
     if e_phentsize < 56 || e_phentsize > 128 || e_phnum < 1 || e_phnum > 128 { return false }
-    // The image base maps the start of the lowest aligned PT_LOAD page.
+    // The checks above cap the sum at 65536 + 128 * 128, so it cannot overflow.
+    if e_phoff + e_phnum * e_phentsize > 65536 { return false }
+    // The image base maps the page holding the lowest PT_LOAD. Ignore `p_align`: it can exceed
+    // the page size, and rounding down to it would land below the mapped header.
     let first_load_vaddr = 0u64
     let have_load = false
     let i = 0u64
@@ -204,11 +209,9 @@ priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
         let ph = base + e_phoff + i * e_phentsize
         if trace_read_u32_le(ph, 0) == 1u64 {
             let p_vaddr = rt_load_u64(ph, 16)
-            let p_align = rt_load_u64(ph, 48)
-            let align = if p_align >= 4096 && (p_align & (p_align - 1u64)) == 0u64 { p_align } else { 4096u64 }
-            let aligned = p_vaddr - (p_vaddr % align)
-            if !have_load || aligned < first_load_vaddr {
-                first_load_vaddr = aligned
+            let page = p_vaddr - (p_vaddr & 4095u64)
+            if !have_load || page < first_load_vaddr {
+                first_load_vaddr = page
                 have_load = true
             }
         }
@@ -379,6 +382,8 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     trace_store(g + TG_LAST_HITCH_DUMP_NS, 0)
     trace_store(g + TG_HITCH_WARNINGS, 0)
     trace_store(g + TG_HITCH_DUMPS, 0)
+    // Publish the new epoch before the capture becomes visible as active.
+    let _ = trace_inc(g + TG_GEN)
     trace_store(g + TG_OFF, 0)
     g
 }
@@ -612,6 +617,20 @@ pub fn rt_trace_is_active() -> bool {
     if !trace_guard() { return false }
     defer trace_leave()
     trace_global() != 0
+}
+
+/// Epoch of the active capture, or `0` while tracing is off. Site and flow IDs are valid only
+/// within one epoch, so cached IDs must be dropped when it changes.
+pub fn rt_trace_generation() -> u64 {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if g == 0 {
+        // Nothing has read `BLOOD_TRACE_OUT` yet. Callers gate all tracing on this result, so
+        // returning 0 without initializing could keep an environment capture off forever.
+        if !rt_trace_is_active() { return 0 }
+        g = trace_load(root_at(ROOT_TRACE_STATE))
+    }
+    if !trace_ready(g) || std.rt.atomic_load_at<u64>(g + TG_OFF, .Acquire) != 0 { return 0 }
+    std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
 }
 
 pub fn rt_trace_next_flow_id() -> u64 {
@@ -1263,6 +1282,9 @@ pub fn blood_rt_trace_crash_flush() { rt_trace_flush_crash() }
 @c_fn("blood_trace_hitch_count")
 pub fn blood_trace_hitch_count() -> u64 { rt_trace_hitch_stats().0 }
 
+@c_fn("blood_trace_generation")
+pub fn blood_trace_generation() -> u64 { rt_trace_generation() }
+
 @c_fn("blood_trace_intern")
 pub fn blood_trace_intern(name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u64) -> u32 {
     trace_intern(name_ptr, name_len, cat_ptr, cat_len)
@@ -1314,6 +1336,7 @@ pub fn blood_rt_trace_register_catalog(start: u64, end: u64) -> u32 {
 
 priv fn trace_root_c_hooks() {
     let _ = blood_trace_hitch_count()
+    let _ = blood_trace_generation()
     let _ = blood_trace_intern(0, 0, 0, 0)
     let _ = blood_trace_next_flow_id()
     let _ = blood_trace_begin(0u32, 0, 0, 0, 0u8)

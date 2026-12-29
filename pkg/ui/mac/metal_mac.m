@@ -62,12 +62,18 @@ __attribute__((weak, visibility("hidden")))
 void blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
     (void)site_id; (void)kind; (void)ts_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
 }
-static inline uint32_t ui_trace_site_cached(_Atomic uint32_t *slot, const char *name, const char *cat) {
-    uint32_t id = atomic_load_explicit(slot, memory_order_relaxed);
-    if (id == 0u) {
-        id = ui_trace_intern_cstr(name, cat);
-        if (id != 0u) atomic_store_explicit(slot, id, memory_order_relaxed);
-    }
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_generation(void) { return 0uLL; }
+// Site IDs are valid for one capture, so each slot packs the capture generation above the ID.
+// A zero `trace_gen` means tracing is off and does no string or intern work.
+static inline uint32_t ui_trace_site_cached(_Atomic uint64_t *slot, uint64_t trace_gen, const char *name, const char *cat) {
+    if (trace_gen == 0uLL) return 0u;
+    uint32_t gen32 = (uint32_t)trace_gen;
+    if (gen32 == 0u) gen32 = 1u;
+    uint64_t cached = atomic_load_explicit(slot, memory_order_relaxed);
+    if ((uint32_t)(cached >> 32) == gen32 && (uint32_t)cached != 0u) return (uint32_t)cached;
+    uint32_t id = ui_trace_intern_cstr(name, cat);
+    if (id != 0u) atomic_store_explicit(slot, ((uint64_t)gen32 << 32) | (uint64_t)id, memory_order_relaxed);
     return id;
 }
 __attribute__((weak, visibility("hidden")))
@@ -6578,21 +6584,22 @@ uint64_t ui_metal_render_frame(
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
         m->frame_direct_upload = false;
-        static _Atomic uint32_t site_frame = 0u;
-        static _Atomic uint32_t site_inflight = 0u;
-        static _Atomic uint32_t site_next = 0u;
-        static _Atomic uint32_t site_encode = 0u;
-        static _Atomic uint32_t site_gpu = 0u;
-        static _Atomic uint32_t site_present = 0u;
+        static _Atomic uint64_t site_frame = 0uLL;
+        static _Atomic uint64_t site_inflight = 0uLL;
+        static _Atomic uint64_t site_next = 0uLL;
+        static _Atomic uint64_t site_encode = 0uLL;
+        static _Atomic uint64_t site_gpu = 0uLL;
+        static _Atomic uint64_t site_present = 0uLL;
         static _Atomic uint64_t counter_frame = 0uLL;
         static _Atomic uint64_t counter_sub = 0uLL;
-        uint32_t site_frame_id = ui_trace_site_cached(&site_frame, "ui.metal.frame", "ui.metal");
-        uint32_t site_inflight_id = ui_trace_site_cached(&site_inflight, "ui.metal.inflight_wait", "ui.metal");
-        uint32_t site_next_id = ui_trace_site_cached(&site_next, "ui.metal.next_drawable", "ui.metal");
-        uint32_t site_encode_id = ui_trace_site_cached(&site_encode, "ui.metal.encode_commit", "ui.metal");
-        uint32_t site_gpu_id = ui_trace_site_cached(&site_gpu, "ui.metal.gpu_exec", "ui.metal");
-        uint32_t site_present_id = ui_trace_site_cached(&site_present, "ui.metal.present", "ui.metal");
-        uint64_t flow_id = ui_trace_next_flow_id();
+        uint64_t trace_gen = blood_trace_generation();
+        uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.metal.frame", "ui.metal");
+        uint32_t site_inflight_id = ui_trace_site_cached(&site_inflight, trace_gen, "ui.metal.inflight_wait", "ui.metal");
+        uint32_t site_next_id = ui_trace_site_cached(&site_next, trace_gen, "ui.metal.next_drawable", "ui.metal");
+        uint32_t site_encode_id = ui_trace_site_cached(&site_encode, trace_gen, "ui.metal.encode_commit", "ui.metal");
+        uint32_t site_gpu_id = ui_trace_site_cached(&site_gpu, trace_gen, "ui.metal.gpu_exec", "ui.metal");
+        uint32_t site_present_id = ui_trace_site_cached(&site_present, trace_gen, "ui.metal.present", "ui.metal");
+        uint64_t flow_id = trace_gen != 0uLL ? ui_trace_next_flow_id() : 0uLL;
         uint64_t frame_id = atomic_fetch_add_explicit(&counter_frame, 1uLL, memory_order_relaxed) + 1uLL;
         uint64_t submission_id = atomic_fetch_add_explicit(&counter_sub, 1uLL, memory_order_relaxed) + 1uLL;
         uint64_t frame_start_ns = ui_trace_begin(site_frame_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE);
