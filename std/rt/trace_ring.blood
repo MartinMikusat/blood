@@ -235,6 +235,7 @@ priv shareable extern service TraceSys {
     fn rename_path(src: u64, dst: u64) -> i32 = "rename"
     fn link_path(src: u64, dst: u64) -> i32 = "link"
     fn flock_fd(fd: i32, op: i32) -> i32 = "flock"
+    fn nanosleep_ptr(req: u64, rem: u64) -> i32 = "nanosleep"
     fn unlink_path(path: u64) -> i32 = "unlink"
     fn close(fd: i32) -> i32 = "close"
     fn read_fd(fd: i32, ptr: u64, len: u64) -> i64 = "read"
@@ -518,17 +519,18 @@ priv fn trace_lock_parent(dest: u64, n: u64) -> i32 {
     }
     let fd = trace_open(parent, std.os.O_RDONLY | std.os.O_CLOEXEC)
     if fd < 0 { return -1 }
-    // LOCK_EX | LOCK_NB (6 on macOS and Linux) with bounded retries avoids deadlocking if an
-    // outer wrapper (e.g. `flock dir ./app`) holds the directory lock for our lifetime.
-    let tries = 0u64
+    // LOCK_EX | LOCK_NB (6 on macOS and Linux) with a 50 ms deadline and 1 ms sleep avoids
+    // deadlocking on an outer directory lock while still serializing cooperating starters.
+    rt_store_u64(parent, 0, 0)
+    rt_store_u64(parent, 8, 1_000_000)
+    let deadline = monotonic_ns() + 50_000_000u64
     loop {
         let rc = provide { TraceSys } { TraceSys.flock_fd(fd, 6i32) }
         if rc == 0 { return fd }
         let err = rt_posix_errno(0)
         if err == std.os.EINTR { continue }
-        if err != std.os.EAGAIN || tries >= 64 { break }
-        spin_loop_hint()
-        tries += 1
+        if err != std.os.EAGAIN || monotonic_ns() >= deadline { break }
+        let _ = provide { TraceSys } { TraceSys.nanosleep_ptr(parent, 0) }
     }
     let _ = provide { TraceSys } { TraceSys.close(fd) }
     -1
@@ -564,17 +566,20 @@ priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
             redirected = true
             continue
         }
-        if err != std.os.EEXIST { return false }
-        if !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
-            // A stale, unreadable or own-PID capture: drop it and relink. `rename` here would
-            // clobber a fresh live file that a concurrent process linked after the probe.
-            if retries >= 4 { return false }
-            retries = retries + 1
-            let _ = trace_unlink(dest)
+        if err == std.os.EEXIST {
+            // Never unlink the shared destination without the directory lock; redirect to the
+            // per-PID path instead (which only our own PID can name on a subsequent retry).
+            if (dir_fd >= 0 || redirected) && !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
+                if retries >= 4 { return false }
+                retries = retries + 1
+                let _ = trace_unlink(dest)
+                continue
+            }
+            if redirected || !trace_live_dest(g, n) { return false }
+            redirected = true
             continue
         }
-        if redirected || !trace_live_dest(g, n) { return false }
-        redirected = true
+        return false
     }
 }
 
