@@ -967,22 +967,36 @@ static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int
 }
 // Push the fastest refresh among shown outputs (else the active one) as the trace cadence:
 // refresh is in millihertz, so 120000 -> 8333333 ns and 60000 -> 16666667 ns.
+#ifndef UI_TRACE_REFRESH_DEFAULT_NS
+#define UI_TRACE_REFRESH_DEFAULT_NS 16666667uLL
+#endif
 static void follow_output_refresh(LinuxShell *s) {
     int32_t mhz = 0;
+    bool any_shown = false;
     for (uint32_t i = 0; i < s->out_n; i++) {
-        if (s->out_shows[i] && s->out_refresh_mhz[i] > mhz) mhz = s->out_refresh_mhz[i];
+        if (s->out_shows[i]) {
+            any_shown = true;
+            if (s->out_refresh_mhz[i] > mhz) mhz = s->out_refresh_mhz[i];
+        }
     }
     if (mhz == 0 && s->has_active_out && s->active_out < s->out_n && s->out_refresh_mhz[s->active_out] > 0) {
         mhz = s->out_refresh_mhz[s->active_out];
     }
-    if (mhz <= 0) return;
+    if (mhz <= 0) {
+        // A shown/active virtual output reports refresh 0 (unknown): reset to the 60 Hz
+        // default instead of leaving a stale fast deadline from the previous output.
+        if (any_shown || s->has_active_out) ui_wgpu_set_refresh_period_ns(s->gpu, UI_TRACE_REFRESH_DEFAULT_NS);
+        return;
+    }
     ui_wgpu_set_refresh_period_ns(s->gpu, 1000000000000uLL / (uint64_t)mhz);
 }
 static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
     LinuxShell *s = d;
     for (uint32_t i = 0; i < s->out_n; i++) {
         if (s->wl_out[i] == o) {
-            if (refresh > 0 && ((flags & WL_OUTPUT_MODE_CURRENT) != 0u || s->out_refresh_mhz[i] == 0)) {
+            if ((flags & WL_OUTPUT_MODE_CURRENT) != 0u) {
+                s->out_refresh_mhz[i] = refresh > 0 ? refresh : 0;
+            } else if (refresh > 0 && s->out_refresh_mhz[i] == 0) {
                 s->out_refresh_mhz[i] = refresh;
             }
             if ((flags & WL_OUTPUT_MODE_CURRENT) != 0u || s->out_w_px[i] == 0) {
@@ -1377,6 +1391,7 @@ static void drop_output(LinuxShell *s, uint32_t i) {
     s->out_w_px[i] = 0;
     s->out_h_px[i] = 0;
     s->out_scale[i] = 0;
+    s->out_refresh_mhz[i] = 0;
     s->out_transform[i] = (int32_t)WL_OUTPUT_TRANSFORM_NORMAL;
     s->out_name[i] = 0u;
     s->out_shows[i] = false;

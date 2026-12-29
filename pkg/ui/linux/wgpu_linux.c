@@ -102,9 +102,10 @@ static inline uint64_t ui_trace_refresh_budget_ns(void) {
     if (period == 0uLL) period = UI_TRACE_REFRESH_DEFAULT_NS;
     return ui_trace_clamp_refresh_ns(period);
 }
-// Global cadence push for callers with no renderer yet; 0 clears back to the runtime default.
+// Global cadence push for callers with no renderer yet; 0 resets to the 60 Hz default
+// (the runtime setter clamps 0 to 1 ms, so never pass 0 through).
 void ui_trace_set_linux_refresh_period_ns(uint64_t period_ns) {
-    blood_trace_set_refresh_period_ns(period_ns == 0uLL ? 0uLL : ui_trace_clamp_refresh_ns(period_ns));
+    blood_trace_set_refresh_period_ns(period_ns == 0uLL ? UI_TRACE_REFRESH_DEFAULT_NS : ui_trace_clamp_refresh_ns(period_ns));
 }
 // Site IDs are valid for one capture, so each slot keeps the full 64-bit `(pid, seq)` generation
 // beside the ID: two captures, or a forked child, can never alias. `gen == 0` marks a slot empty
@@ -315,7 +316,8 @@ struct UiGpu {
 void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns) {
     uint64_t clamped = period_ns == 0uLL ? 0uLL : ui_trace_clamp_refresh_ns(period_ns);
     if (g) atomic_store_explicit(&g->refresh_period_ns, clamped, memory_order_release);
-    blood_trace_set_refresh_period_ns(clamped);
+    // 0 clears only the per-renderer override; the global setter would clamp 0 to 1 ms.
+    blood_trace_set_refresh_period_ns(clamped == 0uLL ? UI_TRACE_REFRESH_DEFAULT_NS : clamped);
 }
 // This renderer's deadline budget: its stored cadence when set, else the global clamped period.
 uint64_t ui_wgpu_refresh_budget_ns(const UiGpu *g) {
