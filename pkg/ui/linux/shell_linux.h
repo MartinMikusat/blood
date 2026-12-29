@@ -152,6 +152,7 @@ typedef struct LinuxShell {
     int32_t               out_w_px[MAX_OUTPUTS];
     int32_t               out_h_px[MAX_OUTPUTS];
     int32_t               out_scale[MAX_OUTPUTS];
+    int32_t               out_refresh_mhz[MAX_OUTPUTS];
     int32_t               out_transform[MAX_OUTPUTS];
     uint32_t              out_name[MAX_OUTPUTS];
     bool                  out_shows[MAX_OUTPUTS]; // the window is on this output
@@ -327,6 +328,11 @@ UI_LINUX_INTERNAL bool     ui_linux_ime_queue_commit_locked(LinuxShell *s, const
                                                             uint64_t ts);
 UI_LINUX_INTERNAL void     ui_linux_ti_clear_pending_locked(LinuxShell *s);
 #endif
+
+// Per-renderer / global trace deadline cadence (wgpu_linux.c); a NULL gpu still updates the
+// global trace period through the helper.
+void     ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns);
+void     ui_trace_set_linux_refresh_period_ns(uint64_t period_ns);
 
 // Wayland backend (wayland_linux.c).
 UI_LINUX_INTERNAL void     sync_wayland_min_size(LinuxShell *s);

@@ -2444,7 +2444,188 @@ priv fn trace_export_fs_error(path: str, baseline: Option<str>, perfetto: Option
     .None
 }
 
+priv const TRACE_WATCH_POLL_MS: i64 = 250i64
+/// Consecutive unreadable polls tolerated (5 s) while a writer creates or rewrites its capture.
+priv const TRACE_WATCH_MAX_MISSES: u64 = 20u64
+
+/// What `--watch` has already reported. Counts are high-water marks and the `*_ns` fields are the
+/// newest event ends, so ring eviction neither hides a new event nor repeats an old one.
+pub struct TraceWatchState {
+    pub attached: bool = false,
+    pub pid: u64 = 0u64,
+    pub seen_records: u64 = 0u64,
+    pub seen_hitches: u64 = 0u64,
+    pub seen_freezes: u64 = 0u64,
+    pub seen_dropped_frames: u64 = 0u64,
+    pub seen_crash: bool = false,
+    priv last_hitch_ns: u64 = 0u64,
+    priv last_freeze_ns: u64 = 0u64,
+    priv last_dropped_ns: u64 = 0u64,
+}
+
+priv fn trace_watch_max(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+priv fn trace_watch_ms(ns: u64) -> str { "${ns / 1_000_000u64}.${ns / 100_000u64 % 10u64}ms" }
+
+/// Latest-ending hitch span with its culprits. Watchdog freezes are reported separately.
+priv fn trace_watch_newest_hitch(data: TraceFileData, filter: str) -> Option<TraceHitch> {
+    let sites = trace_site_lookup(data)
+    let catalog = trace_catalog_lookup(data)
+    let all: Vec<TraceHitch> = []
+    trace_collect_hitches(mut all, sites, catalog, data.manual_records, filter, false)
+    trace_collect_hitches(mut all, sites, catalog, data.auto_records, filter, true)
+    let best: Option<u64> = .None
+    let best_end = 0u64
+    for i in 0..all.len() {
+        if all[i].name == "watchdog.freeze" { continue }
+        let end = trace_add_sat(all[i].start_ns, all[i].dur_ns)
+        if best is .None || end > best_end {
+            best = .Some(i)
+            best_end = end
+        }
+    }
+    let .Some(at) = best else { return .None }
+    let hit = all[at].clone()
+    let hits: Vec<u64> = []
+    let culprits = trace_hitch_culprits(trace_interval_index(data), sites, catalog, hit, mut hits)
+    hit.culprits = move culprits
+    .Some(move hit)
+}
+
+/// Advance `--watch` by one decoded capture. Returns one line (no newline) on the first capture,
+/// a PID change, or a new hitch, freeze, dropped frame or crash, and `None` otherwise.
+pub fn trace_watch_step(prev: TraceWatchState, data: TraceFileData, filter: str, fmt: blood.diag.RenderFormat) -> (TraceWatchState, Option<str>) {
+    let attach = !prev.attached || prev.pid != data.header.pid
+    let base: TraceWatchState = if attach { TraceWatchState { attached: true, pid: data.header.pid } } else { prev.clone() }
+    let summary = trace_hitch_summary(data, filter)
+    let freezes = trace_watchdog_freezes(data, filter)
+    let hitch = trace_watch_newest_hitch(data, filter)
+    let records = data.manual_records.len() + data.auto_records.len()
+    let dropped = trace_dropped_frames(data.manual_records)
+    let crash = data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32
+    let hitch_ns: u64 = match hitch {
+        .Some(h) => trace_add_sat(h.start_ns, h.dur_ns)
+        .None => 0u64
+    }
+    let freeze_ns = 0u64
+    let freeze_at = 0u64
+    for i in 0..freezes.len() {
+        if freezes[i].ts_ns >= freeze_ns {
+            freeze_ns = freezes[i].ts_ns
+            freeze_at = i
+        }
+    }
+    let dropped_ns = 0u64
+    for rec in data.manual_records.view_of() {
+        if trace_is_dropped_frame(rec) {
+            dropped_ns = trace_watch_max(dropped_ns, trace_add_sat(rec.start_ns, rec.dur_ns))
+        }
+    }
+    let new_freeze = freezes.len() > base.seen_freezes || freeze_ns > base.last_freeze_ns
+    // Freezes also count as hitch warnings, so compare the count without them.
+    let spans = if summary.warnings > freezes.len() { summary.warnings - freezes.len() } else { 0u64 }
+    let seen_spans = if base.seen_hitches > base.seen_freezes { base.seen_hitches - base.seen_freezes } else { 0u64 }
+    let new_hitch = spans > seen_spans || hitch_ns > base.last_hitch_ns
+    let new_dropped = dropped > base.seen_dropped_frames || dropped_ns > base.last_dropped_ns
+    let new_crash = crash && !base.seen_crash
+    let next = TraceWatchState {
+        attached: true, pid: data.header.pid,
+        seen_records: trace_watch_max(base.seen_records, records),
+        seen_hitches: trace_watch_max(base.seen_hitches, summary.warnings),
+        seen_freezes: trace_watch_max(base.seen_freezes, freezes.len()),
+        seen_dropped_frames: trace_watch_max(base.seen_dropped_frames, dropped),
+        seen_crash: base.seen_crash || crash,
+        last_hitch_ns: trace_watch_max(base.last_hitch_ns, hitch_ns),
+        last_freeze_ns: trace_watch_max(base.last_freeze_ns, freeze_ns),
+        last_dropped_ns: trace_watch_max(base.last_dropped_ns, dropped_ns),
+    }
+    if !(attach || new_hitch || new_freeze || new_dropped || new_crash) { return (next, .None) }
+    if fmt is blood.diag.RenderFormat.Json {
+        let event = if attach { "attach" } else { "update" }
+        let out = "{\"event\":\"$event\",\"pid\":${data.header.pid},\"records\":$records,\"hitches\":${summary.warnings},\"freezes\":${freezes.len()},\"dropped_frames\":$dropped,\"peak_ratio_ns_per_s\":${summary.peak_ratio_ns_per_s},\"severity\":${trace_js(summary.severity)}"
+        if crash { out.push(",\"crash\":true") }
+        if !attach && new_hitch && hitch is .Some(h) {
+            out.push(",\"hitch\":{\"name\":${trace_js(h.name)},\"tid\":${h.tid},\"dur_ns\":${h.dur_ns}")
+            if !h.culprits.is_empty() { out.push(",\"culprit\":${trace_js(h.culprits[0].name)}") }
+            out.push("}")
+        }
+        if !attach && new_freeze && !freezes.is_empty() {
+            let f = freezes[freeze_at]
+            out.push(",\"freeze\":{\"active_name\":${trace_js(f.active_name)},\"tid\":${f.tid},\"stall_ns\":${f.stall_ns}}")
+        }
+        out.push("}")
+        return (next, .Some(out))
+    }
+    let out = if attach { "watching pid=${data.header.pid} (.btrm)" } else { "update pid=${data.header.pid}" }
+    out.push(" records=$records hitches=${summary.warnings} freezes=${freezes.len()} dropped_frames=$dropped ratio=${format_ms_per_s(summary.peak_ratio_ns_per_s)} (${summary.severity})")
+    if crash { out.push(" crash=true") }
+    if !attach && new_hitch && hitch is .Some(h) {
+        out.push(" hitch=${h.name} dur=${trace_watch_ms(h.dur_ns)}")
+        if !h.culprits.is_empty() { out.push(" culprit=${h.culprits[0].name}") }
+    }
+    if !attach && new_freeze && !freezes.is_empty() {
+        let f = freezes[freeze_at]
+        out.push(" freeze=${f.active_name} stall=${trace_watch_ms(f.stall_ns)}")
+    }
+    (next, .Some(out))
+}
+
+/// Whether `pid` still exists. Always `false` off POSIX, so `--watch` finishes after one read.
+/// Rejects 0 and values past `i32.MAX`, which `kill(2)` would treat as process groups.
+priv fn trace_pid_alive(pid: u64) -> bool {
+    if pid == 0u64 || pid > 0x7fff_ffffu64 || std.os.target_os() >= 2u8 { return false }
+    provide { std.sys.SystemProcess } {
+        try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
+    }
+}
+
+priv fn trace_watch_print(line: str, fmt: blood.diag.RenderFormat) -> Option<blood.diag.Rendered> {
+    let text = "$line\n"
+    match provide { std.sys.SystemStdio } { try std.sys.Stdio.write_out_no_sigpipe(text) } {
+        .Ok(()) => .None
+        .Err(e) => .Some(prof_k2_error("io_failed", "cannot write --watch update: ${blood.drive_core.io_error_text(e)}", fmt))
+    }
+}
+
+/// Poll `path`, printing changes, until its writer exits or crashes. A `.btr` snapshot returns at
+/// once. The result is the final capture for the caller's summary and exports.
+priv fn profile_trace_file_watch(path: str, filter: str, fmt: blood.diag.RenderFormat) -> Result<TraceFileData, blood.diag.Rendered> needs { std.sys.Fs } {
+    let state = TraceWatchState {}
+    let last: Option<TraceFileData> = .None
+    let misses = 0u64
+    loop {
+        match read_trace_capture(path, "--trace-file", "", fmt) {
+            .Ok(data) => {
+                misses = 0u64
+                // Mapped captures have no section table.
+                if data.header.section_count != 0u32 || data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { return .Ok(data) }
+                if !trace_pid_alive(data.header.pid) {
+                    // The writer may have appended between the read and its exit.
+                    return match read_trace_capture(path, "--trace-file", "", fmt) {
+                        .Ok(latest) => if latest.header.pid == data.header.pid { .Ok(latest) } else { .Ok(data) }
+                        .Err(_) => .Ok(data)
+                    }
+                }
+                let (next, line) = trace_watch_step(state, data, filter, fmt)
+                state = next
+                if line is .Some(text) && trace_watch_print(text, fmt) is .Some(err) { return .Err(err.clone()) }
+                last = .Some(data)
+            }
+            .Err(e) => {
+                if state.attached && !trace_pid_alive(state.pid) {
+                    // The capture was removed at exit, so summarize the last good read.
+                    return match move last { .Some(data) => .Ok(data), .None => .Err(e) }
+                }
+                misses += 1u64
+                if misses > TRACE_WATCH_MAX_MISSES { return .Err(e) }
+            }
+        }
+        provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(TRACE_WATCH_POLL_MS)) }
+    }
+}
+
 /// Inspect a trace capture without opening a store or resolving an entry.
+/// With `watch`, first follow the capture until its writer exits.
 pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
     let is_trace_file = req.mode is ProfileMode.TraceFile { .. }
     let compare_path: Option<str> = if is_trace_file {
@@ -2463,8 +2644,8 @@ pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.Render
     if prof_sample_validate_req_for(req, 0u8, "") is .Some((_flag, why)) {
         return prof_k2_error("invalid_request", why, fmt)
     }
-    let (path, perfetto, folded, ndjson): (str, Option<str>, Option<str>, Option<str>) = match req.mode {
-        ProfileMode.TraceFile { path, perfetto, folded, ndjson } => (path.clone(), perfetto.clone(), folded.clone(), ndjson.clone())
+    let (path, perfetto, folded, ndjson, watch): (str, Option<str>, Option<str>, Option<str>, bool) = match req.mode {
+        ProfileMode.TraceFile { path, perfetto, folded, ndjson, watch } => (path.clone(), perfetto.clone(), folded.clone(), ndjson.clone(), watch)
         _ => return prof_k2_error("invalid_request", "--trace-file is inspect-only and requires --trace-file PATH", fmt),
     }
     if trace_export_error(path, compare_path, perfetto, ndjson, folded) is .Some((_, why)) {
@@ -2473,7 +2654,8 @@ pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.Render
     if trace_export_fs_error(path, compare_path, perfetto, ndjson, folded) is .Some(why) {
         return prof_k2_error("invalid_request", why, fmt)
     }
-    let data = match read_trace_capture(path, "--trace-file", "", fmt) {
+    let captured = if watch { profile_trace_file_watch(path, req.filter, fmt) } else { read_trace_capture(path, "--trace-file", "", fmt) }
+    let data = match captured {
         .Ok(v) => v
         .Err(e) => return e
     }

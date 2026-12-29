@@ -1,0 +1,287 @@
+/// CI regression checks for tracing overhead and capture interoperability.
+namespace bdev
+
+priv const CI_TRACE_GATE_USAGE: str = """
+usage: blood-dev ci trace-gate [--blood PATH] [--json] [--help]
+
+Run from the repository root. Check tracing overhead and allocations, then
+compare stream and mapped captures and verify all three profile exports.
+Exits 0 on success, 1 on regressions, or 2 on usage, tool, or I/O errors.
+  --blood PATH       Blood compiler (default: BLOOD_BIN or blood on PATH)
+  --json             Emit a machine-readable JSON report
+  -h, --help         Show this help
+
+"""
+
+priv enum TraceGateArgs {
+    Run { blood: str, json: bool },
+    Help,
+    Err { msg: str },
+}
+
+priv fn ci_trace_parse_args(args: [str], default_bin: str) -> TraceGateArgs {
+    let blood: str = if default_bin.is_empty() { "blood" } else { default_bin.clone() }
+    let json: bool = false
+    let i: u64 = 0
+    while i < args.len() {
+        let tok: str = args[i]
+        i += 1
+        if tok == "-h" || tok == "--help" { return .Help }
+        if tok == "--json" { json = true; continue }
+        if tok == "--blood" {
+            if i >= args.len() || args[i].starts_with("-") {
+                return .Err { msg: "--blood requires a value" }
+            }
+            blood = args[i].clone()
+            i += 1
+        } else if ci_split_flag_eq(tok, "--blood") is .Some(value) {
+            blood = value
+        } else {
+            return .Err { msg: "unknown option '$tok'" }
+        }
+        if blood.is_empty() { return .Err { msg: "--blood requires a non-empty value" } }
+    }
+    .Run { blood, json }
+}
+
+priv const TRACE_HOT_CASES: [str; 11] = [
+    "manual_span_off", "manual_span_btr", "manual_span_btrm",
+    "manual_deadline_ok", "manual_deadline_site", "flow_start_end",
+    "flow_site_start_end", "auto_hook_off", "auto_suppressed",
+    "auto_published_btr", "auto_published_btrm",
+]
+
+@derive(std.Json)
+priv struct TraceBenchRow {
+    priv label: str,
+    priv iters: u64,
+    priv ns_op: u64,
+    priv allocs: u64,
+}
+
+@derive(std.Json)
+priv struct TraceOpenStats {
+    priv median_us: u64,
+    priv avg_us: u64,
+    priv median_ns: u64,
+    priv avg_ns: u64,
+    priv iters: u64,
+}
+
+@derive(std.Json)
+priv struct TraceBenchReport {
+    priv rows: Vec<TraceBenchRow>,
+    priv btrm_open_us: Option<TraceOpenStats>,
+}
+
+@derive(std.Json)
+priv struct TraceGateJson {
+    priv schema_version: u64,
+    priv status: str,
+    priv report: TraceBenchReport,
+    priv violations: Vec<str>,
+}
+
+priv fn ci_trace_open_stats(line: str) -> Option<TraceOpenStats> {
+    let fields = line.split(" ")
+    if fields.len() != 6 { return .None }
+    let values: Vec<u64> = []
+    for key in ["median_us", "avg_us", "median_ns", "avg_ns", "iters"] {
+        let .Some(raw) = ci_split_flag_eq(fields[values.len() + 1], key) else { return .None }
+        let .Ok(n) = ci_parse_u64(raw) else { return .None }
+        values.push(n)
+    }
+    if values[4] == 0 { return .None }
+    .Some(TraceOpenStats {
+        median_us: values[0], avg_us: values[1], median_ns: values[2],
+        avg_ns: values[3], iters: values[4],
+    })
+}
+
+priv fn ci_trace_parse_bench(stderr: str) -> Result<TraceBenchReport, str> {
+    let rows: Vec<TraceBenchRow> = []
+    let stats: Option<TraceOpenStats> = .None
+    for raw in stderr.lines() {
+        let line = raw.trim()
+        // The aligned open row includes units and counts setup allocations.
+        // Only the separate key=value line describes the open latency gate.
+        if line.starts_with("btrm_open_us ") && !line.contains("|") {
+            if stats is .Some(_) { return .Err("duplicate btrm_open_us summary") }
+            stats = ci_trace_open_stats(line)
+            if stats is .None { return .Err("invalid btrm_open_us summary: $line") }
+            continue
+        }
+        if !line.contains("|") { continue }
+        let cols = line.split("|")
+        let label = cols[0].trim()
+        if !ci_vec_contains(TRACE_HOT_CASES, label) { continue }
+        for row in rows {
+            if row.label == label { return .Err("duplicate benchmark row: $label") }
+        }
+        if cols.len() != 4 { return .Err("invalid benchmark row: $line") }
+        let .Ok(iters) = ci_parse_u64(cols[1].trim()) else { return .Err("invalid iters: $line") }
+        if iters == 0 { return .Err("zero iterations: $line") }
+        let .Ok(ns_op) = ci_parse_u64(cols[2].trim()) else { return .Err("invalid ns/op: $line") }
+        let .Ok(allocs) = ci_parse_u64(cols[3].trim()) else { return .Err("invalid allocs: $line") }
+        rows.push(TraceBenchRow { label, iters, ns_op, allocs })
+    }
+    .Ok(TraceBenchReport { rows, btrm_open_us: stats })
+}
+
+priv fn ci_trace_check_report(report: TraceBenchReport) -> Vec<str> {
+    let violations: Vec<str> = []
+    for label in TRACE_HOT_CASES {
+        let found: bool = false
+        for row in report.rows {
+            if row.label != label { continue }
+            found = true
+            if row.allocs != 0 {
+                violations.push("${label}: ${row.allocs} allocs (expected 0)")
+            }
+            let limit: u64 = match label {
+                "manual_span_off" | "auto_hook_off" => 20,
+                "auto_suppressed" => 150,
+                "auto_published_btr" | "auto_published_btrm" => 250,
+                _ => 0,
+            }
+            if limit > 0 && row.ns_op > limit {
+                violations.push("${label}: ${row.ns_op} ns/op exceeds $limit ns/op")
+            }
+        }
+        if !found { violations.push("missing benchmark row: $label") }
+    }
+    match report.btrm_open_us {
+        .None => violations.push("missing btrm_open_us summary"),
+        .Some(stats) => {
+            if stats.median_us > 15_000 {
+                violations.push("btrm_open_us: median ${stats.median_us} us exceeds 15000 us")
+            }
+        },
+    }
+    violations
+}
+
+priv fn ci_trace_render_report(report: TraceBenchReport, violations: [str], json: bool) -> str {
+    let status: str = if violations.len() == 0 { "pass" } else { "fail" }
+    if json {
+        let messages: Vec<str> = []
+        for msg in violations { messages.push(msg.clone()) }
+        let envelope = TraceGateJson {
+            schema_version: 1, status, report: report.clone(), violations: messages,
+        }
+        return "${std.json.encode(envelope)}\n"
+    }
+    let out: str = "trace-gate: $status (${report.rows.len()} hot paths"
+    if report.btrm_open_us is .Some(stats) {
+        out.push(", btrm open median ${stats.median_us} us")
+    }
+    out.push(")\n")
+    for msg in violations { out.push("  $msg\n") }
+    out
+}
+
+priv fn ci_trace_valid_json(text: str) -> bool {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad => return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    let .Some(version) = root.get("schema_version") else { return false }
+    version.as_u64() is .Some(1u64)
+}
+
+priv fn ci_trace_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-dev ci trace-gate: $msg")
+    2u8
+}
+
+priv fn ci_trace_tool_error(step: str, run: CiRun) -> u8 needs { std.sys.Stdio } {
+    ci_trace_error("${step} failed (exit ${run.code}): ${ci_first_output(run.stderr, run.stdout)}")
+}
+
+priv fn ci_trace_roundtrip(
+    blood: str, tmp: str, mut violations: Vec<str>,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let exe = "$tmp/bwc-traced"
+    let build = ci_exec(blood, ["build", "--trace-instrument", "apps/bwc", "-o", exe.clone()], ".", .None)
+    if !build.spawned || build.code != 0 { return ci_trace_tool_error("build bwc", build) }
+    let stream = "$tmp/bwc.btr"
+    let mapped = "$tmp/bwc.btrm"
+    for path in [stream.clone(), mapped.clone()] {
+        let env = env_with_overrides(
+            ["BLOOD_TRACE_CAT", "BLOOD_TRACE_MAX_RATE"],
+            ["BLOOD_TRACE_OUT", "BLOOD_TRACE_MIN_US"], [path.clone(), "0"],
+        )
+        let run = ci_exec(exe, ["README.md"], ".", .Some(env.view_of()))
+        if !run.spawned || run.code != 0 { return ci_trace_tool_error("capture $path", run) }
+    }
+    let ndjson = "$tmp/bwc.ndjson"
+    let perfetto = "$tmp/bwc.perfetto.json"
+    let folded = "$tmp/bwc.folded"
+    let profile = ci_exec(blood, [
+        "profile", "--trace-file", stream, "--json", "--ndjson", ndjson.clone(),
+        "--perfetto", perfetto.clone(), "--folded", folded.clone(), "--compare", mapped,
+    ], ".", .None)
+    if !profile.spawned || profile.code != 0 { return ci_trace_tool_error("profile captures", profile) }
+    if !ci_trace_valid_json(profile.stdout) {
+        violations.push("profile: expected JSON with schema_version 1")
+    }
+    for path in [ndjson, perfetto, folded] {
+        let size: u64 = try { std.sys.Fs.stat(path)?.len } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != std.sys.IoKind.NotFound { return ci_trace_error("cannot stat ${path}: $kind") }
+                0u64
+            },
+        }
+        if size == 0 { violations.push("missing or empty profile export: $path") }
+    }
+    0u8
+}
+
+priv fn ci_trace_gate_run(
+    raw_bin: str, json: bool,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let blood = match ci_resolve_tool_bin(raw_bin) {
+        .Ok(path) => path,
+        .Err(msg) => return ci_trace_error(msg),
+    }
+    let tmp = match ci_make_temp_dir("bdev-trace-gate") {
+        .Ok(dir) => dir,
+        .Err(msg) => return ci_trace_error(msg),
+    }
+    defer ci_remove_tree_quiet(tmp)
+    let exe = "$tmp/tracing-bench"
+    let build = ci_exec(blood, ["build", "--trace-instrument", "bench.tracing.main", "-o", exe.clone()], ".", .None)
+    if !build.spawned || build.code != 0 { return ci_trace_tool_error("build tracing benchmark", build) }
+    let env = env_with_overrides(
+        ["BLOOD_TRACE_OUT", "BLOOD_TRACE_CAT", "BLOOD_TRACE_MIN_US", "BLOOD_TRACE_MAX_RATE"],
+        ["TMPDIR"], [tmp.clone()],
+    )
+    let run = ci_exec(exe, [], ".", .Some(env.view_of()))
+    if !run.spawned { return ci_trace_tool_error("tracing benchmark", run) }
+    let report = match ci_trace_parse_bench(run.stderr) {
+        .Ok(parsed) => parsed,
+        .Err(msg) => return ci_trace_error(msg),
+    }
+    let violations = ci_trace_check_report(report)
+    if run.code != 0 {
+        // The benchmark prints the offending row before asserting zero allocations.
+        let allocated: bool = false
+        for row in report.rows {
+            if row.allocs != 0 { allocated = true; break }
+        }
+        if !allocated { return ci_trace_tool_error("tracing benchmark", run) }
+    } else {
+        let code = ci_trace_roundtrip(blood, tmp, mut violations)
+        if code != 0 { return code }
+    }
+    let wrote = ci_write_out(ci_trace_render_report(report, violations.view_of(), json))
+    if wrote != 0 { return wrote }
+    if violations.len() == 0 { 0u8 } else { 1u8 }
+}
+
+priv fn run_ci_trace_gate(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    match ci_trace_parse_args(args, std.sys.Env.var("BLOOD_BIN") ?? "blood") {
+        .Help => ci_write_out(CI_TRACE_GATE_USAGE),
+        .Err { msg } => ci_trace_error(msg),
+        .Run { blood, json } => ci_trace_gate_run(blood, json),
+    }
+}

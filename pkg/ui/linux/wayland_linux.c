@@ -965,15 +965,33 @@ static void out_geometry(void *d, struct wl_output *o, int32_t x, int32_t y, int
         }
     }
 }
+// Push the fastest refresh among shown outputs (else the active one) as the trace cadence:
+// refresh is in millihertz, so 120000 -> 8333333 ns and 60000 -> 16666667 ns.
+static void follow_output_refresh(LinuxShell *s) {
+    int32_t mhz = 0;
+    for (uint32_t i = 0; i < s->out_n; i++) {
+        if (s->out_shows[i] && s->out_refresh_mhz[i] > mhz) mhz = s->out_refresh_mhz[i];
+    }
+    if (mhz == 0 && s->has_active_out && s->active_out < s->out_n && s->out_refresh_mhz[s->active_out] > 0) {
+        mhz = s->out_refresh_mhz[s->active_out];
+    }
+    if (mhz <= 0) return;
+    ui_wgpu_set_refresh_period_ns(s->gpu, 1000000000000uLL / (uint64_t)mhz);
+}
 static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {
-    (void)refresh;
     LinuxShell *s = d;
     for (uint32_t i = 0; i < s->out_n; i++) {
-        if (s->wl_out[i] == o && ((flags & WL_OUTPUT_MODE_CURRENT) != 0u || s->out_w_px[i] == 0)) {
-            s->out_w_px[i] = w;
-            s->out_h_px[i] = h;
+        if (s->wl_out[i] == o) {
+            if (refresh > 0 && ((flags & WL_OUTPUT_MODE_CURRENT) != 0u || s->out_refresh_mhz[i] == 0)) {
+                s->out_refresh_mhz[i] = refresh;
+            }
+            if ((flags & WL_OUTPUT_MODE_CURRENT) != 0u || s->out_w_px[i] == 0) {
+                s->out_w_px[i] = w;
+                s->out_h_px[i] = h;
+            }
         }
     }
+    follow_output_refresh(s);
 }
 // As sharp as the sharpest output the window is on; on none, it keeps the scale it has.
 static void follow_output_scale(LinuxShell *s) {
@@ -987,7 +1005,7 @@ static void follow_output_scale(LinuxShell *s) {
     resize_gpu_for_shell(s);
     ui_linux_request_repaint(s);
 }
-static void out_done(void *d, struct wl_output *o) { (void)o; follow_output_scale(d); }
+static void out_done(void *d, struct wl_output *o) { (void)o; follow_output_scale(d); follow_output_refresh(d); }
 static void out_scale(void *d, struct wl_output *o, int32_t factor) {
     LinuxShell *s = d;
     for (uint32_t i = 0; i < s->out_n; i++) {
@@ -1005,6 +1023,7 @@ static void output_left(LinuxShell *s, uint32_t out) {
         }
     }
     follow_output_scale(s);
+    follow_output_refresh(s);
 }
 // libwayland passes NULL for an output already destroyed here, and a removed output's slot is NULL too.
 static void wl_surf_enter(void *d, struct wl_surface *surf, struct wl_output *o) {
@@ -1016,6 +1035,7 @@ static void wl_surf_enter(void *d, struct wl_surface *surf, struct wl_output *o)
             s->active_out = i;
             s->has_active_out = true;
             follow_output_scale(s);
+            follow_output_refresh(s);
             break;
         }
     }
@@ -1526,6 +1546,7 @@ UI_LINUX_INTERNAL bool open_wayland(LinuxShell *s) {
     UiSurface sd = { .kind = UI_SURFACE_WAYLAND, .display = s->wl_dpy, .wl_surface = s->wl_surf };
     s->gpu = ui_gpu_create(&sd, gw, gh, es);
     if (!s->gpu) goto fail;
+    follow_output_refresh(s);
     s->kind = UI_SURFACE_WAYLAND;
     // The size above assumed the largest limit; a smaller one can break its fit to buffer_scale.
     // Re-check without eagerly configuring the swapchain when (gw, gh, es) did not change.

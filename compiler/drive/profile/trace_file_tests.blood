@@ -1405,6 +1405,100 @@ test "profile trace-file: CLI parsing, exports, and inspect-only refusals" {
     assert trace_file_path_error("") is Option.Some
 }
 
+test "profile trace-file: watch reports attach, stays quiet, then names each new event" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.header.pid = 77u64
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "layout", cat: "ui" })
+    let (s1, attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    assert s1.attached && s1.pid == 77u64
+    assert (attach ?? "") == "watching pid=77 (.btrm) records=0 hitches=0 freezes=0 dropped_frames=0 ratio=0.00 ms/s (good)"
+
+    // Ordinary spans alone are not news.
+    data.manual_records.push(trace_t_span(13u32, 111u64, 1_010_000_000u64, 40_000_000u64, false))
+    let (s2, idle) = trace_watch_step(s1, data, "", tty)
+    assert idle is Option.None && s2.seen_records == 1u64
+
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s3, hitch) = trace_watch_step(s2, data, "", tty)
+    let hitch_line = hitch ?? ""
+    assert hitch_line.starts_with("update pid=77 records=2 hitches=1 freezes=0 dropped_frames=0 ratio=50.00 ms/s (critical)")
+    assert hitch_line.contains(" hitch=frame dur=60.0ms culprit=layout") && !hitch_line.contains("\n")
+
+    data.manual_records.push(trace_t_freeze(3_000_000_000u64, 11u64))
+    let (s4, freeze) = trace_watch_step(s3, data, "", tty)
+    let freeze_line = freeze ?? ""
+    assert freeze_line.contains("freezes=1") && freeze_line.contains(" freeze=frame stall=") && !freeze_line.contains(" hitch=")
+
+    let drop = trace_t_span(11u32, 111u64, 4_000_000_000u64, 1000u64, false)
+    drop.flags = TRACE_FLAG_DROPPED
+    data.manual_records.push(move drop)
+    let (s5, dropped) = trace_watch_step(s4, data, "", tty)
+    assert (dropped ?? "").contains("dropped_frames=1") && s5.seen_dropped_frames == 1u64
+
+    data.header.flags = TRACE_HEADER_FLAG_CRASH
+    let (s6, crash) = trace_watch_step(s5, data, "", tty)
+    assert (crash ?? "").contains(" crash=true")
+    let (_s7, quiet) = trace_watch_step(s6, data, "", tty)
+    assert quiet is Option.None
+}
+
+test "profile trace-file: watch survives ring eviction and reattaches on a new pid" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s1, _attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    // The ring replaced the old hitch with a new one, so the count did not grow.
+    data.manual_records = [trace_t_hitch_rec(5_000_000_000u64, 70_000_000u64, 10_000_000u64)]
+    let (s2, newer) = trace_watch_step(s1, data, "", tty)
+    assert (newer ?? "").contains("hitch=frame dur=70.0ms")
+    data.manual_records = []
+    let (s3, evicted) = trace_watch_step(s2, data, "", tty)
+    assert evicted is Option.None && s3.seen_hitches == 1u64
+    data.header.pid = 99u64
+    let (s4, restart) = trace_watch_step(s3, data, "", tty)
+    assert (restart ?? "").starts_with("watching pid=99 ") && s4.seen_hitches == 0u64
+}
+
+test "profile trace-file: watch JSON emits attach and update events" {
+    let js = blood.diag.RenderFormat.Json
+    let data = trace_t_hitch_data()
+    let (s1, attach) = trace_watch_step(TraceWatchState {}, data, "", js)
+    assert (attach ?? "") == "{\"event\":\"attach\",\"pid\":1,\"records\":0,\"hitches\":0,\"freezes\":0,\"dropped_frames\":0,\"peak_ratio_ns_per_s\":0,\"severity\":\"good\"}"
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s2, update) = trace_watch_step(s1, data, "", js)
+    assert (update ?? "") == "{\"event\":\"update\",\"pid\":1,\"records\":1,\"hitches\":1,\"freezes\":0,\"dropped_frames\":0,\"peak_ratio_ns_per_s\":50000000,\"severity\":\"critical\",\"hitch\":{\"name\":\"frame\",\"tid\":111,\"dur_ns\":60000000}}"
+    let (_s3, idle) = trace_watch_step(s2, data, "", js)
+    assert idle is Option.None
+}
+
+test "profile trace-file: watch liveness never probes process groups" {
+    assert !trace_pid_alive(0u64) && !trace_pid_alive(0x8000_0000u64) && !trace_pid_alive(std.u64.MAX)
+    if std.os.target_os() < 2u8 { assert trace_pid_alive(std.os.current_pid().to_u64()) }
+}
+
+test "profile trace-file: watch on a static .btr finishes at once with summary and exports" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watch_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let btr_path = "$root/static.btr"
+        let ndjson_path = "$root/static.ndjson"
+        std.sys.Fs.write(btr_path, trace_t_build(0u8))?
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: btr_path.clone(), ndjson: .Some(ndjson_path.clone()), watch: true },
+        }
+        let watched = profile_trace_file_standalone(req, blood.diag.RenderFormat.Tty)
+        let once_req = ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: btr_path } }
+        let once = profile_trace_file_standalone(once_req, blood.diag.RenderFormat.Tty)
+        let rows: Option<str> = try std.sys.Fs.read_text(ndjson_path)
+        assert watched.code == 0u8 && watched.text == once.text && watched.text.contains("trace: pid=4242")
+        assert (rows ?? "").contains("hot_fn")
+    }
+}
+
 test "profile trace-file: standalone rejects overlapping exports before reading inputs" {
     provide { std.sys.Host } {
         let req = ProfileRequest {

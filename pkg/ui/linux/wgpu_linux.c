@@ -83,17 +83,28 @@ uint64_t blood_trace_generation(void) { return 0uLL; }
 // value; this default is one 60 Hz period.
 __attribute__((weak, visibility("hidden")))
 uint64_t blood_trace_refresh_period_ns(void) { return 16666667uLL; }
+// Setter beside the getter: Wayland pushes the shown output's real cadence here (the runtime's
+// strong definition in std/rt/trace_ring.blood, when linked, records it as the live period).
+__attribute__((weak, visibility("hidden")))
+void blood_trace_set_refresh_period_ns(uint64_t period_ns) { (void)period_ns; }
 // Clamp the reported period so a bogus or unset value cannot produce a meaningless budget:
 // [1 ms, 100 ms], with a zero period falling back to the 60 Hz default.
 #define UI_TRACE_REFRESH_MIN_NS 1000000uLL
 #define UI_TRACE_REFRESH_MAX_NS 100000000uLL
 #define UI_TRACE_REFRESH_DEFAULT_NS 16666667uLL
-static inline uint64_t ui_trace_refresh_budget_ns(void) {
-    uint64_t period = blood_trace_refresh_period_ns();
-    if (period == 0uLL) period = UI_TRACE_REFRESH_DEFAULT_NS;
+static inline uint64_t ui_trace_clamp_refresh_ns(uint64_t period) {
     if (period < UI_TRACE_REFRESH_MIN_NS) return UI_TRACE_REFRESH_MIN_NS;
     if (period > UI_TRACE_REFRESH_MAX_NS) return UI_TRACE_REFRESH_MAX_NS;
     return period;
+}
+static inline uint64_t ui_trace_refresh_budget_ns(void) {
+    uint64_t period = blood_trace_refresh_period_ns();
+    if (period == 0uLL) period = UI_TRACE_REFRESH_DEFAULT_NS;
+    return ui_trace_clamp_refresh_ns(period);
+}
+// Global cadence push for callers with no renderer yet; 0 clears back to the runtime default.
+void ui_trace_set_linux_refresh_period_ns(uint64_t period_ns) {
+    blood_trace_set_refresh_period_ns(period_ns == 0uLL ? 0uLL : ui_trace_clamp_refresh_ns(period_ns));
 }
 // Site IDs are valid for one capture, so each slot keeps the full 64-bit `(pid, seq)` generation
 // beside the ID: two captures, or a forked child, can never alias. `gen == 0` marks a slot empty
@@ -158,9 +169,9 @@ static inline void ui_trace_flow_end(uint64_t trace_gen, uint32_t site_frame_id,
 }
 // Close the `ui.gpu.frame` deadline span with the live refresh budget; every return path of the
 // frame render below goes through this so begin/end and FLOW_START/FLOW_END always balance.
-static inline void ui_trace_gpu_frame_end(uint64_t trace_gen, uint32_t site_frame_id, uint64_t frame_start_ns, uint64_t trace_flow_id, uint64_t trace_frame_id) {
+static inline void ui_trace_gpu_frame_end(uint64_t trace_gen, uint32_t site_frame_id, uint64_t frame_start_ns, uint64_t trace_flow_id, uint64_t trace_frame_id, uint64_t budget_ns) {
     if (frame_start_ns != 0uLL) {
-        ui_trace_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, ui_trace_refresh_budget_ns());
+        ui_trace_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, budget_ns);
     }
 }
 // Report a real render attempt that failed before acquire (device lost, a target that could
@@ -295,7 +306,25 @@ struct UiGpu {
     StrokeInst         *strokes;
     ImageInst          *imgs;
     uint32_t            icon_run_prefix;
+    // Shown output's refresh period for this renderer's ui.gpu.frame deadline; 0 = unset.
+    _Atomic uint64_t    refresh_period_ns;
 };
+
+// Store one renderer's display cadence (clamped to [1 ms, 100 ms]; 0 clears) and mirror it to
+// the global trace period, matching macOS's per-window cadence push. NULL only does the latter.
+void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns) {
+    uint64_t clamped = period_ns == 0uLL ? 0uLL : ui_trace_clamp_refresh_ns(period_ns);
+    if (g) atomic_store_explicit(&g->refresh_period_ns, clamped, memory_order_release);
+    blood_trace_set_refresh_period_ns(clamped);
+}
+// This renderer's deadline budget: its stored cadence when set, else the global clamped period.
+uint64_t ui_wgpu_refresh_budget_ns(const UiGpu *g) {
+    if (g) {
+        uint64_t period = atomic_load_explicit(&g->refresh_period_ns, memory_order_acquire);
+        if (period != 0uLL) return ui_trace_clamp_refresh_ns(period);
+    }
+    return ui_trace_refresh_budget_ns();
+}
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
@@ -906,6 +935,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+    atomic_init(&g->refresh_period_ns, 0uLL);
 
     g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
@@ -1633,7 +1663,7 @@ uint64_t ui_gpu_render_scene(
     ui_trace_end(trace_gen, site_acquire_id, acquire_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
     if (!view) {
         ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, acquire_dropped);
-        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, NULL, frame_tex);
         return 0;
     }
@@ -1665,7 +1695,7 @@ uint64_t ui_gpu_render_scene(
     pop_scopes(g, &failed);
     if (failed) {
         ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
-        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         mark_device_lost(g);
         return 0;
@@ -1677,7 +1707,7 @@ uint64_t ui_gpu_render_scene(
     if (!enc) {
         ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
         ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1696,7 +1726,7 @@ uint64_t ui_gpu_render_scene(
         pop_scopes(g, &failed);
         ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
         ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1720,7 +1750,7 @@ uint64_t ui_gpu_render_scene(
         pop_scopes(g, &failed);
         ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
         ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1753,7 +1783,7 @@ uint64_t ui_gpu_render_scene(
         if (cb) wgpuCommandBufferRelease(cb);
         ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
         ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1784,7 +1814,7 @@ uint64_t ui_gpu_render_scene(
     // A lost device also means the submit failed, which a headless frame has no present to report.
     ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, !presented || is_device_lost(g));
     ui_trace_end(trace_gen, site_present_id, present_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-    ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id);
+    ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
     uint64_t t1 = now_ns();
     if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
     return present_elapsed_us(presented, t0, t1);
@@ -2246,6 +2276,10 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 }
 
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
+
+void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns) { (void)g; (void)period_ns; }
+
+void ui_trace_set_linux_refresh_period_ns(uint64_t period_ns) { (void)period_ns; }
 
 void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
 
