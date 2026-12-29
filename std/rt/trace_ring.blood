@@ -15,6 +15,7 @@ pub const TRACE_FLAG_DEADLINE: u8 = 1u8;
 pub const TRACE_FLAG_HITCH: u8 = 2u8;
 pub const TRACE_FLAG_UNWOUND: u8 = 4u8;
 pub const TRACE_FLAG_GPU: u8 = 8u8;
+pub const TRACE_FLAG_DROPPED: u8 = 16u8
 /// In watchdog.freeze arg1, the low word names an auto function when this bit is set.
 pub const TRACE_WATCHDOG_AUTO_BIT: u64 = 0x8000_0000_0000_0000u64
 pub const TRACE_HEADER_FLAG_CRASH: u32 = 1u32;
@@ -788,15 +789,10 @@ priv fn trace_retire(t: u64) {
     trace_store(t + TT_ALIVE, 0)
 }
 
-/// Detach the stopped capture's mapping and unmap the one before it. Unless the writers are
-/// `quiet`, a stalled one may still store to either mapping, so both stay mapped for good.
-priv fn trace_live_detach(g: u64, quiet: bool) {
+/// After all writers leave, retire the stopped mapping and unmap the one before it.
+priv fn trace_live_detach(g: u64) {
     let live = trace_load(g + TG_LIVE_BASE)
     trace_store(g + TG_LIVE_BASE, 0)
-    if !quiet {
-        rt_store_u64(g, TG_LIVE_RETIRED, 0)
-        return ()
-    }
     if live == 0 { return () }
     let old = rt_load_u64(g, TG_LIVE_RETIRED)
     rt_store_u64(g, TG_LIVE_RETIRED, live)
@@ -1267,34 +1263,39 @@ priv const TRACE_OFF_PENDING: u64 = 3
 
 priv fn trace_disable() -> bool {
     rt_trace_thread_exit()
-    let state = trace_load(root_at(ROOT_TRACE_STATE))
-    let g = trace_mapping(state)
-    if !trace_ready(g) {
-        trace_store(root_at(ROOT_TRACE_STATE), 1)
-        return true
-    }
-    // Off with `TG_OFF` clear is a capture that lost a race with another stop while it started.
-    if state == (g | 1) && trace_load(g + TG_OFF) == 1 { return true }
-    // Stop writers before waiting for the locks, without claiming that the cleanup is done.
-    trace_store(g + TG_OFF, TRACE_OFF_PENDING)
-    trace_store(root_at(ROOT_TRACE_STATE), g | TRACE_OFF_PENDING)
+    let at = root_at(ROOT_TRACE_STATE)
+    let g = 0u64
     let tries = 0u64
+    loop {
+        let state = trace_load(at)
+        if state == 1 { return true }
+        if state == 0 && trace_claim(at, 0, 1) { return true }
+        g = trace_mapping(state)
+        if trace_ready(g) {
+            if state == (g | 1) && trace_load(g + TG_OFF) == 1 { return true }
+            if state == (g | TRACE_OFF_PENDING) { break }
+            if trace_claim(at, state, g | TRACE_OFF_PENDING) {
+                let _ = trace_claim(g + TG_OFF, 0, TRACE_OFF_PENDING)
+                break
+            }
+        }
+        // An initializer owns its tag (including the PID bits) until it publishes the mapping.
+        if tries >= 100_000 { return false }
+        tries += 1
+        spin_loop_hint()
+    }
+    tries = 0
     while !trace_claim(g + TG_BUSY, 0, 1) {
         tries += 1
         if tries >= 100_000 { return false }
         spin_loop_hint()
     }
     defer trace_store(g + TG_BUSY, 0)
-    // Another stop may have finished the cleanup while this thread waited, and a concurrent start
-    // may even have reactivated the mapping.
-    if trace_load(g + TG_OFF) != 1 {
-        trace_store(g + TG_OFF, TRACE_OFF_PENDING)
-        trace_store(root_at(ROOT_TRACE_STATE), g | TRACE_OFF_PENDING)
-        if !trace_teardown_held(g) { return false }
-    }
-    // Only now is the mapping reusable. A start that already claimed the root keeps its tag.
-    let _ = trace_claim(root_at(ROOT_TRACE_STATE), g | TRACE_OFF_PENDING, g | 1)
-    true
+    // A competing stop may have finished while we waited. Leave any later start alone.
+    if trace_load(at) != (g | TRACE_OFF_PENDING) { return true }
+    trace_store(g + TG_OFF, TRACE_OFF_PENDING)
+    if !trace_teardown_held(g) { return false }
+    trace_claim(at, g | TRACE_OFF_PENDING, g | 1)
 }
 
 /// Reclaim everything the stopped capture `g` used, then mark it completely off. The caller holds
@@ -1309,7 +1310,8 @@ priv fn trace_teardown_held(g: u64) -> bool {
         spin_loop_hint()
     }
     defer trace_store(g + TG_REGISTRY, 0)
-    let quiet = trace_quiesce(g)
+    // Keep every slot registered so a retry still sees any stalled writer.
+    if !trace_quiesce(g) { return false }
     let i = 0u64
     while i < 256 {
         let t = trace_load(g + TG_THREADS + i * 8)
@@ -1329,7 +1331,7 @@ priv fn trace_teardown_held(g: u64) -> bool {
         }
         i = i + 1
     }
-    trace_live_detach(g, quiet)
+    trace_live_detach(g)
     zero_bytes(g + TG_SITES, MAX_MANUAL_SITES * 128)
     zero_bytes(g + TG_INDEX, MAX_MANUAL_SITES * 8)
     trace_store(g + TG_RETIRED_OVERWRITTEN, 0)
@@ -1357,7 +1359,7 @@ pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
     let at = root_at(ROOT_TRACE_STATE)
     let prev = trace_load(at)
     let tag = trace_init_tag()
-    trace_store(at, tag)
+    if (prev & TRACE_OFF_PENDING) != 1 || !trace_claim(at, prev, tag) { return false }
     let g = trace_configure(prev, p, n, min_auto_dur_ns, DEFAULT_HITCH_DUMP_NS)
     if tag != trace_init_tag() {
         trace_store(at, 1)
@@ -2693,6 +2695,18 @@ pub fn blood_trace_intern(name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u
 @c_fn("blood_trace_next_flow_id")
 pub fn blood_trace_next_flow_id() -> u64 { rt_trace_next_flow_id() }
 
+@c_fn("blood_trace_intern_gen")
+pub fn blood_trace_intern_gen(expected_gen: u64, name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u64) -> u32 {
+    let name = rt_str_from_parts(name_ptr, name_len, STR_CAP_BORROWED)
+    let cat = rt_str_from_parts(cat_ptr, cat_len, STR_CAP_BORROWED)
+    rt_trace_intern_site_gen(expected_gen, name, cat)
+}
+
+@c_fn("blood_trace_next_flow_id_gen")
+pub fn blood_trace_next_flow_id_gen(expected_gen: u64) -> u64 {
+    rt_trace_next_flow_id_gen(expected_gen)
+}
+
 @c_fn("blood_trace_begin")
 pub fn blood_trace_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
     rt_trace_manual_begin(site_id, flow_id, arg0, arg1, flags)
@@ -2706,6 +2720,21 @@ pub fn blood_trace_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg
 @c_fn("blood_trace_event")
 pub fn blood_trace_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
     rt_trace_manual_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_begin_gen")
+pub fn blood_trace_begin_gen(expected_gen: u64, site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    rt_trace_manual_begin_gen(expected_gen, site_id, flow_id, arg0, arg1, flags)
+}
+
+@c_fn("blood_trace_end_gen")
+pub fn blood_trace_end_gen(expected_gen: u64, site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_end_gen(expected_gen, site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_event_gen")
+pub fn blood_trace_event_gen(expected_gen: u64, site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event_gen(expected_gen, site_id, kind, flow_id, arg0, arg1, flags, arg_meta)
 }
 
 @c_fn("blood_trace_event_at")
@@ -2752,10 +2781,15 @@ priv fn trace_root_c_hooks() {
     let _ = blood_trace_refresh_period_ns()
     let _ = blood_trace_generation()
     let _ = blood_trace_intern(0, 0, 0, 0)
+    let _ = blood_trace_intern_gen(0, 0, 0, 0, 0)
     let _ = blood_trace_next_flow_id()
+    let _ = blood_trace_next_flow_id_gen(0)
     let _ = blood_trace_begin(0u32, 0, 0, 0, 0u8)
+    let _ = blood_trace_begin_gen(0, 0u32, 0, 0, 0, 0u8)
     blood_trace_end(0u32, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_end_gen(0, 0u32, 0, 0, 0, 0, 0u8, 0)
     blood_trace_event(0u32, 0u8, 0, 0, 0, 0u8, 0)
+    blood_trace_event_gen(0, 0u32, 0u8, 0, 0, 0, 0u8, 0)
     blood_trace_event_at(0u32, 0u8, 0, 0, 0, 0, 0u8, 0)
     blood_trace_interval(0u32, 0, 0, 0, 0, 0, 0u8, 0)
     blood_trace_event_at_gen(0, 0u32, 0u8, 0, 0, 0, 0, 0u8, 0)

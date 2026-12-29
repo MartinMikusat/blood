@@ -295,27 +295,53 @@ priv fn push_rewritten_entry_phi(mut out: str, line: view str) {
     out.push(line[at..line.len()])
 }
 
-/// ENTRY_ANCHOR and the typed stack cells precede this body. Splitting the
-/// prologue moves all outgoing edges of entry_alloca to __tr_body.
+/// Whether `line` is an `alloca` of constant size. A runtime element count reads `iN %n`, so its
+/// `%` follows a digit and a space; the `%` of a named type (`%S`, `[4 x %S]`, `{ i64, %S }`)
+/// never does.
+priv fn is_static_alloca(line: view str) -> bool {
+    let at = try { line.find_from(" = alloca ", 0u64)? } catch { NotFound {} => return false }
+    for i in at + 10u64..line.len() {
+        if line.byte(i) != 37u8 || line.byte(i - 1u64) != 32u8 { continue }
+        let before = line.byte(i - 2u64)
+        if before >= 48u8 && before <= 57u8 { return false }
+    }
+    true
+}
+
+/// Whether `line` ends the entry block: its terminator or the next block's label.
+priv fn ends_entry_block(line: view str) -> bool {
+    if line.len() == 0 { return false }
+    if line.byte(0u64) != 32u8 { return line.byte(0u64) == 125u8 || line.ends_with(":") }
+    line.starts_with("  br ") || line.starts_with("  ret ") || line.starts_with("  switch ") || line.starts_with("  unreachable") || line.starts_with("  indirectbr ")
+}
+
+/// ENTRY_ANCHOR and the typed stack cells precede this body. The guard splits the entry block, so
+/// its static allocas are written first: LLVM treats an alloca outside the entry block as dynamic,
+/// which disables SROA and mem2reg. The split moves all outgoing edges of entry_alloca to __tr_body.
 priv fn insert_trace_guards(body: str, sym: str, cold: u64) -> str {
     let out = ""
+    let entry_end = 0u64
+    while entry_end < body.len() {
+        let end = try { body.find_from("\n", entry_end)? } catch { NotFound {} => body.len() }
+        let line = body[entry_end..end]
+        if ends_entry_block(line) { break }
+        if is_static_alloca(line) { out.push(line); out.push("\n") }
+        entry_end = end + 1
+    }
+    let desc = trace_descriptor_symbol(sym)
+    out.push("  %__tr_s = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
+    out.push("  %__tr_off = and i64 %__tr_s, 1\n")
+    out.push("  %__tr_on = icmp eq i64 %__tr_off, 0\n")
+    out.push("  br i1 %__tr_on, label %__tr_en, label %__tr_body, !prof !$cold\n__tr_en:\n")
+    out.push("  call preserve_mostcc void @__blood_trace_enter(ptr $sym, ptr $desc)\n")
+    out.push("  br label %__tr_body\n__tr_body:\n")
     let pos = 0u64
     let exits = 0u64
-    let prologue = true
     while pos < body.len() {
         let end = try { body.find_from("\n", pos)? } catch { NotFound {} => body.len() }
         let line = body[pos..end]
+        if pos < entry_end && is_static_alloca(line) { pos = end + 1; continue }
         let phi = line.contains(" = phi ")
-        if prologue && !phi && !line.contains(" = alloca ") {
-            prologue = false
-            let desc = trace_descriptor_symbol(sym)
-            out.push("  %__tr_s = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
-            out.push("  %__tr_off = and i64 %__tr_s, 1\n")
-            out.push("  %__tr_on = icmp eq i64 %__tr_off, 0\n")
-            out.push("  br i1 %__tr_on, label %__tr_en, label %__tr_body, !prof !$cold\n__tr_en:\n")
-            out.push("  call preserve_mostcc void @__blood_trace_enter(ptr $sym, ptr $desc)\n")
-            out.push("  br label %__tr_body\n__tr_body:\n")
-        }
         if line.starts_with("  ret ") {
             out.push("  %__tr_es_$exits = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
             out.push("  %__tr_eoff_$exits = and i64 %__tr_es_$exits, 1\n")

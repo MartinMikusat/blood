@@ -442,6 +442,17 @@ static void shell_sync_display_timing(MacShell *s, uint64_t target_ns, uint64_t 
     if (s->metal) ui_metal_set_display_timing(s->metal, target_ns, occluded);
 }
 
+// Pausing/detaching the link must drop the last pre-pause target on both stores, or the
+// screen/occlusion handlers copy it back and the first frame after idle looks seconds late.
+static void clear_display_targets(MacShell *s) {
+    if (!s) return;
+    atomic_store_explicit(&s->display_target_ns, 0uLL, memory_order_relaxed);
+    if (s->metal) {
+        uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
+        ui_metal_set_display_timing(s->metal, 0uLL, occluded);
+    }
+}
+
 static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
     // Keep EV_TICK and EV_RESIZE non-decreasing against a prior CADisplayLink targetTimestamp so
     // async wake frames (on_icon_ready same-size EV_RESIZE / on_shader_ready EV_TICK) neither
@@ -979,6 +990,9 @@ static void set_display_link_active(MacShell *s, bool active) {
         } else if (!active && s->link_running) {
             s->link_running = false;
             dl.paused = YES;
+            clear_display_targets(s);
+        } else if (!active) {
+            clear_display_targets(s);
         }
     }
 }
@@ -2442,6 +2456,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
     if (s->display_link) {
+        clear_display_targets(s);
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
             dl.paused = YES;
