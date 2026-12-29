@@ -728,3 +728,64 @@ test "drive build: BLOOD_TRACE_CAT filters manual spans and BLOOD_TRACE_MAX_RATE
         assert rate.loss.suppressed > 0u64
     }
 }
+
+// Live `.btrm` writer: a 50 ms span against a 1 µs deadline is a genuine hitch, and the
+// trailing sleep keeps the writer alive long enough for `--watch` to attach mid-flight.
+priv const TI_WATCH_APP_SRC: str = """
+namespace app;
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live } {
+        std.time.sleep(std.time.millis(100i64))
+        let sp = std.perf.trace.Span.begin_deadline("watch.frame", "ui", 1_000u64)
+        std.time.sleep(std.time.millis(50i64))
+        std.perf.trace.Span.end(move sp)
+        std.time.sleep(std.time.millis(500i64))
+    }
+    0u8
+}
+"""
+
+@timeout(secs: 120)
+test "profile trace-file --watch --json streams live .btrm events on stderr and single-doc JSON on stdout" {
+    provide { std.os.Libc, std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        // The test runner has no CLI of its own; `BLOOD_DEV_TEST_HOST` names the real
+        // `blood` binary, and its absence (cacheable tiers) skips this live test.
+        let blood_exe = std.sys.Env.var("BLOOD_DEV_TEST_HOST") ?? ""
+        if blood_exe == "" || !std.sys.Fs.exists(blood_exe)? { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        ti_stage_app(dir, mounted, TI_WATCH_APP_SRC)?
+        let exe = "$dir/watch-traced"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: true }, mut lib, id)?
+        let trace_path = "$dir/watch.btrm"
+        let child_cmd = std.sys.command(exe)
+        child_cmd.env = .Some(["BLOOD_TRACE_OUT=$trace_path"])
+        let child = std.sys.spawn_io(child_cmd, std.sys.SpawnOptions.piped())?
+        let child_pid = child.pid()
+        let watch_cmd = std.sys.argv_command([blood_exe, "profile", "--trace-file", trace_path, "--watch", "--json"])
+        let watched_res = try {
+            let watcher = std.sys.spawn_io(watch_cmd, std.sys.SpawnOptions.piped())?
+            watcher.close()?
+        }
+        let child_out = child.close()?
+        let watched = watched_res?
+        if blood.drive_core.exit_code(watched.status) != 0 { std.os.eprint(watched.stderr)? }
+        assert blood.drive_core.exit_code(watched.status) == 0
+        assert child_out.status == std.sys.Exit.Code { code: 0u8 }
+        assert watched.stderr.contains("\"event\":\"attach\"")
+        assert watched.stderr.contains("\"pid\":${child_pid}")
+        assert watched.stdout.starts_with("{\"schema_version\":1,")
+        let out_bytes = std.bytes.of_str(watched.stdout)
+        let newlines = 0u64
+        for i in 0..out_bytes.len() {
+            if out_bytes[i] == 10u8 { newlines += 1u64 }
+        }
+        assert newlines == 1u64
+        assert watched.stdout.contains("\"hitches\":[")
+        assert watched.stdout.contains("watch.frame")
+        assert watched.stdout.contains("\"pid\":${child_pid}")
+    }
+}

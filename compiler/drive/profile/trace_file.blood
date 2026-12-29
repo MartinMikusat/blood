@@ -1053,11 +1053,12 @@ priv fn trace_hitch_culprits(
 
 priv fn trace_collect_hitches(
     mut out: Vec<TraceHitch>, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>,
-    records: Vec<TraceRecord>, filter: str, is_auto: bool,
+    records: Vec<TraceRecord>, filter: str, is_auto: bool, skip_freezes: bool = false,
 ) {
     for rec in records.view_of() {
         if rec.flags & std.rt.TRACE_FLAG_HITCH == 0u8 { continue }
-        let (name, _cat) = trace_record_name(sites, catalog, rec)
+        let (name, cat) = trace_record_name(sites, catalog, rec)
+        if skip_freezes && !is_auto && trace_is_watchdog_freeze(rec, name, cat) { continue }
         if !trace_name_matches(name, filter) { continue }
         out.push(TraceHitch { name, tid: rec.tid, start_ns: rec.start_ns, dur_ns: rec.dur_ns, flags: rec.flags, depth: rec.depth, seq: rec.seq, ring_idx: rec.ring_idx, is_auto, culprits: [] })
     }
@@ -2513,7 +2514,7 @@ priv fn trace_watch_newest_hitch(data: TraceFileData, filter: str, mut seqs: Vec
     let sites = trace_site_lookup(data)
     let catalog = trace_catalog_lookup(data)
     let all: Vec<TraceHitch> = []
-    trace_collect_hitches(mut all, sites, catalog, data.manual_records, filter, false)
+    trace_collect_hitches(mut all, sites, catalog, data.manual_records, filter, false, true)
     trace_collect_hitches(mut all, sites, catalog, data.auto_records, filter, true)
     let best: Option<u64> = .None
     let best_end = 0u64
@@ -2521,7 +2522,6 @@ priv fn trace_watch_newest_hitch(data: TraceFileData, filter: str, mut seqs: Vec
     let spans = 0u64
     let before = seqs.clone()
     for i in 0..all.len() {
-        if all[i].name == "watchdog.freeze" { continue }
         spans += 1u64
         let end = trace_add_sat(all[i].start_ns, all[i].dur_ns)
         let fresh = trace_watch_unseen(before, all[i].ring_idx, all[i].tid, all[i].seq)
@@ -2635,6 +2635,19 @@ pub fn trace_watch_step(prev: TraceWatchState, data: TraceFileData, filter: str,
     (next, .Some(out))
 }
 
+priv fn trace_proc_status_is_zombie(raw: [u8]) -> bool {
+    let needle = b"\nState:\tZ"
+    if raw.len < needle.len { return false }
+    for i in 0..(raw.len - needle.len + 1u64) {
+        for j in 0..needle.len {
+            if raw[i + j] != needle[j] { break }
+        } else {
+            return true
+        }
+    }
+    false
+}
+
 /// Whether `pid` is still running. Always `false` off POSIX, so `--watch` finishes after one read.
 /// Rejects 0 and values past `i32.MAX`, which `kill(2)` would treat as process groups.
 priv fn trace_pid_alive(pid: u64) -> bool {
@@ -2642,20 +2655,30 @@ priv fn trace_pid_alive(pid: u64) -> bool {
     let exists = provide { std.sys.SystemProcess } {
         try { std.sys.Process.kill(pid, 0)?; true } catch { std.os.Errno { code } => code == std.os.EPERM }
     }
-    if !exists || std.os.target_os() != 0u8 { return exists }
+    if !exists { return false }
+    if std.os.target_os() == 1u8 { return !std.rt.rt_trace_pid_is_zombie(pid.to_i32()) }
+    if std.os.target_os() != 0u8 { return true }
     // On Linux, kill(2) also succeeds for a zombie its parent has not reaped.
-    let status: str = provide { std.sys.SystemFs } { std.sys.Fs.read_text("/proc/$pid/status") ?? "" }
-    !status.contains("\nState:\tZ")
+    // Scan raw bytes so a non-UTF-8 `Name:` line never hides `State:\tZ`.
+    let raw: Vec<u8> = provide { std.sys.SystemFs } { (try std.sys.Fs.read("/proc/$pid/status")).ok() ?? [] }
+    !trace_proc_status_is_zombie(raw.view_of())
 }
 
 priv fn trace_watch_sleep(ms: i64) {
     provide { std.sys.Clock.Live } { std.sys.Clock.sleep(std.time.millis(ms)) }
 }
 
-/// Advance the state and send any update to stderr. Stdout carries only the final summary.
+/// Advance the state and send any update to stderr without `SIGPIPE`. Stdout carries only the final summary.
 priv fn trace_watch_emit(state: TraceWatchState, data: TraceFileData, filter: str, fmt: blood.diag.RenderFormat) -> TraceWatchState {
     let (next, line) = trace_watch_step(state, data, filter, fmt)
-    if line is .Some(text) { provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(text) } }
+    if line is .Some(text) {
+        // Ignore stderr write errors (for example a closed pipe) so stdout still emits the final summary.
+        provide { std.sys.SystemStdio } {
+            match (try std.sys.Stdio.write_err_bytes_no_sigpipe("$text\n")) {
+                .Ok(_) | .Err(_) => {}
+            }
+        }
+    }
     next
 }
 
