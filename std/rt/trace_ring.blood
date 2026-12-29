@@ -427,16 +427,44 @@ priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
 }
 
 /// Rewrite the `n`-byte `<stem>.btrm` in `TG_PATH` to `<stem>.<pid>.btrm` when another live
-/// process owns it, such as a parent whose environment this process inherited.
+/// process owns it, such as a parent whose environment this process inherited. The new name
+/// is formatted in a stack scratch buffer first, so a path near 4096 bytes never leaves
+/// `TG_PATH` truncated or unterminated; it is copied back only when it fits whole.
 priv fn trace_live_dest(g: u64, n: u64) -> bool {
     let pid = rt_load_u64(g, TG_PID)
     if !trace_live_foreign(g + TG_PATH, pid) { return true }
-    let path = ProfWriter { fd: -1, base: g + TG_PATH, cap: 4096, pos: n - 5, total: n - 5, ok: true }
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    rt_memcpy(base, 0, g + TG_PATH, 0, n - 5)
+    let path = ProfWriter { fd: -1, base, cap: 4096, pos: n - 5, total: n - 5, ok: true }
     prof_w_byte(mut path, '.')
     prof_w_u64(mut path, pid)
     prof_w_str(mut path, ".btrm")
     prof_w_byte(mut path, 0)
-    path.ok
+    if !path.ok { return false }
+    let dest_len = path.pos - 1
+    rt_memcpy(g + TG_PATH, 0, base, 0, path.pos)
+    // One allocation-free line on stderr names the capture actually written.
+    let notice = ProfWriter { fd: -1, base, cap: 4096, pos: 0, total: 0, ok: true }
+    prof_w_str(mut notice, "blood: trace: live capture exists, writing ")
+    let i = 0u64
+    while i < dest_len && notice.ok {
+        prof_w_byte(mut notice, rt_load_u8(g + TG_PATH, i))
+        i = i + 1
+    }
+    prof_w_byte(mut notice, 10u8)
+    if notice.ok {
+        let off = 0u64
+        while off < notice.pos {
+            let m = rt_write_fd(2, base + off, notice.pos - off)
+            if m > 0 {
+                off = off + m.to_u64()
+            } else if m == 0 || rt_posix_errno(0) != std.os.EINTR {
+                break
+            }
+        }
+    }
+    true
 }
 
 /// Write every byte of the file. A sparse file would raise `SIGBUS` on a full disk when a
@@ -873,6 +901,10 @@ priv fn trace_register(g: u64) -> u64 {
         // in between then counts them twice instead of losing them.
         if live != 0 { trace_live_sync(g, live) }
         zero_bytes(t, TT_STATS)
+    } else if live != 0 {
+        // A fresh slot also publishes the current losses, so a live reader does not wait
+        // for a later recycle to see counts retired by threads that already exited.
+        trace_live_sync(g, live)
     }
     let tid = pool_tid()
     std.rt.atomic_store_at<u64>(t + TT_OWNER, g, .Release)
