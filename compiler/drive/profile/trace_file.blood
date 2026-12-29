@@ -818,6 +818,38 @@ priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
     move self_ns
 }
 
+// Rightmost index j < limit with leaf value >= target, in O(log N).
+priv fn seg_rightmost_ge(tree: Vec<u64>, size: u64, limit: u64, target: u64) -> Option<u64> {
+    if limit == 0u64 || size == 0u64 { return .None }
+    let node = 0u64
+    if limit == size {
+        if tree[1] < target { return .None }
+        node = 1u64
+    } else {
+        let pos = size + limit
+        let found = false
+        while pos > 1u64 && !found {
+            if (pos & 1u64) == 1u64 && tree[pos - 1u64] >= target {
+                node = pos - 1u64
+                found = true
+            } else {
+                pos = pos >> 1u64
+            }
+        }
+        if !found { return .None }
+    }
+    let cur = node
+    while cur < size {
+        let right = cur * 2u64 + 1u64
+        if tree[right] >= target {
+            cur = right
+        } else {
+            cur = cur * 2u64
+        }
+    }
+    .Some(cur - size)
+}
+
 // Manual spans have no reliable depth. Visit enclosing spans first, even
 // when children were committed earlier or share their parent's start time.
 priv fn trace_manual_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u64>) {
@@ -832,38 +864,54 @@ priv fn trace_manual_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u
     order.sort_by_key(|i: u64| -> u64 { records[i].ring_idx })
     let union_hi: Vec<u64> = Vec.filled(records.len(), 0u64)
     let child_covered: Vec<u64> = Vec.filled(records.len(), 0u64)
-    let stack: Vec<u64> = Vec.with_capacity(256u64)
-    for i in order {
-        let start = records[i].start_ns
-        let dur = records[i].dur_ns
-        let end = trace_add_sat(start, dur)
-        while !stack.is_empty() {
-            let top = stack[stack.len() - 1u64]
-            if records[top].ring_idx != records[i].ring_idx || records[top].tid != records[i].tid {
-                stack.clear()
-                break
-            }
-            if trace_add_sat(records[top].start_ns, records[top].dur_ns) > start { break }
-            stack.truncate(stack.len() - 1u64)
+    let gstart = 0u64
+    while gstart < order.len() {
+        let first = order[gstart]
+        let ring = records[first].ring_idx
+        let tid = records[first].tid
+        let gend = gstart + 1u64
+        while gend < order.len() && records[order[gend]].ring_idx == ring && records[order[gend]].tid == tid {
+            gend += 1u64
         }
-        // Crossing spans can still enclose later children. Keep them open.
-        let depth = stack.len()
-        while depth > 0u64 {
-            depth -= 1u64
-            let p = stack[depth]
-            if trace_add_sat(records[p].start_ns, records[p].dur_ns) < end { continue }
-            parents[i] = .Some(p)
-            // Direct children arrive in start order. Charge only the uncovered suffix.
-            if start >= union_hi[p] {
-                child_covered[p] = trace_add_sat(child_covered[p], dur)
-                union_hi[p] = end
-            } else if end > union_hi[p] {
-                child_covered[p] = trace_add_sat(child_covered[p], end - union_hi[p])
-                union_hi[p] = end
+        let group_len = gend - gstart
+        let size = 1u64
+        while size < group_len { size = size << 1u64 }
+        let tree: Vec<u64> = Vec.filled(size * 2u64, 0u64)
+        for k in gstart..gend {
+            let i = order[k]
+            let start = records[i].start_ns
+            let dur = records[i].dur_ns
+            let end = trace_add_sat(start, dur)
+            // Crossing spans can still enclose later children. Keep them open.
+            let has_target = dur > 0u64 || start < std.u64.MAX
+            let target = if dur > 0u64 { end } else if has_target { start + 1u64 } else { 0u64 }
+            if has_target {
+                if seg_rightmost_ge(tree, size, k - gstart, target) is .Some(j) {
+                    let p = order[gstart + j]
+                    parents[i] = .Some(p)
+                    // Direct children arrive in start order. Charge only the uncovered suffix.
+                    if start >= union_hi[p] {
+                        child_covered[p] = trace_add_sat(child_covered[p], dur)
+                        union_hi[p] = end
+                    } else if end > union_hi[p] {
+                        child_covered[p] = trace_add_sat(child_covered[p], end - union_hi[p])
+                        union_hi[p] = end
+                    }
+                }
             }
-            break
+            if dur > 0u64 {
+                let pos = size + (k - gstart)
+                tree[pos] = end
+                let up = pos >> 1u64
+                while up > 0u64 {
+                    let left = tree[up * 2u64]
+                    let right = tree[up * 2u64 + 1u64]
+                    tree[up] = if left >= right { left } else { right }
+                    up = up >> 1u64
+                }
+            }
         }
-        if dur > 0u64 { stack.push(i) }
+        gstart = gend
     }
     for p in order {
         let dur = records[p].dur_ns
@@ -1404,6 +1452,14 @@ priv fn trace_category_stats(stats: Vec<TraceSiteStat>) -> Vec<TraceCategoryStat
     move categories
 }
 
+priv fn trace_dropped_frames(records: Vec<TraceRecord>) -> u64 {
+    let dropped = 0u64
+    for rec in records.view_of() {
+        if !rec.auto && (rec.flags & TRACE_FLAG_DROPPED) != 0u8 { dropped += 1u64 }
+    }
+    dropped
+}
+
 /// Summarize capture loss, inclusive and exclusive spans, hitches and flow latency.
 pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     let stats = trace_aggregate(data, filter)
@@ -1417,6 +1473,8 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     }
     if data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { text.push(" crash=true") }
     if data.header.flags & TRACE_HEADER_FLAG_HITCH != 0u32 { text.push(" hitch_dump=true") }
+    let dropped = trace_dropped_frames(data.manual_records)
+    if dropped > 0u64 { text.push(" dropped_frames=${dropped}") }
     text.push("\n")
     if data.header.flags & TRACE_HEADER_FLAG_CATALOG_TRUNCATED != 0u32 {
         text.push("NOTE: auto catalog truncated at 512 KiB live cap; some auto spans may show raw fn_<id>\n")
@@ -1441,9 +1499,14 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     let categories = trace_category_stats(stats)
     if categories.len() > 1u64 {
         text.push("categories:\n")
+        let has_auto_cat = false
+        for c in categories.view_of() {
+            if c.is_auto { has_auto_cat = true }
+        }
         for i in 0..trace_cap(categories.len(), limit) {
             let c = categories[i]
-            text.push("  ${c.cat} self_ns=${c.self_ns} total_ns=${c.total_ns} count=${c.count}")
+            let label: str = if !c.is_auto && c.cat == "auto" && has_auto_cat { "manual:auto" } else { c.cat }
+            text.push("  ${label} self_ns=${c.self_ns} total_ns=${c.total_ns} count=${c.count}")
             if c.hitch_count != 0u64 { text.push(" hitches=${c.hitch_count}") }
             text.push("\n")
         }
@@ -1559,7 +1622,9 @@ pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
     out.push_u64(data.loss.dropped_sites)
     out.push_str(",\"total\":")
     out.push_u64(trace_loss_total(data.loss))
-    out.push_str("},\"top_spans\":[")
+    out.push_str("},\"dropped_frames\":")
+    out.push_u64(trace_dropped_frames(data.manual_records))
+    out.push_str(",\"top_spans\":[")
     trace_json_sites(mut out, stats, limit)
     out.push_str("],\"top_self\":[")
     trace_json_sites(mut out, trace_top_self(stats), limit)
@@ -1784,7 +1849,8 @@ pub fn trace_ndjson_bytes(data: TraceFileData, filter: str = "") -> std.bytes.By
         let hitch = rec.flags & TRACE_FLAG_HITCH != 0u8
         let gpu = rec.flags & TRACE_FLAG_GPU != 0u8
         let unwound = rec.flags & TRACE_FLAG_UNWOUND != 0u8
-        out.push_str("{\"ph\":${trace_js(ph)},\"cat\":${trace_js(cat)},\"name\":${trace_js(name)},\"ts_ns\":${rec.start_ns},\"dur_ns\":${rec.dur_ns},\"tid\":${rec.tid},\"depth\":${rec.depth},\"flow_id\":${rec.flow_id},\"hitch\":${hitch},\"gpu\":${gpu},\"unwound\":${unwound},\"arg0\":${rec.arg0},\"arg1\":${rec.arg1},\"arg_meta\":${rec.arg_meta},\"file\":${trace_js(file)},\"line\":$line,\"active_name\":${trace_js(active_name)}}\n")
+        let dropped_frame = rec.flags & TRACE_FLAG_DROPPED != 0u8
+        out.push_str("{\"ph\":${trace_js(ph)},\"cat\":${trace_js(cat)},\"name\":${trace_js(name)},\"ts_ns\":${rec.start_ns},\"dur_ns\":${rec.dur_ns},\"tid\":${rec.tid},\"depth\":${rec.depth},\"flow_id\":${rec.flow_id},\"hitch\":${hitch},\"gpu\":${gpu},\"unwound\":${unwound},\"dropped_frame\":${dropped_frame},\"arg0\":${rec.arg0},\"arg1\":${rec.arg1},\"arg_meta\":${rec.arg_meta},\"file\":${trace_js(file)},\"line\":$line,\"active_name\":${trace_js(active_name)}}\n")
     }
     out
 }
@@ -1819,10 +1885,13 @@ priv fn trace_folded_records(
         path.clear()
         let at = i
         let matched = false
-        // Each parent precedes its child in tree order. Keep the innermost 256 frames.
-        for _step in 0..256u64 {
-            path.push(at)
+        let steps = 0u64
+        // Each parent precedes its child in tree order. Keep the innermost 256 frames
+        // for display, but walk all ancestors so filters never miss deep roots.
+        while steps < records.len() {
+            if path.len() < 256u64 { path.push(at) }
             matched = matched || frames[at].1
+            steps += 1u64
             let .Some(parent) = parents[at] else { break }
             at = parent
         }

@@ -3958,7 +3958,10 @@ uint64_t blood_ui_present_frame(
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
-    if (!offscreen_only) set_display_link_active(s, any_active);
+    // Start the link before rendering; pausing it clears the display targets, which would
+    // wipe this frame's presentation deadline before ui_metal_render_frame reads it. The
+    // pause therefore happens after the render below (see !any_active after the call).
+    if (!offscreen_only && any_active) set_display_link_active(s, true);
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -4028,6 +4031,11 @@ uint64_t blood_ui_present_frame(
         side_w,
         frame_flags
     );
+
+    // Pause only now: set_display_link_active(s, false) clears display_target_ns, which the
+    // final frame above still needed for its addPresentedHandler deadline. No early return
+    // exists between the pre-render start and this line, so every path pauses here.
+    if (!offscreen_only && !any_active) set_display_link_active(s, false);
 
     if (!offscreen_only && !s->headless && on_main) {
         @autoreleasepool {

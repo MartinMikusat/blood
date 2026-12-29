@@ -1077,7 +1077,7 @@ test "span across the counter anchor that floors below the minimum is suppressed
         assert trace_load(t + TT_SUPPRESSED) == 1
         assert trace_load(t + TT_AUTO_HW) == 0
         assert trace_load(t + TT_AUTO_DEPTH) == 0
-        assert trace_load(t + TT_IN_FLIGHT) == 0
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
     }
 }
 
@@ -1165,8 +1165,108 @@ test "a stopped capture refuses thread registration without denying the next one
         assert rt_trace_test_enable(path, 0)
         let t = trace_thread(g)
         assert t >= 4096
-        assert trace_load(t + TT_IN_FLIGHT) == 0
-        assert tls_get(TLS_TRACE_GEN) == trace_load(t + TT_REG_GEN)
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
+        assert tls_get(TLS_TRACE_GEN) == (trace_load(t + TT_REG_GEN) >> 1)
+    }
+}
+
+test "flush retries after contention and a failed hitch preserves the prior cooldown" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_retry_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        for name in ["retry.btr", "retry.btrm"] {
+            assert rt_trace_test_enable(std.path.join(td.path(), name), 0)
+            defer rt_trace_test_disable()
+            let g = trace_load(root_at(ROOT_TRACE_STATE))
+            trace_store(g + TG_REGISTRY, 1)
+            let saved = rt_trace_flush_now()
+            let missed = rt_trace_intern_site("contended", "registry")
+            let held = trace_load(g + TG_REGISTRY)
+            trace_store(g + TG_REGISTRY, 0)
+            assert missed == 0 && trace_load(g + TG_DROPPED) == 0
+            assert !saved && held == 1 && trace_load(g + TG_BUSY) == 0
+            assert rt_trace_flush_now()
+
+            rt_trace_test_set_hitch(1, 30_000_000_000)
+            let now = 40_000_000_000u64
+            trace_store(g + TG_LAST_HITCH_DUMP_NS, 7)
+            trace_store(g + TG_BUSY, 1)
+            trace_hitch(g, now, 2, 1)
+            let busy = trace_load(g + TG_BUSY)
+            trace_store(g + TG_BUSY, 0)
+            assert busy == 1 && trace_load(g + TG_HITCH_DUMPS) == 0
+            assert trace_load(g + TG_LAST_HITCH_DUMP_NS) == 7
+            trace_hitch(g, now, 2, 1)
+            assert trace_load(g + TG_HITCH_DUMPS) == 1
+            assert trace_load(g + TG_LAST_HITCH_DUMP_NS) == now
+        }
+    }
+}
+
+test "stale writer cannot pin a reused registration or delay teardown" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_pin_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "pin.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let t = trace_thread(g)
+        let old = tls_get(TLS_TRACE_GEN)
+        assert t >= 4096 && old != 0
+        assert rt_trace_test_enable(path, 0)
+        assert trace_thread(g) == t
+        let current = tls_get(TLS_TRACE_GEN)
+        assert current != old && current != 0
+        tls_set(TLS_TRACE_GEN, old)
+        assert !trace_writer_enter(g, t)
+        assert trace_load(t + TT_REG_GEN) == (current << 1)
+        tls_set(TLS_TRACE_GEN, current)
+        assert trace_writer_enter(g, t)
+        assert !trace_writer_enter(g, t)
+        assert trace_load(t + TT_REG_GEN) == ((current << 1) | 1)
+        trace_writer_leave(t)
+        assert trace_disable()
+        assert trace_load(t + TT_OWNER) == 0
+    }
+}
+
+test "live suppressed spans stay private until publication flush or retirement" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_suppress_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "short.btrm"), 100)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        let site = rt_trace_intern_site("publish", "live")
+        assert site != 0
+        let t = trace_thread(g)
+        assert t >= 4096
+        let slot = rt_load_u64(t, TT_LIVE_SLOT)
+        assert slot != 0
+        for i: u64 in 0..4 {
+            rt_trace_auto_enter(42, 1000 + i * 10)
+            rt_trace_auto_exit(42, 1001 + i * 10)
+            assert trace_load(t + TT_SUPPRESSED) == i + 1
+            assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == i
+            if i == 0 {
+                rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+            } else if i == 1 {
+                assert rt_trace_flush_now()
+            } else if i == 2 {
+                rt_trace_flush_crash()
+            } else {
+                rt_trace_thread_exit()
+            }
+            assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == i + 1
+        }
+        assert trace_load(slot + BTRM_SLOT_ALIVE) == 0
     }
 }
 
@@ -1179,13 +1279,18 @@ test "stopping reclaims nothing while a registration holds the registry" {
         assert rt_trace_test_enable(path, 0)
         defer rt_trace_test_disable()
         let g = trace_load(root_at(ROOT_TRACE_STATE))
-        assert trace_thread(g) >= 4096
+        let t = trace_thread(g)
+        assert t >= 4096
         let count = trace_load(g + TG_COUNT)
         trace_store(g + TG_REGISTRY, 1)
+        trace_tls_dtor(t)
+        rt_trace_thread_exit()
+        let alive = trace_load(t + TT_ALIVE)
         let stopped = trace_disable()
         let held = trace_load(g + TG_REGISTRY)
         trace_store(g + TG_REGISTRY, 0)
         assert !stopped && held == 1
+        assert alive == 1 && tls_get(TLS_TRACE_STATE) == 0
         assert trace_load(g + TG_OFF) == TRACE_OFF_PENDING
         assert trace_load(g + TG_COUNT) == count
         assert trace_load(g + TG_BUSY) == 0
@@ -1210,7 +1315,11 @@ test "a stop that times out stays pending until a restart finishes its teardown"
         // The first round restarts through the public path. The second enters `trace_configure`
         // directly, as a start does when another stop times out after its own `trace_disable`.
         for direct in [false, true] {
-            assert trace_thread(g) >= 4096
+            let t = trace_thread(g)
+            assert t >= 4096
+            let reg = tls_get(TLS_TRACE_GEN)
+            // Model a writer on another thread, unaffected by the stopping thread's exit.
+            trace_clear_tls()
             let site = rt_trace_intern_site("old", "frame")
             assert site != 0
             let entry = g + TG_INDEX + (site.to_u64() - 1) * 8
@@ -1220,10 +1329,17 @@ test "a stop that times out stays pending until a restart finishes its teardown"
             trace_store(g + TG_BUSY, 1)
             let stopped = trace_disable()
             let held = trace_load(g + TG_BUSY)
+            let state = trace_load(root)
+            let off = trace_load(g + TG_OFF)
+            let active = rt_trace_is_active()
+            trace_test_cache_slot(t, reg)
+            let entered = trace_writer_enter(g, t)
+            if entered { trace_writer_leave(t) }
+            trace_clear_tls()
             trace_store(g + TG_BUSY, 0)
             assert !stopped && held == 1
-            assert trace_load(g + TG_OFF) == TRACE_OFF_PENDING
-            let state = trace_load(root)
+            assert off == 0 && !active && !entered
+            assert trace_load(t + TT_REG_GEN) == (reg << 1)
             assert state == (g | TRACE_OFF_PENDING)
             assert trace_is_off(state) && trace_mapping(state) == g
             assert !rt_trace_is_active() && rt_trace_generation() == 0
@@ -1297,21 +1413,24 @@ test "stopping retains a stalled writer until a retry can finish teardown" {
         let t = trace_thread(g)
         assert live != 0 && t >= 4096
         assert trace_writer_enter(g, t)
-        assert trace_load(t + TT_IN_FLIGHT) == 1
+        assert (trace_load(t + TT_REG_GEN) & 1) == 1
         trace_writer_leave(t)
-        assert trace_load(t + TT_IN_FLIGHT) == 0
-        // Enter again and stop the capture before the matching leave.
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
+        // Simulate the stop on a different thread with its own empty TLS.
+        let reg = tls_get(TLS_TRACE_GEN)
         assert trace_writer_enter(g, t)
+        trace_clear_tls()
         assert !trace_disable()
         assert trace_load(root_at(ROOT_TRACE_STATE)) == (g | TRACE_OFF_PENDING)
         assert trace_load(g + TG_OFF) == TRACE_OFF_PENDING
         assert !rt_trace_test_enable(path, 0)
-        assert trace_load(t + TT_IN_FLIGHT) == 1
+        assert (trace_load(t + TT_REG_GEN) & 1) == 1
         assert trace_load(g + TG_LIVE_BASE) == live
         assert trace_load(live) == BTRM_MAGIC
         assert rt_load_u64(t, TT_LIVE_SLOT) != 0
+        trace_test_cache_slot(t, reg)
         trace_writer_leave(t)
-        assert trace_load(t + TT_IN_FLIGHT) == 0
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
         assert trace_disable()
         assert trace_load(root_at(ROOT_TRACE_STATE)) == (g | 1)
         assert trace_load(g + TG_LIVE_BASE) == 0
@@ -1472,7 +1591,7 @@ test "trace ring rejects a cached slot that was retired or reclaimed" {
         let t = tls_get(TLS_TRACE_STATE)
         let reg_gen = tls_get(TLS_TRACE_GEN)
         assert t >= 4096 && reg_gen != 0
-        assert trace_load(t + TT_REG_GEN) == reg_gen
+        assert trace_load(t + TT_REG_GEN) == (reg_gen << 1)
         assert rt_trace_thread_ptr() == t
 
         // Retired, not yet reclaimed.
@@ -1488,7 +1607,7 @@ test "trace ring rejects a cached slot that was retired or reclaimed" {
         let new_gen = trace_inc(g + TG_REG_SEQ)
         assert new_gen != reg_gen
         trace_store(t + TT_TID, pool_tid() ^ 1u64)
-        trace_store(t + TT_REG_GEN, new_gen)
+        trace_store(t + TT_REG_GEN, new_gen << 1)
         trace_store(t + TT_ALIVE, 1)
         trace_tls_dtor(t)
         assert trace_load(t + TT_ALIVE) == 1
@@ -1521,11 +1640,11 @@ test "trace ring rejects a cached slot that was retired or reclaimed" {
         rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 2, 0, TRACE_FLAG_NONE, 0)
         let fresh = tls_get(TLS_TRACE_STATE)
         assert fresh >= 4096 && fresh != t
-        assert tls_get(TLS_TRACE_GEN) == trace_load(fresh + TT_REG_GEN)
+        assert tls_get(TLS_TRACE_GEN) == (trace_load(fresh + TT_REG_GEN) >> 1)
         assert tls_get(TLS_TRACE_GEN) > new_gen
         assert trace_load(fresh + TT_MANUAL_HW) == 1
 
-        assert trace_load(t + TT_REG_GEN) == new_gen
+        assert trace_load(t + TT_REG_GEN) == (new_gen << 1)
         assert trace_load(t + TT_MANUAL_HW) == manual
         assert trace_load(t + TT_AUTO_HW) == automatic
         assert trace_load(t + TT_SUPPRESSED) == suppressed
@@ -2146,16 +2265,16 @@ test "trace global and thread layouts have unique aligned fields" {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }
     }
-    let thread: [u64; 64] = [
+    let thread: [u64; 60] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
         TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
-        TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8, TT_SUPPRESSED_PTR, 8,
+        TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8,
         TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
         TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8, TT_TICK_FREQ, 8,
-        TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16, TT_IN_FLIGHT, 8,
+        TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
     ]
-    trace_test_assert_layout(thread[0..64], TT_BYTES)
+    trace_test_assert_layout(thread[0..60], TT_BYTES)
     assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
     assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_TICK_FREQ
     assert TT_TICK_FREQ == 312 && TT_TICK_FREQ + 8 <= TT_MANUAL_STACK

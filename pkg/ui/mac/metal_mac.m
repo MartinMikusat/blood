@@ -111,19 +111,33 @@ __attribute__((weak, visibility("hidden")))
 void blood_trace_event_gen(uint64_t expected_gen, uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
     (void)expected_gen; (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
 }
-// Site IDs are valid for one capture, so each slot packs the capture generation above the ID.
-// The generation's high half is the PID, so fold it in: a forked child must not reuse cached IDs.
-// A zero `trace_gen` means tracing is off and does no string or intern work.
-static inline uint32_t ui_trace_site_cached(_Atomic uint64_t *slot, uint64_t trace_gen, const char *name, const char *cat) {
+// Site IDs are valid for one capture generation, keyed by the full 64-bit generation (never
+// folded: two generations in one process, e.g. PID 100 captures 100 and 101, must not collide).
+// The writer publishes gen=0, then id, then gen under the per-slot spinlock; readers bracket the
+// id load with two acquire gen loads, so a racing rewrite is detected and never torn. A zero
+// `trace_gen` means tracing is off and does no string or intern work.
+typedef struct {
+    _Atomic uint64_t gen;
+    _Atomic uint32_t id;
+    _Atomic uint32_t lock;
+} UiTraceSiteSlot;
+static inline uint32_t ui_trace_site_cached(UiTraceSiteSlot *slot, uint64_t trace_gen, const char *name, const char *cat) {
     if (trace_gen == 0uLL) return 0u;
-    uint32_t gen32 = (uint32_t)(trace_gen ^ (trace_gen >> 32));
-    if (gen32 == 0u) gen32 = 1u;
-    uint64_t cached = atomic_load_explicit(slot, memory_order_relaxed);
-    if ((uint32_t)(cached >> 32) == gen32 && (uint32_t)cached != 0u) return (uint32_t)cached;
+    uint64_t g1 = atomic_load_explicit(&slot->gen, memory_order_acquire);
+    if (g1 == trace_gen) {
+        uint32_t id = atomic_load_explicit(&slot->id, memory_order_acquire);
+        uint64_t g2 = atomic_load_explicit(&slot->gen, memory_order_acquire);
+        if (g2 == trace_gen && id != 0u) return id;
+    }
     if (!name) return 0u;
     uint32_t id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
                                          (uint64_t)(uintptr_t)(cat ? cat : ""), cat ? (uint64_t)strlen(cat) : 0uLL);
-    if (id != 0u) atomic_store_explicit(slot, ((uint64_t)gen32 << 32) | (uint64_t)id, memory_order_relaxed);
+    if (id == 0u) return 0u;
+    while (atomic_exchange_explicit(&slot->lock, 1u, memory_order_acquire) != 0u) {}
+    atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
+    atomic_store_explicit(&slot->id, id, memory_order_release);
+    atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
+    atomic_store_explicit(&slot->lock, 0u, memory_order_release);
     return id;
 }
 
@@ -6696,12 +6710,12 @@ uint64_t ui_metal_render_frame(
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
         m->frame_direct_upload = false;
-        static _Atomic uint64_t site_frame = 0uLL;
-        static _Atomic uint64_t site_inflight = 0uLL;
-        static _Atomic uint64_t site_next = 0uLL;
-        static _Atomic uint64_t site_encode = 0uLL;
-        static _Atomic uint64_t site_gpu = 0uLL;
-        static _Atomic uint64_t site_present = 0uLL;
+        static UiTraceSiteSlot site_frame;
+        static UiTraceSiteSlot site_inflight;
+        static UiTraceSiteSlot site_next;
+        static UiTraceSiteSlot site_encode;
+        static UiTraceSiteSlot site_gpu;
+        static UiTraceSiteSlot site_present;
         static _Atomic uint64_t counter_frame = 0uLL;
         static _Atomic uint64_t counter_sub = 0uLL;
         uint64_t trace_gen = blood_trace_generation();
