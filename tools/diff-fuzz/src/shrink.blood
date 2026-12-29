@@ -259,6 +259,128 @@ priv enum ShrinkPass {
     BodyStmts,
 }
 
+priv fn is_hex_digit_byte(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn is_refusal_ident_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'
+}
+
+/// Normalizes mangled symbols, hex hashes, and numeric IDs so refusal reasons compare by class.
+pub fn normalize_refusal_class(reason: str) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    let n = reason.len()
+    while i < n {
+        let c = reason.byte(i)
+        if c == '@' && i + 6u64 <= n && reason[i..i + 6u64] == "@blood" {
+            i = i + 1u64
+            while i < n && is_refusal_ident_byte(reason.byte(i)) {
+                i = i + 1u64
+            }
+            out.push("<sym>")
+            continue
+        }
+        if c == '0' && i + 2u64 < n && (reason.byte(i + 1u64) == 'x' || reason.byte(i + 1u64) == 'X') && is_hex_digit_byte(reason.byte(i + 2u64)) {
+            i = i + 2u64
+            while i < n && is_hex_digit_byte(reason.byte(i)) {
+                i = i + 1u64
+            }
+            out.push("<hex>")
+            continue
+        }
+        if is_hex_digit_byte(c) {
+            let end = i
+            let has_alpha = false
+            let has_digit = false
+            while end < n && is_hex_digit_byte(reason.byte(end)) {
+                let b = reason.byte(end)
+                if (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') { has_alpha = true }
+                if b >= '0' && b <= '9' { has_digit = true }
+                end = end + 1u64
+            }
+            if end - i >= 16u64 && has_alpha && has_digit {
+                out.push("<hex>")
+                i = end
+                continue
+            }
+        }
+        if c >= '0' && c <= '9' {
+            while i < n && reason.byte(i) >= '0' && reason.byte(i) <= '9' {
+                i = i + 1u64
+            }
+            out.push("<n>")
+            continue
+        }
+        out.push(reason[i..i + 1u64])
+        i = i + 1u64
+    }
+    out
+}
+
+priv fn mode_refusal_class(runs: [ModeRun], slot: u64, mode: Mode) -> Option<str> {
+    for mr in runs {
+        if mr.mode == mode && mr.outcomes.len() > slot {
+            if mr.outcomes[slot] is .Refused { reason } {
+                return .Some(normalize_refusal_class(reason))
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn witness_refusal_classes(runs: [ModeRun], slot: u64, mode_a: Mode, mode_b: Mode) -> (Option<str>, Option<str>) {
+    (mode_refusal_class(runs, slot, mode_a), mode_refusal_class(runs, slot, mode_b))
+}
+
+priv fn outcome_matches_refusal_class(o: Outcome, expected: Option<str>) -> bool {
+    let .Some(cls) = expected else { return true }
+    if o is .Refused { reason } {
+        return normalize_refusal_class(reason) == cls
+    }
+    false
+}
+
+priv fn witness_mode_matches_refusal_class(runs: [ModeRun], slot: u64, mode: Mode, expected: Option<str>) -> bool {
+    for mr in runs {
+        if mr.mode == mode && mr.outcomes.len() > slot {
+            return outcome_matches_refusal_class(mr.outcomes[slot], expected)
+        }
+    }
+    true
+}
+
+/// Mismatch kind for one specific mode pair, or `""` when that pair agrees
+/// (or either mode/slot is absent). Unlike `slot_mismatch_kind`, an unrelated
+/// disagreeing pair cannot satisfy this check.
+priv fn pair_mismatch_kind(runs: [ModeRun], slot: u64, mode_a: Mode, mode_b: Mode) -> str {
+    let lhs_idx: u64 = runs.len()
+    let rhs_idx: u64 = runs.len()
+    for i in 0u64..runs.len() {
+        if runs[i].mode == mode_a && lhs_idx == runs.len() { lhs_idx = i }
+        if runs[i].mode == mode_b && rhs_idx == runs.len() { rhs_idx = i }
+    }
+    if lhs_idx == runs.len() || rhs_idx == runs.len() { return "" }
+    if mode_run_slot_is_infra(runs[lhs_idx], slot) || mode_run_slot_is_infra(runs[rhs_idx], slot) { return "" }
+    let lhs = runs[lhs_idx].outcomes[slot]
+    let rhs = runs[rhs_idx].outcomes[slot]
+    if outcomes_agree(lhs, rhs) { return "" }
+    "${outcome_tag(lhs)}_vs_${outcome_tag(rhs)}"
+}
+
+priv fn witness_refusal_classes_match(
+    runs: [ModeRun],
+    slot: u64,
+    mode_a: Mode,
+    mode_b: Mode,
+    expected: (Option<str>, Option<str>),
+) -> bool {
+    witness_mode_matches_refusal_class(runs, slot, mode_a, expected.0)
+        && witness_mode_matches_refusal_class(runs, slot, mode_b, expected.1)
+}
+
 priv fn eval_candidate(
     runner: Runner,
     workdir: str,
@@ -266,6 +388,7 @@ priv fn eval_candidate(
     pair: [Mode],
     candidate: str,
     target_kind: str,
+    expected_refusals: (Option<str>, Option<str>),
     check_must_pass: bool,
     mut steps: u64,
 ) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
@@ -277,7 +400,8 @@ priv fn eval_candidate(
     }
     steps = steps + 1u64
     let runs = run_all_modes(runner, workdir, db, pair, 1u64, true)?
-    slot_mismatch_kind(runs.view_of(), 0u64) == target_kind
+    if pair_mismatch_kind(runs.view_of(), 0u64, pair[0u64], pair[1u64]) != target_kind { return false }
+    witness_refusal_classes_match(runs.view_of(), 0u64, pair[0u64], pair[1u64], expected_refusals)
 }
 
 priv fn shrink_pass(
@@ -287,6 +411,7 @@ priv fn shrink_pass(
     pair: [Mode],
     pass: ShrinkPass,
     target_kind: str,
+    expected_refusals: (Option<str>, Option<str>),
     check_must_pass: bool,
     max_steps: u64,
     max_checks: u64,
@@ -313,7 +438,7 @@ priv fn shrink_pass(
             .TopBlocks => render_blocks(lines.view_of(), spans.view_of(), cand_idx.view_of())
             .BodyStmts => render_spans(lines.view_of(), spans.view_of(), cand_idx.view_of())
         }
-        let holds = eval_candidate(runner, workdir, db, pair, cand_src, target_kind, check_must_pass, mut steps)?
+        let holds = eval_candidate(runner, workdir, db, pair, cand_src, target_kind, expected_refusals, check_must_pass, mut steps)?
         if holds {
             best_src = cand_src
         }
@@ -322,10 +447,22 @@ priv fn shrink_pass(
 }
 
 priv fn witness_modes(runs: [ModeRun]) -> [Mode; 2] {
-    let first = runs[0u64].outcomes[0u64]
-    for i in 1u64..runs.len() {
-        if runs[i].outcomes[0u64] != first {
-            return [runs[0u64].mode, runs[i].mode]
+    // Prefer the first disagreeing pair of non-infra runs so an unrelated
+    // Missing/Timeout/parse-error mode never hijacks shrinking of a genuine mismatch.
+    for i in 0u64..runs.len() {
+        if mode_run_slot_is_infra(runs[i], 0u64) { continue }
+        for j in (i + 1u64)..runs.len() {
+            if mode_run_slot_is_infra(runs[j], 0u64) { continue }
+            if !outcomes_agree(runs[i].outcomes[0u64], runs[j].outcomes[0u64]) {
+                return [runs[i].mode, runs[j].mode]
+            }
+        }
+    }
+    for i in 0u64..runs.len() {
+        for j in (i + 1u64)..runs.len() {
+            if !outcomes_agree(runs[i].outcomes[0u64], runs[j].outcomes[0u64]) {
+                return [runs[i].mode, runs[j].mode]
+            }
         }
     }
     [runs[0u64].mode, runs[1u64].mode]
@@ -346,20 +483,23 @@ pub fn shrink_repro(
     let db = std.path.join(scratch, "shrink_db")
     std.sys.Fs.remove_tree(db)?
     let pair = witness_modes(initial_runs.view_of())
+    let expected_refusals = witness_refusal_classes(initial_runs.view_of(), 0u64, pair[0u64], pair[1u64])
     let best_src = initial_src.clone()
     let steps: u64 = 0u64
     let checks: u64 = 0u64
     let max_checks = if max_steps > 1_000_000u64 { 5_000_000u64 } else { max_steps * 5u64 }
     // Shrink case statements first so unused helpers/types become dead for the second pass.
-    shrink_pass(runner, workdir, db, pair, .BodyStmts, target_kind, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
-    shrink_pass(runner, workdir, db, pair, .TopBlocks, target_kind, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
+    shrink_pass(runner, workdir, db, pair, .BodyStmts, target_kind, expected_refusals, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
+    shrink_pass(runner, workdir, db, pair, .TopBlocks, target_kind, expected_refusals, check_must_pass, max_steps, max_checks, mut best_src, mut steps, mut checks)?
     let final_runs = if best_src == initial_src {
         initial_runs
     } else {
         std.sys.Fs.remove_tree(db)?
         write_package(workdir, best_src)?
         let verified = run_all_modes(runner, workdir, db, modes, 1u64, true)?
-        if slot_mismatch_kind(verified.view_of(), 0u64) == target_kind {
+        if pair_mismatch_kind(verified.view_of(), 0u64, pair[0u64], pair[1u64]) == target_kind
+            && witness_refusal_classes_match(verified.view_of(), 0u64, pair[0u64], pair[1u64], expected_refusals)
+        {
             verified
         } else {
             best_src = initial_src.clone()

@@ -4,7 +4,7 @@ Self-hosting programming language written in Blood (native host bindings where n
 
 ## Route
 
-Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.md), and [docs/invariants.md](docs/invariants.md) before editing or opening a PR.
+Work directly on `main`. Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.md), and [docs/invariants.md](docs/invariants.md) before editing.
 
 - **Write Blood (syntax, idioms, CLI, stdlib & `pkg/`):** [skills/blood/SKILL.md](skills/blood/SKILL.md)
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
@@ -21,7 +21,7 @@ Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.
 
 ## Workflow
 
-Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; piped output is compact). Run the finish gate once at the end:
+Iterate with `blood test` (auto-syncs default branch unless `--read-only-store`; piped output is compact). Run the finish gate once:
 
 ```sh
 blood load --stage-only .                             # once; store is in the user cache (--db / $BLOOD_DB)

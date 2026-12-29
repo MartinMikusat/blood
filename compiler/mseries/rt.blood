@@ -1,0 +1,202 @@
+// Role: Supply the Stage 0 Darwin entry point, runtime helpers and storage.
+// Wiring: The native linker combines this bundle with emitted MIR functions.
+namespace blood.mseries
+
+/// Runtime objects and libSystem bindings for a native executable.
+pub struct RuntimeBundle {
+    pub funcs: Vec<MachoFunc>,
+    pub data: Vec<MachoData>,
+    pub bss: Vec<MachoBss>,
+    pub tlvs: Vec<MachoTlv>,
+    pub imports: Vec<MachoImport>,
+}
+
+/// Line written for a kind outside `compiler.trap_names()`.
+priv const TRAP_TEXT: str = "blood trap\n"
+
+/// Bytes per `__blood_trap_text` record: a length byte, the line, then zero padding.
+priv const TRAP_RECORD: u64 = 48
+
+/// Trap lines indexed by the `std.rt.TRAP_*` code. Record 0 is the unnamed fallback.
+priv fn trap_table() -> Vec<u8> fails { A64Error } {
+    let lines: Vec<str> = [TRAP_TEXT.clone()]
+    for name in compiler.trap_names() { lines.push("blood trap: $name\n") }
+    let out: Vec<u8> = Vec.with_capacity(lines.len() * TRAP_RECORD)
+    for line in lines {
+        if line.len() >= TRAP_RECORD { fail A64Error { msg: "Trap name exceeds its table record" } }
+        let end = out.len() + TRAP_RECORD
+        out.push(line.len().to_u8())
+        for byte in std.bytes.of_str(line) { out.push(byte) }
+        while out.len() < end { out.push(0u8) }
+    }
+    out
+}
+
+priv fn store_argument(mut b: A64Buf, r: Gpr, name: str) {
+    emit_address(mut b, .X16, name)
+    a64_str_x_imm(mut b, r, .X16, 0)
+}
+
+priv fn runtime_main(entry: str, ret_u8: bool) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_uxtw_x(mut b, .X0, .X0)
+    store_argument(mut b, .X0, "__blood_argc")
+    store_argument(mut b, .X1, "__blood_argv")
+    store_argument(mut b, .X2, "__blood_environ")
+    emit_address(mut b, .X16, "__blood_rt_state_buf")
+    a64_str_x_imm(mut b, .X0, .X16, 72)
+    a64_str_x_imm(mut b, .X1, .X16, 80)
+    a64_str_x_imm(mut b, .X2, .X16, 128)
+    emit_address(mut b, .X16, "__blood_arena_cap")
+    a64_mov_u64(mut b, .X17, MS_ARENA_SLAB)
+    a64_str_x_imm(mut b, .X17, .X16, 0)
+    a64_bl_sym(mut b, entry, 0)
+    if ret_u8 { a64_uxtb_x(mut b, .X0, .X0) }
+    else { a64_mov_u64(mut b, .X0, 0) }
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "main", true)?
+}
+
+/// `__blood_rt_trap(kind, site)`: `kind` is a one-based `std.rt.TRAP_*` code, as in the LLVM runtime.
+priv fn runtime_trap() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let known = a64_label(mut b)
+    // Clear only the fatal bit so a stray wide value stays out of range.
+    if !a64_and_imm_x(mut b, .X9, .X0, std.u64.MAX ^ std.rt.TRAP_FLAG_FATAL.to_u64()) {
+        fail A64Error { msg: "Cannot encode trap kind mask" }
+    }
+    a64_cmp_imm_x(mut b, .X9, compiler.trap_names().len().to_u32())
+    a64_b_cond(mut b, .Ls, known)
+    a64_mov_u64(mut b, .X9, 0)
+    a64_bind(mut b, known)?
+    // Scale by the 48-byte record: kind * 3, then * 16.
+    a64_add_shifted_x(mut b, .X9, .X9, .X9, 0, 1)
+    emit_address(mut b, .X1, "__blood_trap_text")
+    a64_add_shifted_x(mut b, .X1, .X1, .X9, 0, 4)
+    a64_ldrb_imm(mut b, .X2, .X1, 0)
+    a64_add_imm_x(mut b, .X1, .X1, 1)
+    a64_mov_u64(mut b, .X0, 2)
+    a64_bl_sym(mut b, "write", 0)
+    a64_mov_u64(mut b, .X0, 101)
+    a64_bl_sym(mut b, "_exit", 0)
+    a64_brk(mut b, 1)
+    finish_func(move b, "__blood_rt_trap", false)?
+}
+
+priv fn runtime_write_err() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_mov_x(mut b, .X2, .X1)
+    a64_mov_x(mut b, .X1, .X0)
+    a64_mov_u64(mut b, .X0, 2)
+    // Tail call so write returns directly to the caller.
+    a64_b_sym(mut b, "write", 0)
+    finish_func(move b, "__blood_rt_write_err", false)?
+}
+
+/// Resolve the current thread's state into X0. Callers preserve LR and live arguments.
+priv fn emit_state_tls(mut b: A64Buf) {
+    a64_tlv_adrp_sym(mut b, .X0, "__blood_rt_state_tls", 0)
+    a64_add_pageoff_sym(mut b, .X0, .X0, "__blood_rt_state_tls", 0)
+    a64_ldr_x_imm(mut b, .X16, .X0, 0)
+    a64_blr(mut b, .X16)
+}
+
+priv fn runtime_state(store: bool) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    if !a64_and_imm_x(mut b, .X0, .X0, 31) {
+        fail A64Error { msg: "Cannot encode runtime state mask" }
+    }
+    let capacity = a64_label(mut b)
+    let arguments = a64_label(mut b)
+    let shared_access = a64_label(mut b)
+    let local_state = a64_label(mut b)
+    a64_cmp_imm_x(mut b, .X0, 2)
+    a64_b_cond(mut b, .Eq, capacity)
+    a64_cmp_imm_x(mut b, .X0, 9)
+    a64_b_cond(mut b, .Eq, arguments)
+    a64_cmp_imm_x(mut b, .X0, 10)
+    a64_b_cond(mut b, .Eq, arguments)
+    a64_cmp_imm_x(mut b, .X0, 16)
+    a64_b_cond(mut b, .Ne, local_state)
+    a64_bind(mut b, arguments)?
+    emit_address(mut b, .X16, "__blood_rt_state_buf")
+    a64_add_shifted_x(mut b, .X16, .X16, .X0, 0, 3)
+    a64_b(mut b, shared_access)
+    a64_bind(mut b, capacity)?
+    emit_address(mut b, .X16, "__blood_arena_cap")
+    a64_bind(mut b, shared_access)?
+    if store { a64_str_x_imm(mut b, .X1, .X16, 0) }
+    else { a64_ldr_x_imm(mut b, .X0, .X16, 0) }
+    a64_ret(mut b)
+
+    a64_bind(mut b, local_state)?
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -32)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x(mut b, .X19, .X20, .Sp, 16)
+    a64_mov_x(mut b, .X19, .X0)
+    if store { a64_mov_x(mut b, .X20, .X1) }
+    emit_state_tls(mut b)
+    a64_add_shifted_x(mut b, .X16, .X0, .X19, 0, 3)
+    if !store { a64_ldr_x_imm(mut b, .X0, .X16, 0) }
+    // Complement both deadlines so zero-filled TLS starts unlimited on every thread.
+    let invert = a64_label(mut b)
+    let ready = a64_label(mut b)
+    a64_cmp_imm_x(mut b, .X19, 5)
+    a64_b_cond(mut b, .Eq, invert)
+    a64_cmp_imm_x(mut b, .X19, 15)
+    a64_b_cond(mut b, .Ne, ready)
+    a64_bind(mut b, invert)?
+    let value: Gpr = if store { .X20 } else { .X0 }
+    a64_mvn_x(mut b, value, value)
+    a64_bind(mut b, ready)?
+    if store { a64_str_x_imm(mut b, .X20, .X16, 0) }
+    a64_ldp_x(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 32)
+    a64_ret(mut b)
+    let name = if store { "__blood_rt_state_set" } else { "__blood_rt_state_get" }
+    finish_func(move b, name, false)?
+}
+
+/// Construct the runtime for an entry function returning either u8 or unit.
+pub fn mseries_runtime_stubs(entry_blood_sym: str, ret_u8: bool) -> RuntimeBundle fails { A64Error } {
+    let blame = a64_new()
+    a64_ret(mut blame)
+    let funcs: Vec<MachoFunc> = [
+        runtime_main(entry_blood_sym, ret_u8)?,
+        runtime_trap()?,
+        runtime_write_err()?,
+        finish_func(move blame, "__blood_blame", false)?,
+        runtime_state(false)?,
+        runtime_state(true)?,
+    ]
+    let data: Vec<MachoData> = [MachoData {
+        name: "__blood_trap_text", bytes: trap_table()?, align: 1, writable: false,
+    }]
+    let bss: Vec<MachoBss> = [
+        MachoBss { name: "__blood_buf_empty", size: 64, align: 64 },
+        MachoBss { name: "__blood_rt_state_buf", size: 256, align: 8 },
+        MachoBss { name: "__blood_rt_root", size: 1024, align: 64 },
+    ]
+    for name in [
+        "__blood_argc", "__blood_argv", "__blood_environ",
+        "__blood_arena_cap", "__blood_in_trap",
+    ] {
+        bss.push(MachoBss { name: name.clone(), size: 8, align: 8 })
+    }
+    let tlvs: Vec<MachoTlv> = [
+        MachoTlv { name: "__blood_rt_tls", size: 512, align: 64 },
+        MachoTlv { name: "__blood_rt_state_tls", size: 256, align: 64 },
+    ]
+    let imports: Vec<MachoImport> = []
+    for name in [
+        "_exit", "write", "malloc", "free", "realloc", "calloc", "memcpy", "memmove",
+        "memcmp", "memset", "___chkstk_darwin", "clock_gettime", "mach_absolute_time",
+        "dprintf", "read", "open", "close", "mmap", "munmap", "abort", "getenv", "___error",
+    ] {
+        imports.push(MachoImport { dylib_index: 1, name: name.clone() })
+    }
+    RuntimeBundle { funcs: funcs, data: data, bss: bss, tlvs: tlvs, imports: imports }
+}

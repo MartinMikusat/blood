@@ -1,0 +1,1206 @@
+/// Verified Semantic-SSA optimization passes: constant folding, copy propagation, and
+/// dead-code elimination. `ssa_optimize` always lowers semantic ops first, so no
+/// `BoundsCheck`/`Checked*` style op survives it. `ssa_optimize_pre_inline` runs the
+/// same proving/folding/DCE round *without* lowering, so checks stay abstract until
+/// post-inline bounds proving has had its chance to elide them.
+namespace blood.mseries
+
+@overflow(wrap)
+priv fn opt_wadd(a: u64, b: u64) -> u64 { a + b }
+
+@overflow(wrap)
+priv fn opt_wsub(a: u64, b: u64) -> u64 { a - b }
+
+@overflow(wrap)
+priv fn opt_wmul(a: u64, b: u64) -> u64 { a * b }
+
+@overflow(wrap)
+priv fn opt_wshl(a: u64, b: u64) -> u64 { a << b }
+
+@overflow(wrap)
+priv fn opt_wneg(a: u64) -> u64 { 0 - a }
+
+/// Whether `a < b` reading both as signed two's-complement values.
+priv fn opt_slt(a: u64, b: u64) -> bool {
+    let sa = (a >> 63) == 1
+    let sb = (b >> 63) == 1
+    if sa != sb { return sa }
+    a < b
+}
+
+priv fn opt_shr_s(a: u64, r: u64) -> u64 {
+    if r == 0 { return a }
+    if (a & 0x8000_0000_0000_0000) == 0 {
+        a >> r
+    } else {
+        (a >> r) | (std.u64.MAX << (64 - r))
+    }
+}
+
+/// Canonical 64-bit register image of `v` in an integer type of `bits` bits.
+priv fn opt_int_canon(v: u64, bits: u64, signed: bool) -> u64 {
+    if bits >= 64 { return v }
+    let m = (1u64 << bits) - 1
+    let low = v & m
+    if signed && low > (m >> 1) { low | (std.u64.MAX ^ m) } else { low }
+}
+
+/// Whether `ty` is an integer-like scalar whose ops fold bit-accurately.
+priv fn opt_fold_is_int(ty: SsaTy) -> bool {
+    ssa_ty_is_int(ty) || ty == SsaTy.Bool || ty == SsaTy.Ptr
+}
+
+/// Bit width used to mask and sign-extend constants of an integer-like type.
+priv fn opt_fold_bits(ty: SsaTy) -> u64 {
+    match ty {
+        SsaTy.Bool => 1
+        SsaTy.Ptr => 64
+        _ => optp_bits(ty)
+    }
+}
+
+priv fn opt_fold_is_cmp(op: SsaBinOp) -> bool {
+    match op {
+        SsaBinOp.Eq | SsaBinOp.Ne
+        | SsaBinOp.LtU | SsaBinOp.LeU | SsaBinOp.GtU | SsaBinOp.GeU
+        | SsaBinOp.LtS | SsaBinOp.LeS | SsaBinOp.GtS | SsaBinOp.GeS => true
+        _ => false
+    }
+}
+
+/// Signed division on canonical 64-bit sign-extended images (caller excludes `0` and overflow).
+priv fn opt_sdiv(a: u64, b: u64) -> u64 {
+    let neg = ((a ^ b) >> 63) != 0
+    let ua = if (a >> 63) != 0 { opt_wneg(a) } else { a }
+    let ub = if (b >> 63) != 0 { opt_wneg(b) } else { b }
+    let q = ua / ub
+    if neg { opt_wneg(q) } else { q }
+}
+
+/// Signed remainder on canonical 64-bit sign-extended images (caller excludes `0`).
+priv fn opt_srem(a: u64, b: u64) -> u64 {
+    let neg = (a >> 63) != 0
+    let ua = if neg { opt_wneg(a) } else { a }
+    let ub = if (b >> 63) != 0 { opt_wneg(b) } else { b }
+    let r = ua % ub
+    if neg { opt_wneg(r) } else { r }
+}
+
+/// Folds one binary op on two known constants at `bits` width, or `None` when not
+/// foldable here (non-integer op, divide by zero, or signed division overflow).
+priv fn opt_fold_bin(op: SsaBinOp, a: u64, b: u64, bits: u64, signed: bool) -> Option<u64> {
+    let ua = opt_int_canon(a, bits, false)
+    let ub = opt_int_canon(b, bits, false)
+    let sa = opt_int_canon(a, bits, signed)
+    let sb = opt_int_canon(b, bits, signed)
+    match op {
+        SsaBinOp.Add => Option.Some(opt_int_canon(opt_wadd(sa, sb), bits, signed))
+        SsaBinOp.Sub => Option.Some(opt_int_canon(opt_wsub(sa, sb), bits, signed))
+        SsaBinOp.Mul => Option.Some(opt_int_canon(opt_wmul(sa, sb), bits, signed))
+        SsaBinOp.DivU => if ub != 0 { Option.Some(opt_int_canon(ua / ub, bits, signed)) } else { Option.None }
+        SsaBinOp.RemU => if ub != 0 { Option.Some(opt_int_canon(ua % ub, bits, signed)) } else { Option.None }
+        SsaBinOp.DivS => {
+            let min_a = opt_int_canon(1u64 << (bits - 1), bits, true)
+            if sb == 0 || (sb == std.u64.MAX && sa == min_a) {
+                Option.None
+            } else {
+                Option.Some(opt_int_canon(opt_sdiv(sa, sb), bits, signed))
+            }
+        }
+        SsaBinOp.RemS => {
+            let min_a = opt_int_canon(1u64 << (bits - 1), bits, true)
+            if sb == 0 || (sb == std.u64.MAX && sa == min_a) {
+                Option.None
+            } else {
+                Option.Some(opt_int_canon(opt_srem(sa, sb), bits, signed))
+            }
+        }
+        SsaBinOp.And => Option.Some(opt_int_canon(sa & sb, bits, signed))
+        SsaBinOp.Or => Option.Some(opt_int_canon(sa | sb, bits, signed))
+        SsaBinOp.Xor => Option.Some(opt_int_canon(sa ^ sb, bits, signed))
+        SsaBinOp.Shl => {
+            let r = ub & (bits - 1)
+            Option.Some(opt_int_canon(opt_wshl(sa, r), bits, signed))
+        }
+        SsaBinOp.ShrU => {
+            let r = ub & (bits - 1)
+            Option.Some(opt_int_canon(ua >> r, bits, signed))
+        }
+        SsaBinOp.ShrS => {
+            let r = ub & (bits - 1)
+            Option.Some(opt_int_canon(opt_shr_s(sa, r), bits, signed))
+        }
+        SsaBinOp.Eq => Option.Some(if ua == ub { 1 } else { 0 })
+        SsaBinOp.Ne => Option.Some(if ua != ub { 1 } else { 0 })
+        SsaBinOp.LtU => Option.Some(if ua < ub { 1 } else { 0 })
+        SsaBinOp.LeU => Option.Some(if ua <= ub { 1 } else { 0 })
+        SsaBinOp.GtU => Option.Some(if ua > ub { 1 } else { 0 })
+        SsaBinOp.GeU => Option.Some(if ua >= ub { 1 } else { 0 })
+        SsaBinOp.LtS => Option.Some(if opt_slt(sa, sb) { 1 } else { 0 })
+        SsaBinOp.LeS => Option.Some(if opt_slt(sb, sa) { 0 } else { 1 })
+        SsaBinOp.GtS => Option.Some(if opt_slt(sb, sa) { 1 } else { 0 })
+        SsaBinOp.GeS => Option.Some(if opt_slt(sa, sb) { 0 } else { 1 })
+        _ => Option.None
+    }
+}
+
+/// Folds one unary op on a known constant, or `None` when the op is not foldable here.
+priv fn opt_fold_un(op: SsaUnOp, a: u64) -> Option<u64> {
+    match op {
+        SsaUnOp.Neg => Option.Some(opt_wneg(a))
+        SsaUnOp.Not => Option.Some(if a == 0 { 1 } else { 0 })
+        SsaUnOp.BitNot => Option.Some(~a)
+        _ => Option.None
+    }
+}
+
+/// A value-table size covering every id the function may name now.
+priv fn opt_table_size(f: SsaFunc) -> u64 {
+    let size = f.next_val.to_u64()
+    for p in f.params {
+        if p.val.id.to_u64() + 1 > size { size = p.val.id.to_u64() + 1 }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val.id.to_u64() + 1 > size { size = p.val.id.to_u64() + 1 }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(v) {
+                if v.id.to_u64() + 1 > size { size = v.id.to_u64() + 1 }
+            }
+        }
+    }
+    size
+}
+
+priv fn opt_const_of(consts: Vec<Option<u64>>, v: SsaVal) -> Option<u64> {
+    if v.id.to_u64() < consts.len() {
+        consts[v.id.to_u64()]
+    } else {
+        Option.None
+    }
+}
+
+priv fn opt_is_bool(val_tys: Vec<SsaTy>, v: SsaVal) -> bool {
+    v.id.to_u64() < val_tys.len() && val_tys[v.id.to_u64()] == SsaTy.Bool
+}
+
+/// Folds a `Bool`-typed `Select` with a constant arm into a copy or one logic op.
+/// Operand types are checked here because `verify_ssa_func` does not check them, and
+/// a non-`Bool` condition may hold a nonzero value other than 1.
+priv fn opt_fold_bool_select(
+    consts: Vec<Option<u64>>,
+    val_tys: Vec<SsaTy>,
+    cond: SsaVal,
+    then_v: SsaVal,
+    else_v: SsaVal
+) -> Option<SsaOp> {
+    if !opt_is_bool(val_tys, cond) || !opt_is_bool(val_tys, then_v) || !opt_is_bool(val_tys, else_v) {
+        return Option.None
+    }
+    // 2 stands for "not a constant"; no Bool constant has that value.
+    let tc = opt_const_of(consts, then_v) ?? 2
+    let ec = opt_const_of(consts, else_v) ?? 2
+    if tc == 1 && ec == 0 {
+        Option.Some(SsaOp.Copy { src: cond })
+    } else if tc == 0 && ec == 1 {
+        Option.Some(SsaOp.Un { op: SsaUnOp.Not, src: cond })
+    } else if ec == 0 {
+        Option.Some(SsaOp.Bin { op: SsaBinOp.And, lhs: cond, rhs: then_v })
+    } else if tc == 1 {
+        Option.Some(SsaOp.Bin { op: SsaBinOp.Or, lhs: cond, rhs: else_v })
+    } else {
+        Option.None
+    }
+}
+
+priv fn opt_not_src_of(not_of: Vec<Option<SsaVal>>, v: SsaVal) -> Option<SsaVal> {
+    if v.id.to_u64() < not_of.len() {
+        not_of[v.id.to_u64()]
+    } else {
+        Option.None
+    }
+}
+
+/// One constant-folding sweep over every block; reports whether anything folded.
+priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
+    let size = opt_table_size(f)
+    let consts: Vec<Option<u64>> = Vec.filled(size, Option.None)
+    let val_tys: Vec<SsaTy> = Vec.filled(size, SsaTy.Unit)
+    let not_of: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
+    let right: Map<u32, (SsaVal, u32)> = Map.new()
+    let left: Map<u32, (SsaVal, u32)> = Map.new()
+    let const_count: u64 = 0
+    for p in f.params { val_tys[p.val.id.to_u64()] = p.ty }
+    for b in f.blocks {
+        for p in b.params { val_tys[p.val.id.to_u64()] = p.ty }
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                val_tys[dst.id.to_u64()] = inst.ty
+                if inst.op is .VecShrImm { src, shift } { right.insert(dst.id, (src, shift)) }
+                if inst.op is .VecShlImm { src, shift } { left.insert(dst.id, (src, shift)) }
+                if inst.op is SsaOp.ConstInt { val } {
+                    if dst.id.to_u64() < consts.len() {
+                        consts[dst.id.to_u64()] = Option.Some(val)
+                    }
+                    const_count += 1
+                }
+            }
+        }
+    }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if inst.op is SsaOp.Un { op, src } {
+                    if op == SsaUnOp.Not && opt_is_bool(val_tys, dst) && opt_is_bool(val_tys, src) {
+                        if dst.id.to_u64() < not_of.len() {
+                            not_of[dst.id.to_u64()] = Option.Some(src)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let folded = false
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let replacement: Option<SsaOp> = Option.None
+            let dst_ty = f.blocks[bi].insts[ii].ty
+            match f.blocks[bi].insts[ii].op {
+                .VecBin { op: .Or, lhs, rhs } => {
+                    if dst_ty is .Vec128 { lane } {
+                        let bits = ssa_lane_size(lane) * 8
+                        let (r, l) = if right.contains(lhs.id) { (lhs, rhs) } else { (rhs, lhs) }
+                        if right.lookup(r.id) is .Some(shr) && left.lookup(l.id) is .Some(shl) {
+                            if shr.0 == shl.0 && shr.1 > 0 && shl.1 > 0
+                                && shr.1.to_u64() + shl.1.to_u64() == bits
+                                && val_tys[r.id.to_u64()] == dst_ty && val_tys[l.id.to_u64()] == dst_ty {
+                                replacement = .Some(.VecRorImm { src: shr.0, shift: shr.1 })
+                            }
+                        }
+                    }
+                }
+                SsaOp.Bin { op, lhs, rhs } => {
+                    if const_count > 0 {
+                        if opt_const_of(consts, lhs) is Option.Some(a) {
+                            if opt_const_of(consts, rhs) is Option.Some(b) {
+                                // Comparisons yield Bool, so their operand width comes from lhs.
+                                let op_ty = if opt_fold_is_cmp(op) {
+                                    if lhs.id.to_u64() < val_tys.len() { val_tys[lhs.id.to_u64()] } else { SsaTy.Unit }
+                                } else {
+                                    dst_ty
+                                }
+                                if opt_fold_is_int(op_ty) {
+                                    let bits = opt_fold_bits(op_ty)
+                                    let signed = !optp_ty_is_unsigned(op_ty)
+                                    if opt_fold_bin(op, a, b, bits, signed) is Option.Some(v) {
+                                        replacement = Option.Some(SsaOp.ConstInt { val: v })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SsaOp.Un { op, src } => {
+                    if op == SsaUnOp.Not && dst_ty == SsaTy.Bool && opt_not_src_of(not_of, src) is Option.Some(orig) {
+                        replacement = Option.Some(SsaOp.Copy { src: orig })
+                    } else if const_count > 0 && opt_const_of(consts, src) is Option.Some(a) {
+                        if (op == SsaUnOp.Neg || op == SsaUnOp.BitNot) && opt_fold_is_int(dst_ty) {
+                            if opt_fold_un(op, a) is Option.Some(v) {
+                                replacement = Option.Some(SsaOp.ConstInt {
+                                    val: opt_int_canon(v, opt_fold_bits(dst_ty), !optp_ty_is_unsigned(dst_ty))
+                                })
+                            }
+                        } else if opt_fold_un(op, a) is Option.Some(v) {
+                            replacement = Option.Some(SsaOp.ConstInt { val: v })
+                        }
+                    }
+                }
+                SsaOp.Cast { op, src } => {
+                    if const_count > 0 && ssa_ty_is_int(dst_ty) {
+                        if opt_const_of(consts, src) is Option.Some(c) {
+                            if src.id.to_u64() < val_tys.len() {
+                                let src_ty = val_tys[src.id.to_u64()]
+                                if ssa_ty_is_int(src_ty) {
+                                    let sb = optp_bits(src_ty)
+                                    let db = optp_bits(dst_ty)
+                                    let dsigned = !optp_ty_is_unsigned(dst_ty)
+                                    let folded_val: Option<u64> = Option.None
+                                    match op {
+                                        SsaCastOp.Zext => {
+                                            let low = opt_int_canon(c, sb, false)
+                                            folded_val = Option.Some(opt_int_canon(low, db, dsigned))
+                                        }
+                                        SsaCastOp.Trunc => {
+                                            folded_val = Option.Some(opt_int_canon(c, db, dsigned))
+                                        }
+                                        SsaCastOp.Sext => {
+                                            let sx = opt_int_canon(c, sb, true)
+                                            folded_val = Option.Some(opt_int_canon(sx, db, dsigned))
+                                        }
+                                        _ => ()
+                                    }
+                                    if folded_val is Option.Some(v) {
+                                        replacement = Option.Some(SsaOp.ConstInt { val: v })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                SsaOp.Select { cond, then_v, else_v } => {
+                    if then_v.id == else_v.id {
+                        replacement = Option.Some(SsaOp.Copy { src: then_v })
+                    } else if opt_not_src_of(not_of, cond) is Option.Some(orig) {
+                        replacement = Option.Some(SsaOp.Select { cond: orig, then_v: else_v, else_v: then_v })
+                    } else if const_count > 0 && opt_const_of(consts, cond) is Option.Some(c) {
+                        if c != 0 {
+                            replacement = Option.Some(SsaOp.Copy { src: then_v })
+                        } else {
+                            replacement = Option.Some(SsaOp.Copy { src: else_v })
+                        }
+                    } else if const_count > 0 && dst_ty == SsaTy.Bool {
+                        replacement = opt_fold_bool_select(consts, val_tys, cond, then_v, else_v)
+                    }
+                }
+                _ => ()
+            }
+            if replacement is Option.Some(op) {
+                if f.blocks[bi].insts[ii].dst is Option.Some(_) {
+                    f.blocks[bi].insts[ii].op = op
+                    stats.const_folded += 1
+                    folded = true
+                }
+            }
+            ii += 1
+        }
+        let new_term: Option<SsaTerm> = Option.None
+        match f.blocks[bi].term {
+            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                if then_bb == else_bb && then_args == else_args {
+                    new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })
+                } else if opt_not_src_of(not_of, cond) is Option.Some(orig) {
+                    new_term = Option.Some(SsaTerm.Branch {
+                        cond: orig,
+                        then_bb: else_bb,
+                        then_args: else_args.clone(),
+                        else_bb: then_bb,
+                        else_args: then_args.clone(),
+                        cold_else: false
+                    })
+                } else if const_count > 0 && opt_const_of(consts, cond) is Option.Some(c) {
+                    if c != 0 {
+                        new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })
+                    } else {
+                        new_term = Option.Some(SsaTerm.Jump { target: else_bb, args: else_args.clone() })
+                    }
+                }
+            }
+            SsaTerm.Switch { discr, cases, default_bb } => {
+                if const_count > 0 && opt_const_of(consts, discr) is Option.Some(c) {
+                    let chosen = default_bb
+                    for item in cases {
+                        if item.0 == c { chosen = item.1; break }
+                    }
+                    new_term = Option.Some(SsaTerm.Jump { target: chosen, args: [] })
+                }
+            }
+            _ => ()
+        }
+        if new_term is Option.Some(t) {
+            f.blocks[bi].term = t
+            stats.const_folded += 1
+            folded = true
+        }
+        bi += 1
+    }
+    folded
+}
+
+/// Constant folding to a fixed point, so a folded value can feed the next fold.
+priv fn opt_const_fold(mut f: SsaFunc, mut stats: SsaOptStats) {
+    let done = false
+    while !done {
+        if opt_fold_pass(mut f, mut stats) {
+            done = false
+        } else {
+            done = true
+        }
+    }
+}
+
+priv fn opt_copy_src_of(copies: Vec<Option<SsaVal>>, v: SsaVal) -> Option<SsaVal> {
+    if v.id.to_u64() < copies.len() {
+        copies[v.id.to_u64()]
+    } else {
+        Option.None
+    }
+}
+
+/// Resolves `v` through the pre-resolved copy map; sets `changed` when the result names a different value.
+priv fn opt_subst_val(v: SsaVal, copies: Vec<Option<SsaVal>>, mut changed: bool) -> SsaVal {
+    let cur = v
+    match opt_copy_src_of(copies, v) {
+        Option.Some(next) => {
+            if next != v { cur = next }
+        }
+        Option.None => ()
+    }
+    if cur != v { changed = true }
+    cur
+}
+
+priv fn opt_val_uses_copy(v: SsaVal, copies: Vec<Option<SsaVal>>) -> bool {
+    match opt_copy_src_of(copies, v) {
+        Option.Some(next) => next != v
+        Option.None => false
+    }
+}
+
+priv fn opt_args_use_copy(args: Vec<SsaVal>, copies: Vec<Option<SsaVal>>) -> bool {
+    for a in args {
+        if opt_val_uses_copy(a, copies) { return true }
+    }
+    false
+}
+
+/// Zero-allocation check: whether any operand of `op` is rewritten by `copies`.
+priv fn opt_op_uses_copy(op: SsaOp, copies: Vec<Option<SsaVal>>) -> bool {
+    match op {
+        SsaOp.ConstInt { .. } => false
+        SsaOp.ConstFloat { .. } => false
+        SsaOp.ConstSymAddr { .. } => false
+        SsaOp.Copy { src } => opt_val_uses_copy(src, copies)
+        SsaOp.Bin { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.Un { src, .. } => opt_val_uses_copy(src, copies)
+        SsaOp.Cast { src, .. } => opt_val_uses_copy(src, copies)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_val_uses_copy(cond, copies) || opt_val_uses_copy(then_v, copies) || opt_val_uses_copy(else_v, copies)
+        }
+        SsaOp.SlotAddr { .. } => false
+        SsaOp.SlotLoad { .. } => false
+        SsaOp.SlotStore { val, .. } => opt_val_uses_copy(val, copies)
+        SsaOp.Load { ptr, .. } => opt_val_uses_copy(ptr, copies)
+        SsaOp.Store { ptr, val, .. } => opt_val_uses_copy(ptr, copies) || opt_val_uses_copy(val, copies)
+        SsaOp.Call { args, .. } => opt_args_use_copy(args, copies)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_val_uses_copy(callee, copies) || opt_args_use_copy(args, copies)
+        }
+        SsaOp.TlvAddr { .. } => false
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_val_uses_copy(dst, copies) || opt_val_uses_copy(src, copies) || opt_val_uses_copy(len, copies)
+        }
+        SsaOp.BlackBox { src } => opt_val_uses_copy(src, copies)
+        SsaOp.BoundsCheck { idx, len, .. } => opt_val_uses_copy(idx, copies) || opt_val_uses_copy(len, copies)
+        SsaOp.CheckedAdd { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.CheckedSub { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.CheckedMul { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.SliceLen { slice_ptr } => opt_val_uses_copy(slice_ptr, copies)
+        SsaOp.SliceData { slice_ptr } => opt_val_uses_copy(slice_ptr, copies)
+        SsaOp.StrLen { str_ptr } => opt_val_uses_copy(str_ptr, copies)
+        SsaOp.ArenaSave => false
+        SsaOp.ArenaRestore { mark } => opt_val_uses_copy(mark, copies)
+        SsaOp.VecLoad { ptr, .. } => opt_val_uses_copy(ptr, copies)
+        SsaOp.VecStore { ptr, val, .. } => opt_val_uses_copy(ptr, copies) || opt_val_uses_copy(val, copies)
+        SsaOp.VecSplat { src } => opt_val_uses_copy(src, copies)
+        SsaOp.VecBin { lhs, rhs, .. } => opt_val_uses_copy(lhs, copies) || opt_val_uses_copy(rhs, copies)
+        SsaOp.VecFma { mul_l, mul_r, add } => opt_val_uses_copy(mul_l, copies) || opt_val_uses_copy(mul_r, copies) || opt_val_uses_copy(add, copies)
+        SsaOp.VecSwizzle { src, table } => opt_val_uses_copy(src, copies) || opt_val_uses_copy(table, copies)
+        SsaOp.VecMovemask { src } => opt_val_uses_copy(src, copies)
+        SsaOp.VecShrImm { src, .. } | SsaOp.VecShlImm { src, .. } | SsaOp.VecRorImm { src, .. } => opt_val_uses_copy(src, copies)
+        SsaOp.VecReduceAdd { src } => opt_val_uses_copy(src, copies)
+    }
+}
+
+/// Zero-allocation check: whether any operand of `term` is rewritten by `copies`.
+priv fn opt_term_uses_copy(term: SsaTerm, copies: Vec<Option<SsaVal>>) -> bool {
+    match term {
+        SsaTerm.Jump { args, .. } => opt_args_use_copy(args, copies)
+        SsaTerm.Branch { cond, then_args, else_args, .. } => {
+            opt_val_uses_copy(cond, copies) || opt_args_use_copy(then_args, copies) || opt_args_use_copy(else_args, copies)
+        }
+        SsaTerm.Switch { discr, .. } => opt_val_uses_copy(discr, copies)
+        SsaTerm.Return { val } => match val {
+            Option.Some(v) => opt_val_uses_copy(v, copies)
+            Option.None => false
+        }
+        SsaTerm.Trap { .. } => false
+    }
+}
+
+priv fn opt_subst_args(mut args: Vec<SsaVal>, copies: Vec<Option<SsaVal>>, mut changed: bool) {
+    let i: u64 = 0
+    while i < args.len() {
+        args[i] = opt_subst_val(args[i], copies, mut changed)
+        i += 1
+    }
+}
+
+/// Rewrites every value operand of `op` through the copy map.
+priv fn opt_subst_op(op: SsaOp, copies: Vec<Option<SsaVal>>, mut changed: bool) -> SsaOp {
+    match op {
+        SsaOp.ConstInt { val } => SsaOp.ConstInt { val: val }
+        SsaOp.ConstFloat { bits } => SsaOp.ConstFloat { bits: bits }
+        SsaOp.ConstSymAddr { sym } => SsaOp.ConstSymAddr { sym: sym.clone() }
+        SsaOp.Copy { src } => SsaOp.Copy { src: opt_subst_val(src, copies, mut changed) }
+        SsaOp.Bin { op: bop, lhs, rhs } => SsaOp.Bin {
+            op: bop,
+            lhs: opt_subst_val(lhs, copies, mut changed),
+            rhs: opt_subst_val(rhs, copies, mut changed)
+        }
+        SsaOp.Un { op: uop, src } => SsaOp.Un { op: uop, src: opt_subst_val(src, copies, mut changed) }
+        SsaOp.Cast { op: cop, src } => SsaOp.Cast { op: cop, src: opt_subst_val(src, copies, mut changed) }
+        SsaOp.Select { cond, then_v, else_v } => SsaOp.Select {
+            cond: opt_subst_val(cond, copies, mut changed),
+            then_v: opt_subst_val(then_v, copies, mut changed),
+            else_v: opt_subst_val(else_v, copies, mut changed)
+        }
+        SsaOp.SlotAddr { slot } => SsaOp.SlotAddr { slot: slot }
+        SsaOp.SlotLoad { slot, offset } => SsaOp.SlotLoad { slot: slot, offset: offset }
+        SsaOp.SlotStore { slot, offset, val } => SsaOp.SlotStore {
+            slot: slot,
+            offset: offset,
+            val: opt_subst_val(val, copies, mut changed)
+        }
+        SsaOp.Load { ptr, offset } => SsaOp.Load { ptr: opt_subst_val(ptr, copies, mut changed), offset: offset }
+        SsaOp.Store { ptr, offset, val } => SsaOp.Store {
+            ptr: opt_subst_val(ptr, copies, mut changed),
+            offset: offset,
+            val: opt_subst_val(val, copies, mut changed)
+        }
+        SsaOp.Call { sym, args, is_c_abi } => {
+            let new_args = args.clone()
+            opt_subst_args(mut new_args, copies, mut changed)
+            SsaOp.Call { sym: sym.clone(), args: new_args, is_c_abi: is_c_abi }
+        }
+        SsaOp.CallIndirect { callee, args, is_c_abi } => {
+            let new_args = args.clone()
+            opt_subst_args(mut new_args, copies, mut changed)
+            SsaOp.CallIndirect {
+                callee: opt_subst_val(callee, copies, mut changed),
+                args: new_args,
+                is_c_abi: is_c_abi
+            }
+        }
+        SsaOp.TlvAddr { sym } => SsaOp.TlvAddr { sym: sym.clone() }
+        SsaOp.Memcpy { dst, src, len } => SsaOp.Memcpy {
+            dst: opt_subst_val(dst, copies, mut changed),
+            src: opt_subst_val(src, copies, mut changed),
+            len: opt_subst_val(len, copies, mut changed)
+        }
+        SsaOp.BlackBox { src } => SsaOp.BlackBox { src: opt_subst_val(src, copies, mut changed) }
+        SsaOp.BoundsCheck { idx, len, site, trap_kind } => SsaOp.BoundsCheck {
+            idx: opt_subst_val(idx, copies, mut changed),
+            len: opt_subst_val(len, copies, mut changed),
+            site: site,
+            trap_kind: trap_kind
+        }
+        SsaOp.CheckedAdd { lhs, rhs, signed, site } => SsaOp.CheckedAdd {
+            lhs: opt_subst_val(lhs, copies, mut changed),
+            rhs: opt_subst_val(rhs, copies, mut changed),
+            signed: signed,
+            site: site
+        }
+        SsaOp.CheckedSub { lhs, rhs, signed, site } => SsaOp.CheckedSub {
+            lhs: opt_subst_val(lhs, copies, mut changed),
+            rhs: opt_subst_val(rhs, copies, mut changed),
+            signed: signed,
+            site: site
+        }
+        SsaOp.CheckedMul { lhs, rhs, signed, site } => SsaOp.CheckedMul {
+            lhs: opt_subst_val(lhs, copies, mut changed),
+            rhs: opt_subst_val(rhs, copies, mut changed),
+            signed: signed,
+            site: site
+        }
+        SsaOp.SliceLen { slice_ptr } => SsaOp.SliceLen { slice_ptr: opt_subst_val(slice_ptr, copies, mut changed) }
+        SsaOp.SliceData { slice_ptr } => SsaOp.SliceData { slice_ptr: opt_subst_val(slice_ptr, copies, mut changed) }
+        SsaOp.StrLen { str_ptr } => SsaOp.StrLen { str_ptr: opt_subst_val(str_ptr, copies, mut changed) }
+        SsaOp.ArenaSave => SsaOp.ArenaSave
+        SsaOp.ArenaRestore { mark } => SsaOp.ArenaRestore { mark: opt_subst_val(mark, copies, mut changed) }
+        SsaOp.VecLoad { ptr, offset } => SsaOp.VecLoad { ptr: opt_subst_val(ptr, copies, mut changed), offset }
+        SsaOp.VecStore { ptr, offset, val } => SsaOp.VecStore { ptr: opt_subst_val(ptr, copies, mut changed), offset, val: opt_subst_val(val, copies, mut changed) }
+        SsaOp.VecSplat { src } => SsaOp.VecSplat { src: opt_subst_val(src, copies, mut changed) }
+        SsaOp.VecBin { op: vop, lhs, rhs } => SsaOp.VecBin { op: vop, lhs: opt_subst_val(lhs, copies, mut changed), rhs: opt_subst_val(rhs, copies, mut changed) }
+        SsaOp.VecFma { mul_l, mul_r, add } => SsaOp.VecFma { mul_l: opt_subst_val(mul_l, copies, mut changed), mul_r: opt_subst_val(mul_r, copies, mut changed), add: opt_subst_val(add, copies, mut changed) }
+        SsaOp.VecSwizzle { src, table } => SsaOp.VecSwizzle { src: opt_subst_val(src, copies, mut changed), table: opt_subst_val(table, copies, mut changed) }
+        SsaOp.VecMovemask { src } => SsaOp.VecMovemask { src: opt_subst_val(src, copies, mut changed) }
+        SsaOp.VecShrImm { src, shift } => SsaOp.VecShrImm { src: opt_subst_val(src, copies, mut changed), shift }
+        SsaOp.VecShlImm { src, shift } => SsaOp.VecShlImm { src: opt_subst_val(src, copies, mut changed), shift }
+        SsaOp.VecRorImm { src, shift } => SsaOp.VecRorImm { src: opt_subst_val(src, copies, mut changed), shift }
+        SsaOp.VecReduceAdd { src } => SsaOp.VecReduceAdd { src: opt_subst_val(src, copies, mut changed) }
+    }
+}
+
+/// Rewrites one terminator's value operands through the copy map.
+priv fn opt_subst_term(term: SsaTerm, copies: Vec<Option<SsaVal>>, mut changed: bool) -> SsaTerm {
+    match term {
+        SsaTerm.Jump { target, args } => {
+            let new_args = args.clone()
+            opt_subst_args(mut new_args, copies, mut changed)
+            SsaTerm.Jump { target: target, args: new_args }
+        }
+        SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+            let new_then = then_args.clone()
+            opt_subst_args(mut new_then, copies, mut changed)
+            let new_else = else_args.clone()
+            opt_subst_args(mut new_else, copies, mut changed)
+            SsaTerm.Branch {
+                cond: opt_subst_val(cond, copies, mut changed),
+                then_bb: then_bb,
+                then_args: new_then,
+                else_bb: else_bb,
+                else_args: new_else,
+                cold_else: cold_else
+            }
+        }
+        SsaTerm.Switch { discr, cases, default_bb } => SsaTerm.Switch {
+            discr: opt_subst_val(discr, copies, mut changed),
+            cases: cases.clone(),
+            default_bb: default_bb
+        }
+        SsaTerm.Return { val } => match val {
+            Option.Some(v) => SsaTerm.Return { val: Option.Some(opt_subst_val(v, copies, mut changed)) }
+            Option.None => SsaTerm.Return { val: Option.None }
+        }
+        SsaTerm.Trap { kind, site } => SsaTerm.Trap { kind: kind, site: site }
+    }
+}
+
+/// Copy propagation: every use of a `Copy` destination becomes its (resolved) source.
+/// Block parameters and definitions are never rewritten, so dominance is preserved.
+priv fn opt_copy_propagate(mut f: SsaFunc, mut stats: SsaOptStats) {
+    let copies: Vec<Option<SsaVal>> = Vec.filled(opt_table_size(f), Option.None)
+    let copy_count: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if inst.op is SsaOp.Copy { src } {
+                    if dst.id.to_u64() < copies.len() { copies[dst.id.to_u64()] = Option.Some(src) }
+                    copy_count += 1
+                }
+            }
+        }
+    }
+    if copy_count == 0 { return }
+    // Flatten each entry to its root so operand lookups are O(1).
+    let ci: u64 = 0
+    while ci < copies.len() {
+        if copies[ci] is Option.Some(src) {
+            let cur = src
+            let steps: u64 = 0
+            while steps <= copies.len() {
+                match opt_copy_src_of(copies, cur) {
+                    Option.Some(next) => {
+                        if next == cur { break }
+                        cur = next
+                    }
+                    Option.None => break
+                }
+                steps += 1
+            }
+            copies[ci] = Option.Some(cur)
+        }
+        ci += 1
+    }
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if opt_op_uses_copy(f.blocks[bi].insts[ii].op, copies) {
+                let changed = false
+                let new_op = opt_subst_op(f.blocks[bi].insts[ii].op, copies, mut changed)
+                if changed {
+                    f.blocks[bi].insts[ii].op = new_op
+                    stats.copy_propagated += 1
+                }
+            }
+            ii += 1
+        }
+        if opt_term_uses_copy(f.blocks[bi].term, copies) {
+            let changed = false
+            let new_term = opt_subst_term(f.blocks[bi].term, copies, mut changed)
+            if changed {
+                f.blocks[bi].term = new_term
+                stats.copy_propagated += 1
+            }
+        }
+        bi += 1
+    }
+}
+
+priv fn opt_mark_used(v: SsaVal, mut used: Vec<bool>) {
+    if v.id.to_u64() < used.len() { used[v.id.to_u64()] = true }
+}
+
+priv fn opt_collect_args(args: Vec<SsaVal>, mut used: Vec<bool>) {
+    for a in args { opt_mark_used(a, mut used) }
+}
+
+/// Marks every value `op` reads as used.
+priv fn opt_collect_op(op: SsaOp, mut used: Vec<bool>) {
+    match op {
+        SsaOp.ConstInt { .. } => ()
+        SsaOp.ConstFloat { .. } => ()
+        SsaOp.ConstSymAddr { .. } => ()
+        SsaOp.Copy { src } => opt_mark_used(src, mut used)
+        SsaOp.Bin { lhs, rhs, .. } => {
+            opt_mark_used(lhs, mut used)
+            opt_mark_used(rhs, mut used)
+        }
+        SsaOp.Un { src, .. } => opt_mark_used(src, mut used)
+        SsaOp.Cast { src, .. } => opt_mark_used(src, mut used)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_mark_used(cond, mut used)
+            opt_mark_used(then_v, mut used)
+            opt_mark_used(else_v, mut used)
+        }
+        SsaOp.SlotAddr { .. } => ()
+        SsaOp.SlotLoad { .. } => ()
+        SsaOp.SlotStore { val, .. } => opt_mark_used(val, mut used)
+        SsaOp.Load { ptr, .. } => opt_mark_used(ptr, mut used)
+        SsaOp.Store { ptr, val, .. } => {
+            opt_mark_used(ptr, mut used)
+            opt_mark_used(val, mut used)
+        }
+        SsaOp.Call { args, .. } => opt_collect_args(args, mut used)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_mark_used(callee, mut used)
+            opt_collect_args(args, mut used)
+        }
+        SsaOp.TlvAddr { .. } => ()
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_mark_used(dst, mut used)
+            opt_mark_used(src, mut used)
+            opt_mark_used(len, mut used)
+        }
+        SsaOp.BlackBox { src } => opt_mark_used(src, mut used)
+        SsaOp.BoundsCheck { idx, len, .. } => {
+            opt_mark_used(idx, mut used)
+            opt_mark_used(len, mut used)
+        }
+        SsaOp.CheckedAdd { lhs, rhs, .. } => {
+            opt_mark_used(lhs, mut used)
+            opt_mark_used(rhs, mut used)
+        }
+        SsaOp.CheckedSub { lhs, rhs, .. } => {
+            opt_mark_used(lhs, mut used)
+            opt_mark_used(rhs, mut used)
+        }
+        SsaOp.CheckedMul { lhs, rhs, .. } => {
+            opt_mark_used(lhs, mut used)
+            opt_mark_used(rhs, mut used)
+        }
+        SsaOp.SliceLen { slice_ptr } => opt_mark_used(slice_ptr, mut used)
+        SsaOp.SliceData { slice_ptr } => opt_mark_used(slice_ptr, mut used)
+        SsaOp.StrLen { str_ptr } => opt_mark_used(str_ptr, mut used)
+        SsaOp.ArenaSave => ()
+        SsaOp.ArenaRestore { mark } => opt_mark_used(mark, mut used)
+        SsaOp.VecLoad { ptr, .. } => opt_mark_used(ptr, mut used)
+        SsaOp.VecStore { ptr, val, .. } => {
+            opt_mark_used(ptr, mut used)
+            opt_mark_used(val, mut used)
+        }
+        SsaOp.VecSplat { src } => opt_mark_used(src, mut used)
+        SsaOp.VecBin { lhs, rhs, .. } => {
+            opt_mark_used(lhs, mut used)
+            opt_mark_used(rhs, mut used)
+        }
+        SsaOp.VecFma { mul_l, mul_r, add } => {
+            opt_mark_used(mul_l, mut used)
+            opt_mark_used(mul_r, mut used)
+            opt_mark_used(add, mut used)
+        }
+        SsaOp.VecSwizzle { src, table } => {
+            opt_mark_used(src, mut used)
+            opt_mark_used(table, mut used)
+        }
+        SsaOp.VecMovemask { src } => opt_mark_used(src, mut used)
+        SsaOp.VecShrImm { src, .. } | SsaOp.VecShlImm { src, .. } | SsaOp.VecRorImm { src, .. } => opt_mark_used(src, mut used)
+        SsaOp.VecReduceAdd { src } => opt_mark_used(src, mut used)
+    }
+}
+
+priv fn opt_collect_term(term: SsaTerm, mut used: Vec<bool>) {
+    match term {
+        SsaTerm.Jump { args, .. } => opt_collect_args(args, mut used)
+        SsaTerm.Branch { cond, then_args, else_args, .. } => {
+            opt_mark_used(cond, mut used)
+            opt_collect_args(then_args, mut used)
+            opt_collect_args(else_args, mut used)
+        }
+        SsaTerm.Switch { discr, .. } => opt_mark_used(discr, mut used)
+        SsaTerm.Return { val } => {
+            if val is Option.Some(v) { opt_mark_used(v, mut used) }
+        }
+        SsaTerm.Trap { .. } => ()
+    }
+}
+
+/// Whether an instruction has no observable effect and may vanish when its result is unused.
+priv fn opt_is_pure(op: SsaOp) -> bool {
+    match op {
+        SsaOp.ConstInt { .. } => true
+        SsaOp.ConstFloat { .. } => true
+        SsaOp.ConstSymAddr { .. } => true
+        SsaOp.TlvAddr { .. } => true
+        SsaOp.Copy { .. } => true
+        SsaOp.Bin { op: bop, .. } => match bop {
+            SsaBinOp.DivS => false
+            SsaBinOp.DivU => false
+            SsaBinOp.RemS => false
+            SsaBinOp.RemU => false
+            _ => true
+        }
+        SsaOp.Un { .. } => true
+        SsaOp.Cast { .. } => true
+        SsaOp.Select { .. } => true
+        SsaOp.SlotAddr { .. } => true
+        SsaOp.VecSplat { .. } => true
+        SsaOp.VecBin { .. } => true
+        SsaOp.VecFma { .. } => true
+        SsaOp.VecSwizzle { .. } => true
+        SsaOp.VecMovemask { .. } => true
+        SsaOp.VecShrImm { .. } | SsaOp.VecShlImm { .. } | SsaOp.VecRorImm { .. } => true
+        SsaOp.VecReduceAdd { .. } => true
+        _ => false
+    }
+}
+
+// Ordinary reads can disappear when unused, but cannot move across writes.
+// Bounds checks and atomic calls remain separate, observable operations.
+priv fn opt_dce_removable(op: SsaOp) -> bool {
+    match op {
+        SsaOp.Load { .. } | SsaOp.SlotLoad { .. } | SsaOp.VecLoad { .. } => true
+        _ => opt_is_pure(op)
+    }
+}
+
+/// Placeholder used to move instructions out of `Vec` slots without cloning.
+priv fn opt_placeholder_inst() -> SsaInst {
+    SsaInst { dst: Option.None, ty: SsaTy.Unit, op: SsaOp.ArenaSave, facts: SsaFacts {} }
+}
+
+priv fn opt_count_use(v: SsaVal, mut counts: Vec<u32>) {
+    let i = v.id.to_u64()
+    if i < counts.len() { counts[i] += 1 }
+}
+
+priv fn opt_count_args(args: Vec<SsaVal>, mut counts: Vec<u32>) {
+    for a in args { opt_count_use(a, mut counts) }
+}
+
+/// Counts every value `op` reads, mirroring `opt_collect_op` but dense.
+priv fn opt_count_op(op: SsaOp, mut counts: Vec<u32>) {
+    match op {
+        SsaOp.Copy { src } => opt_count_use(src, mut counts)
+        SsaOp.Bin { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.Un { src, .. } => opt_count_use(src, mut counts)
+        SsaOp.Cast { src, .. } => opt_count_use(src, mut counts)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_count_use(cond, mut counts)
+            opt_count_use(then_v, mut counts)
+            opt_count_use(else_v, mut counts)
+        }
+        SsaOp.SlotStore { val, .. } => opt_count_use(val, mut counts)
+        SsaOp.Load { ptr, .. } => opt_count_use(ptr, mut counts)
+        SsaOp.Store { ptr, val, .. } => {
+            opt_count_use(ptr, mut counts)
+            opt_count_use(val, mut counts)
+        }
+        SsaOp.Call { args, .. } => opt_count_args(args, mut counts)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_count_use(callee, mut counts)
+            opt_count_args(args, mut counts)
+        }
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_count_use(dst, mut counts)
+            opt_count_use(src, mut counts)
+            opt_count_use(len, mut counts)
+        }
+        SsaOp.BlackBox { src } => opt_count_use(src, mut counts)
+        SsaOp.BoundsCheck { idx, len, .. } => {
+            opt_count_use(idx, mut counts)
+            opt_count_use(len, mut counts)
+        }
+        SsaOp.CheckedAdd { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.CheckedSub { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.CheckedMul { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.SliceLen { slice_ptr } => opt_count_use(slice_ptr, mut counts)
+        SsaOp.SliceData { slice_ptr } => opt_count_use(slice_ptr, mut counts)
+        SsaOp.StrLen { str_ptr } => opt_count_use(str_ptr, mut counts)
+        SsaOp.ArenaRestore { mark } => opt_count_use(mark, mut counts)
+        SsaOp.VecLoad { ptr, .. } => opt_count_use(ptr, mut counts)
+        SsaOp.VecStore { ptr, val, .. } => {
+            opt_count_use(ptr, mut counts)
+            opt_count_use(val, mut counts)
+        }
+        SsaOp.VecSplat { src } => opt_count_use(src, mut counts)
+        SsaOp.VecBin { lhs, rhs, .. } => {
+            opt_count_use(lhs, mut counts)
+            opt_count_use(rhs, mut counts)
+        }
+        SsaOp.VecFma { mul_l, mul_r, add } => {
+            opt_count_use(mul_l, mut counts)
+            opt_count_use(mul_r, mut counts)
+            opt_count_use(add, mut counts)
+        }
+        SsaOp.VecSwizzle { src, table } => {
+            opt_count_use(src, mut counts)
+            opt_count_use(table, mut counts)
+        }
+        SsaOp.VecMovemask { src } => opt_count_use(src, mut counts)
+        SsaOp.VecShrImm { src, .. } | SsaOp.VecShlImm { src, .. } | SsaOp.VecRorImm { src, .. } => opt_count_use(src, mut counts)
+        SsaOp.VecReduceAdd { src } => opt_count_use(src, mut counts)
+        _ => ()
+    }
+}
+
+priv fn opt_count_term(term: SsaTerm, mut counts: Vec<u32>) {
+    match term {
+        SsaTerm.Jump { args, .. } => opt_count_args(args, mut counts)
+        SsaTerm.Branch { cond, then_args, else_args, .. } => {
+            opt_count_use(cond, mut counts)
+            opt_count_args(then_args, mut counts)
+            opt_count_args(else_args, mut counts)
+        }
+        SsaTerm.Switch { discr, .. } => opt_count_use(discr, mut counts)
+        SsaTerm.Return { val } => {
+            if val is Option.Some(v) { opt_count_use(v, mut counts) }
+        }
+        SsaTerm.Trap { .. } => ()
+    }
+}
+
+/// Drops one use of `v`; a pure definition whose count reaches zero dies and
+/// is queued so its own operands are decremented in turn.
+priv fn opt_dec_use(
+    v: SsaVal,
+    mut counts: Vec<u32>,
+    def_pure: Vec<bool>,
+    mut dead: Vec<bool>,
+    mut work: Vec<u32>,
+) {
+    let i = v.id.to_u64()
+    if i >= counts.len() || counts[i] == 0 { return }
+    counts[i] -= 1
+    if counts[i] == 0 && def_pure[i] && !dead[i] {
+        dead[i] = true
+        work.push(v.id)
+    }
+}
+
+priv fn opt_dec_args(args: Vec<SsaVal>, mut counts: Vec<u32>, def_pure: Vec<bool>, mut dead: Vec<bool>, mut work: Vec<u32>) {
+    for a in args { opt_dec_use(a, mut counts, def_pure, mut dead, mut work) }
+}
+
+/// Drops one use of every value `op` reads, queueing newly-dead pure defs.
+priv fn opt_dec_op(op: SsaOp, mut counts: Vec<u32>, def_pure: Vec<bool>, mut dead: Vec<bool>, mut work: Vec<u32>) {
+    match op {
+        SsaOp.Copy { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Bin { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.Un { src, .. } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Cast { src, .. } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Select { cond, then_v, else_v } => {
+            opt_dec_use(cond, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(then_v, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(else_v, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.SlotStore { val, .. } => opt_dec_use(val, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Load { ptr, .. } => opt_dec_use(ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.Store { ptr, val, .. } => {
+            opt_dec_use(ptr, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(val, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.Call { args, .. } => opt_dec_args(args, mut counts, def_pure, mut dead, mut work)
+        SsaOp.CallIndirect { callee, args, .. } => {
+            opt_dec_use(callee, mut counts, def_pure, mut dead, mut work)
+            opt_dec_args(args, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.Memcpy { dst, src, len } => {
+            opt_dec_use(dst, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(len, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.BlackBox { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.BoundsCheck { idx, len, .. } => {
+            opt_dec_use(idx, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(len, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.CheckedAdd { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.CheckedSub { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.CheckedMul { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.SliceLen { slice_ptr } => opt_dec_use(slice_ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.SliceData { slice_ptr } => opt_dec_use(slice_ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.StrLen { str_ptr } => opt_dec_use(str_ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.ArenaRestore { mark } => opt_dec_use(mark, mut counts, def_pure, mut dead, mut work)
+        SsaOp.VecLoad { ptr, .. } => opt_dec_use(ptr, mut counts, def_pure, mut dead, mut work)
+        SsaOp.VecStore { ptr, val, .. } => {
+            opt_dec_use(ptr, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(val, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.VecSplat { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.VecBin { lhs, rhs, .. } => {
+            opt_dec_use(lhs, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(rhs, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.VecFma { mul_l, mul_r, add } => {
+            opt_dec_use(mul_l, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(mul_r, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(add, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.VecSwizzle { src, table } => {
+            opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+            opt_dec_use(table, mut counts, def_pure, mut dead, mut work)
+        }
+        SsaOp.VecMovemask { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.VecShrImm { src, .. } | SsaOp.VecShlImm { src, .. } | SsaOp.VecRorImm { src, .. } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        SsaOp.VecReduceAdd { src } => opt_dec_use(src, mut counts, def_pure, mut dead, mut work)
+        _ => ()
+    }
+}
+
+/// Linear dead-code elimination: one dense use-count build indexed by
+/// `SsaVal.id`, a worklist cascading through newly-dead pure defs, then one
+/// in-place move-compaction per block. No repeated rebuilds, no cloning.
+priv fn opt_dce(mut f: SsaFunc, mut stats: SsaOptStats) {
+    let size = opt_table_size(f)
+    if size == 0 { return }
+    let counts: Vec<u32> = Vec.filled(size, 0)
+    // `def_loc[id] == (block_index << 32) | inst_index`, or `u64.MAX`.
+    let def_loc: Vec<u64> = Vec.filled(size, u64.MAX)
+    let def_pure: Vec<bool> = Vec.filled(size, false)
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size {
+                    def_loc[di] = (bi << 32) | ii
+                    def_pure[di] = opt_dce_removable(f.blocks[bi].insts[ii].op)
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    for b in f.blocks {
+        for inst in b.insts { opt_count_op(inst.op, mut counts) }
+        opt_count_term(b.term, mut counts)
+    }
+    let dead: Vec<bool> = Vec.filled(size, false)
+    let work: Vec<u32> = []
+    let qi: u64 = 0
+    let bi2: u64 = 0
+    while bi2 < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi2].insts.len() {
+            if f.blocks[bi2].insts[ii].dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size && def_pure[di] && counts[di] == 0 && !dead[di] {
+                    dead[di] = true
+                    work.push(dst.id)
+                }
+            }
+            ii += 1
+        }
+        bi2 += 1
+    }
+    while qi < work.len() {
+        let id = work[qi].to_u64()
+        qi += 1
+        if id >= size { continue }
+        let loc = def_loc[id]
+        if loc == u64.MAX { continue }
+        let bld = loc >> 32
+        let iid = loc & 0xffff_ffff
+        if bld < f.blocks.len() && iid < f.blocks[bld].insts.len() {
+            opt_dec_op(f.blocks[bld].insts[iid].op, mut counts, def_pure, mut dead, mut work)
+        }
+    }
+    let removed: u64 = 0
+    let bi3: u64 = 0
+    while bi3 < f.blocks.len() {
+        let w: u64 = 0
+        let r: u64 = 0
+        while r < f.blocks[bi3].insts.len() {
+            let drop_it = false
+            if f.blocks[bi3].insts[r].dst is Option.Some(dst) {
+                let di = dst.id.to_u64()
+                if di < size && dead[di] && opt_dce_removable(f.blocks[bi3].insts[r].op) { drop_it = true }
+            }
+            if drop_it {
+                removed += 1
+            } else {
+                if w != r {
+                    f.blocks[bi3].insts[w] = std.mem.replace<SsaInst>(mut f.blocks[bi3].insts[r], opt_placeholder_inst())
+                }
+                w += 1
+            }
+            r += 1
+        }
+        if w < f.blocks[bi3].insts.len() { f.blocks[bi3].insts.truncate(w) }
+        bi3 += 1
+    }
+    stats.dce_removed += removed
+}
+
+/// Standalone optimization must prove checks before lowering splits the loop.
+priv fn opt_prove_branch_bounds(mut f: SsaFunc, mut stats: SsaOptStats) {
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+}
+
+/// Lowers semantic ops, then (when `optimize` is set) folds constants, propagates copies,
+/// and eliminates dead pure instructions, recording each pass in `stats`.
+pub fn ssa_optimize(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
+    opt_prove_branch_bounds(mut f, mut stats)
+    ssa_lower_semantic_ops(mut f, mut stats)
+    if optimize {
+        opt_const_fold(mut f, mut stats)
+        opt_copy_propagate(mut f, mut stats)
+        opt_dce(mut f, mut stats)
+    }
+}
+
+/// Like `ssa_optimize(f, true, stats)` but *without* `ssa_lower_semantic_ops`:
+/// unproved `BoundsCheck`/`Checked*` ops stay abstract so post-inline passes
+/// (SROA, slot promotion, LICM, dominator CSE, bounds proving) can still elide
+/// them once inlining exposes loop bounds or invariant lengths. Semantic ops
+/// are never pure (`opt_is_pure`/`opt_dce_removable` exclude them, LICM's
+/// `licm_hoistable` excludes them, and no CSE entry covers them), so DCE/CSE/
+/// LICM keep them in place until proved. Callers must run the lowering form
+/// (`ssa_optimize`) before `ssa_lower_to_mir`.
+pub fn ssa_optimize_pre_inline(mut f: SsaFunc, mut stats: SsaOptStats) {
+    opt_prove_branch_bounds(mut f, mut stats)
+    ssa_elide_proved_semantic_ops(mut f, mut stats)
+    opt_const_fold(mut f, mut stats)
+    opt_copy_propagate(mut f, mut stats)
+    opt_dce(mut f, mut stats)
+}

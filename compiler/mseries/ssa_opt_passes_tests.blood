@@ -1,0 +1,3169 @@
+/// Tests for Stage 2 Semantic-SSA optimization passes.
+namespace blood.mseries
+
+priv fn optp_t_inst(dst: u32, ty: SsaTy, op: SsaOp) -> SsaInst {
+    SsaInst { dst: Option.Some(SsaVal { id: dst }), ty: ty, op: op.clone(), facts: SsaFacts {} }
+}
+
+priv fn optp_t_void(ty: SsaTy, op: SsaOp) -> SsaInst {
+    SsaInst { dst: Option.None, ty: ty, op: op.clone(), facts: SsaFacts {} }
+}
+
+priv fn optp_t_slot(id: u32, ty: SsaTy) -> SsaSlot {
+    SsaSlot { id: SsaSlotId { id: id }, ty: ty, size: ssa_ty_size(ty), align: 8, no_alias: false }
+}
+
+priv fn optp_t_count_slot_ops(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                SsaOp.SlotLoad { .. } => n += 1
+                SsaOp.SlotStore { .. } => n += 1
+                _ => ()
+            }
+        }
+    }
+    n
+}
+
+priv fn optp_t_find_op(f: SsaFunc, id: u32) -> Option<SsaOp> {
+    let want = SsaVal { id: id }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == want { return Option.Some(inst.op.clone()) }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Loop with `sum` and `i` held in scalar slots.
+priv fn optp_t_loop_slots() -> SsaFunc {
+    let zero = SsaVal { id: 0 }
+    let one = SsaVal { id: 1 }
+    let limit = SsaVal { id: 2 }
+    let i_v = SsaVal { id: 3 }
+    let cond = SsaVal { id: 4 }
+    let sum_v = SsaVal { id: 5 }
+    let i_b = SsaVal { id: 6 }
+    let next_sum = SsaVal { id: 7 }
+    let next_i = SsaVal { id: 8 }
+    let res = SsaVal { id: 9 }
+    let slot_sum = SsaSlotId { id: 0 }
+    let slot_i = SsaSlotId { id: 1 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(0, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 1 }),
+            optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 10 }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot_sum, offset: 0, val: zero }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot_i, offset: 0, val: zero })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            optp_t_inst(3, SsaTy.U64, SsaOp.SlotLoad { slot: slot_i, offset: 0 }),
+            optp_t_inst(4, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: i_v, rhs: limit })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(5, SsaTy.U64, SsaOp.SlotLoad { slot: slot_sum, offset: 0 }),
+            optp_t_inst(6, SsaTy.U64, SsaOp.SlotLoad { slot: slot_i, offset: 0 }),
+            optp_t_inst(7, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sum_v, rhs: i_b }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot_sum, offset: 0, val: next_sum }),
+            optp_t_inst(8, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: i_b, rhs: one }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot_i, offset: 0, val: next_i })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [
+            optp_t_inst(9, SsaTy.U64, SsaOp.SlotLoad { slot: slot_sum, offset: 0 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(res) }
+    }
+    SsaFunc {
+        name: "loop_slots",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.U64,
+        slots: [optp_t_slot(0, SsaTy.U64), optp_t_slot(1, SsaTy.U64)],
+        blocks: [entry, header, body, exit],
+        next_val: 10
+    }
+}
+
+priv fn optp_t_addr_taken() -> SsaFunc {
+    let loaded = SsaVal { id: 1 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(0, SsaTy.Ptr, SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } }),
+            optp_t_inst(1, SsaTy.I64, SsaOp.SlotLoad { slot: SsaSlotId { id: 0 }, offset: 0 }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: SsaSlotId { id: 0 }, offset: 0, val: loaded })
+        ],
+        term: SsaTerm.Return { val: Option.Some(loaded) }
+    }
+    SsaFunc {
+        name: "addr_taken",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.I64,
+        slots: [optp_t_slot(0, SsaTy.I64)],
+        blocks: [entry],
+        next_val: 2
+    }
+}
+
+priv fn optp_t_strength() -> SsaFunc {
+    let x = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.I64 }
+    let xv = SsaVal { id: 0 }
+    let eight = SsaVal { id: 1 }
+    let zero = SsaVal { id: 3 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, SsaTy.I64, SsaOp.ConstInt { val: 8 }),
+            optp_t_inst(2, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: xv, rhs: eight }),
+            optp_t_inst(3, SsaTy.I64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(4, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: xv, rhs: zero }),
+            optp_t_inst(5, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Xor, lhs: xv, rhs: xv })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 4 }) }
+    }
+    SsaFunc {
+        name: "strength",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [x],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry],
+        next_val: 6
+    }
+}
+
+priv fn optp_t_cse() -> SsaFunc {
+    let a = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.I64 }
+    let b = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.I64 }
+    let av = SsaVal { id: 0 }
+    let bv = SsaVal { id: 1 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(2, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: av, rhs: bv }),
+            optp_t_inst(3, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: bv, rhs: av }),
+            optp_t_inst(4, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: av, rhs: bv })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    SsaFunc {
+        name: "cse",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [a, b],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry],
+        next_val: 5
+    }
+}
+
+priv fn optp_t_bounds() -> SsaFunc {
+    let idx = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 }
+    let len = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.U64 }
+    let idxv = SsaVal { id: 0 }
+    let lenv = SsaVal { id: 1 }
+    let cond = SsaVal { id: 2 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(2, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: idxv, rhs: lenv })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let guarded = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: idxv, len: lenv, site: 7 }),
+            optp_t_inst(3, SsaTy.U64, SsaOp.ConstInt { val: 42 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    let ok = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(4, SsaTy.U64, SsaOp.ConstInt { val: 0 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 4 }) }
+    }
+    SsaFunc {
+        name: "bounds",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [idx, len],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, guarded, ok],
+        next_val: 5
+    }
+}
+
+test "mseries opt promotes loop slot accumulators to SSA" {
+    let f = optp_t_loop_slots()
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 2
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.len() == 0
+    verify_ssa_func(f, true)?
+}
+
+test "mseries opt leaves address-taken slots alone" {
+    let f = optp_t_addr_taken()
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 0
+    assert optp_t_count_slot_ops(f) == 2
+    assert f.slots.len() == 1
+    verify_ssa_func(f, true)?
+}
+
+test "mseries opt strength reduces identities and multiplies" {
+    let f = optp_t_strength()
+    let stats = SsaOptStats {}
+    let count = ssa_strength_reduce(mut f, mut stats)
+    assert count == 3
+    assert stats.const_folded == 3
+    if optp_t_find_op(f, 2) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Shl
+            assert lhs.id == 0
+            if optp_t_find_op(f, rhs.id) is Option.Some(kop) {
+                if kop is SsaOp.ConstInt { val } {
+                    assert val == 3
+                } else {
+                    assert false
+                }
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if optp_t_find_op(f, 4) is Option.Some(copv) {
+        if copv is SsaOp.Copy { src } {
+            assert src.id == 0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if optp_t_find_op(f, 5) is Option.Some(zop) {
+        if zop is SsaOp.ConstInt { val } {
+            assert val == 0
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries opt local CSE dedupes commutative adds" {
+    let f = optp_t_cse()
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 2
+    assert stats.copy_propagated == 2
+    if optp_t_find_op(f, 3) is Option.Some(c3) {
+        if c3 is SsaOp.Copy { src } {
+            assert src.id == 2
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if optp_t_find_op(f, 4) is Option.Some(c4) {
+        if c4 is SsaOp.Copy { src } {
+            assert src.id == 2
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries opt proves guarded bounds and lowering elides it" {
+    let f = optp_t_bounds()
+    let stats = SsaOptStats {}
+    let proved = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert proved == 1
+    assert f.blocks[1].insts[0].facts.proved_bounds
+    verify_ssa_func(f, true)?
+    ssa_lower_semantic_ops(mut f, mut stats)
+    assert stats.bounds_proved_elided == 1
+    assert f.blocks[1].insts.len() == 1
+    verify_ssa_func(f, false)?
+}
+
+test "mseries promote_slots keeps slot referenced in unreachable block" {
+    let f = SsaFunc {
+        name: "unreach_slot_addr",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [],
+        ret_ty: SsaTy.U64,
+        slots: [SsaSlot { id: SsaSlotId { id: 0 }, ty: SsaTy.U64, size: 8, align: 8, no_alias: false }],
+        blocks: [
+            SsaBlock {
+                id: SsaBlockId { id: 0 },
+                params: [],
+                insts: [
+                    SsaInst { dst: Option.Some(SsaVal { id: 0 }), ty: SsaTy.U64, op: SsaOp.ConstInt { val: 7 }, facts: SsaFacts {} },
+                    SsaInst { dst: Option.None, ty: SsaTy.Unit, op: SsaOp.SlotStore { slot: SsaSlotId { id: 0 }, offset: 0, val: SsaVal { id: 0 } }, facts: SsaFacts {} },
+                    SsaInst { dst: Option.Some(SsaVal { id: 1 }), ty: SsaTy.U64, op: SsaOp.SlotLoad { slot: SsaSlotId { id: 0 }, offset: 0 }, facts: SsaFacts {} },
+                ],
+                term: SsaTerm.Return { val: Option.Some(SsaVal { id: 1 }) },
+            },
+            SsaBlock {
+                id: SsaBlockId { id: 1 },
+                params: [],
+                insts: [
+                    SsaInst { dst: Option.Some(SsaVal { id: 2 }), ty: SsaTy.Ptr, op: SsaOp.SlotAddr { slot: SsaSlotId { id: 0 } }, facts: SsaFacts {} },
+                ],
+                term: SsaTerm.Trap { kind: 0, site: 0 },
+            },
+        ],
+        next_val: 3,
+    }
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 0
+    assert f.slots.len() == 1
+    verify_ssa_func(f, true)?
+}
+
+test "mseries proves guarded induction bounds and unsigned increments" {
+    for cmp in [SsaBinOp.LtU, SsaBinOp.Ne] {
+        let f = optp_t_bounds()
+        let idx = f.params[0]
+        let len = f.params[1]
+        f.params = [len]
+        f.blocks[0].id = SsaBlockId { id: 3 }
+        f.blocks[0].params = [idx]
+        f.blocks[0].insts[0].op = .Bin { op: cmp, lhs: idx.val, rhs: len.val }
+        f.blocks[1].insts[1].op = .ConstInt { val: 1 }
+        f.blocks[1].insts.push(optp_t_inst(5, .U64, .CheckedAdd {
+            lhs: idx.val, rhs: SsaVal { id: 3 }, signed: false, site: 8
+        }))
+        f.blocks[1].term = .Jump { target: f.blocks[0].id, args: [SsaVal { id: 5 }] }
+        let entry = SsaBlock {
+            id: SsaBlockId { id: 0 }, params: [],
+            insts: [optp_t_inst(6, .U64, .ConstInt { val: 0 })],
+            term: .Jump { target: f.blocks[0].id, args: [SsaVal { id: 6 }] }
+        }
+        f.blocks = [entry, f.blocks[0].clone(), f.blocks[1].clone(), f.blocks[2].clone()]
+        f.next_val = 7
+        let stats = SsaOptStats {}
+        let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+        assert f.blocks[2].insts[0].facts.proved_bounds
+        assert f.blocks[2].insts[2].facts.no_wrap
+        verify_ssa_func(f, true)?
+        ssa_lower_semantic_ops(mut f, mut stats)
+        assert stats.bounds_proved_elided == 1
+        assert stats.overflow_proved_elided == 1
+    }
+}
+
+test "mseries load CSE stops at stores and calls" {
+    let f = optp_t_strength()
+    f.params[0].ty = .Ptr
+    f.is_pure = false
+    let ptr = f.params[0].val
+    let load = SsaOp.Load { ptr: ptr, offset: 8 }
+    f.blocks[0].insts = [
+        optp_t_inst(1, .I64, load),
+        optp_t_inst(2, .I64, load),
+        optp_t_void(.I64, .Store { ptr: ptr, offset: 8, val: SsaVal { id: 1 } }),
+        optp_t_inst(3, .I64, load),
+        optp_t_void(.Unit, .Call { sym: "update", args: [ptr], is_c_abi: false }),
+        optp_t_inst(4, .I64, load)
+    ]
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 2
+    assert f.blocks[0].insts[1].op is .Copy { src } && src.id == 1
+    assert f.blocks[0].insts[3].op is .Copy { src } && src.id == 1
+    assert f.blocks[0].insts[5].op is .Load
+    verify_ssa_func(f, true)?
+}
+
+test "mseries reduces unsigned remainder to a mask and removes identity casts" {
+    let f = optp_t_strength()
+    let x = f.params[0].val
+    f.blocks[0].insts.push(optp_t_inst(6, .I64, .ConstInt { val: 16 }))
+    f.blocks[0].insts.push(optp_t_inst(7, .I64, .Bin { op: .RemU, lhs: x, rhs: SsaVal { id: 6 } }))
+    f.blocks[0].insts.push(optp_t_inst(8, .I64, .Cast { op: .Zext, src: x }))
+    f.next_val = 9
+    let stats = SsaOptStats {}
+    let _ = ssa_strength_reduce(mut f, mut stats)
+    let .Some(.Bin { op, lhs, rhs }) = optp_t_find_op(f, 7) else { assert false }
+    assert op == SsaBinOp.And
+    assert lhs == x
+    let .Some(.ConstInt { val }) = optp_t_find_op(f, rhs.id) else { assert false }
+    assert val == 15
+    let .Some(.Copy { src }) = optp_t_find_op(f, 8) else { assert false }
+    assert src == x
+    verify_ssa_func(f, true)?
+}
+
+priv fn optp_t_bounds_len_le(cmp: SsaBinOp) -> SsaFunc {
+    let idx = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 }
+    let len_a = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.U64 }
+    let len_b = SsaBlockParam { val: SsaVal { id: 2 }, ty: SsaTy.U64 }
+    let idxv = SsaVal { id: 0 }
+    let la = SsaVal { id: 1 }
+    let lb = SsaVal { id: 2 }
+    let cond1 = SsaVal { id: 3 }
+    let cond2 = SsaVal { id: 4 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(3, SsaTy.Bool, SsaOp.Bin { op: cmp, lhs: la, rhs: lb })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond1,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let guarded = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            optp_t_inst(4, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: idxv, rhs: la })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond2,
+            then_bb: SsaBlockId { id: 3 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 4 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let outer_else = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [optp_t_inst(8, SsaTy.U64, SsaOp.ConstInt { val: 0 })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 8 }) }
+    }
+    let inner = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [
+            optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: idxv, len: lb, site: 7 }),
+            optp_t_inst(6, SsaTy.U64, SsaOp.ConstInt { val: 42 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 6 }) }
+    }
+    let inner_else = SsaBlock {
+        id: SsaBlockId { id: 4 },
+        params: [],
+        insts: [optp_t_inst(7, SsaTy.U64, SsaOp.ConstInt { val: 0 })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 7 }) }
+    }
+    SsaFunc {
+        name: "bounds_len_le",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [idx, len_a, len_b],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, guarded, outer_else, inner, inner_else],
+        next_val: 9
+    }
+}
+
+priv fn optp_t_loop_load(with_store: bool) -> SsaFunc {
+    let ptr = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }
+    let limit = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.U64 }
+    let ptrv = SsaVal { id: 0 }
+    let limitv = SsaVal { id: 1 }
+    let zero = SsaVal { id: 2 }
+    let one = SsaVal { id: 3 }
+    let iv = SsaVal { id: 4 }
+    let loaded = SsaVal { id: 5 }
+    let cond = SsaVal { id: 6 }
+    let next_i = SsaVal { id: 8 }
+    let exitv = SsaVal { id: 9 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(3, SsaTy.U64, SsaOp.ConstInt { val: 1 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: iv, ty: SsaTy.U64 }],
+        insts: [
+            optp_t_inst(5, SsaTy.U64, SsaOp.Load { ptr: ptrv, offset: 0 }),
+            optp_t_inst(6, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: iv, rhs: limitv })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let mid_insts: Vec<SsaInst> = [
+        optp_t_inst(7, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: loaded, rhs: iv }),
+        optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: iv, len: limitv, site: 9 })
+    ]
+    if with_store {
+        mid_insts.push(optp_t_void(SsaTy.Unit, SsaOp.Store { ptr: ptrv, offset: 8, val: loaded }))
+    }
+    let mid = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: mid_insts,
+        term: SsaTerm.Jump { target: SsaBlockId { id: 4 }, args: [] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [optp_t_inst(9, SsaTy.U64, SsaOp.ConstInt { val: 0 })],
+        term: SsaTerm.Return { val: Option.Some(exitv) }
+    }
+    let latch = SsaBlock {
+        id: SsaBlockId { id: 4 },
+        params: [],
+        insts: [optp_t_inst(8, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: iv, rhs: one })],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [next_i] }
+    }
+    SsaFunc {
+        name: if with_store { "loop_load_store" } else { "loop_load" },
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [ptr, limit],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, header, mid, exit, latch],
+        next_val: 10
+    }
+}
+
+test "mseries proves bounds through equal-length comparison" {
+    for cmp in [SsaBinOp.LeU, SsaBinOp.Eq] {
+        let f = optp_t_bounds_len_le(cmp)
+        let stats = SsaOptStats {}
+        let proved = ssa_prove_bounds_and_ranges(mut f, mut stats)
+        assert proved == 1
+        assert f.blocks[3].insts[0].facts.proved_bounds
+        verify_ssa_func(f, true)?
+    }
+}
+
+test "mseries hoists loop-invariant header load across multi-block loop" {
+    let f = optp_t_loop_load(false)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    let entry_loads: u64 = 0
+    for inst in f.blocks[0].insts {
+        if inst.op is .Load { .. } { entry_loads += 1 }
+    }
+    assert entry_loads == 1
+    assert f.blocks[1].insts[0].op is .Copy { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries does not hoist loop load past a loop store" {
+    let f = optp_t_loop_load(true)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    let entry_loads: u64 = 0
+    for inst in f.blocks[0].insts {
+        if inst.op is .Load { .. } { entry_loads += 1 }
+    }
+    assert entry_loads == 0
+    assert f.blocks[1].insts[0].op is .Load { .. }
+    verify_ssa_func(f, true)?
+}
+
+priv fn optp_t_store_fwd(store_ty: SsaTy, load_ty: SsaTy) -> SsaFunc {
+    let ptr = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }
+    let v = SsaBlockParam { val: SsaVal { id: 1 }, ty: store_ty }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_void(SsaTy.Unit, SsaOp.Store { ptr: SsaVal { id: 0 }, offset: 8, val: SsaVal { id: 1 } }),
+            optp_t_inst(2, load_ty, SsaOp.Load { ptr: SsaVal { id: 0 }, offset: 8 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 2 }) }
+    }
+    SsaFunc {
+        name: "store_fwd",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [ptr, v],
+        ret_ty: load_ty,
+        slots: [],
+        blocks: [entry],
+        next_val: 3
+    }
+}
+
+priv fn optp_t_store_barrier(use_call: bool) -> SsaFunc {
+    let ptr = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }
+    let v = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.U64 }
+    let insts: Vec<SsaInst> = [
+        optp_t_void(SsaTy.Unit, SsaOp.Store { ptr: SsaVal { id: 0 }, offset: 8, val: SsaVal { id: 1 } })
+    ]
+    if use_call {
+        insts.push(optp_t_void(SsaTy.Unit, SsaOp.Call { sym: "update", args: [SsaVal { id: 0 }], is_c_abi: false }))
+    } else {
+        insts.push(optp_t_void(SsaTy.Unit, SsaOp.Store { ptr: SsaVal { id: 0 }, offset: 16, val: SsaVal { id: 1 } }))
+    }
+    insts.push(optp_t_inst(2, SsaTy.U64, SsaOp.Load { ptr: SsaVal { id: 0 }, offset: 8 }))
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: insts.clone(),
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 2 }) }
+    }
+    SsaFunc {
+        name: "store_barrier",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [ptr, v],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry],
+        next_val: 3
+    }
+}
+
+priv fn optp_t_slot_store_fwd() -> SsaFunc {
+    let v = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 }
+    let sid = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: sid, offset: 0, val: SsaVal { id: 0 } }),
+            optp_t_inst(1, SsaTy.U64, SsaOp.SlotLoad { slot: sid, offset: 0 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 1 }) }
+    }
+    SsaFunc {
+        name: "slot_store_fwd",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [v],
+        ret_ty: SsaTy.U64,
+        slots: [optp_t_slot(0, SsaTy.U64)],
+        blocks: [entry],
+        next_val: 2
+    }
+}
+
+/// A `U64` value stored into a `U8` slot as `U8`, then loaded back as `U8`.
+priv fn optp_t_narrow_slot() -> SsaFunc {
+    let f = optp_t_slot_store_fwd()
+    f.slots = [optp_t_slot(0, SsaTy.U8)]
+    f.ret_ty = SsaTy.U8
+    f.blocks[0].insts[0].ty = SsaTy.U8
+    f.blocks[0].insts[1].ty = SsaTy.U8
+    f
+}
+
+test "mseries promote_slots keeps a single-block slot with a narrowing store" {
+    let f = optp_t_narrow_slot()
+    let stats = SsaOptStats {}
+    assert ssa_promote_slots(mut f, mut stats) == 0
+    assert optp_t_count_slot_ops(f) == 2
+    assert f.slots.len() == 1
+    verify_ssa_func(f, true)?
+    // The slot type alone must also block an untyped wide store.
+    let f2 = optp_t_narrow_slot()
+    f2.blocks[0].insts[0].ty = SsaTy.Unit
+    assert ssa_promote_slots(mut f2, mut stats) == 0
+    assert optp_t_count_slot_ops(f2) == 2
+}
+
+test "mseries promote_slots keeps a multi-block slot with a narrowing store" {
+    let f = optp_t_narrow_slot()
+    let load = f.blocks[0].insts[1].clone()
+    f.blocks[0].insts.truncate(1)
+    f.blocks[0].term = SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [] }
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [load],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 1 }) }
+    })
+    let stats = SsaOptStats {}
+    assert ssa_promote_slots(mut f, mut stats) == 0
+    assert optp_t_count_slot_ops(f) == 2
+    verify_ssa_func(f, true)?
+}
+
+test "mseries promote_slots still promotes a pointer stored in a word slot" {
+    let f = optp_t_slot_store_fwd()
+    f.params[0].ty = SsaTy.Ptr
+    let stats = SsaOptStats {}
+    assert ssa_promote_slots(mut f, mut stats) == 1
+    assert optp_t_count_slot_ops(f) == 0
+}
+
+test "mseries local CSE does not forward a narrowing store" {
+    for load_ty in [SsaTy.U8, SsaTy.U64] {
+        let f = optp_t_store_fwd(SsaTy.U64, load_ty)
+        f.blocks[0].insts[0].ty = SsaTy.U8
+        let stats = SsaOptStats {}
+        assert optp_local_block_cse(mut f, mut stats, 0) == 0
+        assert f.blocks[0].insts[1].op is .Load { .. }
+        let s = optp_t_narrow_slot()
+        s.blocks[0].insts[1].ty = load_ty
+        assert optp_local_block_cse(mut s, mut stats, 0) == 0
+        assert s.blocks[0].insts[1].op is .SlotLoad { .. }
+    }
+}
+
+test "mseries mem forward drops earlier stores at a narrowing store without forwarding it" {
+    let p = SsaVal { id: 0 }
+    let wide = SsaVal { id: 5 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .Store { ptr: p, offset: 0, val: wide }),
+        optp_t_void(.U8, .Store { ptr: p, offset: 0, val: wide }),
+        optp_t_inst(6, .U8, .Load { ptr: p, offset: 0 }),
+        optp_t_inst(7, .U64, .Load { ptr: p, offset: 0 })
+    ], SsaVal { id: 7 }, SsaTy.U64)
+    let stats = SsaOptStats {}
+    assert optp_local_mem_forward(mut f, mut stats) == 0
+    assert f.blocks[0].insts.len() == 4
+    assert f.blocks[0].insts[2].op is .Load { .. }
+    assert f.blocks[0].insts[3].op is .Load { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE forwards store to same-type load" {
+    let f = optp_t_store_fwd(SsaTy.U64, SsaTy.U64)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 1
+    assert f.blocks[0].insts[1].op is .Copy { src } && src.id == 1
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE does not forward store across type mismatch" {
+    let f = optp_t_store_fwd(SsaTy.U64, SsaTy.U8)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 0
+    assert f.blocks[0].insts[1].op is .Load { .. }
+    verify_ssa_func(f, true)?
+    let f2 = optp_t_store_fwd(SsaTy.U8, SsaTy.U64)
+    let stats2 = SsaOptStats {}
+    let count2 = ssa_local_cse(mut f2, mut stats2)
+    assert count2 == 0
+    assert f2.blocks[0].insts[1].op is .Load { .. }
+    verify_ssa_func(f2, true)?
+}
+
+test "mseries local CSE does not forward store across call or store" {
+    let f = optp_t_store_barrier(true)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 0
+    assert f.blocks[0].insts[2].op is .Load { .. }
+    verify_ssa_func(f, true)?
+    let f2 = optp_t_store_barrier(false)
+    let stats2 = SsaOptStats {}
+    let count2 = ssa_local_cse(mut f2, mut stats2)
+    assert count2 == 0
+    assert f2.blocks[0].insts[2].op is .Load { .. }
+    verify_ssa_func(f2, true)?
+}
+
+/// One-block function for `optp_local_mem_forward` tests. Params: `p` (0)
+/// and `q` (1) pointers, `v0`/`v1`/`v2` (2/3/4) vectors, `n` (5) a `U64`.
+priv fn optp_t_mem_fwd(insts: Vec<SsaInst>, ret: SsaVal, ret_ty: SsaTy) -> SsaFunc {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: insts.clone(),
+        term: SsaTerm.Return { val: Option.Some(ret) }
+    }
+    SsaFunc {
+        name: "mem_forward",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.Ptr },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 3 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 4 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 5 }, ty: SsaTy.U64 }
+        ],
+        ret_ty: ret_ty,
+        slots: [],
+        blocks: [entry],
+        next_val: 20
+    }
+}
+
+test "mseries mem forward forwards both vec loads past a may-alias vec load" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let q = SsaVal { id: 1 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 16, val: SsaVal { id: 3 } }),
+        optp_t_inst(6, vty, .VecLoad { ptr: q, offset: 0 }),
+        optp_t_inst(7, vty, .VecLoad { ptr: p, offset: 0 }),
+        optp_t_inst(8, vty, .VecLoad { ptr: p, offset: 16 })
+    ], SsaVal { id: 8 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 2
+    assert stats.copy_propagated == 2 && stats.dce_removed == 0
+    assert f.blocks[0].insts.len() == 5
+    assert f.blocks[0].insts[0].op is .VecStore { offset: 0, .. }
+    assert f.blocks[0].insts[1].op is .VecStore { offset: 16, .. }
+    assert f.blocks[0].insts[2].op is .VecLoad { .. }
+    assert f.blocks[0].insts[3].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[4].op is .Copy { src: src2 } && src2.id == 3
+}
+
+test "mseries mem forward forwards both vec loads and deletes the overwritten vec store" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_inst(6, vty, .VecLoad { ptr: p, offset: 0 }),
+        optp_t_inst(7, vty, .VecSwizzle { src: SsaVal { id: 6 }, table: SsaVal { id: 6 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 3 } }),
+        optp_t_inst(8, vty, .VecLoad { ptr: p, offset: 0 })
+    ], SsaVal { id: 8 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 3
+    assert stats.copy_propagated == 2 && stats.dce_removed == 1
+    assert f.blocks[0].insts.len() == 4
+    assert f.blocks[0].insts[0].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[1].op is .VecSwizzle { .. }
+    assert f.blocks[0].insts[2].op is .VecStore { .. }
+    assert f.blocks[0].insts[3].op is .Copy { src: src2 } && src2.id == 3
+}
+
+test "mseries mem forward is invalidated by a store through another pointer" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let q = SsaVal { id: 1 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_void(.Unit, .VecStore { ptr: q, offset: 0, val: SsaVal { id: 4 } }),
+        optp_t_inst(6, vty, .VecLoad { ptr: p, offset: 0 })
+    ], SsaVal { id: 6 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 0
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[2].op is .VecLoad { .. }
+}
+
+test "mseries mem forward rejects a different-size store at the same offset" {
+    let p = SsaVal { id: 0 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .Store { ptr: p, offset: 0, val: SsaVal { id: 5 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_inst(6, .U64, .Load { ptr: p, offset: 0 })
+    ], SsaVal { id: 6 }, SsaTy.U64)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 0
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[2].op is .Load { .. }
+}
+
+test "mseries mem forward forwards a scalar store to a same-type load" {
+    let p = SsaVal { id: 0 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .Store { ptr: p, offset: 8, val: SsaVal { id: 5 } }),
+        optp_t_inst(6, .U64, .Load { ptr: p, offset: 8 })
+    ], SsaVal { id: 6 }, SsaTy.U64)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 1
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[1].op is .Copy { src } && src.id == 5
+}
+
+test "mseries mem forward normalizes pointer plus constant offset" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let p16 = SsaVal { id: 7 }
+    let f = optp_t_mem_fwd([
+        optp_t_inst(6, .U64, .ConstInt { val: 16 }),
+        optp_t_inst(7, .Ptr, .Bin { op: SsaBinOp.Add, lhs: p, rhs: SsaVal { id: 6 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p16, offset: 0, val: SsaVal { id: 3 } }),
+        optp_t_inst(8, vty, .VecLoad { ptr: p, offset: 0 }),
+        optp_t_inst(9, vty, .VecLoad { ptr: p16, offset: 0 })
+    ], SsaVal { id: 9 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 2
+    assert stats.copy_propagated == 2 && stats.dce_removed == 0
+    assert f.blocks[0].insts.len() == 6
+    assert f.blocks[0].insts[4].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[5].op is .Copy { src: src2 } && src2.id == 3
+}
+
+test "mseries mem forward preserves no_alias slot store across param store" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let saddr = SsaVal { id: 6 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(6, .Ptr, .SlotAddr { slot: SsaSlotId { id: 0 } }),
+            optp_t_void(.Unit, .VecStore { ptr: saddr, offset: 0, val: SsaVal { id: 3 } }),
+            optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+            optp_t_void(.Unit, .VecStore { ptr: saddr, offset: 16, val: SsaVal { id: 4 } }),
+            optp_t_inst(7, vty, .VecLoad { ptr: saddr, offset: 0 }),
+            optp_t_inst(8, vty, .VecLoad { ptr: p, offset: 0 }),
+            optp_t_inst(9, vty, .VecLoad { ptr: saddr, offset: 16 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 9 }) }
+    }
+    let f = SsaFunc {
+        name: "mem_forward_no_alias",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [
+            SsaBlockParam { val: p, ty: SsaTy.Ptr },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 3 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 4 }, ty: vty }
+        ],
+        ret_ty: vty,
+        slots: [SsaSlot {
+            id: SsaSlotId { id: 0 }, ty: vty, size: 32, align: 16, no_alias: true
+        }],
+        blocks: [entry],
+        next_val: 20
+    }
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 3
+    assert stats.copy_propagated == 3 && stats.dce_removed == 0
+    assert f.blocks[0].insts.len() == 7
+    assert f.blocks[0].insts[4].op is .Copy { src } && src.id == 3
+    assert f.blocks[0].insts[5].op is .Copy { src: src2 } && src2.id == 2
+    assert f.blocks[0].insts[6].op is .Copy { src: src3 } && src3.id == 4
+}
+
+/// `for i in 0..n { sum += i }`; the exit reads `sum` through an edge argument.
+priv fn optp_t_sum_loop() -> SsaFunc {
+    let limit = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let iv = SsaVal { id: 3 }
+    let sum = SsaVal { id: 4 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 1 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero, zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: iv, ty: SsaTy.U64 }, SsaBlockParam { val: sum, ty: SsaTy.U64 }],
+        insts: [optp_t_inst(5, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: iv, rhs: limit })],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 5 },
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [sum],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(6, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sum, rhs: iv }),
+            optp_t_inst(7, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: iv, rhs: one })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 7 }, SsaVal { id: 6 }] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [SsaBlockParam { val: SsaVal { id: 8 }, ty: SsaTy.U64 }],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 8 }) }
+    }
+    SsaFunc {
+        name: "sum_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: limit, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, header, body, exit],
+        next_val: 9
+    }
+}
+
+test "mseries rotates a summation loop to one branch per iteration" {
+    let f = optp_t_sum_loop()
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 1
+    verify_ssa_func(f, true)?
+    // The emptied header merged with the body: entry, loop, exit.
+    assert f.blocks.len() == 3
+    let header_id = SsaBlockId { id: 1 }
+    let .Branch { then_bb: guard_bb, else_args: guard_exit, .. } = f.blocks[0].term else { assert false }
+    assert guard_bb == header_id
+    assert guard_exit.len() == 1 && guard_exit[0].id == 1
+    assert f.blocks[1].id == header_id
+    assert f.blocks[1].params.len() == 2
+    let .Branch { cond, then_bb, then_args, else_bb, else_args, .. } = f.blocks[1].term else { assert false }
+    assert then_bb == header_id
+    assert else_bb.id == 3
+    assert then_args.len() == 2 && then_args[0].id == 7 && then_args[1].id == 6
+    assert else_args.len() == 1 && else_args[0].id == 6
+    // The bottom test reads the incremented index.
+    let .Some(.Bin { op, lhs, rhs }) = optp_t_find_op(f, cond.id) else { assert false }
+    assert op == SsaBinOp.LtU
+    assert lhs.id == 7
+    assert rhs.id == 0
+}
+
+test "mseries loop rotation maps permuted header params simultaneously" {
+    let f = optp_t_sum_loop()
+    // The latch passes the old index as the next sum.
+    f.blocks[2].term = .Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 7 }, SsaVal { id: 3 }] }
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 1
+    verify_ssa_func(f, true)?
+    let .Branch { else_args, .. } = f.blocks[1].term else { assert false }
+    assert else_args.len() == 1 && else_args[0].id == 3
+}
+
+/// The sum loop with its exit returning the header's `sum` by dominance.
+priv fn optp_t_sum_loop_by_dominance() -> SsaFunc {
+    let f = optp_t_sum_loop()
+    f.blocks[1].term = .Branch {
+        cond: SsaVal { id: 5 },
+        then_bb: SsaBlockId { id: 2 },
+        then_args: [],
+        else_bb: SsaBlockId { id: 3 },
+        else_args: [],
+        cold_else: false
+    }
+    f.blocks[3].params = []
+    f.blocks[3].term = .Return { val: Option.Some(SsaVal { id: 4 }) }
+    f
+}
+
+test "mseries rotates a loop whose exit reads a header param by dominance" {
+    let f = optp_t_sum_loop_by_dominance()
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 1
+    verify_ssa_func(f, true)?
+    assert f.blocks.len() == 3
+    // The exit gained one param: zero from the guard, the new sum from the latch.
+    let .Branch { else_args: guard_exit, .. } = f.blocks[0].term else { assert false }
+    assert guard_exit.len() == 1 && guard_exit[0].id == 1
+    let .Branch { else_args, .. } = f.blocks[1].term else { assert false }
+    assert else_args.len() == 1 && else_args[0].id == 6
+    assert f.blocks[2].params.len() == 1
+    let .Return { val: .Some(ret) } = f.blocks[2].term else { assert false }
+    assert ret == f.blocks[2].params[0].val
+}
+
+test "mseries skips loop rotation when a block the exit does not dominate reads a header param" {
+    let f = optp_t_sum_loop_by_dominance()
+    // The body can break to block 4, which the exit also reaches.
+    f.blocks[3].term = .Jump { target: SsaBlockId { id: 4 }, args: [] }
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 4 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 4 }) }
+    })
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 5 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 7 }, SsaVal { id: 6 }] }
+    })
+    // The break tests its own value, so `sum` is the only escaping header value.
+    f.blocks[2].insts.push(optp_t_inst(9, SsaTy.Bool, SsaOp.Bin {
+        op: SsaBinOp.LtU, lhs: SsaVal { id: 6 }, rhs: SsaVal { id: 0 }
+    }))
+    f.blocks[2].term = .Branch {
+        cond: SsaVal { id: 9 },
+        then_bb: SsaBlockId { id: 5 },
+        then_args: [],
+        else_bb: SsaBlockId { id: 4 },
+        else_args: [],
+        cold_else: false
+    }
+    f.next_val = 10
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 0
+    assert f.blocks.len() == 6
+    assert f.blocks[1].insts.len() == 1
+    assert f.blocks[1].term is SsaTerm.Branch { .. }
+    assert f.blocks[3].params.is_empty()
+    verify_ssa_func(f, true)?
+}
+
+/// One arm of `optp_t_agg_diamond`: stores a `U8` constant and joins at block 3.
+priv fn optp_t_agg_arm(id: u32) -> SsaBlock {
+    SsaBlock {
+        id: SsaBlockId { id: id },
+        params: [],
+        insts: [
+            optp_t_inst(id, SsaTy.U8, SsaOp.ConstInt { val: id.to_u64() }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: SsaSlotId { id: 0 }, offset: 0, val: SsaVal { id: id } })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+}
+
+/// A byte slot of type `Agg` written on both arms of a branch and read at the join.
+priv fn optp_t_agg_diamond(load_ty: SsaTy) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 0 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let join = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [optp_t_inst(3, load_ty, SsaOp.SlotLoad { slot: slot, offset: 0 })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    SsaFunc {
+        name: "agg_diamond",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Bool }],
+        ret_ty: load_ty,
+        slots: [optp_t_slot(0, SsaTy.Agg { size: 1, align: 1 })],
+        blocks: [entry, optp_t_agg_arm(1), optp_t_agg_arm(2), join],
+        next_val: 4
+    }
+}
+
+test "mseries promotes a small aggregate slot with one scalar access type" {
+    let f = optp_t_agg_diamond(SsaTy.U8)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    assert f.blocks[3].params.len() == 1
+    assert f.blocks[3].params[0].ty == SsaTy.U8
+    verify_ssa_func(f, true)?
+}
+
+test "mseries keeps a small aggregate slot with mixed access types in memory" {
+    let f = optp_t_agg_diamond(SsaTy.I8)
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 0
+    assert optp_t_count_slot_ops(f) == 3
+    assert f.slots.len() == 1
+    verify_ssa_func(f, true)?
+}
+
+/// A `Vec128` slot written on both arms of a branch and read at the join.
+priv fn optp_t_vec_diamond(slot_ty: SsaTy, vec_ty: SsaTy) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 0 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let arm1 = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 1 } })],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+    let arm2 = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 2 } })],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+    let join = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [optp_t_inst(3, vec_ty, SsaOp.SlotLoad { slot: slot, offset: 0 })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    SsaFunc {
+        name: "vec_diamond",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Bool },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: vec_ty },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: vec_ty }
+        ],
+        ret_ty: vec_ty,
+        slots: [SsaSlot { id: slot, ty: slot_ty, size: 16, align: 16, no_alias: false }],
+        blocks: [entry, arm1, arm2, join],
+        next_val: 4
+    }
+}
+
+test "mseries promotes a Vec128 slot read before any write in one block" {
+    let vec_ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let slot = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, vec_ty, SsaOp.SlotLoad { slot: slot, offset: 0 }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 0 } }),
+            optp_t_inst(2, vec_ty, SsaOp.SlotLoad { slot: slot, offset: 0 }),
+            optp_t_inst(3, vec_ty, SsaOp.VecBin { op: SsaVecBinOp.Add, lhs: SsaVal { id: 1 }, rhs: SsaVal { id: 2 } })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    let f = SsaFunc {
+        name: "vec_single",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: vec_ty }],
+        ret_ty: vec_ty,
+        slots: [SsaSlot { id: slot, ty: vec_ty, size: 16, align: 16, no_alias: false }],
+        blocks: [entry],
+        next_val: 4
+    }
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    let splats: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.VecSplat { .. } { splats += 1 }
+        }
+    }
+    assert splats == 1
+    verify_ssa_func(f, true)?
+}
+
+test "mseries promotes a Vec128 slot across blocks to a block param" {
+    let vec_ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let f = optp_t_vec_diamond(vec_ty, vec_ty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    assert f.blocks[3].params.len() == 1
+    assert f.blocks[3].params[0].ty == vec_ty
+    verify_ssa_func(f, true)?
+}
+
+test "mseries promotes a 16-byte aggregate slot accessed only as Vec128" {
+    let vec_ty = SsaTy.Vec128 { lane: SsaLane.F64 }
+    let f = optp_t_vec_diamond(SsaTy.Agg { size: 16, align: 16 }, vec_ty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    assert f.blocks[3].params.len() == 1
+    assert f.blocks[3].params[0].ty == vec_ty
+    verify_ssa_func(f, true)?
+}
+
+test "mseries strength reduces small 64-bit multiplies to shift-add and shift-sub" {
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(3, SsaTy.U64, SsaOp.ConstInt { val: 3 }),
+            optp_t_inst(4, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 0 }, rhs: SsaVal { id: 3 } }),
+            optp_t_inst(5, SsaTy.I64, SsaOp.ConstInt { val: 9 }),
+            optp_t_inst(6, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 5 }, rhs: SsaVal { id: 1 } }),
+            optp_t_inst(7, SsaTy.U64, SsaOp.ConstInt { val: 31 }),
+            optp_t_inst(8, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 0 }, rhs: SsaVal { id: 7 } }),
+            optp_t_inst(9, SsaTy.U8, SsaOp.ConstInt { val: 3 }),
+            optp_t_inst(10, SsaTy.U8, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 2 }, rhs: SsaVal { id: 9 } }),
+            optp_t_inst(11, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 4 }, rhs: SsaVal { id: 8 } })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 11 }) }
+    }
+    let f = SsaFunc {
+        name: "mul_shift",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.I64 },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: SsaTy.U8 }
+        ],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry],
+        next_val: 12
+    }
+    let stats = SsaOptStats {}
+    let count = ssa_strength_reduce(mut f, mut stats)
+    assert count == 3
+    // Mul(x, 3) on U64 becomes Add(x, Shl(x, 1)).
+    if optp_t_find_op(f, 4) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Add
+            assert lhs.id == 0
+            if optp_t_find_op(f, rhs.id) is Option.Some(sop) {
+                if sop is SsaOp.Bin { op: sop_op, lhs: sx, rhs: sk } {
+                    assert sop_op == SsaBinOp.Shl
+                    assert sx.id == 0
+                    if optp_t_find_op(f, sk.id) is Option.Some(kop) {
+                        if kop is SsaOp.ConstInt { val } { assert val == 1 } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Mul(9, y) on I64 becomes Add(y, Shl(y, 3)).
+    if optp_t_find_op(f, 6) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Add
+            assert lhs.id == 1
+            if optp_t_find_op(f, rhs.id) is Option.Some(sop) {
+                if sop is SsaOp.Bin { op: sop_op, lhs: sx, rhs: sk } {
+                    assert sop_op == SsaBinOp.Shl
+                    assert sx.id == 1
+                    if optp_t_find_op(f, sk.id) is Option.Some(kop) {
+                        if kop is SsaOp.ConstInt { val } { assert val == 3 } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Mul(x, 31) on U64 becomes Sub(Shl(x, 5), x).
+    if optp_t_find_op(f, 8) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Sub
+            assert rhs.id == 0
+            if optp_t_find_op(f, lhs.id) is Option.Some(sop) {
+                if sop is SsaOp.Bin { op: sop_op, lhs: sx, rhs: sk } {
+                    assert sop_op == SsaBinOp.Shl
+                    assert sx.id == 0
+                    if optp_t_find_op(f, sk.id) is Option.Some(kop) {
+                        if kop is SsaOp.ConstInt { val } { assert val == 5 } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Mul(z, 3) on U8 stays untouched.
+    if optp_t_find_op(f, 10) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, .. } { assert op == SsaBinOp.Mul } else { assert false }
+    } else { assert false }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE collapses a duplicate address chain in one pass" {
+    let f = optp_t_strength()
+    f.params = [
+        SsaBlockParam { val: SsaVal { id: 0 }, ty: .Ptr },
+        SsaBlockParam { val: SsaVal { id: 1 }, ty: .U64 }
+    ]
+    f.is_pure = false
+    let base = SsaVal { id: 0 }
+    let i = SsaVal { id: 1 }
+    let two = SsaVal { id: 2 }
+    f.blocks[0].insts = [
+        optp_t_inst(2, .U64, .ConstInt { val: 2 }),
+        optp_t_inst(3, .U64, .Bin { op: .Shl, lhs: i, rhs: two }),
+        optp_t_inst(4, .Ptr, .Bin { op: .Add, lhs: base, rhs: SsaVal { id: 3 } }),
+        optp_t_inst(5, .I64, .Load { ptr: SsaVal { id: 4 }, offset: 0 }),
+        optp_t_inst(6, .U64, .Bin { op: .Shl, lhs: i, rhs: two }),
+        optp_t_inst(7, .Ptr, .Bin { op: .Add, lhs: base, rhs: SsaVal { id: 6 } }),
+        optp_t_inst(8, .I64, .Load { ptr: SsaVal { id: 7 }, offset: 0 })
+    ]
+    f.blocks[0].term = .Return { val: .Some(SsaVal { id: 8 }) }
+    f.next_val = 9
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 3
+    assert f.blocks[0].insts[4].op is .Copy { src } && src.id == 3
+    assert f.blocks[0].insts[5].op is .Copy { src } && src.id == 4
+    assert f.blocks[0].insts[6].op is .Copy { src } && src.id == 5
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE resolves operands through existing copies" {
+    let f = optp_t_cse()
+    let x = SsaVal { id: 0 }
+    let k = SsaVal { id: 1 }
+    // The copy has a higher id than `k`, so the key must be sorted again.
+    f.blocks[0].insts = [
+        optp_t_inst(2, .I64, .Copy { src: x }),
+        optp_t_inst(3, .I64, .Bin { op: .Add, lhs: x, rhs: k }),
+        optp_t_inst(4, .I64, .Bin { op: .Add, lhs: SsaVal { id: 2 }, rhs: k }),
+        optp_t_inst(5, .I64, .Bin { op: .Sub, lhs: x, rhs: k }),
+        optp_t_inst(6, .I64, .Bin { op: .Sub, lhs: k, rhs: SsaVal { id: 2 } })
+    ]
+    f.next_val = 7
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 1
+    assert f.blocks[0].insts[2].op is .Copy { src } && src.id == 3
+    assert f.blocks[0].insts[4].op is .Bin { .. }
+    verify_ssa_func(f, true)?
+}
+
+/// Loads the heap, slot 0 and slot 1, stores to slot 0, then repeats the loads.
+priv fn optp_t_slot_clobber(taken: bool) -> SsaFunc {
+    let f = optp_t_strength()
+    let ptr = SsaVal { id: 0 }
+    let s0 = SsaSlotId { id: 0 }
+    let s1 = SsaSlotId { id: 1 }
+    f.params = [
+        SsaBlockParam { val: ptr, ty: .Ptr },
+        SsaBlockParam { val: SsaVal { id: 1 }, ty: .I64 }
+    ]
+    f.is_pure = false
+    f.slots = [optp_t_slot(0, .I64), optp_t_slot(1, .I64)]
+    let insts: Vec<SsaInst> = [
+        optp_t_inst(2, .I64, .Load { ptr: ptr, offset: 0 }),
+        optp_t_inst(3, .I64, .SlotLoad { slot: s0, offset: 0 }),
+        optp_t_inst(4, .I64, .SlotLoad { slot: s1, offset: 0 }),
+        optp_t_void(.Unit, .SlotStore { slot: s0, offset: 8, val: SsaVal { id: 1 } }),
+        optp_t_inst(5, .I64, .Load { ptr: ptr, offset: 0 }),
+        optp_t_inst(6, .I64, .SlotLoad { slot: s0, offset: 0 }),
+        optp_t_inst(7, .I64, .SlotLoad { slot: s1, offset: 0 })
+    ]
+    if taken { insts.push(optp_t_inst(8, .Ptr, .SlotAddr { slot: s0 })) }
+    f.blocks[0].insts = insts
+    f.blocks[0].term = .Return { val: .Some(SsaVal { id: 5 }) }
+    f.next_val = 9
+    f
+}
+
+test "mseries local CSE keeps unrelated loads across a private slot store" {
+    let f = optp_t_slot_clobber(false)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 2
+    assert f.blocks[0].insts[4].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[5].op is .SlotLoad { .. }
+    assert f.blocks[0].insts[6].op is .Copy { src } && src.id == 4
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE drops all loads across an address-taken slot store" {
+    let f = optp_t_slot_clobber(true)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 0
+    assert f.blocks[0].insts[4].op is .Load { .. }
+    assert f.blocks[0].insts[5].op is .SlotLoad { .. }
+    assert f.blocks[0].insts[6].op is .SlotLoad { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries proves bounds through an index upper bound" {
+    // idx <= a and a < b prove idx < b, but a <= b leaves idx == b possible.
+    for cmp in [SsaBinOp.LtU, SsaBinOp.LeU] {
+        let f = optp_t_bounds_len_le(.LeU)
+        let idx = SsaVal { id: 0 }
+        let a = SsaVal { id: 1 }
+        let b = SsaVal { id: 2 }
+        f.blocks[0].insts = [optp_t_inst(3, .Bool, .Bin { op: .LeU, lhs: idx, rhs: a })]
+        f.blocks[1].insts = [optp_t_inst(4, .Bool, .Bin { op: cmp, lhs: a, rhs: b })]
+        let stats = SsaOptStats {}
+        let proved = ssa_prove_bounds_and_ranges(mut f, mut stats)
+        let strict = cmp == SsaBinOp.LtU
+        assert (proved == 1) == strict
+        assert f.blocks[3].insts[0].facts.proved_bounds == strict
+        verify_ssa_func(f, true)?
+    }
+}
+
+test "mseries proves a masked index below a guarded minimum length" {
+    // idx & 63 is at most 63: a length of at least 64 is enough, 63 is not.
+    for min_len in [64u64, 63u64] {
+        for cmp in [SsaBinOp.GeU, SsaBinOp.Eq] {
+            let f = optp_t_bounds_len_le(.LeU)
+            let idx = SsaVal { id: 0 }
+            let len = SsaVal { id: 2 }
+            f.blocks[0].insts = [
+                optp_t_inst(5, .U64, .ConstInt { val: min_len }),
+                optp_t_inst(9, .U64, .ConstInt { val: 63 }),
+                optp_t_inst(10, .U64, .Bin { op: .And, lhs: idx, rhs: SsaVal { id: 9 } }),
+                optp_t_inst(3, .Bool, .Bin { op: cmp, lhs: len, rhs: SsaVal { id: 5 } })
+            ]
+            f.blocks[3].insts[0].op = .BoundsCheck { idx: SsaVal { id: 10 }, len: len, site: 7 }
+            f.next_val = 11
+            let stats = SsaOptStats {}
+            let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+            assert f.blocks[3].insts[0].facts.proved_bounds == (min_len == 64)
+            verify_ssa_func(f, true)?
+        }
+    }
+}
+
+test "mseries local CSE forwards slot store to slot load" {
+    let f = optp_t_slot_store_fwd()
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 1
+    assert f.blocks[0].insts[1].op is .Copy { src } && src.id == 0
+    verify_ssa_func(f, true)?
+}
+
+/// One block, no edges: the shape that skips the whole dominator pipeline.
+/// `Sub(len, 7)` appears twice and must collapse to a copy of the first.
+priv fn optp_t_single_block_dup_sub() -> SsaFunc {
+    let len = SsaVal { id: 0 }
+    let seven = SsaVal { id: 1 }
+    let second = SsaVal { id: 3 }
+    let block = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(0, .U64, .ConstInt { val: 64 }),
+            optp_t_inst(1, .U64, .ConstInt { val: 7 }),
+            optp_t_inst(2, .U64, .Bin { op: .Sub, lhs: len, rhs: seven }),
+            optp_t_inst(3, .U64, .Bin { op: .Sub, lhs: len, rhs: seven })
+        ],
+        term: .Return { val: .Some(second) }
+    }
+    SsaFunc {
+        name: "single_block_dup_sub",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: .U64,
+        slots: [],
+        blocks: [block],
+        next_val: 4
+    }
+}
+
+test "mseries single-block local CSE collapses a duplicate Sub" {
+    let f = optp_t_single_block_dup_sub()
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 1
+    assert f.blocks[0].insts[2].op is .Bin { op, .. } && op == SsaBinOp.Sub
+    assert f.blocks[0].insts[3].op is .Copy { src } && src.id == 2
+    verify_ssa_func(f, true)?
+}
+
+/// One slot (id 0) loaded in header and body; optional heap store, in-loop
+/// slot store, and entry `SlotAddr` of that slot.
+priv fn optp_t_slot_licm(heap_store: bool, slot_store: bool, addr_taken: bool) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let ptr = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let limit = SsaVal { id: 3 }
+    let init = SsaVal { id: 4 }
+    let i_v = SsaVal { id: 5 }
+    let head_load = SsaVal { id: 6 }
+    let cond = SsaVal { id: 7 }
+    let body_load = SsaVal { id: 8 }
+    let next_i = SsaVal { id: 9 }
+    let entry_insts: Vec<SsaInst> = [
+        optp_t_inst(1, .U64, .ConstInt { val: 0 }),
+        optp_t_inst(2, .U64, .ConstInt { val: 1 }),
+        optp_t_inst(3, .U64, .ConstInt { val: 10 }),
+        optp_t_inst(4, .U64, .ConstInt { val: 42 }),
+        optp_t_void(.Unit, .SlotStore { slot: slot, offset: 0, val: init })
+    ]
+    if addr_taken { entry_insts.push(optp_t_inst(11, .Ptr, .SlotAddr { slot: slot })) }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: entry_insts,
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: i_v, ty: .U64 }],
+        insts: [
+            optp_t_inst(6, .U64, .SlotLoad { slot: slot, offset: 0 }),
+            optp_t_inst(7, .Bool, .Bin { op: .LtU, lhs: i_v, rhs: limit })
+        ],
+        term: .Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body_insts: Vec<SsaInst> = [
+        optp_t_inst(8, .U64, .SlotLoad { slot: slot, offset: 0 }),
+        optp_t_inst(9, .U64, .Bin { op: .Add, lhs: i_v, rhs: one })
+    ]
+    if slot_store { body_insts.push(optp_t_void(.Unit, .SlotStore { slot: slot, offset: 0, val: next_i })) }
+    if heap_store { body_insts.push(optp_t_void(.Unit, .Store { ptr: ptr, offset: 0, val: body_load })) }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: body_insts,
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [next_i] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: .Return { val: .Some(head_load) }
+    }
+    SsaFunc {
+        name: "slot_licm",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [SsaBlockParam { val: ptr, ty: .Ptr }],
+        ret_ty: SsaTy.U64,
+        slots: [optp_t_slot(0, .U64)],
+        blocks: [entry, header, body, exit],
+        next_val: 12
+    }
+}
+
+priv fn optp_t_count_block_slot_loads(f: SsaFunc, bi: u64) -> u64 {
+    let n: u64 = 0
+    for inst in f.blocks[bi].insts {
+        if inst.op is .SlotLoad { .. } { n += 1 }
+    }
+    n
+}
+
+test "mseries private slot load hoists across a heap store in the loop" {
+    let f = optp_t_slot_licm(true, false, false)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t_count_block_slot_loads(f, 0) == 1
+    assert f.blocks[1].insts[0].op is .Copy { .. }
+    assert f.blocks[2].insts[0].op is .Copy { .. }
+    assert f.blocks[0].insts[f.blocks[0].insts.len() - 1].op is .SlotLoad { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries slot load stays in loop when the loop stores the slot" {
+    let f = optp_t_slot_licm(false, true, false)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t_count_block_slot_loads(f, 0) == 0
+    assert f.blocks[1].insts[0].op is .SlotLoad { .. }
+    assert f.blocks[2].insts[0].op is .SlotLoad { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries address-taken slot load hoists only in a barrier-free loop" {
+    let clean = optp_t_slot_licm(false, false, true)
+    let stats1 = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut clean, mut stats1)
+    assert optp_t_count_block_slot_loads(clean, 0) == 1
+    assert clean.blocks[1].insts[0].op is .Copy { .. }
+    assert clean.blocks[2].insts[0].op is .Copy { .. }
+    verify_ssa_func(clean, true)?
+    let dirty = optp_t_slot_licm(true, false, true)
+    let stats2 = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut dirty, mut stats2)
+    assert optp_t_count_block_slot_loads(dirty, 0) == 0
+    assert dirty.blocks[1].insts[0].op is .SlotLoad { .. }
+    assert dirty.blocks[2].insts[0].op is .SlotLoad { .. }
+    verify_ssa_func(dirty, true)?
+}
+
+/// Loop whose header and body read a two-word local slot through a fresh
+/// `SlotAddr` each iteration (the `str` SSO header shape: word at offset 8
+/// in the header, word at offset 0 in the body). Optionally stores the slot
+/// itself in the body; always stores through the unrelated parameter
+/// pointer, so the loop is never barrier-free.
+priv fn optp_t_slotaddr_licm(slot_store: bool) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let ptr = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let limit = SsaVal { id: 3 }
+    let init = SsaVal { id: 4 }
+    let i_v = SsaVal { id: 5 }
+    let head_load = SsaVal { id: 6 }
+    let cond = SsaVal { id: 7 }
+    let body_load = SsaVal { id: 8 }
+    let next_i = SsaVal { id: 9 }
+    let big_slot = SsaSlot { id: slot, ty: .U64, size: 16, align: 8, no_alias: false }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, .U64, .ConstInt { val: 0 }),
+            optp_t_inst(2, .U64, .ConstInt { val: 1 }),
+            optp_t_inst(3, .U64, .ConstInt { val: 10 }),
+            optp_t_inst(4, .U64, .ConstInt { val: 42 }),
+            optp_t_void(.Unit, .SlotStore { slot: slot, offset: 0, val: init }),
+            optp_t_void(.Unit, .SlotStore { slot: slot, offset: 8, val: init })
+        ],
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: i_v, ty: .U64 }],
+        insts: [
+            optp_t_inst(10, .Ptr, .SlotAddr { slot: slot }),
+            optp_t_inst(6, .U64, .Load { ptr: SsaVal { id: 10 }, offset: 8 }),
+            optp_t_inst(7, .Bool, .Bin { op: .LtU, lhs: i_v, rhs: limit })
+        ],
+        term: .Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body_insts: Vec<SsaInst> = [
+        optp_t_inst(11, .Ptr, .SlotAddr { slot: slot }),
+        optp_t_inst(8, .U64, .Load { ptr: SsaVal { id: 11 }, offset: 0 }),
+        optp_t_inst(9, .U64, .Bin { op: .Add, lhs: i_v, rhs: one }),
+        optp_t_void(.Unit, .Store { ptr: ptr, offset: 0, val: body_load })
+    ]
+    if slot_store { body_insts.push(optp_t_void(.Unit, .SlotStore { slot: slot, offset: 0, val: next_i })) }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: body_insts,
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [next_i] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: .Return { val: .Some(head_load) }
+    }
+    SsaFunc {
+        name: "slotaddr_licm",
+        abi: .Private,
+        exported: false,
+        is_pure: false,
+        params: [SsaBlockParam { val: ptr, ty: .Ptr }],
+        ret_ty: .U64,
+        slots: [big_slot],
+        blocks: [entry, header, body, exit],
+        next_val: 12
+    }
+}
+
+priv fn optp_t_count_block_loads(f: SsaFunc, bi: u64) -> u64 {
+    let n: u64 = 0
+    for inst in f.blocks[bi].insts {
+        if inst.op is .Load { .. } { n += 1 }
+    }
+    n
+}
+
+test "mseries slot-address loads hoist out of a loop that never writes the slot" {
+    let f = optp_t_slotaddr_licm(false)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    // Both header words now load once in the preheader (block 0), behind a
+    // single fresh SlotAddr, and the in-loop reads became copies.
+    assert optp_t_count_block_loads(f, 0) == 2
+    assert f.blocks[1].insts[1].op is .Copy { .. }
+    assert f.blocks[2].insts[1].op is .Copy { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries slot-address loads stay in a loop that stores the slot" {
+    let f = optp_t_slotaddr_licm(true)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t_count_block_loads(f, 0) == 0
+    assert f.blocks[1].insts[1].op is .Load { .. }
+    assert f.blocks[2].insts[1].op is .Load { .. }
+    verify_ssa_func(f, true)?
+}
+
+/// `len1 == len2` on the entry edge, `j < len1` guards the body, and the
+/// body checks `BoundsCheck(j, len2)` plus an unguarded second check.
+priv fn optp_t_eq_len_pipeline() -> SsaFunc {
+    let jv = SsaVal { id: 0 }
+    let len1 = SsaVal { id: 1 }
+    let len2 = SsaVal { id: 2 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(3, .Bool, .Bin { op: .Eq, lhs: len1, rhs: len2 }),
+            optp_t_inst(4, .Bool, .Bin { op: .LtU, lhs: jv, rhs: len1 })
+        ],
+        term: .Branch {
+            cond: SsaVal { id: 4 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let mid = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [],
+        term: .Branch {
+            cond: SsaVal { id: 3 },
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_void(.Unit, .BoundsCheck { idx: jv, len: len2, site: 1 })
+        ],
+        term: .Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [
+            optp_t_void(.Unit, .BoundsCheck { idx: jv, len: len2, site: 2 })
+        ],
+        term: .Return { val: .Some(jv) }
+    }
+    SsaFunc {
+        name: "eq_len_pipeline",
+        abi: .Private,
+        exported: false,
+        is_pure: true,
+        params: [
+            SsaBlockParam { val: jv, ty: .U64 },
+            SsaBlockParam { val: len1, ty: .U64 },
+            SsaBlockParam { val: len2, ty: .U64 }
+        ],
+        ret_ty: .U64,
+        slots: [],
+        blocks: [entry, mid, body, exit],
+        next_val: 5
+    }
+}
+
+priv fn optp_t_count_op(f: SsaFunc, want_bounds: bool) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if want_bounds {
+                if inst.op is .BoundsCheck { .. } { n += 1 }
+            } else if inst.op is .Bin { op: .LtU, .. } {
+                n += 1
+            }
+        }
+    }
+    n
+}
+
+test "mseries pipeline proves the equal-length check before lowering" {
+    let f = optp_t_eq_len_pipeline()
+    let stats = SsaOptStats {}
+    ssa_run_opt_pipeline(mut f, true, mut stats)
+    // Body check proved via `j < len1 == len2` and elided at lowering; the
+    // unguarded exit check survives as a lowered compare, never abstract.
+    assert optp_t_count_op(f, true) == 0
+    assert optp_t_count_op(f, false) >= 1
+    verify_ssa_func(f, true)?
+}
+
+test "mseries pipeline without optimize still lowers every semantic op" {
+    let f = optp_t_eq_len_pipeline()
+    let stats = SsaOptStats {}
+    ssa_run_opt_pipeline(mut f, false, mut stats)
+    assert optp_t_count_op(f, true) == 0
+    assert optp_t_count_op(f, false) >= 1
+    verify_ssa_func(f, true)?
+}
+
+priv fn optp_t_arm(id: u32, join: u32, value: u32) -> SsaBlock {
+    SsaBlock {
+        id: SsaBlockId { id: id }, params: [], insts: [],
+        term: .Jump { target: SsaBlockId { id: join }, args: [SsaVal { id: value }] }
+    }
+}
+
+priv fn optp_t_diamond() -> SsaFunc {
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 }, params: [], insts: [],
+        term: .Branch {
+            cond: SsaVal { id: 0 }, then_bb: SsaBlockId { id: 1 }, then_args: [],
+            else_bb: SsaBlockId { id: 2 }, else_args: [], cold_else: false
+        }
+    }
+    let join = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [SsaBlockParam { val: SsaVal { id: 3 }, ty: .U64 }], insts: [],
+        term: .Return { val: .Some(SsaVal { id: 3 }) }
+    }
+    SsaFunc {
+        name: "diamond", abi: .Private, exported: false, is_pure: true,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: .Bool },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: .U64 },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: .U64 }
+        ],
+        ret_ty: .U64, slots: [], next_val: 4,
+        blocks: [entry, optp_t_arm(1, 3, 1), optp_t_arm(2, 3, 2), join]
+    }
+}
+
+test "mseries converts a pure diamond before inlining even without bounds checks" {
+    let f = optp_t_diamond()
+    f.blocks[1].insts.push(optp_t_inst(4, .U64, .ConstInt { val: 42 }))
+    f.blocks[1].term = .Jump { target: SsaBlockId { id: 3 }, args: [SsaVal { id: 4 }] }
+    f.next_val = 5
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert f.blocks.len() == 1
+    let .Select { cond, then_v, else_v } = f.blocks[0].insts[1].op else { assert false }
+    assert cond.id == 0 && then_v.id == 4 && else_v.id == 2
+}
+
+test "mseries converts either triangle orientation without swapping select inputs" {
+    let orientations: Vec<bool> = [true, false]
+    for direct_then in orientations {
+        let f = optp_t_diamond()
+        let join = SsaBlockId { id: 3 }
+        let arm = SsaBlockId { id: 1 }
+        let kept: Vec<SsaBlock> = [f.blocks[0].clone(), f.blocks[1].clone(), f.blocks[3].clone()]
+        f.blocks = kept
+        f.blocks[0].term = .Branch {
+            cond: SsaVal { id: 0 },
+            then_bb: if direct_then { join } else { arm },
+            then_args: if direct_then { [SsaVal { id: 2 }] } else { [] },
+            else_bb: if direct_then { arm } else { join },
+            else_args: if direct_then { [] } else { [SsaVal { id: 2 }] }, cold_else: false
+        }
+        verify_ssa_func(f, true)?
+        let stats = SsaOptStats {}
+        let converted = optp_if_convert(mut f, mut stats)
+        verify_ssa_func(f, true)?
+        assert converted == 1 && f.blocks.len() == 1
+        let .Select { then_v, else_v, .. } = f.blocks[0].insts[0].op else { assert false }
+        assert (then_v.id == 2) == direct_then
+        assert (else_v.id == 1) == direct_then
+    }
+}
+
+test "mseries merges the inner join before converting the outer diamond" {
+    let f = optp_t_diamond()
+    f.blocks[1].term = .Branch {
+        cond: SsaVal { id: 0 }, then_bb: SsaBlockId { id: 4 }, then_args: [],
+        else_bb: SsaBlockId { id: 5 }, else_args: [], cold_else: false
+    }
+    f.blocks.push(optp_t_arm(4, 6, 1))
+    f.blocks.push(optp_t_arm(5, 6, 2))
+    let inner = optp_t_arm(6, 3, 4)
+    inner.params.push(SsaBlockParam { val: SsaVal { id: 4 }, ty: .U64 })
+    f.blocks.push(inner)
+    f.next_val = 5
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let converted = optp_if_convert(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert converted == 2 && f.blocks.len() == 1
+    assert f.blocks[0].insts[0].op is .Select
+    assert f.blocks[0].insts[1].op is .Select
+}
+
+test "mseries keeps division conditional" {
+    let f = optp_t_diamond()
+    f.blocks[1].insts.push(optp_t_inst(4, .U64, .Bin {
+        op: .DivU, lhs: SsaVal { id: 1 }, rhs: SsaVal { id: 2 }
+    }))
+    f.blocks[1].term = .Jump { target: SsaBlockId { id: 3 }, args: [SsaVal { id: 4 }] }
+    f.next_val = 5
+    let stats = SsaOptStats {}
+    let converted = optp_if_convert(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert converted == 0
+    assert f.blocks[0].term is .Branch
+}
+
+test "mseries shares large and float constants only within a dominator subtree" {
+    let f = optp_t_diamond()
+    let large: u64 = 0x9e37_79b1_85eb_ca87
+    f.blocks[0].insts = [
+        optp_t_inst(4, .U64, .ConstInt { val: large }),
+        optp_t_inst(5, .U64, .ConstInt { val: 1 }),
+        optp_t_inst(6, .F64, .ConstFloat { bits: 0 })
+    ]
+    f.blocks[1].insts = [
+        optp_t_inst(7, .U64, .ConstInt { val: large }),
+        optp_t_inst(8, .U64, .ConstInt { val: 1 }),
+        optp_t_inst(9, .F64, .ConstFloat { bits: 0 }),
+        optp_t_inst(10, .U64, .ConstInt { val: 0xff00_0000 })
+    ]
+    f.blocks[2].insts = [
+        optp_t_inst(11, .U64, .ConstInt { val: 0xff00_0000 }),
+        optp_t_inst(12, .F32, .ConstFloat { bits: 0 })
+    ]
+    f.next_val = 13
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let changed = ssa_local_cse(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert changed == 2 && stats.copy_propagated == 2
+    let .Copy { src: big } = f.blocks[1].insts[0].op else { assert false }
+    let .Copy { src: float_src } = f.blocks[1].insts[2].op else { assert false }
+    assert big.id == 4 && float_src.id == 6
+    assert f.blocks[1].insts[1].op is .ConstInt
+    assert f.blocks[1].insts[3].op is .ConstInt
+    assert f.blocks[2].insts[0].op is .ConstInt
+    assert f.blocks[2].insts[1].op is .ConstFloat
+}
+
+/// Guarded single-block counted loop summing loads:
+/// `for j in 0..limit { sum += load(ptr) + j }` in bottom-tested form, where
+/// the entry branch already proved `0 < limit` on the loop edge. `ptr` and
+/// `limit` are function parameters (ids 0 and 1).
+priv fn optp_t_counted_loop() -> SsaFunc {
+    let ptrv = SsaVal { id: 0 }
+    let limitv = SsaVal { id: 1 }
+    let zero = SsaVal { id: 2 }
+    let one = SsaVal { id: 3 }
+    let iv = SsaVal { id: 4 }
+    let sum = SsaVal { id: 5 }
+    let pptr = SsaVal { id: 6 }
+    let entry_insts: Vec<SsaInst> = [
+        optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+        optp_t_inst(3, SsaTy.U64, SsaOp.ConstInt { val: 1 })
+    ]
+    let entry_cond_dst: u32 = 7
+    let params: Vec<SsaBlockParam> = [
+        SsaBlockParam { val: ptrv, ty: SsaTy.Ptr },
+        SsaBlockParam { val: limitv, ty: SsaTy.U64 }
+    ]
+    entry_insts.push(optp_t_inst(entry_cond_dst, SsaTy.Bool, SsaOp.Bin {
+        op: SsaBinOp.LtU, lhs: zero, rhs: limitv
+    }))
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: entry_insts,
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: entry_cond_dst },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [zero, zero, ptrv],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [zero],
+            cold_else: false
+        }
+    }
+    let loop_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [
+            SsaBlockParam { val: iv, ty: SsaTy.U64 },
+            SsaBlockParam { val: sum, ty: SsaTy.U64 },
+            SsaBlockParam { val: pptr, ty: SsaTy.Ptr }
+        ],
+        insts: [
+            optp_t_inst(8, SsaTy.U64, SsaOp.Load { ptr: pptr, offset: 0 }),
+            optp_t_inst(9, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sum, rhs: SsaVal { id: 8 } }),
+            optp_t_inst(10, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: iv, rhs: one }),
+            optp_t_inst(11, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: SsaVal { id: 10 }, rhs: limitv })
+        ],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 11 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [SsaVal { id: 10 }, SsaVal { id: 9 }, pptr],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [SsaVal { id: 9 }],
+            cold_else: false
+        }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [SsaBlockParam { val: SsaVal { id: 12 }, ty: SsaTy.U64 }],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 12 }) }
+    }
+    SsaFunc {
+        name: "counted_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: params,
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, loop_block, exit],
+        next_val: 13
+    }
+}
+
+priv fn optp_t_block_idx(f: SsaFunc, id: u32) -> u64 {
+    let i: u64 = 0
+    while i < f.blocks.len() {
+        if f.blocks[i].id.id == id { return i }
+        i += 1
+    }
+    f.blocks.len()
+}
+
+priv fn optp_t_count_in_block(f: SsaFunc, bi: u64, loads: bool) -> u64 {
+    let n: u64 = 0
+    for inst in f.blocks[bi].insts {
+        match inst.op {
+            SsaOp.Load { .. } => if loads { n += 1 }
+            SsaOp.Bin { op: SsaBinOp.Add, .. } => if !loads { n += 1 }
+            _ => ()
+        }
+    }
+    n
+}
+
+test "mseries hoists a shared wide loop constant through a conditional entry" {
+    let f = optp_t_counted_loop()
+    let bits: u64 = 0x9e37_79b9_7f4a_7c15
+    f.blocks[1].insts[0].op = .ConstInt { val: bits }
+    f.blocks[1].insts.push(optp_t_inst(13, .U64, .ConstInt { val: bits }))
+    f.blocks[1].insts.push(optp_t_inst(14, .U64, .ConstInt { val: 0x1234_0000 }))
+    f.next_val = 15
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    assert optp_hoist_loop_consts(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    let .Some(.ConstInt { val }) = optp_u2_def_op(f, 0, SsaVal { id: 8 }) else { assert false }
+    assert val == bits
+    let .Some(.Copy { src }) = optp_t_find_op(f, 13) else { assert false }
+    assert src.id == 8
+    assert optp_u2_def_op(f, 1, SsaVal { id: 14 }) is .Some
+}
+
+test "mseries hoists loop-invariant pure expressions into the preheader" {
+    let f = optp_t_counted_loop()
+    let limit = SsaVal { id: 1 }
+    let one = SsaVal { id: 3 }
+    f.blocks[1].insts.push(optp_t_inst(13, SsaTy.U64, SsaOp.ConstInt { val: 7 }))
+    f.blocks[1].insts.push(optp_t_inst(14, SsaTy.U64, SsaOp.Bin {
+        op: SsaBinOp.Sub, lhs: limit, rhs: SsaVal { id: 13 }
+    }))
+    f.blocks[1].insts.push(optp_t_inst(15, SsaTy.U64, SsaOp.Bin {
+        op: SsaBinOp.Add, lhs: limit, rhs: one
+    }))
+    f.next_val = 16
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    assert optp_hoist_loop_consts(mut f, mut stats) == 2
+    verify_ssa_func(f, true)?
+    assert optp_u2_def_op(f, 0, SsaVal { id: 13 }) is .Some
+    assert optp_u2_def_op(f, 0, SsaVal { id: 14 }) is .Some
+    assert optp_u2_def_op(f, 0, SsaVal { id: 15 }) is .Some
+    assert optp_u2_def_op(f, 1, SsaVal { id: 14 }) is .None
+    assert optp_u2_def_op(f, 1, SsaVal { id: 15 }) is .None
+    assert optp_u2_def_op(f, 1, SsaVal { id: 10 }) is .Some
+}
+
+test "mseries keeps loop-variant and trapping expressions in the loop" {
+    let f = optp_t_counted_loop()
+    let limit = SsaVal { id: 1 }
+    let one = SsaVal { id: 3 }
+    let iv = SsaVal { id: 4 }
+    f.blocks[1].insts.push(optp_t_inst(13, SsaTy.U64, SsaOp.Bin {
+        op: SsaBinOp.DivU, lhs: limit, rhs: one
+    }))
+    f.blocks[1].insts.push(optp_t_inst(14, SsaTy.U64, SsaOp.Bin {
+        op: SsaBinOp.Add, lhs: iv, rhs: one
+    }))
+    f.next_val = 15
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    assert optp_hoist_loop_consts(mut f, mut stats) == 0
+    verify_ssa_func(f, true)?
+    assert optp_u2_def_op(f, 1, SsaVal { id: 13 }) is .Some
+    assert optp_u2_def_op(f, 1, SsaVal { id: 14 }) is .Some
+}
+
+test "mseries does not hoist pure ops out of a cold trap block" {
+    let limit = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let iv = SsaVal { id: 4 }
+    let next = SsaVal { id: 5 }
+    let cond = SsaVal { id: 6 }
+    let cold_val = SsaVal { id: 7 }
+    let latch_iv = SsaVal { id: 8 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 1 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: iv, ty: SsaTy.U64 }],
+        insts: [
+            optp_t_inst(5, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: iv, rhs: one }),
+            optp_t_inst(6, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: next, rhs: limit })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 3 },
+            then_args: [next],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: true
+        }
+    }
+    let cold = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(7, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: limit, rhs: one })
+        ],
+        term: SsaTerm.Trap { kind: 0, site: 0 }
+    }
+    let latch = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [SsaBlockParam { val: latch_iv, ty: SsaTy.U64 }],
+        insts: [],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [latch_iv] }
+    }
+    let f = SsaFunc {
+        name: "cold_trap_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [SsaBlockParam { val: limit, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, header, cold, latch],
+        next_val: 9
+    }
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    assert optp_hoist_loop_consts(mut f, mut stats) == 0
+    verify_ssa_func(f, true)?
+    assert optp_u2_def_op(f, 2, cold_val) is .Some
+}
+
+test "mseries unrolls a tiny loop four times and keeps a scalar remainder loop" {
+    let f = optp_t_counted_loop()
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let unrolled = optp_unroll_counted_loops(mut f, mut stats)
+    assert unrolled == 1
+    verify_ssa_func(f, true)?
+    let body = optp_t_block_idx(f, 3)
+    let tail = optp_t_block_idx(f, 5)
+    assert body < f.blocks.len() && tail < f.blocks.len()
+    assert optp_t_count_in_block(f, body, false) == 8
+    assert optp_t_count_in_block(f, tail, false) == 2
+    let .Branch { then_bb, else_bb, .. } = f.blocks[tail].term else { assert false }
+    assert then_bb.id == 5 && else_bb.id == 2
+}
+
+test "mseries unrolls twelve instructions four ways with a precomputed last start" {
+    let f = optp_t_counted_loop()
+    for i in 0..8 {
+        f.blocks[1].insts.push(optp_t_inst(f.next_val, .U64, .ConstInt { val: i }))
+        f.next_val += 1
+    }
+    let stats = SsaOptStats {}
+    assert optp_unroll_counted_loops(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    let body = optp_t_block_idx(f, 3)
+    let setup = optp_t_block_idx(f, 6)
+    assert body < f.blocks.len() && setup < f.blocks.len()
+    assert optp_t_count_in_block(f, body, false) == 8
+    for inst in f.blocks[body].insts {
+        if inst.op is .Bin { op, .. } { assert op != SsaBinOp.Sub }
+    }
+    let .Branch { cond, then_args, .. } = f.blocks[body].term else { assert false }
+    let .Some(.Bin { op, lhs, rhs }) = optp_u2_def_op(f, body, cond) else { assert false }
+    assert op == SsaBinOp.LeU && lhs == then_args[0]
+    let .Some(.Bin { op: sub, lhs: end, rhs: group }) = optp_u2_def_op(f, setup, rhs) else { assert false }
+    assert sub == SsaBinOp.Sub && end.id == 1
+    let .Some(.ConstInt { val }) = optp_t_find_op(f, group.id) else { assert false }
+    assert val == 4
+}
+
+test "mseries unrolls a thirteen instruction loop into guard setup u2 post tail exit" {
+    let f = optp_t_counted_loop()
+    // Cross the size threshold with dead adds that cleanup will remove.
+    // Constants no longer count toward the width threshold, so padding
+    // with them would (correctly) stay a 4x unroll.
+    for i in 0..9 {
+        f.blocks[1].insts.push(optp_t_inst(f.next_val, .U64, .Bin {
+            op: SsaBinOp.Add, lhs: SsaVal { id: 4 }, rhs: SsaVal { id: 4 }
+        }))
+        f.next_val += 1
+    }
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let unrolled = optp_unroll_counted_loops(mut f, mut stats)
+    assert unrolled == 1
+    verify_ssa_func(f, true)?
+    // The full-group edge computes the last valid start before entering u2.
+    assert f.blocks.len() == 7
+    let guard_i = optp_t_block_idx(f, 1)
+    let u2_i = optp_t_block_idx(f, 3)
+    let post_i = optp_t_block_idx(f, 4)
+    let tail_i = optp_t_block_idx(f, 5)
+    assert guard_i < f.blocks.len() && u2_i < f.blocks.len()
+    assert post_i < f.blocks.len() && tail_i < f.blocks.len()
+    assert f.blocks[guard_i].params.len() == 3
+    let .Branch { then_bb: guard_then, else_bb: guard_else, .. } = f.blocks[guard_i].term else { assert false }
+    assert guard_then.id == 6 && guard_else.id == 5
+    let setup_i = optp_t_block_idx(f, guard_then.id)
+    assert setup_i < f.blocks.len()
+    let .Jump { target, .. } = f.blocks[setup_i].term else { assert false }
+    assert target.id == 3
+    // The unrolled body holds two iterations: at least one surviving load
+    // (identical loads may CSE together) and four adds (sum and iv per copy).
+    assert f.blocks[u2_i].params.len() == 3
+    assert optp_t_count_in_block(f, u2_i, false) == 4
+    assert optp_t_count_in_block(f, u2_i, true) >= 1
+    let .Branch { then_bb: u2_then, else_bb: u2_else, else_args: u2_exit, .. } = f.blocks[u2_i].term else { assert false }
+    assert u2_then.id == 3 && u2_else.id == 4 && u2_exit.is_empty()
+    // post_u2 has no params; it reads u2 values directly and picks the tail
+    // for an odd remainder or the original exit for an even trip count.
+    assert f.blocks[post_i].params.is_empty()
+    let .Branch { then_bb: post_then, else_bb: post_else, .. } = f.blocks[post_i].term else { assert false }
+    assert post_then.id == 5 && post_else.id == 2
+    let .Jump { target: tail_target, .. } = f.blocks[tail_i].term else { assert false }
+    assert tail_target.id == 2
+    assert f.blocks[tail_i].params.len() == 3
+    // Dead iv+1 in the non-loop tail is removed by post-unroll DCE, leaving sum+loaded.
+    assert optp_t_count_in_block(f, tail_i, false) == 1
+}
+
+test "mseries does not unroll a counted loop containing a call" {
+    let f = optp_t_counted_loop()
+    f.blocks[1].insts.push(optp_t_void(SsaTy.Unit, SsaOp.Call {
+        sym: "step", args: [SsaVal { id: 4 }], is_c_abi: false
+    }))
+    let stats = SsaOptStats {}
+    let unrolled = optp_unroll_counted_loops(mut f, mut stats)
+    assert unrolled == 0
+    assert f.blocks.len() == 3
+}
+
+test "mseries does not unroll a counted loop containing a bounds check" {
+    let f = optp_t_counted_loop()
+    f.blocks[1].insts.push(optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck {
+        idx: SsaVal { id: 4 }, len: SsaVal { id: 1 }, site: 3
+    }))
+    let stats = SsaOptStats {}
+    let unrolled = optp_unroll_counted_loops(mut f, mut stats)
+    assert unrolled == 0
+    assert f.blocks.len() == 3
+}
+
+test "mseries native four-way unroll sums exactly across all remainder lengths" {
+    if apple_silicon() {
+        let cases: Vec<(u64, u64)> = [
+            (0, 0), (1, 0), (2, 1), (3, 3), (4, 6), (5, 10),
+            (6, 15), (7, 21), (8, 28), (9, 36), (17, 136), (256, 32640)
+        ]
+        for case in cases {
+            let limit = case.0
+            let expected = case.1
+            let f = optp_t_counted_sum_loop(limit)
+            // Compare all 64 bits before narrowing to the process exit code.
+            f.blocks[2].insts = [
+                optp_t_inst(10, .U64, .ConstInt { val: expected }),
+                optp_t_inst(11, .Bool, .Bin {
+                    op: .Eq, lhs: SsaVal { id: 9 }, rhs: SsaVal { id: 10 }
+                }),
+                optp_t_inst(12, .U64, .Select {
+                    cond: SsaVal { id: 11 }, then_v: SsaVal { id: 2 }, else_v: SsaVal { id: 1 }
+                })
+            ]
+            f.blocks[2].term = .Return { val: .Some(SsaVal { id: 12 }) }
+            f.next_val = 13
+            verify_ssa_func(f, true)?
+            let stats = SsaOptStats {}
+            let unrolled = optp_unroll_counted_loops(mut f, mut stats)
+            assert unrolled == 1
+            verify_ssa_func(f, true)?
+            let entry = lmir_alloc_checked(f)?
+            let out = run_native_funcs([entry])?
+            let code: u64 = match out.status {
+                std.sys.Exit.Code { code } => code.to_u64()
+                _ => 999
+            }
+            assert code == 1
+        }
+    }
+}
+
+/// Native variant of the counted loop with no load: `sum += j` for
+/// `j` in `0..limit`, returned as the process exit code.
+priv fn optp_t_counted_sum_loop(limit: u64) -> SsaFunc {
+    let limitv = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let iv = SsaVal { id: 3 }
+    let sum = SsaVal { id: 4 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(0, SsaTy.U64, SsaOp.ConstInt { val: limit }),
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 1 }),
+            optp_t_inst(5, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: zero, rhs: limitv })
+        ],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 5 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [zero, zero],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [zero],
+            cold_else: false
+        }
+    }
+    let loop_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [
+            SsaBlockParam { val: iv, ty: SsaTy.U64 },
+            SsaBlockParam { val: sum, ty: SsaTy.U64 }
+        ],
+        insts: [
+            optp_t_inst(6, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sum, rhs: iv }),
+            optp_t_inst(7, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: iv, rhs: one }),
+            optp_t_inst(8, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: SsaVal { id: 7 }, rhs: limitv })
+        ],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 8 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [SsaVal { id: 7 }, SsaVal { id: 6 }],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [SsaVal { id: 6 }],
+            cold_else: false
+        }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [SsaBlockParam { val: SsaVal { id: 9 }, ty: SsaTy.U64 }],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 9 }) }
+    }
+    SsaFunc {
+        name: "user_entry",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, loop_block, exit],
+        next_val: 10
+    }
+}
+
+// ---------- narrowed bounds and unsigned underflow proving ----------
+
+priv fn optp_t2_count_bounds(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.BoundsCheck { .. } && inst.facts.proved_bounds { n += 1 }
+        }
+    }
+    n
+}
+
+priv fn optp_t2_nowrap(f: SsaFunc, id: u32) -> bool {
+    let want = SsaVal { id: id }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == want { return inst.facts.no_wrap }
+            }
+        }
+    }
+    false
+}
+
+/// `len < 9` guard (optional), a `pos < len - guard_k` guard, then the three
+/// `b2s_word_bounds` checks: `7 < len` and `pos < len - 7`.
+priv fn optp_t2_sub_bounds(has_len_guard: bool, guard_k: u64) -> SsaFunc {
+    let len = SsaVal { id: 0 }
+    let pos = SsaVal { id: 1 }
+    let c9 = SsaVal { id: 2 }
+    let len_lt_9 = SsaVal { id: 3 }
+    let ck = SsaVal { id: 4 }
+    let sub_k = SsaVal { id: 5 }
+    let pos_lt_sub = SsaVal { id: 6 }
+    let c7 = SsaVal { id: 7 }
+    let sub_7 = SsaVal { id: 8 }
+    let entry_insts: Vec<SsaInst> = [
+        optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 9 })
+    ]
+    if has_len_guard {
+        entry_insts.push(optp_t_inst(3, SsaTy.Bool, SsaOp.Bin {
+            op: SsaBinOp.LtU, lhs: len, rhs: c9
+        }))
+    }
+    let entry_term = if has_len_guard {
+        SsaTerm.Branch {
+            cond: len_lt_9,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    } else {
+        SsaTerm.Jump { target: SsaBlockId { id: 2 }, args: [] }
+    }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: entry_insts,
+        term: entry_term
+    }
+    let guard = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(4, SsaTy.U64, SsaOp.ConstInt { val: guard_k }),
+            optp_t_inst(5, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Sub, lhs: len, rhs: ck }),
+            optp_t_inst(6, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: pos, rhs: sub_k })
+        ],
+        term: SsaTerm.Branch {
+            cond: pos_lt_sub,
+            then_bb: SsaBlockId { id: 3 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 1 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [
+            optp_t_inst(7, SsaTy.U64, SsaOp.ConstInt { val: 7 }),
+            optp_t_inst(8, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Sub, lhs: len, rhs: c7 }),
+            optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: pos, len: sub_7, site: 0 }),
+            optp_t_void(SsaTy.Unit, SsaOp.BoundsCheck { idx: c7, len: len, site: 0 })
+        ],
+        term: SsaTerm.Return { val: Option.Some(pos) }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(len) }
+    }
+    SsaFunc {
+        name: "sub_bounds",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: len, ty: SsaTy.U64 }, SsaBlockParam { val: pos, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, exit, guard, body],
+        next_val: 9
+    }
+}
+
+test "mseries prove narrowed sub bounds from le lower bound" {
+    let f = optp_t2_sub_bounds(true, 8)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 2
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries prove sub bounds rejects smaller slack" {
+    // `pos < len - 3` cannot bound `pos < len - 7`.
+    let f = optp_t2_sub_bounds(true, 3)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 1
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries prove sub bounds needs no-underflow proof" {
+    // Without `len < 9` nothing proves `8 <= len`, so `len - 8` may wrap.
+    let f = optp_t2_sub_bounds(false, 8)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 0
+    verify_ssa_func(f.clone(), true)?
+}
+
+/// `len < 9` in the then arm, with unsigned `CheckedSub` in both directions,
+/// so only `c9 <= len` (from the else edge) and `len <= c9` (from the strict
+/// guard) may be proved.
+priv fn optp_t2_checkedsub() -> SsaFunc {
+    let len = SsaVal { id: 0 }
+    let c9 = SsaVal { id: 1 }
+    let cond = SsaVal { id: 2 }
+    let then_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            optp_t_inst(3, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: c9, rhs: len, signed: false, site: 0
+            }),
+            optp_t_inst(4, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: len, rhs: c9, signed: false, site: 0
+            })
+        ],
+        term: SsaTerm.Return { val: Option.Some(c9) }
+    }
+    let else_block = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(5, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: c9, rhs: len, signed: false, site: 0
+            }),
+            optp_t_inst(6, SsaTy.U64, SsaOp.CheckedSub {
+                lhs: len, rhs: c9, signed: false, site: 0
+            })
+        ],
+        term: SsaTerm.Return { val: Option.Some(len) }
+    }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 9 }),
+            optp_t_inst(2, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: len, rhs: c9 })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    SsaFunc {
+        name: "checkedsub_facts",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: len, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, then_block, else_block],
+        next_val: 7
+    }
+}
+
+test "mseries prove unsigned checked_sub no_wrap from comparisons" {
+    let f = optp_t2_checkedsub()
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    // `len < 9` (strict guard) gives `len <= 9 - 1`; `9 <= len` on the else edge.
+    assert optp_t2_nowrap(f.clone(), 3)
+    assert optp_t2_nowrap(f.clone(), 6)
+    // The reversed operands are not implied by either edge.
+    assert optp_t2_nowrap(f.clone(), 4) == false
+    assert optp_t2_nowrap(f.clone(), 5) == false
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries proves guarded word bounds across a loop store to another slice" {
+    let f = optp_t2_sub_bounds(true, 8)
+    let len = SsaVal { id: 0 }
+    let pos = SsaVal { id: 1 }
+    let src = SsaVal { id: 9 }
+    let table = SsaVal { id: 10 }
+    let cand = SsaVal { id: 11 }
+    let reload = SsaVal { id: 13 }
+    let seven = SsaVal { id: 7 }
+    f.is_pure = false
+    f.params[0] = SsaBlockParam { val: src, ty: .Ptr }
+    f.params.push(SsaBlockParam { val: table, ty: .Ptr })
+    f.params.push(SsaBlockParam { val: cand, ty: .U64 })
+    f.next_val = 15
+    let initial = optp_t_inst(0, .U64, .Load { ptr: src, offset: 8 })
+    initial.facts.invariant_load = true
+    f.blocks[0].insts.insert(0, move initial)?
+    // Keep the candidate and position guards on distinct dominating edges.
+    f.blocks[3].insts = [optp_t_inst(12, .Bool, .Bin { op: .LtU, lhs: cand, rhs: pos })]
+    f.blocks[3].term = .Branch {
+        cond: SsaVal { id: 12 }, then_bb: SsaBlockId { id: 4 }, then_args: [],
+        else_bb: SsaBlockId { id: 1 }, else_args: [], cold_else: false
+    }
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 4 }, params: [], insts: [],
+        term: .Jump { target: SsaBlockId { id: 5 }, args: [] }
+    })
+    let length = optp_t_inst(13, .U64, .Load { ptr: src, offset: 8 })
+    length.facts.invariant_load = true
+    let data = optp_t_inst(14, .Ptr, .Load { ptr: src, offset: 0 })
+    data.facts.invariant_load = true
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 5 }, params: [],
+        insts: [
+            optp_t_void(.Unit, .Store { ptr: table, offset: 0, val: pos }),
+            data, length,
+            optp_t_inst(7, .U64, .ConstInt { val: 7 }),
+            optp_t_void(.Unit, .BoundsCheck { idx: seven, len: reload, site: 0 }),
+            optp_t_inst(8, .U64, .Bin { op: .Sub, lhs: reload, rhs: seven }),
+            optp_t_void(.Unit, .BoundsCheck { idx: cand, len: SsaVal { id: 8 }, site: 0 }),
+        ],
+        term: .Branch {
+            cond: SsaVal { id: 12 }, then_bb: SsaBlockId { id: 5 }, then_args: [],
+            else_bb: SsaBlockId { id: 1 }, else_args: [], cold_else: false
+        }
+    })
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t2_count_bounds(f.clone()) == 2
+    let hoisted = false
+    for inst in f.blocks[4].insts {
+        if inst.op is .Load { offset, .. } {
+            assert offset == 0 && inst.facts.invariant_load
+            hoisted = true
+        }
+        if inst.op is .Copy { src: original } {
+            assert original == len && !inst.facts.invariant_load
+        }
+    }
+    assert hoisted
+    for inst in f.blocks[5].insts { assert !(inst.op is .Load) }
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries dominator Bin CSE collapses three identical subs into one" {
+    let len = SsaVal { id: 0 }
+    let seven = SsaVal { id: 1 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, .U64, .ConstInt { val: 7 }),
+            optp_t_inst(2, .U64, .Bin { op: .Sub, lhs: len, rhs: seven })
+        ],
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [] }
+    }
+    let mid = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [optp_t_inst(3, .U64, .Bin { op: .Sub, lhs: len, rhs: seven })],
+        term: .Jump { target: SsaBlockId { id: 2 }, args: [] }
+    }
+    let last = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [optp_t_inst(4, .U64, .Bin { op: .Sub, lhs: len, rhs: seven })],
+        term: .Return { val: .Some(SsaVal { id: 4 }) }
+    }
+    let f = SsaFunc {
+        name: "dom_bin_cse",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: len, ty: .U64 }],
+        ret_ty: .U64,
+        slots: [],
+        blocks: [entry, mid, last],
+        next_val: 5
+    }
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    let folded = ssa_local_cse(mut f, mut stats)
+    assert folded >= 2
+    verify_ssa_func(f.clone(), true)?
+    let subs: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is .Bin { op, .. } && op == SsaBinOp.Sub { subs += 1 }
+        }
+    }
+    assert subs == 1
+    let .Some(.Copy { src }) = optp_t_find_op(f, 3) else { assert false }
+    assert src.id == 2
+}
+
+test "mseries dominating BoundsCheck proves later equal and smaller checks only" {
+    let len = SsaVal { id: 0 }
+    let c3 = SsaVal { id: 1 }
+    let c7 = SsaVal { id: 2 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, .U64, .ConstInt { val: 3 }),
+            optp_t_inst(2, .U64, .ConstInt { val: 7 }),
+            optp_t_inst(3, .Bool, .Bin { op: .LtU, lhs: c3, rhs: c7 })
+        ],
+        term: .Branch {
+            cond: SsaVal { id: 3 }, then_bb: SsaBlockId { id: 1 }, then_args: [],
+            else_bb: SsaBlockId { id: 2 }, else_args: [], cold_else: false
+        }
+    }
+    let then_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [
+            optp_t_void(.Unit, .BoundsCheck { idx: c7, len: len, site: 0 }),
+            optp_t_void(.Unit, .BoundsCheck { idx: c7, len: len, site: 0 }),
+            optp_t_void(.Unit, .BoundsCheck { idx: c3, len: len, site: 0 })
+        ],
+        term: .Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+    let else_block = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [optp_t_void(.Unit, .BoundsCheck { idx: c7, len: len, site: 0 })],
+        term: .Return { val: .Some(len) }
+    }
+    let joined = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [
+            optp_t_void(.Unit, .BoundsCheck { idx: c7, len: len, site: 0 }),
+            optp_t_void(.Unit, .BoundsCheck { idx: c3, len: len, site: 0 })
+        ],
+        term: .Return { val: .Some(len) }
+    }
+    let f = SsaFunc {
+        name: "dom_bounds_dedup",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: len, ty: .U64 }],
+        ret_ty: .U64,
+        slots: [],
+        blocks: [entry, then_block, else_block, joined],
+        next_val: 4
+    }
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    let proved = optp_prove_ranges(mut f, mut stats)
+    assert proved >= 4
+    // The recording check itself still executes.
+    assert f.blocks[1].insts[0].facts.proved_bounds == false
+    // Same-block repeats: identical idx, then a smaller constant idx.
+    assert f.blocks[1].insts[1].facts.proved_bounds
+    assert f.blocks[1].insts[2].facts.proved_bounds
+    // The sibling else arm is not dominated by the recording check.
+    assert f.blocks[2].insts[0].facts.proved_bounds == false
+    // Dominated join block: both checks are dead.
+    assert f.blocks[3].insts[0].facts.proved_bounds
+    assert f.blocks[3].insts[1].facts.proved_bounds
+    verify_ssa_func(f.clone(), true)?
+}
+
+test "mseries bounds-sum shaped loop with proved check unrolls four times" {
+    let ptr = SsaVal { id: 0 }
+    let lenv = SsaVal { id: 1 }
+    let iter = SsaVal { id: 2 }
+    let one = SsaVal { id: 3 }
+    let zero = SsaVal { id: 4 }
+    let iv = SsaVal { id: 6 }
+    let acc = SsaVal { id: 7 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(3, .U64, .ConstInt { val: 1 }),
+            optp_t_inst(4, .U64, .ConstInt { val: 0 }),
+            optp_t_inst(5, .Bool, .Bin { op: .LtU, lhs: zero, rhs: lenv })
+        ],
+        term: .Branch {
+            cond: SsaVal { id: 5 }, then_bb: SsaBlockId { id: 1 },
+            then_args: [zero, zero], else_bb: SsaBlockId { id: 2 },
+            else_args: [zero], cold_else: false
+        }
+    }
+    let bc = optp_t_void(.Unit, .BoundsCheck { idx: iv, len: lenv, site: 0 })
+    bc.facts.proved_bounds = true
+    let loop_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [
+            SsaBlockParam { val: iv, ty: .U64 },
+            SsaBlockParam { val: acc, ty: .U64 }
+        ],
+        insts: [
+            bc,
+            optp_t_inst(8, .U64, .Load { ptr: ptr, offset: 0 }),
+            optp_t_inst(9, .U64, .Bin { op: .Add, lhs: iv, rhs: iter }),
+            optp_t_inst(10, .U64, .Bin { op: .Xor, lhs: SsaVal { id: 8 }, rhs: SsaVal { id: 9 } }),
+            optp_t_inst(11, .U64, .Bin { op: .Add, lhs: acc, rhs: SsaVal { id: 10 } }),
+            optp_t_inst(12, .U64, .Bin { op: .Add, lhs: iv, rhs: one }),
+            optp_t_inst(13, .Bool, .Bin { op: .LtU, lhs: SsaVal { id: 12 }, rhs: lenv })
+        ],
+        term: .Branch {
+            cond: SsaVal { id: 13 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [SsaVal { id: 12 }, SsaVal { id: 11 }],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [SsaVal { id: 11 }],
+            cold_else: false
+        }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [SsaBlockParam { val: SsaVal { id: 14 }, ty: .U64 }],
+        insts: [],
+        term: .Return { val: .Some(SsaVal { id: 14 }) }
+    }
+    let f = SsaFunc {
+        name: "bounds_sum_shape",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [
+            SsaBlockParam { val: ptr, ty: .Ptr },
+            SsaBlockParam { val: lenv, ty: .U64 },
+            SsaBlockParam { val: iter, ty: .U64 }
+        ],
+        ret_ty: .U64,
+        slots: [],
+        blocks: [entry, loop_block, exit],
+        next_val: 15
+    }
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    assert optp_unroll_counted_loops(mut f, mut stats) == 1
+    verify_ssa_func(f.clone(), true)?
+    // Four Xors in the unrolled body prove width 4 (one per clone); a
+    // width-2 unroll would leave exactly two.
+    let body = optp_t_block_idx(f, 3)
+    assert body < f.blocks.len()
+    let xors: u64 = 0
+    for inst in f.blocks[body].insts {
+        if inst.op is .Bin { op, .. } && op == SsaBinOp.Xor { xors += 1 }
+    }
+    assert xors == 4
+    // Width 4 keeps a looping scalar tail for remainders of 1..3.
+    let tail = optp_t_block_idx(f, 5)
+    assert tail < f.blocks.len()
+    let .Branch { then_bb, .. } = f.blocks[tail].term else { assert false }
+    assert then_bb.id == 5
+}
+
+test "mseries optp_loop_loads keeps preheader dominance across sibling body blocks in dev mode" {
+    // Regression: hoisting a loop-invariant SlotLoad from a non-header body block
+    // must record the preheader's hoisted SSA value in `slot_avail`, never the
+    // body block's own `dst` (which does not dominate sibling body blocks).
+    let p_val = SsaVal { id: 0 }
+    let p_cond = SsaVal { id: 1 }
+    let s0 = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [optp_t_void(.Unit, .SlotStore { slot: s0, offset: 0, val: p_val })],
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [],
+        term: .Branch {
+            cond: p_cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let left = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [optp_t_inst(2, .U64, .SlotLoad { slot: s0, offset: 0 })],
+        term: .Jump { target: SsaBlockId { id: 4 }, args: [] }
+    }
+    let right = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: .Jump { target: SsaBlockId { id: 4 }, args: [] }
+    }
+    let join = SsaBlock {
+        id: SsaBlockId { id: 4 },
+        params: [],
+        insts: [optp_t_inst(3, .U64, .SlotLoad { slot: s0, offset: 0 })],
+        term: .Branch {
+            cond: p_cond,
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 5 },
+            else_args: [SsaVal { id: 3 }],
+            cold_else: false
+        }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 5 },
+        params: [SsaBlockParam { val: SsaVal { id: 4 }, ty: .U64 }],
+        insts: [],
+        term: .Return { val: .Some(SsaVal { id: 4 }) }
+    }
+    let f = SsaFunc {
+        name: "hoist_sibling_slot_loads",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [
+            SsaBlockParam { val: p_val, ty: .U64 },
+            SsaBlockParam { val: p_cond, ty: .Bool }
+        ],
+        ret_ty: .U64,
+        slots: [SsaSlot { id: s0, ty: .U64, size: 8, align: 8, no_alias: true }],
+        blocks: [entry, header, left, right, join, exit],
+        next_val: 5
+    }
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    ssa_optimize(mut f, false, mut stats)
+    verify_ssa_func(f, false)?
+}

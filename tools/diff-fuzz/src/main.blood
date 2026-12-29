@@ -12,7 +12,7 @@ priv struct Options {
     priv count: u64,
     @cli.Command(default: "", value_name: "START..END", help: "Half-open seed range overriding --seed and --count")
     priv seeds: str,
-    @cli.Command(default: "vm,llvm-dev,llvm-rel,x64", value_name: "LIST", help: "Comma-separated modes: vm,llvm-dev,llvm-rel,x64,guarded")
+    @cli.Command(default: "vm,llvm-dev,llvm-rel,x64", value_name: "LIST", help: "Comma-separated modes: vm,llvm-dev,llvm-rel,x64,guarded,mseries,mseries-dev (mseries modes need Apple Silicon macOS)")
     priv modes: str,
     @cli.Command(default: "10", value_name: "K", help: "Cases packed into one batch invocation")
     priv batch: u64,
@@ -162,11 +162,21 @@ priv fn run_single_seed(
     }
     summary.compile_ok = summary.compile_ok + 1u64
     let runs = run_all_modes(runner, workdir, db, modes, 1u64, true)?
-    if slot_any_timeout(runs.view_of(), 0u64) {
-        summary.timeouts = summary.timeouts + 1u64
+    let has_infra = batch_has_infra_failure(runs.view_of()) || single_seed_infra_counts_as_timeout(runs.view_of())
+    let kind = if has_infra {
+        single_seed_verdict_mismatch_kind(runs.view_of())
+    } else {
+        slot_mismatch_kind(runs.view_of(), 0u64)
     }
-    let kind = slot_mismatch_kind(runs.view_of(), 0u64)
     if kind.len() == 0u64 {
+        if has_infra {
+            if single_seed_infra_counts_as_timeout(runs.view_of()) {
+                summary.timeouts = summary.timeouts + 1u64
+            } else {
+                summary.non_verdicts = summary.non_verdicts + 1u64
+            }
+            return
+        }
         if slot_is_verdict(runs.view_of(), 0u64) {
             summary.matched = summary.matched + 1u64
         } else {
@@ -193,11 +203,79 @@ priv fn run_single_seed(
     })
 }
 
+priv fn mode_run_slot_is_infra(mr: ModeRun, slot: u64) -> bool {
+    if mr.timed_out || mr.parse_error.len() > 0u64 { return true }
+    if slot >= mr.outcomes.len() { return true }
+    mr.outcomes[slot] is .Missing || mr.outcomes[slot] is .Timeout
+}
+
+/// Checks for a genuine disagreement between any two non-infra runs (including
+/// Value, Trap, Crash, Failed, Refused, Gap) when another mode in a 3+ mode run
+/// hit an infra failure (Missing, Timeout, parse error, or runner timeout).
+priv fn single_seed_verdict_mismatch_kind(runs: [ModeRun]) -> str {
+    for i in 0u64..runs.len() {
+        if mode_run_slot_is_infra(runs[i], 0u64) { continue }
+        let a = runs[i].outcomes[0u64]
+        for j in (i + 1u64)..runs.len() {
+            if mode_run_slot_is_infra(runs[j], 0u64) { continue }
+            let b = runs[j].outcomes[0u64]
+            if !outcomes_agree(a, b) {
+                return "${outcome_tag(a)}_vs_${outcome_tag(b)}"
+            }
+        }
+    }
+    ""
+}
+
 priv fn batch_has_infra_failure(runs: [ModeRun]) -> bool {
     for mr in runs {
         if mr.timed_out || mr.parse_error.len() > 0u64 { return true }
+        // `parse_test_json` converts an expected request/selection/execution
+        // refusal to `.Refused`, so any slot still `.Missing` after choices
+        // and refusals were processed is incomplete slot coverage (e.g. valid
+        // JSON with empty `choices` and `refusals`), not a verdict; per-slot
+        // `.Timeout` (e.g. mseries timeout without runner `timed_out`) is also infra.
+        for oi in 0u64..mr.outcomes.len() {
+            if mr.outcomes[oi] is .Missing || mr.outcomes[oi] is .Timeout { return true }
+        }
     }
     false
+}
+
+/// Whether a single-seed infra failure should count as a timeout (any mode run
+/// timed out, by flag or by outcome) rather than a non-verdict.
+priv fn single_seed_infra_counts_as_timeout(runs: [ModeRun]) -> bool {
+    if slot_any_timeout(runs, 0u64) { return true }
+    for mr in runs {
+        if mr.timed_out { return true }
+    }
+    false
+}
+
+priv fn edit_slot_timed_out(warm: Outcome, cold: Outcome) -> bool {
+    warm is .Timeout || cold is .Timeout
+}
+
+priv fn edit_batch_needs_bisect(warm: [ModeRun], cold: [ModeRun], seed_count: u64) -> bool {
+    seed_count > 1u64 && (batch_has_infra_failure(warm) || batch_has_infra_failure(cold))
+}
+
+/// Whether an infra-failed edit batch slot should count as a timeout (any
+/// mode run timed out, by flag or by outcome) rather than a non-verdict.
+priv fn edit_infra_counts_as_timeout(warm: [ModeRun], cold: [ModeRun], slot: u64) -> bool {
+    for mr in warm {
+        if mr.timed_out { return true }
+        if slot < mr.outcomes.len() && mr.outcomes[slot] is .Timeout { return true }
+    }
+    for mr in cold {
+        if mr.timed_out { return true }
+        if slot < mr.outcomes.len() && mr.outcomes[slot] is .Timeout { return true }
+    }
+    false
+}
+
+priv fn edit_initial_needs_bisect(check_ok: bool, warm_base: [ModeRun], seed_count: u64) -> bool {
+    seed_count > 1u64 && (!check_ok || batch_has_infra_failure(warm_base))
 }
 
 /// Binary-searches a batch that suffered a whole-batch crash/timeout or check failure
@@ -268,29 +346,61 @@ priv fn check_edit_mode(
     mut summary: Summary,
 ) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if seeds.len() == 0u64 { return }
-    let warm_dir = std.path.join(scratch, "edit_warm_pkg")
-    let warm_db = std.path.join(scratch, "edit_warm_db")
-    let cold_dir = std.path.join(scratch, "edit_cold_pkg")
-    let cold_db = std.path.join(scratch, "edit_cold_db")
-    std.sys.Fs.remove_tree(warm_db)?
-    std.sys.Fs.remove_tree(cold_db)?
+    let edit_tmp = std.r#test.TempDir.new_in(scratch, "edit")?
+    defer std.r#test.TempDir.close_quiet(move edit_tmp)
+    let edit_root = edit_tmp.path()
+    let warm_dir = std.path.join(edit_root, "warm_pkg")
+    let warm_db = std.path.join(edit_root, "warm_db")
+    let cold_dir = std.path.join(edit_root, "cold_pkg")
+    let cold_db = std.path.join(edit_root, "cold_db")
     let base_src = gen_batch(seeds, trap_pct, fork_pct)
     write_package(warm_dir, base_src)?
     let cv0 = run_check(runner, warm_dir, warm_db)?
-    if !cv0.ok { return }
-    let _warm0 = run_all_modes(runner, warm_dir, warm_db, modes, seeds.len(), false)?
+    let warm0: Vec<ModeRun> = Vec.new()
+    if cv0.ok {
+        warm0 = run_all_modes(runner, warm_dir, warm_db, modes, seeds.len(), false)?
+    }
+    if edit_initial_needs_bisect(cv0.ok, warm0.view_of(), seeds.len()) {
+        let mid = seeds.len() / 2u64
+        check_edit_mode(runner, scratch, modes, seeds[0u64..mid], trap_pct, fork_pct, mut repro_dir, mut summary)?
+        check_edit_mode(runner, scratch, modes, seeds[mid..seeds.len()], trap_pct, fork_pct, mut repro_dir, mut summary)?
+        return
+    }
+    if !cv0.ok {
+        summary.non_verdicts = summary.non_verdicts + 1u64
+        return
+    }
     let edited = mutate_tweak_source(base_src, 1u64)
     write_package(warm_dir, edited)?
     write_package(cold_dir, edited)?
     let warm1 = run_all_modes(runner, warm_dir, warm_db, modes, seeds.len(), false)?
     let cold1 = run_all_modes(runner, cold_dir, cold_db, modes, seeds.len(), true)?
+    if edit_batch_needs_bisect(warm1.view_of(), cold1.view_of(), seeds.len()) {
+        let mid = seeds.len() / 2u64
+        check_edit_mode(runner, scratch, modes, seeds[0u64..mid], trap_pct, fork_pct, mut repro_dir, mut summary)?
+        check_edit_mode(runner, scratch, modes, seeds[mid..seeds.len()], trap_pct, fork_pct, mut repro_dir, mut summary)?
+        return
+    }
     let found_edit_mismatch = false
     for mi in 0u64..modes.len() {
         for si in 0u64..seeds.len() {
+            if mode_run_slot_is_infra(warm0[mi], si) || mode_run_slot_is_infra(warm1[mi], si) || mode_run_slot_is_infra(cold1[mi], si) {
+                let w0_to = warm0[mi].timed_out || (si < warm0[mi].outcomes.len() && warm0[mi].outcomes[si] is .Timeout)
+                let w_to = warm1[mi].timed_out || (si < warm1[mi].outcomes.len() && warm1[mi].outcomes[si] is .Timeout)
+                let c_to = cold1[mi].timed_out || (si < cold1[mi].outcomes.len() && cold1[mi].outcomes[si] is .Timeout)
+                if w0_to || w_to || c_to {
+                    summary.timeouts = summary.timeouts + 1u64
+                } else {
+                    summary.non_verdicts = summary.non_verdicts + 1u64
+                }
+                continue
+            }
             summary.edit_checked = summary.edit_checked + 1u64
             let w_out = warm1[mi].outcomes[si]
             let c_out = cold1[mi].outcomes[si]
-            if w_out != c_out {
+            if edit_slot_timed_out(w_out, c_out) {
+                summary.timeouts = summary.timeouts + 1u64
+            } else if w_out != c_out {
                 summary.edit_mismatched = summary.edit_mismatched + 1u64
                 found_edit_mismatch = true
                 let dest = ensure_repro_dir(mut repro_dir)?

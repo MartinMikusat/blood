@@ -1,0 +1,1224 @@
+// Role: Native zero-LLVM ARM64 runtime helpers (clocks, buf/str, arena) for the mseries backend.
+// Wiring: The native linker combines these with mseries_runtime_stubs and emitted MIR functions.
+namespace blood.mseries
+
+/// Signed ceiling marking an inline SSO `str` capacity word: a `str` cell whose word 2,
+/// read as a signed 64-bit value, is below this bound keeps its bytes in the cell itself
+/// (`std.rt.SSO_CEIL`); every other cell is `{ ptr, len, cap }` with the data pointer in
+/// word 0. Matches `str_place_parts` in `std/rt/str.blood`.
+priv const MS_SSO_CEIL: u64 = 0xA000_0000_0000_0000u64
+
+/// Capacity word marking a borrowed non-SSO `str` slice (`std.rt.STR_CAP_BORROWED`), which
+/// must deep-clone its bytes on retain even though it is not freed on drop.
+priv const MS_STR_CAP_BORROWED: u64 = 0xB000_0000_0000_0000u64
+
+/// Byte size of the lazily allocated arena slab backing `__blood_ms_arena_alloc_slice`.
+priv const MS_ARENA_SLAB: u64 = 0x0040_0000u64
+
+/// `PerfCounter.NowNs` discriminant (`compiler.PerfCounter` order), the one kind
+/// `__blood_ms_perf_counter` delegates to the monotonic clock; all others read zero.
+priv const MS_PERF_NOW_NS: u64 = 1u64
+
+/// Trap through `__blood_rt_trap` (never returns) when `reg` is zero.
+priv fn ms_emit_trap_if_zero(mut b: A64Buf, reg: Gpr) fails { A64Error } {
+    let ok = a64_label(mut b)
+    a64_cbnz_x(mut b, reg, ok)
+    a64_movz_x(mut b, .X0, 0, 0)
+    a64_bl_sym(mut b, "__blood_rt_trap", 0)
+    a64_brk(mut b, 1)
+    a64_bind(mut b, ok)?
+}
+
+/// Unconditional trap through `__blood_rt_trap` (never returns).
+priv fn ms_emit_trap(mut b: A64Buf) {
+    a64_movz_x(mut b, .X0, 0, 0)
+    a64_bl_sym(mut b, "__blood_rt_trap", 0)
+    a64_brk(mut b, 1)
+}
+
+/// Decode the 24-byte `str` cell at `src` into a data pointer and a byte length, following
+/// `str_place_parts`: an inline SSO cell (`cap` signed-below `MS_SSO_CEIL`) reads its data
+/// from the cell address and its length from the low five bits of the capacity word's top
+/// byte; any other cell (heap, borrowed, or static) reads `{ ptr, len }` from words 0 and 1.
+/// Clobbers only `X16`, `X17`, `data`, and `len`.
+priv fn ms_emit_str_parts(mut b: A64Buf, src: Gpr, data: Gpr, len: Gpr) fails { A64Error } {
+    let sso = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_ldr_x_imm(mut b, .X17, src, 16)
+    a64_mov_u64(mut b, .X16, MS_SSO_CEIL)
+    a64_cmp_x(mut b, .X17, .X16)
+    a64_b_cond(mut b, .Lt, sso)
+    a64_ldr_x_imm(mut b, len, src, 8)
+    a64_ldr_x_imm(mut b, data, src, 0)
+    a64_b(mut b, done)
+    a64_bind(mut b, sso)?
+    a64_mov_x(mut b, data, src)
+    a64_lsr_imm_x(mut b, len, .X17, 56)
+    if !a64_and_imm_x(mut b, len, len, 31) { fail A64Error { msg: "SSO length mask is not encodable" } }
+    a64_bind(mut b, done)?
+}
+
+/// Byte-copy `n` bytes from `src` to `dst`. Clobbers only `X15`, `X16`, and `X17`.
+priv fn ms_emit_byte_copy(mut b: A64Buf, dst: Gpr, src: Gpr, n: Gpr) fails { A64Error } {
+    let again = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_mov_u64(mut b, .X16, 0)
+    a64_bind(mut b, again)?
+    a64_cmp_x(mut b, .X16, n)
+    a64_b_cond(mut b, .Hs, done)
+    a64_add_x(mut b, .X15, src, .X16)
+    a64_ldrb_imm(mut b, .X17, .X15, 0)
+    a64_add_x(mut b, .X15, dst, .X16)
+    a64_strb_imm(mut b, .X17, .X15, 0)
+    a64_add_imm_x(mut b, .X16, .X16, 1)
+    a64_b(mut b, again)
+    a64_bind(mut b, done)?
+}
+
+/// Zero all three words of the 24-byte `str` cell at `cell`.
+priv fn ms_emit_zero_str(mut b: A64Buf, cell: Gpr) {
+    a64_str_x_imm(mut b, .Xzr, cell, 0)
+    a64_str_x_imm(mut b, .Xzr, cell, 8)
+    a64_str_x_imm(mut b, .Xzr, cell, 16)
+}
+
+/// Write the SSO capacity tag byte for a `len`-byte inline string into byte 23 of `cell`
+/// (`len <= 23`): `0x80 | len`, matching `str_small_words` without disturbing bytes `16..22`.
+priv fn ms_emit_sso_tag(mut b: A64Buf, cell: Gpr, len: Gpr) {
+    a64_mov_u64(mut b, .X16, 128)
+    a64_orr_x(mut b, .X16, .X16, len)
+    a64_strb_imm(mut b, .X16, cell, 23)
+}
+
+/// Store a heap `str` header `{ ptr, len, cap }` into the cell at `cell`.
+priv fn ms_emit_str_header(mut b: A64Buf, cell: Gpr, data: Gpr, len: Gpr, cap: Gpr) {
+    a64_str_x_imm(mut b, data, cell, 0)
+    a64_str_x_imm(mut b, len, cell, 8)
+    a64_str_x_imm(mut b, cap, cell, 16)
+}
+
+/// `clock_gettime(clock_id, &ts)` on a 16-byte stack timespec, returned as nanoseconds.
+priv fn ms_clock_ns(clock_id: u64, name: str) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_sub_imm_x(mut b, .Sp, .Sp, 16)
+    a64_mov_u64(mut b, .X0, clock_id)
+    a64_mov_sp(mut b, .X1, .Sp)
+    a64_bl_sym(mut b, "clock_gettime", 0)
+    a64_ldr_x_imm(mut b, .X0, .Sp, 0)
+    a64_ldr_x_imm(mut b, .X1, .Sp, 8)
+    a64_mov_u64(mut b, .X2, 1_000_000_000)
+    a64_madd_x(mut b, .X0, .X2, .X0, .X1)
+    a64_add_imm_x(mut b, .Sp, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+/// One runtime counter read: `NowNs` (kind 1) delegates to `__blood_ms_monotonic_ns`;
+/// every other kind reads zero at Stage 0.
+priv fn ms_perf_counter() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let zero = a64_label(mut b)
+    a64_cmp_imm_x(mut b, .X0, MS_PERF_NOW_NS.to_u32())
+    a64_b_cond(mut b, .Ne, zero)
+    a64_b_sym(mut b, "__blood_ms_monotonic_ns", 0)
+    a64_bind(mut b, zero)?
+    a64_mov_u64(mut b, .X0, 0)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_perf_counter", true)?
+}
+
+/// The calling thread's `pthread_self()` handle, returned as a `u64`.
+priv fn ms_current_tid() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_b_sym(mut b, "pthread_self", 0)
+    finish_func(move b, "__blood_ms_current_tid", true)?
+}
+
+/// Reserve room for one more element in the 24-byte `buf<T>` cell `{ ptr, len, cap }` at
+/// `buf_ptr`: the live data pointer when `len < cap`, else a grown block (`cap` doubled, or
+/// 8 from empty) holding a copy of the live elements. Traps on allocation failure.
+priv fn ms_buf_reserve_one() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let fast = a64_label(mut b)
+    let early = a64_label(mut b)
+    let have_cap = a64_label(mut b)
+    let copied = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_ldr_x_imm(mut b, .X21, .X19, 0)
+    a64_ldr_x_imm(mut b, .X22, .X19, 8)
+    a64_ldr_x_imm(mut b, .X23, .X19, 16)
+    a64_cmp_x(mut b, .X22, .X23)
+    a64_b_cond(mut b, .Lo, early)
+    a64_cmp_x(mut b, .X23, .Xzr)
+    a64_b_cond(mut b, .Ne, have_cap)
+    a64_mov_u64(mut b, .X24, 8)
+    a64_b(mut b, done)
+    a64_bind(mut b, have_cap)?
+    a64_lsl_imm_x(mut b, .X24, .X23, 1)
+    a64_bind(mut b, done)?
+    a64_mul_x(mut b, .X0, .X24, .X20)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X25, .X0)
+    ms_emit_trap_if_zero(mut b, .X25)?
+    a64_cmp_x(mut b, .X22, .Xzr)
+    a64_b_cond(mut b, .Eq, copied)
+    a64_cmp_x(mut b, .X23, .Xzr)
+    a64_b_cond(mut b, .Eq, copied)
+    a64_mov_x(mut b, .X0, .X25)
+    a64_mov_x(mut b, .X1, .X21)
+    a64_mul_x(mut b, .X2, .X22, .X20)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_bind(mut b, copied)?
+    // Ownership of each element moved to X25. Release only the old backing.
+    a64_mov_x(mut b, .X0, .X19)
+    a64_bl_sym(mut b, "__blood_ms_buf_drop", 0)
+    a64_str_x_imm(mut b, .X22, .X19, 8)
+    a64_str_x_imm(mut b, .X25, .X19, 0)
+    a64_str_x_imm(mut b, .X24, .X19, 16)
+    a64_mov_x(mut b, .X0, .X25)
+    a64_b(mut b, fast)
+    a64_bind(mut b, early)?
+    a64_mov_x(mut b, .X0, .X21)
+    a64_bind(mut b, fast)?
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_buf_reserve_one", true)?
+}
+
+/// Byte length of the 24-byte `str` cell at `str_ptr`, decoding inline SSO versus
+/// heap/static `{ ptr, len, cap }` exactly as `str_place_parts` does.
+priv fn ms_str_len() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    ms_emit_str_parts(mut b, .X0, .X16, .X1)?
+    a64_mov_x(mut b, .X0, .X1)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_len", true)?
+}
+
+/// Byte at `idx` of the 24-byte `str` cell at `str_ptr`: the inline cell bytes for SSO,
+/// the heap pointer's bytes otherwise. `idx` must be in bounds.
+priv fn ms_str_byte() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    ms_emit_str_parts(mut b, .X0, .X16, .X17)?
+    a64_add_x(mut b, .X16, .X16, .X1)
+    a64_ldrb_imm(mut b, .X0, .X16, 0)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_byte", true)?
+}
+
+/// Whether the 24-byte `str` cells at `a_ptr` and `b_ptr` hold equal bytes: lengths first
+/// (via `__blood_ms_str_len`), then `memcmp` over the decoded data pointers. Returns 1 or 0.
+priv fn ms_str_eq() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let unequal = a64_label(mut b)
+    let equal = a64_label(mut b)
+    let exit = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X0, .X19)
+    a64_bl_sym(mut b, "__blood_ms_str_len", 0)
+    a64_mov_x(mut b, .X21, .X0)
+    a64_mov_x(mut b, .X0, .X20)
+    a64_bl_sym(mut b, "__blood_ms_str_len", 0)
+    a64_mov_x(mut b, .X22, .X0)
+    a64_cmp_x(mut b, .X21, .X22)
+    a64_b_cond(mut b, .Ne, unequal)
+    a64_cmp_x(mut b, .X21, .Xzr)
+    a64_b_cond(mut b, .Eq, equal)
+    ms_emit_str_parts(mut b, .X19, .X23, .X17)?
+    ms_emit_str_parts(mut b, .X20, .X24, .X17)?
+    a64_mov_x(mut b, .X0, .X23)
+    a64_mov_x(mut b, .X1, .X24)
+    a64_mov_x(mut b, .X2, .X21)
+    a64_bl_sym(mut b, "memcmp", 0)
+    a64_cmp_w(mut b, .X0, .Xzr)
+    a64_b_cond(mut b, .Ne, unequal)
+    a64_bind(mut b, equal)?
+    a64_mov_u64(mut b, .X0, 1)
+    a64_b(mut b, exit)
+    a64_bind(mut b, unequal)?
+    a64_mov_u64(mut b, .X0, 0)
+    a64_bind(mut b, exit)?
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_eq", true)?
+}
+
+/// Read the current thread's arena watermark.
+priv fn ms_arena_save() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    emit_state_tls(mut b)
+    a64_ldr_x_imm(mut b, .X0, .X0, 8)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_arena_save", true)?
+}
+
+/// Rewind the arena watermark to a mark from `__blood_ms_arena_save`.
+priv fn ms_arena_restore() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -32)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_str_x_imm(mut b, .X0, .Sp, 16)
+    emit_state_tls(mut b)
+    a64_ldr_x_imm(mut b, .X16, .Sp, 16)
+    a64_str_x_imm(mut b, .X16, .X0, 8)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 32)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_arena_restore", true)?
+}
+
+/// Bump-allocate `len * elem_size` bytes aligned to `elem_align` from the arena slab
+/// (allocated lazily per thread), write the slice `{ ptr, len }` into `out_ptr`, and return `ptr`.
+/// Traps through `__blood_rt_trap` when the slab cannot hold the request.
+priv fn ms_arena_alloc_slice() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let have_base = a64_label(mut b)
+    let aligned = a64_label(mut b)
+    let oom = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_stp_x_pre(mut b, .X27, .X28, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    a64_mov_x(mut b, .X22, .X3)
+    a64_mul_x(mut b, .X23, .X20, .X21)
+    a64_cmp_x(mut b, .X22, .Xzr)
+    a64_b_cond(mut b, .Ne, aligned)
+    a64_mov_u64(mut b, .X22, 8)
+    a64_bind(mut b, aligned)?
+    emit_state_tls(mut b)
+    a64_mov_x(mut b, .X28, .X0)
+    a64_ldr_x_imm(mut b, .X24, .X28, 0)
+    a64_cmp_x(mut b, .X24, .Xzr)
+    a64_b_cond(mut b, .Ne, have_base)
+    a64_mov_u64(mut b, .X0, MS_ARENA_SLAB)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X24, .X0)
+    ms_emit_trap_if_zero(mut b, .X24)?
+    a64_str_x_imm(mut b, .X24, .X28, 0)
+    emit_address(mut b, .X16, "__blood_arena_cap")
+    a64_mov_u64(mut b, .X17, MS_ARENA_SLAB)
+    a64_str_x_imm(mut b, .X17, .X16, 0)
+    a64_str_x_imm(mut b, .Xzr, .X28, 8)
+    a64_bind(mut b, have_base)?
+    emit_address(mut b, .X16, "__blood_arena_cap")
+    a64_ldr_x_imm(mut b, .X25, .X16, 0)
+    a64_ldr_x_imm(mut b, .X26, .X28, 8)
+    a64_neg_x(mut b, .X16, .X22)
+    a64_add_x(mut b, .X27, .X24, .X26)
+    a64_add_x(mut b, .X27, .X27, .X22)
+    a64_sub_imm_x(mut b, .X27, .X27, 1)
+    a64_and_x(mut b, .X27, .X27, .X16)
+    a64_sub_x(mut b, .X16, .X27, .X24)
+    a64_add_x(mut b, .X16, .X16, .X23)
+    a64_cmp_x(mut b, .X16, .X25)
+    a64_b_cond(mut b, .Hi, oom)
+    a64_str_x_imm(mut b, .X16, .X28, 8)
+    a64_str_x_imm(mut b, .X27, .X19, 0)
+    a64_str_x_imm(mut b, .X20, .X19, 8)
+    a64_mov_x(mut b, .X0, .X27)
+    a64_b(mut b, done)
+    a64_bind(mut b, oom)?
+    ms_emit_trap(mut b)
+    a64_bind(mut b, done)?
+    a64_ldp_x_post(mut b, .X27, .X28, .Sp, 16)
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_arena_alloc_slice", true)?
+}
+
+/// Write the `str` slice `s[start..end]` (24-byte cell at `str_ptr`) into the cell at
+/// `out_ptr` and return `out_ptr`: inline SSO up to 23 bytes, else a fresh `malloc` block
+/// with `cap == len`. Traps when `start > end` or `end` exceeds the source length.
+priv fn ms_str_slice() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let nonzero = a64_label(mut b)
+    let heap = a64_label(mut b)
+    let done = a64_label(mut b)
+    let trap = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    a64_mov_x(mut b, .X22, .X3)
+    ms_emit_str_parts(mut b, .X20, .X23, .X24)?
+    a64_cmp_x(mut b, .X21, .X22)
+    a64_b_cond(mut b, .Hi, trap)
+    a64_cmp_x(mut b, .X22, .X24)
+    a64_b_cond(mut b, .Hi, trap)
+    a64_sub_x(mut b, .X25, .X22, .X21)
+    a64_cmp_x(mut b, .X25, .Xzr)
+    a64_b_cond(mut b, .Ne, nonzero)
+    ms_emit_zero_str(mut b, .X19)
+    a64_b(mut b, done)
+    a64_bind(mut b, nonzero)?
+    a64_cmp_imm_x(mut b, .X25, 23)
+    a64_b_cond(mut b, .Hi, heap)
+    ms_emit_zero_str(mut b, .X19)
+    a64_add_x(mut b, .X23, .X23, .X21)
+    ms_emit_byte_copy(mut b, .X19, .X23, .X25)?
+    ms_emit_sso_tag(mut b, .X19, .X25)
+    a64_b(mut b, done)
+    a64_bind(mut b, heap)?
+    a64_mov_x(mut b, .X0, .X25)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X26, .X0)
+    ms_emit_trap_if_zero(mut b, .X26)?
+    a64_add_x(mut b, .X23, .X23, .X21)
+    a64_mov_x(mut b, .X0, .X26)
+    a64_mov_x(mut b, .X1, .X23)
+    a64_mov_x(mut b, .X2, .X25)
+    a64_bl_sym(mut b, "memcpy", 0)
+    ms_emit_str_header(mut b, .X19, .X26, .X25, .X25)
+    a64_bind(mut b, done)?
+    a64_mov_x(mut b, .X0, .X19)
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    a64_bind(mut b, trap)?
+    ms_emit_trap(mut b)
+    finish_func(move b, "__blood_ms_str_slice", true)?
+}
+
+/// Write the concatenation of the `str` cells at `a_ptr` and `b_ptr` into the cell at
+/// `out_ptr` and return `out_ptr`: inline SSO up to 23 bytes total, else a fresh `malloc`
+/// block with `cap == len`.
+priv fn ms_str_concat() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let nonzero = a64_label(mut b)
+    let heap = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_stp_x_pre(mut b, .X27, .X28, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    ms_emit_str_parts(mut b, .X20, .X22, .X23)?
+    ms_emit_str_parts(mut b, .X21, .X24, .X25)?
+    a64_add_x(mut b, .X26, .X23, .X25)
+    a64_cmp_x(mut b, .X26, .Xzr)
+    a64_b_cond(mut b, .Ne, nonzero)
+    ms_emit_zero_str(mut b, .X19)
+    a64_b(mut b, done)
+    a64_bind(mut b, nonzero)?
+    a64_cmp_imm_x(mut b, .X26, 23)
+    a64_b_cond(mut b, .Hi, heap)
+    ms_emit_zero_str(mut b, .X19)
+    ms_emit_byte_copy(mut b, .X19, .X22, .X23)?
+    a64_add_x(mut b, .X27, .X19, .X23)
+    ms_emit_byte_copy(mut b, .X27, .X24, .X25)?
+    ms_emit_sso_tag(mut b, .X19, .X26)
+    a64_b(mut b, done)
+    a64_bind(mut b, heap)?
+    a64_mov_x(mut b, .X0, .X26)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X27, .X0)
+    ms_emit_trap_if_zero(mut b, .X27)?
+    a64_mov_x(mut b, .X0, .X27)
+    a64_mov_x(mut b, .X1, .X22)
+    a64_mov_x(mut b, .X2, .X23)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_add_x(mut b, .X0, .X27, .X23)
+    a64_mov_x(mut b, .X1, .X24)
+    a64_mov_x(mut b, .X2, .X25)
+    a64_bl_sym(mut b, "memcpy", 0)
+    ms_emit_str_header(mut b, .X19, .X27, .X26, .X26)
+    a64_bind(mut b, done)?
+    a64_mov_x(mut b, .X0, .X19)
+    a64_ldp_x_post(mut b, .X27, .X28, .Sp, 16)
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_concat", true)?
+}
+
+/// Append one byte to the 24-byte `str` cell at `str_ptr`, updating the cell in place and
+/// returning its (possibly new) data pointer: inline while an SSO cell stays within 23
+/// bytes, in the owned heap block while it has spare capacity, else a grown `malloc`
+/// block (`cap` doubled for an owned block, at least 32) that copies the old bytes and
+/// frees the old owned block. Static and borrowed cells are never freed.
+priv fn ms_str_push() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let sso = a64_label(mut b)
+    let sso_grow = a64_label(mut b)
+    let grow = a64_label(mut b)
+    let nocap = a64_label(mut b)
+    let have_cap = a64_label(mut b)
+    let copied = a64_label(mut b)
+    let skip_free = a64_label(mut b)
+    let sg_have = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_ldr_x_imm(mut b, .X23, .X19, 16)
+    a64_mov_u64(mut b, .X16, MS_SSO_CEIL)
+    a64_cmp_x(mut b, .X23, .X16)
+    a64_b_cond(mut b, .Lt, sso)
+    a64_ldr_x_imm(mut b, .X21, .X19, 0)
+    a64_ldr_x_imm(mut b, .X22, .X19, 8)
+    a64_cmp_x(mut b, .X23, .Xzr)
+    a64_b_cond(mut b, .Le, grow)
+    a64_cmp_x(mut b, .X21, .Xzr)
+    a64_b_cond(mut b, .Eq, grow)
+    a64_cmp_x(mut b, .X22, .X23)
+    a64_b_cond(mut b, .Hs, grow)
+    a64_add_x(mut b, .X16, .X21, .X22)
+    a64_strb_imm(mut b, .X20, .X16, 0)
+    a64_add_imm_x(mut b, .X22, .X22, 1)
+    a64_str_x_imm(mut b, .X22, .X19, 8)
+    a64_mov_x(mut b, .X0, .X21)
+    a64_b(mut b, done)
+    a64_bind(mut b, grow)?
+    a64_add_imm_x(mut b, .X16, .X22, 1)
+    a64_mov_u64(mut b, .X24, 32)
+    a64_cmp_x(mut b, .X23, .Xzr)
+    a64_b_cond(mut b, .Le, nocap)
+    a64_lsl_imm_x(mut b, .X24, .X23, 1)
+    a64_bind(mut b, nocap)?
+    a64_cmp_x(mut b, .X24, .X16)
+    a64_b_cond(mut b, .Hs, have_cap)
+    a64_mov_x(mut b, .X24, .X16)
+    a64_bind(mut b, have_cap)?
+    a64_mov_x(mut b, .X0, .X24)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X25, .X0)
+    ms_emit_trap_if_zero(mut b, .X25)?
+    a64_cmp_x(mut b, .X22, .Xzr)
+    a64_b_cond(mut b, .Eq, copied)
+    a64_cmp_x(mut b, .X21, .Xzr)
+    a64_b_cond(mut b, .Eq, copied)
+    a64_mov_x(mut b, .X0, .X25)
+    a64_mov_x(mut b, .X1, .X21)
+    a64_mov_x(mut b, .X2, .X22)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_bind(mut b, copied)?
+    a64_add_x(mut b, .X16, .X25, .X22)
+    a64_strb_imm(mut b, .X20, .X16, 0)
+    a64_cmp_x(mut b, .X23, .Xzr)
+    a64_b_cond(mut b, .Le, skip_free)
+    a64_cmp_x(mut b, .X21, .Xzr)
+    a64_b_cond(mut b, .Eq, skip_free)
+    a64_mov_x(mut b, .X0, .X21)
+    a64_bl_sym(mut b, "free", 0)
+    a64_bind(mut b, skip_free)?
+    a64_add_imm_x(mut b, .X22, .X22, 1)
+    ms_emit_str_header(mut b, .X19, .X25, .X22, .X24)
+    a64_mov_x(mut b, .X0, .X25)
+    a64_b(mut b, done)
+    a64_bind(mut b, sso)?
+    a64_lsr_imm_x(mut b, .X22, .X23, 56)
+    if !a64_and_imm_x(mut b, .X22, .X22, 31) { fail A64Error { msg: "SSO length mask is not encodable" } }
+    a64_cmp_imm_x(mut b, .X22, 23)
+    a64_b_cond(mut b, .Hs, sso_grow)
+    a64_add_x(mut b, .X16, .X19, .X22)
+    a64_strb_imm(mut b, .X20, .X16, 0)
+    a64_add_imm_x(mut b, .X22, .X22, 1)
+    a64_mov_u64(mut b, .X16, 128)
+    a64_orr_x(mut b, .X16, .X16, .X22)
+    a64_strb_imm(mut b, .X16, .X19, 23)
+    a64_mov_x(mut b, .X0, .X19)
+    a64_b(mut b, done)
+    a64_bind(mut b, sso_grow)?
+    a64_mov_x(mut b, .X21, .X19)
+    a64_add_imm_x(mut b, .X16, .X22, 1)
+    a64_mov_u64(mut b, .X24, 32)
+    a64_cmp_x(mut b, .X24, .X16)
+    a64_b_cond(mut b, .Hs, sg_have)
+    a64_mov_x(mut b, .X24, .X16)
+    a64_bind(mut b, sg_have)?
+    a64_mov_x(mut b, .X0, .X24)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X25, .X0)
+    ms_emit_trap_if_zero(mut b, .X25)?
+    a64_mov_x(mut b, .X0, .X25)
+    a64_mov_x(mut b, .X1, .X21)
+    a64_mov_x(mut b, .X2, .X22)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_add_x(mut b, .X16, .X25, .X22)
+    a64_strb_imm(mut b, .X20, .X16, 0)
+    a64_add_imm_x(mut b, .X22, .X22, 1)
+    ms_emit_str_header(mut b, .X19, .X25, .X22, .X24)
+    a64_mov_x(mut b, .X0, .X25)
+    a64_bind(mut b, done)?
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_push", true)?
+}
+
+/// `__blood_ms_str_push_str(dst_ptr: X0, src_ptr: X1)`: appends `src` (`str`) onto `*dst_ptr`
+/// via a 32-byte stack temp so SSO cells never alias during `__blood_ms_str_concat`.
+priv fn ms_str_push_str() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_sub_imm_x(mut b, .Sp, .Sp, 32)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X2, .X1)
+    a64_mov_x(mut b, .X1, .X19)
+    a64_mov_sp(mut b, .X0, .Sp)
+    a64_bl_sym(mut b, "__blood_ms_str_concat", 0)
+    a64_mov_x(mut b, .X0, .X19)
+    a64_bl_sym(mut b, "__blood_ms_str_drop", 0)
+    a64_ldr_x_imm(mut b, .X16, .Sp, 0)
+    a64_str_x_imm(mut b, .X16, .X19, 0)
+    a64_ldr_x_imm(mut b, .X16, .Sp, 8)
+    a64_str_x_imm(mut b, .X16, .X19, 8)
+    a64_ldr_x_imm(mut b, .X16, .Sp, 16)
+    a64_str_x_imm(mut b, .X16, .X19, 16)
+    a64_add_imm_x(mut b, .Sp, .Sp, 32)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_push_str", true)?
+}
+
+/// `__blood_ms_str_parts(out_ptr: X0, src_ptr: X1)`: decodes SSO or heap `str` into `{ data, len, cap }`.
+priv fn ms_str_parts() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    ms_emit_str_parts(mut b, .X1, .X2, .X3)?
+    a64_ldr_x_imm(mut b, .X4, .X1, 16)
+    a64_str_x_imm(mut b, .X2, .X0, 0)
+    a64_str_x_imm(mut b, .X3, .X0, 8)
+    a64_str_x_imm(mut b, .X4, .X0, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_parts", true)?
+}
+
+/// `__blood_ms_str_data(src_ptr: X0) -> X0`: returns the byte data pointer of an SSO or heap `str`.
+priv fn ms_str_data() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    ms_emit_str_parts(mut b, .X0, .X0, .X1)?
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_data", true)?
+}
+
+/// `__blood_ms_buf_grow(buf_ptr: X0, used: X1, new_cap: X2, esz: X3, is_u8: X4)`:
+/// grows a `{ ptr, len, cap }` buffer to at least `tgt = max(new_cap, cur_len)` elements of
+/// `esz` bytes each. When `is_u8 != 0` (byte buffer), updates `len = tgt` and copies `used`
+/// elements on reallocation; otherwise preserves `len` and copies `cur_len` elements.
+priv fn ms_buf_grow() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let in_place = a64_label(mut b)
+    let use_tgt = a64_label(mut b)
+    let have_gc = a64_label(mut b)
+    let zero_esz = a64_label(mut b)
+    let alloc_ok = a64_label(mut b)
+    let no_copy = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_stp_x_pre(mut b, .X27, .X28, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    a64_mov_x(mut b, .X22, .X3)
+    a64_mov_x(mut b, .X23, .X4)
+    a64_ldr_x_imm(mut b, .X24, .X19, 8)
+    a64_ldr_x_imm(mut b, .X25, .X19, 16)
+    a64_cmp_x(mut b, .X21, .X24)
+    a64_csel_x(mut b, .X26, .X21, .X24, .Hi)
+    a64_cbz_x(mut b, .X26, done)
+    a64_cmp_x(mut b, .X26, .X25)
+    a64_b_cond(mut b, .Ls, in_place)
+    a64_cbz_x(mut b, .X25, use_tgt)
+    a64_adds_x(mut b, .X27, .X25, .X25)
+    a64_b_cond(mut b, .Hs, use_tgt)
+    a64_cmp_x(mut b, .X27, .X26)
+    a64_b_cond(mut b, .Hs, have_gc)
+    a64_bind(mut b, use_tgt)?
+    a64_mov_x(mut b, .X27, .X26)
+    a64_bind(mut b, have_gc)?
+    a64_cbz_x(mut b, .X22, zero_esz)
+    a64_umulh_x(mut b, .X16, .X27, .X22)
+    a64_cbz_x(mut b, .X16, alloc_ok)
+    ms_emit_trap(mut b)
+    a64_bind(mut b, alloc_ok)?
+    a64_mul_x(mut b, .X0, .X27, .X22)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X28, .X0)
+    ms_emit_trap_if_zero(mut b, .X28)?
+    a64_cmp_x(mut b, .X23, .Xzr)
+    a64_csel_x(mut b, .X16, .X20, .X24, .Ne)
+    a64_mul_x(mut b, .X2, .X16, .X22)
+    a64_cbz_x(mut b, .X2, no_copy)
+    a64_ldr_x_imm(mut b, .X1, .X19, 0)
+    a64_mov_x(mut b, .X0, .X28)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_bind(mut b, no_copy)?
+    a64_mov_x(mut b, .X0, .X19)
+    a64_bl_sym(mut b, "__blood_ms_buf_drop", 0)
+    a64_str_x_imm(mut b, .X24, .X19, 8)
+    a64_str_x_imm(mut b, .X28, .X19, 0)
+    a64_bind(mut b, zero_esz)?
+    a64_str_x_imm(mut b, .X27, .X19, 16)
+    a64_bind(mut b, in_place)?
+    a64_cbz_x(mut b, .X23, done)
+    a64_str_x_imm(mut b, .X26, .X19, 8)
+    a64_bind(mut b, done)?
+    a64_ldp_x_post(mut b, .X27, .X28, .Sp, 16)
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_buf_grow", true)?
+}
+
+/// `__blood_ms_buf_filled(dst_ptr: X0, count: X1, esz: X2, elem_ptr: X3)`: write a `buf<T>`
+/// cell `{ ptr, count, count }` holding `count` copies of the `esz`-byte element at
+/// `elem_ptr`. A zero-byte buffer points at `__blood_buf_empty` with zero capacity. Traps on
+/// byte-size overflow or allocation failure.
+/// Emit element initialization for `X20` elements of `X21` bytes from `X22` into `X23`.
+/// Clobbers caller-saved registers plus `X24`/`X25`, then jumps to `filled`.
+priv fn ms_emit_fill_elements(mut b: A64Buf, filled: A64Label) fails { A64Error } {
+    let check4 = a64_label(mut b)
+    let check8 = a64_label(mut b)
+    let fill4_nonzero = a64_label(mut b)
+    let fill4_loop = a64_label(mut b)
+    let fill4_tail = a64_label(mut b)
+    let fill4_tail_loop = a64_label(mut b)
+    let fill8_nonzero = a64_label(mut b)
+    let fill8_loop = a64_label(mut b)
+    let fill8_tail = a64_label(mut b)
+    let generic = a64_label(mut b)
+    let again = a64_label(mut b)
+    a64_cmp_imm_x(mut b, .X21, 1)
+    a64_b_cond(mut b, .Ne, check4)
+    a64_ldrb_imm(mut b, .X1, .X22, 0)
+    a64_mov_x(mut b, .X0, .X23)
+    a64_mov_x(mut b, .X2, .X20)
+    a64_bl_sym(mut b, "memset", 0)
+    a64_b(mut b, filled)
+    a64_bind(mut b, check4)?
+    a64_cmp_imm_x(mut b, .X21, 4)
+    a64_b_cond(mut b, .Ne, check8)
+    a64_ldr_w_imm(mut b, .X9, .X22, 0)
+    a64_cbnz_x(mut b, .X9, fill4_nonzero)
+    a64_mov_x(mut b, .X0, .X23)
+    a64_mov_u64(mut b, .X1, 0)
+    a64_lsl_imm_x(mut b, .X2, .X20, 2)
+    a64_bl_sym(mut b, "memset", 0)
+    a64_b(mut b, filled)
+    a64_bind(mut b, fill4_nonzero)?
+    a64_orr_shifted_x(mut b, .X9, .X9, .X9, 0, 32)
+    a64_mov_x(mut b, .X10, .X23)
+    a64_mov_x(mut b, .X11, .X20)
+    a64_bind(mut b, fill4_loop)?
+    a64_cmp_imm_x(mut b, .X11, 4)
+    a64_b_cond(mut b, .Lo, fill4_tail)
+    a64_stp_x(mut b, .X9, .X9, .X10, 0)
+    a64_add_imm_x(mut b, .X10, .X10, 16)
+    a64_sub_imm_x(mut b, .X11, .X11, 4)
+    a64_b(mut b, fill4_loop)
+    a64_bind(mut b, fill4_tail)?
+    a64_cbz_x(mut b, .X11, filled)
+    a64_bind(mut b, fill4_tail_loop)?
+    a64_str_w_imm(mut b, .X9, .X10, 0)
+    a64_add_imm_x(mut b, .X10, .X10, 4)
+    a64_sub_imm_x(mut b, .X11, .X11, 1)
+    a64_cbnz_x(mut b, .X11, fill4_tail_loop)
+    a64_b(mut b, filled)
+    a64_bind(mut b, check8)?
+    a64_cmp_imm_x(mut b, .X21, 8)
+    a64_b_cond(mut b, .Ne, generic)
+    a64_ldr_x_imm(mut b, .X9, .X22, 0)
+    a64_cbnz_x(mut b, .X9, fill8_nonzero)
+    a64_mov_x(mut b, .X0, .X23)
+    a64_mov_u64(mut b, .X1, 0)
+    a64_lsl_imm_x(mut b, .X2, .X20, 3)
+    a64_bl_sym(mut b, "memset", 0)
+    a64_b(mut b, filled)
+    a64_bind(mut b, fill8_nonzero)?
+    a64_mov_x(mut b, .X10, .X23)
+    a64_mov_x(mut b, .X11, .X20)
+    a64_bind(mut b, fill8_loop)?
+    a64_cmp_imm_x(mut b, .X11, 2)
+    a64_b_cond(mut b, .Lo, fill8_tail)
+    a64_stp_x(mut b, .X9, .X9, .X10, 0)
+    a64_add_imm_x(mut b, .X10, .X10, 16)
+    a64_sub_imm_x(mut b, .X11, .X11, 2)
+    a64_b(mut b, fill8_loop)
+    a64_bind(mut b, fill8_tail)?
+    a64_cbz_x(mut b, .X11, filled)
+    a64_str_x_imm(mut b, .X9, .X10, 0)
+    a64_b(mut b, filled)
+    a64_bind(mut b, generic)?
+    a64_mov_u64(mut b, .X24, 0)
+    a64_mov_x(mut b, .X25, .X23)
+    a64_bind(mut b, again)?
+    a64_cmp_x(mut b, .X24, .X20)
+    a64_b_cond(mut b, .Hs, filled)
+    ms_emit_byte_copy(mut b, .X25, .X22, .X21)?
+    a64_add_x(mut b, .X25, .X25, .X21)
+    a64_add_imm_x(mut b, .X24, .X24, 1)
+    a64_b(mut b, again)
+}
+
+/// Fill an already-allocated slice at `X0` with `X1` copies of the `X2`-byte element at `X3`.
+priv fn ms_slice_fill() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let filled = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X20, .X21, .Sp, -16)
+    a64_stp_x_pre(mut b, .X22, .X23, .Sp, -16)
+    a64_stp_x_pre(mut b, .X24, .X25, .Sp, -16)
+    a64_mov_x(mut b, .X23, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    a64_mov_x(mut b, .X22, .X3)
+    a64_cbz_x(mut b, .X20, filled)
+    a64_cbz_x(mut b, .X21, filled)
+    ms_emit_fill_elements(mut b, filled)?
+    a64_bind(mut b, filled)?
+    a64_ldp_x_post(mut b, .X24, .X25, .Sp, 16)
+    a64_ldp_x_post(mut b, .X22, .X23, .Sp, 16)
+    a64_ldp_x_post(mut b, .X20, .X21, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_slice_fill", true)?
+}
+
+priv fn ms_buf_filled(bound: bool) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let empty = a64_label(mut b)
+    let sized = a64_label(mut b)
+    let filled = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    a64_mov_x(mut b, .X22, .X3)
+    a64_cbz_x(mut b, .X20, empty)
+    a64_cbz_x(mut b, .X21, empty)
+    a64_umulh_x(mut b, .X16, .X20, .X21)
+    a64_cbz_x(mut b, .X16, sized)
+    ms_emit_trap(mut b)
+    a64_bind(mut b, sized)?
+    if bound {
+        // X4 is the resolved allocator. A nonzero X5 selects its aligned ABI.
+        a64_mov_x(mut b, .X0, .X20)
+        a64_mov_x(mut b, .X1, .X21)
+        a64_mov_x(mut b, .X2, .X5)
+        a64_mov_u64(mut b, .X3, 0)
+        a64_blr(mut b, .X4)
+    } else {
+        a64_mul_x(mut b, .X0, .X20, .X21)
+        a64_bl_sym(mut b, "malloc", 0)
+    }
+    a64_mov_x(mut b, .X23, .X0)
+    ms_emit_trap_if_zero(mut b, .X23)?
+    ms_emit_fill_elements(mut b, filled)?
+    a64_bind(mut b, filled)?
+    ms_emit_str_header(mut b, .X19, .X23, .X20, .X20)
+    a64_b(mut b, done)
+    a64_bind(mut b, empty)?
+    emit_address(mut b, .X16, "__blood_buf_empty")
+    ms_emit_str_header(mut b, .X19, .X16, .X20, .Xzr)
+    a64_bind(mut b, done)?
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, if bound { "__blood_ms_fill_rt" } else { "__blood_ms_buf_filled" }, true)?
+}
+
+/// Reserve only on overflow. The private ABI returns even a two-word pair
+/// through X0, so keep the old length intact and stage the pair on the stack.
+priv fn ms_reserve_rt() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let fast = a64_label(mut b)
+    a64_mov_x(mut b, .X9, .X0)
+    a64_mov_x(mut b, .X10, .X3)
+    a64_mov_x(mut b, .X4, .X1)
+    a64_mov_x(mut b, .X5, .X2)
+    a64_mov_u64(mut b, .X6, 0)
+    a64_ldr_x_imm(mut b, .X1, .X9, 0)
+    a64_ldr_x_imm(mut b, .X2, .X9, 8)
+    a64_ldr_x_imm(mut b, .X3, .X9, 16)
+    a64_cmp_x(mut b, .X2, .X3)
+    a64_b_cond(mut b, .Lo, fast)
+    a64_stp_x_pre(mut b, .X9, .X30, .Sp, -32)
+    a64_add_imm_x(mut b, .X0, .Sp, 16)
+    a64_blr(mut b, .X10)
+    a64_ldr_x_imm(mut b, .X1, .Sp, 16)
+    a64_ldr_x_imm(mut b, .X2, .Sp, 24)
+    a64_ldp_x_post(mut b, .X9, .X30, .Sp, 32)
+    a64_str_x_imm(mut b, .X1, .X9, 0)
+    a64_str_x_imm(mut b, .X2, .X9, 16)
+    a64_bind(mut b, fast)?
+    a64_mov_x(mut b, .X0, .X1)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_reserve_rt", true)?
+}
+
+/// Only positive capacities own storage. This excludes static, borrowed and
+/// inline strings. Clear the handle before tail-calling free.
+priv fn ms_handle_drop(name: str) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let done = a64_label(mut b)
+    // Preserve the resolved destructor before loading its data and capacity arguments.
+    if name == "__blood_ms_release_rt" { a64_mov_x(mut b, .X3, .X1) }
+    a64_ldr_x_imm(mut b, .X4, .X0, 16)
+    a64_cmp_x(mut b, .X4, .Xzr)
+    a64_b_cond(mut b, .Le, done)
+    a64_ldr_x_imm(mut b, .X1, .X0, 0)
+    a64_cbz_x(mut b, .X1, done)
+    emit_address(mut b, .X16, "__blood_buf_empty")
+    a64_cmp_x(mut b, .X1, .X16)
+    a64_b_cond(mut b, .Eq, done)
+    a64_str_x_imm(mut b, .Xzr, .X0, 0)
+    a64_str_x_imm(mut b, .Xzr, .X0, 8)
+    a64_str_x_imm(mut b, .Xzr, .X0, 16)
+    a64_mov_x(mut b, .X0, .X1)
+    if name == "__blood_ms_release_rt" {
+        a64_mov_x(mut b, .X1, .X4)
+        a64_br(mut b, .X3)
+    } else {
+        a64_b_sym(mut b, "free", 0)
+    }
+    a64_bind(mut b, done)?
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+/// Both operations visit each live element once, preserving the cursor across callbacks.
+priv fn ms_element_range(name: str) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let again = a64_label(mut b)
+    let done_pop = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_cbz_x(mut b, .X0, done)
+    a64_cbz_x(mut b, .X1, done)
+    a64_cbz_x(mut b, .X2, done)
+    a64_cbz_x(mut b, .X3, done)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_mov_x(mut b, .X21, .X2)
+    a64_mov_x(mut b, .X22, .X3)
+    a64_bind(mut b, again)?
+    a64_cbz_x(mut b, .X20, done_pop)
+    a64_mov_x(mut b, .X0, .X19)
+    a64_blr(mut b, .X22)
+    a64_add_x(mut b, .X19, .X19, .X21)
+    a64_sub_imm_x(mut b, .X20, .X20, 1)
+    a64_b(mut b, again)
+    a64_bind(mut b, done_pop)?
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_bind(mut b, done)?
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+/// `__blood_ms_build_argv(vec_ptr: X0) -> X0`: allocate a NULL-terminated `char *const[]`
+/// array from a `Vec<str>` cell `{ items, len, cap }` using `__blood_ms_str_data`/`_len`.
+priv fn ms_build_argv() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let again = a64_label(mut b)
+    let skip_copy = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_stp_x_pre(mut b, .X25, .X26, .Sp, -16)
+    a64_ldr_x_imm(mut b, .X19, .X0, 0)
+    a64_ldr_x_imm(mut b, .X20, .X0, 8)
+    a64_add_imm_x(mut b, .X0, .X20, 1)
+    a64_lsl_imm_x(mut b, .X0, .X0, 3)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X21, .X0)
+    ms_emit_trap_if_zero(mut b, .X21)?
+    a64_mov_u64(mut b, .X22, 0)
+    a64_mov_x(mut b, .X23, .X19)
+    a64_bind(mut b, again)?
+    a64_cmp_x(mut b, .X22, .X20)
+    a64_b_cond(mut b, .Hs, done)
+    a64_mov_x(mut b, .X0, .X23)
+    a64_bl_sym(mut b, "__blood_ms_str_data", 0)
+    a64_mov_x(mut b, .X24, .X0)
+    a64_mov_x(mut b, .X0, .X23)
+    a64_bl_sym(mut b, "__blood_ms_str_len", 0)
+    a64_mov_x(mut b, .X25, .X0)
+    a64_add_imm_x(mut b, .X0, .X25, 1)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X26, .X0)
+    ms_emit_trap_if_zero(mut b, .X26)?
+    a64_cbz_x(mut b, .X25, skip_copy)
+    a64_mov_x(mut b, .X0, .X26)
+    a64_mov_x(mut b, .X1, .X24)
+    a64_mov_x(mut b, .X2, .X25)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_bind(mut b, skip_copy)?
+    a64_add_x(mut b, .X16, .X26, .X25)
+    a64_strb_imm(mut b, .Xzr, .X16, 0)
+    a64_lsl_imm_x(mut b, .X16, .X22, 3)
+    a64_add_x(mut b, .X16, .X21, .X16)
+    a64_str_x_imm(mut b, .X26, .X16, 0)
+    a64_add_imm_x(mut b, .X23, .X23, 24)
+    a64_add_imm_x(mut b, .X22, .X22, 1)
+    a64_b(mut b, again)
+    a64_bind(mut b, done)?
+    a64_lsl_imm_x(mut b, .X16, .X20, 3)
+    a64_add_x(mut b, .X16, .X21, .X16)
+    a64_str_x_imm(mut b, .Xzr, .X16, 0)
+    a64_mov_x(mut b, .X0, .X21)
+    a64_ldp_x_post(mut b, .X25, .X26, .Sp, 16)
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_build_argv", true)?
+}
+
+/// `__blood_ms_free_argv(argv: X0)`: free each non-null string element and then `argv`.
+priv fn ms_free_argv() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let again = a64_label(mut b)
+    let free_arr = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_cbz_x(mut b, .X0, done)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X0)
+    a64_bind(mut b, again)?
+    a64_ldr_x_imm(mut b, .X0, .X20, 0)
+    a64_cbz_x(mut b, .X0, free_arr)
+    a64_bl_sym(mut b, "free", 0)
+    a64_add_imm_x(mut b, .X20, .X20, 8)
+    a64_b(mut b, again)
+    a64_bind(mut b, free_arr)?
+    a64_mov_x(mut b, .X0, .X19)
+    a64_bl_sym(mut b, "free", 0)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_bind(mut b, done)?
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_free_argv", true)?
+}
+
+/// Deep-clone a 24-byte `buf<T>` cell in place: allocates `len * elem_size` bytes, copies
+/// live elements, updates `{ new_ptr, len, len }`, and returns `new_ptr` (or 0 when empty).
+/// Leaves `{ 0, 0, 0 }` when `len == 0` so pushing to a clone never aliases spare capacity.
+priv fn ms_buf_clone() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let empty = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_stp_x_pre(mut b, .X23, .X24, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_mov_x(mut b, .X20, .X1)
+    a64_ldr_x_imm(mut b, .X21, .X19, 0)
+    a64_ldr_x_imm(mut b, .X22, .X19, 8)
+    a64_cbz_x(mut b, .X22, empty)
+    a64_cbz_x(mut b, .X20, empty)
+    a64_cbz_x(mut b, .X21, empty)
+    a64_mul_x(mut b, .X23, .X22, .X20)
+    a64_mov_x(mut b, .X0, .X23)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X24, .X0)
+    ms_emit_trap_if_zero(mut b, .X24)?
+    a64_mov_x(mut b, .X0, .X24)
+    a64_mov_x(mut b, .X1, .X21)
+    a64_mov_x(mut b, .X2, .X23)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_str_x_imm(mut b, .X24, .X19, 0)
+    a64_str_x_imm(mut b, .X22, .X19, 8)
+    a64_str_x_imm(mut b, .X22, .X19, 16)
+    a64_mov_x(mut b, .X0, .X24)
+    a64_b(mut b, done)
+    a64_bind(mut b, empty)?
+    a64_str_x_imm(mut b, .Xzr, .X19, 0)
+    a64_str_x_imm(mut b, .Xzr, .X19, 8)
+    a64_str_x_imm(mut b, .Xzr, .X19, 16)
+    a64_mov_u64(mut b, .X0, 0)
+    a64_bind(mut b, done)?
+    a64_ldp_x_post(mut b, .X23, .X24, .Sp, 16)
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_buf_clone", true)?
+}
+
+/// Deep-clone a 24-byte `str` cell in place when heap-owned (`cap > 0`) or borrowed
+/// (`cap == MS_STR_CAP_BORROWED`); static (`cap == 0`) and SSO strings stay unchanged.
+priv fn ms_str_clone() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let need = a64_label(mut b)
+    let empty = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_stp_x_pre(mut b, .X19, .X20, .Sp, -16)
+    a64_stp_x_pre(mut b, .X21, .X22, .Sp, -16)
+    a64_mov_x(mut b, .X19, .X0)
+    a64_ldr_x_imm(mut b, .X20, .X19, 16)
+    a64_cmp_x(mut b, .X20, .Xzr)
+    a64_b_cond(mut b, .Gt, need)
+    a64_mov_u64(mut b, .X16, MS_STR_CAP_BORROWED)
+    a64_cmp_x(mut b, .X20, .X16)
+    a64_b_cond(mut b, .Ne, done)
+    a64_bind(mut b, need)?
+    a64_ldr_x_imm(mut b, .X21, .X19, 0)
+    a64_ldr_x_imm(mut b, .X22, .X19, 8)
+    a64_cbz_x(mut b, .X22, empty)
+    a64_cbz_x(mut b, .X21, empty)
+    a64_mov_x(mut b, .X0, .X22)
+    a64_bl_sym(mut b, "malloc", 0)
+    a64_mov_x(mut b, .X20, .X0)
+    ms_emit_trap_if_zero(mut b, .X20)?
+    a64_mov_x(mut b, .X0, .X20)
+    a64_mov_x(mut b, .X1, .X21)
+    a64_mov_x(mut b, .X2, .X22)
+    a64_bl_sym(mut b, "memcpy", 0)
+    a64_str_x_imm(mut b, .X20, .X19, 0)
+    a64_str_x_imm(mut b, .X22, .X19, 8)
+    a64_str_x_imm(mut b, .X22, .X19, 16)
+    a64_b(mut b, done)
+    a64_bind(mut b, empty)?
+    ms_emit_zero_str(mut b, .X19)
+    a64_bind(mut b, done)?
+    a64_ldp_x_post(mut b, .X21, .X22, .Sp, 16)
+    a64_ldp_x_post(mut b, .X19, .X20, .Sp, 16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_str_clone", true)?
+}
+
+/// The native runtime helper bundle: clocks, `buf` reserve/fill, `str` decode/compare/slice/
+/// concat/push, and the arena bump allocator, plus its arena BSS and libSystem imports.
+/// The runtime stubs also declare the shared arena capacity. A caller combining both
+/// bundles keeps one copy of each (the linker rejects duplicate BSS names).
+pub fn mseries_rt_helper_funcs() -> (Vec<MachoFunc>, Vec<MachoBss>, Vec<MachoImport>) fails { A64Error } {
+    let funcs: Vec<MachoFunc> = [
+        ms_clock_ns(6, "__blood_ms_monotonic_ns")?,
+        ms_clock_ns(0, "__blood_ms_wall_ns")?,
+        ms_perf_counter()?,
+        ms_current_tid()?,
+        ms_buf_reserve_one()?,
+        ms_buf_clone()?,
+        ms_str_len()?,
+        ms_str_byte()?,
+        ms_str_eq()?,
+        ms_str_clone()?,
+        ms_arena_save()?,
+        ms_arena_restore()?,
+        ms_arena_alloc_slice()?,
+        ms_str_slice()?,
+        ms_str_concat()?,
+        ms_str_push()?,
+        ms_str_push_str()?,
+        ms_str_parts()?,
+        ms_str_data()?,
+        ms_buf_filled(false)?,
+        ms_buf_filled(true)?,
+        ms_slice_fill()?,
+        ms_reserve_rt()?,
+        ms_handle_drop("__blood_ms_release_rt")?,
+        ms_element_range("__blood_ms_retain_range")?,
+        ms_element_range("__blood_ms_drop_range")?,
+        ms_handle_drop("__blood_ms_buf_drop")?,
+        ms_handle_drop("__blood_ms_str_drop")?,
+        ms_build_argv()?,
+        ms_free_argv()?,
+        ms_buf_grow()?,
+    ]
+    let bss: Vec<MachoBss> = [
+        MachoBss { name: "__blood_arena_cap", size: 8, align: 8 },
+    ]
+    let imports: Vec<MachoImport> = []
+    for name in ["clock_gettime", "pthread_self", "malloc", "free", "memcpy", "memcmp", "memset"] {
+        imports.push(MachoImport { dylib_index: 1, name: name.clone() })
+    }
+    (funcs, bss, imports)
+}

@@ -1,0 +1,1426 @@
+/// Parity and performance runner for `bench.mseries`: builds the workload binary with each
+/// configured Blood backend (`llvm-release` always, `llvm-dev` with `--compare-dev`, plus any
+/// `--candidate-label` / `--candidate-flag` pair such as `--backend=mseries`), checks the
+/// Mach-O `__TEXT,__text` size through `binfmt`, verifies that every variant prints identical
+/// `--all` output (BLAKE3 digest) and traps on both negative fixtures, then benchmarks all
+/// eight kernels through `--measure`. Any parity mismatch exits `1`. Run from the repo root:
+///
+///     blood build --release bench.mseries.runner.main -o /tmp/mseries-runner
+///     /tmp/mseries-runner --compare-dev --scale 16
+///     /tmp/mseries-runner --candidate-label mseries --candidate-flag --backend=mseries --json bench/mseries/out/report.json
+namespace bench.mseries.runner
+
+/// One parsed `--measure` TSV row from the workload binary.
+pub struct MeasureRow {
+    pub name: str
+    pub checksum: u64
+    pub median_ns: u64
+    pub iqr_ns: u64
+    pub min_ns: u64
+    pub max_ns: u64
+    pub insts: u64
+}
+
+/// Everything measured for one built backend variant.
+pub struct TargetResult {
+    pub label: str
+    pub build_ns: u64
+    pub file_bytes: u64
+    pub text_bytes: u64
+    pub all_hash: str
+    pub traps_ok: bool
+    pub rows: Vec<MeasureRow>
+}
+
+priv struct TargetSpec {
+    priv label: str
+    priv flag: str
+}
+
+/// One macOS `/usr/bin/time -l` sample (missing fields default to `0`).
+pub struct PmuSample {
+    pub real_ms: u64
+    pub insts: u64
+    pub cycles: u64
+    pub peak_rss_bytes: u64
+}
+
+/// Per-counter medians over a set of `PmuSample` trials.
+pub struct PmuMedians {
+    pub real_ms: u64
+    pub insts: u64
+    pub cycles: u64
+    pub peak_rss_bytes: u64
+}
+
+/// Outcome of one spawned command: `ok` is `false` when the spawn itself
+/// failed (`code` is then `-1`) or when the command hit its wall-clock
+/// timeout (`timed_out` is then `true`); a spawned command that exits
+/// nonzero still has `ok == true` with its real exit `code`.
+pub struct ExecResult {
+    pub ok: bool
+    pub code: i32
+    pub stdout: str
+    pub stderr: str
+    pub timed_out: bool = false
+}
+
+/// Wall-clock timeout for compiler builds spawned by this runner.
+pub const BUILD_TIMEOUT_MS: u64 = 180_000u64
+/// Wall-clock timeout for benchmark, duel, and scrub trials of a built binary.
+pub const TRIAL_TIMEOUT_MS: u64 = 60_000u64
+/// Wall-clock timeout for short-lived inspection tools (`nm`, `otool`, `size`).
+pub const TOOL_TIMEOUT_MS: u64 = 30_000u64
+
+/// One text symbol's approximate byte span from `nm -n`.
+pub struct SymSpan {
+    pub name: str
+    pub bytes: u64
+}
+
+/// One per-symbol code-size delta between the LLVM and mseries binaries.
+pub struct SymBloatRow {
+    pub name: str
+    pub ll_bytes: u64
+    pub ms_bytes: u64
+    pub delta_bytes: i64
+}
+
+/// Total `__TEXT,__text` section bytes in a Mach-O 64 image (`0` when unparsable or absent).
+pub fn macho_text_size(bytes: [u8]) -> u64 {
+    let file: binfmt.Mach64File = match binfmt.parse_macho64(bytes) {
+        .Some(f) => f,
+        .None => return 0,
+    }
+    let total: u64 = 0
+    for sec in file.sections {
+        if binfmt.macho_name(sec.sectname) == "__text" && binfmt.macho_name(sec.segname) == "__TEXT" {
+            total += sec.size
+        }
+    }
+    total
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let digest: [u8; 32] = std.hash.blake3(bytes)
+    let hex_chars: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out: str = ""
+    for i in 0..32 {
+        let b: u64 = digest[i].to_u64()
+        out.push(hex_chars[b / 16])
+        out.push(hex_chars[b % 16])
+    }
+    out
+}
+
+priv fn first_token(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len && line.byte(i) != 32u8 && line.byte(i) != 9u8 {
+        i += 1
+    }
+    line[0..i].clone()
+}
+
+/// Decimal seconds (`"1.234"`) or `M:SS.ss` (`"1:23.456"`) to milliseconds (`1234` / `83456`).
+priv fn parse_sec_ms(s: str) -> u64 {
+    let dot: u64 = try { std.text.find(s, ".")? } catch { std.NotFound { .. } => s.len }
+    let colon: u64 = try { std.text.find(s, ":")? } catch { std.NotFound { .. } => s.len }
+    let sec_start: u64 = 0
+    let mins: u64 = 0
+    if colon < dot {
+        mins = std.text.parse_u64(s[0..colon]) ?? 0
+        sec_start = colon + 1
+    }
+    let secs: u64 = std.text.parse_u64(s[sec_start..dot]) ?? 0
+    let whole: u64 = mins * 60 + secs
+    let ms: u64 = whole * 1000
+    if dot >= s.len { return ms }
+    let frac: u64 = 0
+    let scale: u64 = 100
+    let i: u64 = dot + 1
+    while i < s.len && scale > 0 {
+        let b: u8 = s.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        frac += (b - 48u8).to_u64() * scale
+        scale /= 10
+        i += 1
+    }
+    ms + frac
+}
+
+/// Parses macOS `/usr/bin/time -l` stderr into PMU and RSS counters.
+pub fn parse_time_l(stderr: str) -> PmuSample {
+    let real_ms: u64 = 0
+    let insts: u64 = 0
+    let cycles: u64 = 0
+    let peak: u64 = 0
+    let max_rss: u64 = 0
+    for raw in std.text.lines(stderr) {
+        let line: str = std.text.trim(raw)
+        if line.len == 0 { continue }
+        let tok: str = first_token(line)
+        let rest: str = std.text.trim_start(line[tok.len..])
+        let v: u64 = std.text.parse_u64(tok) ?? 0
+        if std.text.starts_with(rest, "real") {
+            real_ms = parse_sec_ms(tok)
+        } else if std.text.contains(line, "instructions retired") {
+            insts = v
+        } else if std.text.contains(line, "cycles elapsed") {
+            cycles = v
+        } else if std.text.contains(line, "peak memory footprint") {
+            peak = v
+        } else if std.text.contains(line, "maximum resident set size") {
+            max_rss = v
+        }
+    }
+    if peak == 0 { peak = max_rss }
+    PmuSample {
+        real_ms: real_ms,
+        insts: insts,
+        cycles: cycles,
+        peak_rss_bytes: peak,
+    }
+}
+
+priv fn hex_val(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return .Some((b - 48u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return .Some((b - 87u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return .Some((b - 55u8).to_u64()) }
+    .None
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.len == 0 { return .None }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < s.len {
+        let d: u64 = match hex_val(s.byte(i)) {
+            .Some(x) => x,
+            .None => return .None,
+        }
+        if v > std.u64.MAX / 16u64 { return .None }
+        v = (v << 4u64) | d
+        i += 1
+    }
+    .Some(v)
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    match hex_val(b) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+/// Strips an optional leading `_`, an optional `@blood$` / `blood$` prefix, and a trailing
+/// `$<32-hex-hash>` from a symbol name. LLVM emits `_blood$<name>$<hash>`; mseries emits
+/// `_@blood$<name>$<hash>`; both canonicalize to `<name>`.
+pub fn canonical_sym_name(raw: str) -> str {
+    let s: str = raw
+    if std.text.starts_with(s, "_") {
+        s = s[1..s.len]
+    }
+    if std.text.starts_with(s, "@blood$$") {
+        s = s[7..s.len]
+    } else if std.text.starts_with(s, "blood$$") {
+        s = s[6..s.len]
+    }
+    let n: u64 = s.len
+    if n >= 33 && s.byte(n - 33) == 36u8 {
+        let i: u64 = n - 32
+        let all_hex: bool = true
+        while i < n {
+            if !is_hex_byte(s.byte(i)) {
+                all_hex = false
+                break
+            }
+            i += 1
+        }
+        if all_hex {
+            return s[0..n - 33].clone()
+        }
+    }
+    s.clone()
+}
+
+/// Parses `nm -n` output into consecutive `t`/`T` text spans with canonical names.
+/// When `text_end_addr` (the end of the Mach-O `__TEXT,__text` section) is
+/// supplied and lies past the last symbol, the highest-address symbol spans
+/// up to it instead of reporting `0` bytes; `0` keeps the legacy fallback.
+pub fn parse_nm_text_spans(nm_out: str, text_end_addr: u64 = 0u64) -> Vec<SymSpan> {
+    let addrs: Vec<u64> = Vec.new()
+    let names: Vec<str> = Vec.new()
+    for raw in std.text.lines(nm_out) {
+        let line: str = std.text.trim(raw)
+        if line.len == 0 { continue }
+        let parts: Vec<str> = std.text.split_whitespace(line)
+        if parts.len() < 3 { continue }
+        let ty: str = parts[1]
+        if ty != "t" && ty != "T" { continue }
+        match parse_hex_u64(parts[0]) {
+            .Some(addr) => {
+                addrs.push(addr)
+                names.push(canonical_sym_name(parts[2]))
+            },
+            .None => {},
+        }
+    }
+    let out: Vec<SymSpan> = Vec.with_capacity<SymSpan>(addrs.len())
+    let i: u64 = 0
+    while i < addrs.len() {
+        let bytes: u64 = if i + 1 < addrs.len() && addrs[i + 1] >= addrs[i] {
+            addrs[i + 1] - addrs[i]
+        } else if i + 1 == addrs.len() && text_end_addr > addrs[i] {
+            text_end_addr - addrs[i]
+        } else {
+            0
+        }
+        out.push(SymSpan { name: names[i].clone(), bytes: bytes })
+        i += 1
+    }
+    out
+}
+
+/// Parses `otool -l` output for the Mach-O `__TEXT,__text` section and
+/// returns `addr + size` (its end address), or `0` when no such section
+/// with both fields is present.
+pub fn parse_text_end_addr(otool_out: str) -> u64 {
+    let in_text: bool = false
+    let have_seg: bool = false
+    let addr: u64 = 0
+    let have_addr: bool = false
+    for raw in std.text.lines(otool_out) {
+        let parts: Vec<str> = std.text.split_whitespace(std.text.trim(raw))
+        if parts.len() < 2 { continue }
+        if parts[0] == "sectname" {
+            in_text = parts[1] == "__text"
+            have_seg = false
+            addr = 0
+            have_addr = false
+        } else if in_text && parts[0] == "segname" {
+            if parts[1] != "__TEXT" {
+                in_text = false
+                have_seg = false
+            } else {
+                have_seg = true
+            }
+        } else if in_text && have_seg && parts[0] == "addr" {
+            let tok: str = if std.text.starts_with(parts[1], "0x") { parts[1][2..parts[1].len] } else { parts[1] }
+            match parse_hex_u64(tok) {
+                .Some(v) => { addr = v; have_addr = true },
+                .None => {},
+            }
+        } else if in_text && have_seg && parts[0] == "size" && have_addr {
+            let tok: str = if std.text.starts_with(parts[1], "0x") { parts[1][2..parts[1].len] } else { parts[1] }
+            match parse_hex_u64(tok) {
+                .Some(v) => {
+                    if addr <= std.u64.MAX - v { return addr + v }
+                },
+                .None => {},
+            }
+        }
+    }
+    0
+}
+
+/// Whether a `--json` CLI flag was supplied with an empty path value.
+pub fn json_path_rejected(has_json: bool, json_path: str) -> bool {
+    has_json && json_path.len == 0
+}
+
+/// Whether one `--json` occurrence carries an empty path value. Checked per
+/// occurrence so `--json "" --json valid.json` cannot overwrite the empty
+/// value and bypass rejection.
+pub fn json_value_rejected(value: str) -> bool {
+    value.len == 0
+}
+
+priv fn add_span(mut map: Map<str, u64>, mut names: Vec<str>, mut vals: Vec<u64>, mut present: Vec<bool>, name: str, bytes: u64) {
+    match map.lookup_str(name) {
+        .Some(idx) => {
+            vals[idx] += bytes
+            present[idx] = true
+        },
+        .None => {
+            let idx: u64 = names.len()
+            map.insert(name.clone(), idx)
+            names.push(name.clone())
+            vals.push(bytes)
+            present.push(true)
+        },
+    }
+}
+
+/// Compares canonical per-symbol text sizes, sorted by descending `ms - ll` delta.
+/// The second result is the count of distinct canonical names present in both
+/// span sets (tracked while diffing, so callers need no second pass).
+pub fn diff_sym_bloat(ll_spans: Vec<SymSpan>, ms_spans: Vec<SymSpan>, top_n: u64) -> (Vec<SymBloatRow>, u64) {
+    let index: Map<str, u64> = Map.new()
+    let names: Vec<str> = Vec.new()
+    let ll_vals: Vec<u64> = Vec.new()
+    let ms_vals: Vec<u64> = Vec.new()
+    let ll_present: Vec<bool> = Vec.new()
+    let ms_present: Vec<bool> = Vec.new()
+    for s in ll_spans {
+        add_span(mut index, mut names, mut ll_vals, mut ll_present, s.name.clone(), s.bytes)
+        if ms_vals.len() < names.len() {
+            ms_vals.push(0)
+            ms_present.push(false)
+        }
+    }
+    for s in ms_spans {
+        add_span(mut index, mut names, mut ms_vals, mut ms_present, s.name.clone(), s.bytes)
+        if ll_vals.len() < names.len() {
+            ll_vals.push(0)
+            ll_present.push(false)
+        }
+    }
+    let matched: u64 = 0
+    let mi: u64 = 0
+    while mi < names.len() {
+        if ll_present[mi] && ms_present[mi] { matched += 1 }
+        mi += 1
+    }
+    if top_n == 0 { return (Vec.new(), matched) }
+    let rows: Vec<SymBloatRow> = Vec.with_capacity<SymBloatRow>(names.len())
+    let i: u64 = 0
+    while i < names.len() {
+        let ll_b: u64 = ll_vals[i]
+        let ms_b: u64 = ms_vals[i]
+        rows.push(SymBloatRow {
+            name: names[i].clone(),
+            ll_bytes: ll_b,
+            ms_bytes: ms_b,
+            delta_bytes: ms_b.to_i64() - ll_b.to_i64(),
+        })
+        i += 1
+    }
+    rows.sort_by(|a: SymBloatRow, b: SymBloatRow| -> Ordering {
+        if a.delta_bytes > b.delta_bytes {
+            Ordering.Less
+        } else if a.delta_bytes < b.delta_bytes {
+            Ordering.Greater
+        } else {
+            std.text.cmp(a.name, b.name)
+        }
+    })
+    let n: u64 = if top_n < rows.len() { top_n } else { rows.len() }
+    let out: Vec<SymBloatRow> = Vec.with_capacity<SymBloatRow>(n)
+    let j: u64 = 0
+    while j < n {
+        out.push(rows[j].clone())
+        j += 1
+    }
+    (out, matched)
+}
+
+/// TSV field `index` (0-based) of `line`, or `.None` when the line has fewer fields.
+pub fn tsv_field(line: str, index: u64) -> Option<str> {
+    let at: u64 = 0
+    let i: u64 = 0
+    while i < index {
+        let next: u64 = try { std.text.find_from(line, "\t", at)? } catch { std.NotFound { .. } => return .None }
+        at = next + 1
+        i += 1
+    }
+    let end: u64 = try { std.text.find_from(line, "\t", at)? } catch { std.NotFound { .. } => line.len }
+    .Some(line[at..end].clone())
+}
+
+priv fn parse_u64_opt(raw: str) -> Option<u64> {
+    try { .Some(std.text.parse_u64(raw)?) } catch { _ => .None }
+}
+
+priv fn field_u64_strict(line: str, index: u64) -> Option<u64> {
+    let raw: str = match tsv_field(line, index) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    parse_u64_opt(raw)
+}
+
+/// Parses one workload `--measure` TSV line; `.None` when the name is missing/empty,
+/// there are fewer than 7 tab-separated fields, or any numeric field `1..6` is malformed.
+pub fn parse_measure_line(line: str) -> Option<MeasureRow> {
+    let name: str = match tsv_field(line, 0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if name == "" { return .None }
+    let checksum: u64 = match field_u64_strict(line, 1) { .Some(v) => v, .None => return .None }
+    let median_ns: u64 = match field_u64_strict(line, 2) { .Some(v) => v, .None => return .None }
+    let iqr_ns: u64 = match field_u64_strict(line, 3) { .Some(v) => v, .None => return .None }
+    let min_ns: u64 = match field_u64_strict(line, 4) { .Some(v) => v, .None => return .None }
+    let max_ns: u64 = match field_u64_strict(line, 5) { .Some(v) => v, .None => return .None }
+    let insts: u64 = match field_u64_strict(line, 6) { .Some(v) => v, .None => return .None }
+    .Some(MeasureRow {
+        name: name,
+        checksum: checksum,
+        median_ns: median_ns,
+        iqr_ns: iqr_ns,
+        min_ns: min_ns,
+        max_ns: max_ns,
+        insts: insts,
+    })
+}
+
+/// `num / den` with three fractional digits, computed without a widening multiply.
+pub fn ratio_str(num: u64, den: u64) -> str {
+    if den == 0 { return "n/a" }
+    let whole: u64 = num / den
+    let frac: u64 = ((num % den) * 1000) / den
+    let s: str = ""
+    s.push_u64(whole)
+    s.push(".")
+    if frac < 100 { s.push("0") }
+    if frac < 10 { s.push("0") }
+    s.push_u64(frac)
+    s
+}
+
+/// Milliseconds with three fractional digits (`12345` ns -> `0.012`).
+pub fn ms_str(ns: u64) -> str {
+    let s: str = ""
+    s.push_u64(ns / 1_000_000)
+    s.push(".")
+    let frac: u64 = (ns / 1000) % 1000
+    if frac < 100 { s.push("0") }
+    if frac < 10 { s.push("0") }
+    s.push_u64(frac)
+    s
+}
+
+pub fn u64_str(v: u64) -> str {
+    let s: str = ""
+    s.push_u64(v)
+    s
+}
+
+priv fn exit_code_of(status: std.sys.Exit) -> u64 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_u64(),
+        std.sys.Exit.Signal { number } => 900 + number.to_u64(),
+        std.sys.Exit.Unknown => 998,
+    }
+}
+
+/// Shared parity gate for one duel trial (timed or `--scrub`): the spawn must
+/// have succeeded, the exit code must match `base_code`, and in stdout mode
+/// the code must be `0` and the BLAKE3 hash of stdout must match `base_hash`.
+/// In exit mode the hash is never computed.
+pub fn parity_ok(res: ExecResult, exit_only: bool, base_code: i32, base_hash: str) -> bool {
+    if res.timed_out { return false }
+    if !res.ok { return false }
+    if !exit_only && res.code != 0 { return false }
+    if res.code != base_code { return false }
+    if !exit_only && blake3_hex(std.bytes.of_str(res.stdout).view_of()) != base_hash { return false }
+    true
+}
+
+priv fn iters_for(spec: bench.mseries.KernelSpec, scale: u64) -> u64 {
+    let s: u64 = if scale == 0 { 1 } else { scale }
+    let v: u64 = spec.default_iters / s
+    if v == 0 { 1 } else { v }
+}
+
+priv fn median_of(rows: Vec<MeasureRow>, name: str) -> u64 {
+    for r in rows {
+        if r.name == name { return r.median_ns }
+    }
+    0
+}
+
+priv fn checksum_of(rows: Vec<MeasureRow>, name: str) -> u64 {
+    for r in rows {
+        if r.name == name { return r.checksum }
+    }
+    0
+}
+
+/// Expected kernel names with no row in `rows` (empty when every kernel appeared).
+pub fn missing_kernels(expected: Vec<str>, rows: Vec<MeasureRow>) -> Vec<str> {
+    let missing: Vec<str> = Vec.new()
+    for name in expected {
+        let seen: bool = false
+        for r in rows {
+            if r.name == name { seen = true }
+        }
+        if !seen { missing.push(name.clone()) }
+    }
+    missing
+}
+
+pub fn json_str(s: str) -> str {
+    let bytes: Vec<u8> = Vec.with_capacity<u8>(s.len() + 2)
+    bytes.push(34u8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34u8 {
+            bytes.push(92u8)
+            bytes.push(34u8)
+        } else if b == 92u8 {
+            bytes.push(92u8)
+            bytes.push(92u8)
+        } else if b == 10u8 {
+            bytes.push(92u8)
+            bytes.push(110u8)
+        } else if b == 13u8 {
+            bytes.push(92u8)
+            bytes.push(114u8)
+        } else if b == 9u8 {
+            bytes.push(92u8)
+            bytes.push(116u8)
+        } else if b < 32u8 {
+            bytes.push(92u8)
+            bytes.push(117u8)
+            bytes.push(48u8)
+            bytes.push(48u8)
+            let hi: u8 = b / 16u8
+            let lo: u8 = b % 16u8
+            bytes.push(if hi < 10u8 { 48u8 + hi } else { 87u8 + hi })
+            bytes.push(if lo < 10u8 { 48u8 + lo } else { 87u8 + lo })
+        } else {
+            bytes.push(b)
+        }
+        i += 1
+    }
+    bytes.push(34u8)
+    try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+pub fn summary_markdown(results: Vec<TargetResult>) -> str {
+    let base_rows: Vec<MeasureRow> = match results.get_cloned(0) {
+        .Some(t0) => t0.rows,
+        .None => [],
+    }
+    let out: str = ""
+    out.push("# mseries parity + perf\n\n")
+    out.push("| target | build ms | file B | __text B | traps | all-hash |\n")
+    out.push("|---|---|---|---|---|---|\n")
+    for t in results {
+        out.push("| ")
+        out.push(t.label)
+        out.push(" | ")
+        out.push(ms_str(t.build_ns))
+        out.push(" | ")
+        out.push_u64(t.file_bytes)
+        out.push(" | ")
+        out.push_u64(t.text_bytes)
+        out.push(" | ")
+        out.push(if t.traps_ok { "ok" } else { "FAIL" })
+        out.push(" | ")
+        out.push(t.all_hash)
+        out.push(" |\n")
+    }
+    out.push("\n| kernel | target | median ms | checksum | ratio vs baseline |\n")
+    out.push("|---|---|---|---|---|\n")
+    for t in results {
+        for r in t.rows {
+            out.push("| ")
+            out.push(r.name)
+            out.push(" | ")
+            out.push(t.label)
+            out.push(" | ")
+            out.push(ms_str(r.median_ns))
+            out.push(" | ")
+            out.push_u64(r.checksum)
+            out.push(" | ")
+            out.push(ratio_str(r.median_ns, median_of(base_rows, r.name)))
+            out.push(" |\n")
+        }
+    }
+    out
+}
+
+pub fn report_json(results: Vec<TargetResult>) -> str {
+    let out: str = ""
+    out.push("{\"schema_version\":1,\"targets\":[")
+    let ti: u64 = 0
+    while ti < results.len() {
+        if ti > 0 { out.push(",") }
+        let t: TargetResult = results[ti].clone()
+        out.push("{\"label\":")
+        out.push(json_str(t.label))
+        out.push(",\"build_ns\":")
+        out.push_u64(t.build_ns)
+        out.push(",\"file_bytes\":")
+        out.push_u64(t.file_bytes)
+        out.push(",\"text_bytes\":")
+        out.push_u64(t.text_bytes)
+        out.push(",\"all_hash\":")
+        out.push(json_str(t.all_hash))
+        out.push(",\"traps_ok\":")
+        out.push(if t.traps_ok { "true" } else { "false" })
+        out.push(",\"rows\":[")
+        let ri: u64 = 0
+        while ri < t.rows.len() {
+            if ri > 0 { out.push(",") }
+            let r: MeasureRow = t.rows[ri].clone()
+            out.push("{\"name\":")
+            out.push(json_str(r.name))
+            out.push(",\"checksum\":")
+            out.push_u64(r.checksum)
+            out.push(",\"median_ns\":")
+            out.push_u64(r.median_ns)
+            out.push(",\"iqr_ns\":")
+            out.push_u64(r.iqr_ns)
+            out.push(",\"min_ns\":")
+            out.push_u64(r.min_ns)
+            out.push(",\"max_ns\":")
+            out.push_u64(r.max_ns)
+            out.push(",\"insts\":")
+            out.push_u64(r.insts)
+            out.push("}")
+            ri += 1
+        }
+        out.push("]}")
+        ti += 1
+    }
+    out.push("]}")
+    out
+}
+
+priv fn first_line(s: str) -> str {
+    let end: u64 = try { std.text.find_from(s, "\n", 0)? } catch { std.NotFound { .. } => s.len }
+    s[0..end].clone()
+}
+
+priv fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn i64_str(v: i64) -> str {
+    if v < 0 {
+        let s: str = "-"
+        s.push_u64((0i64 - v).to_u64())
+        s
+    } else {
+        u64_str(v.to_u64())
+    }
+}
+
+priv fn build_command(program: str, args: [str], env: Option<Vec<str>>) -> std.sys.Command {
+    match env {
+        .Some(pairs) => {
+            let c: std.sys.Command = std.sys.command("/usr/bin/env")
+            for p in pairs {
+                std.sys.arg(mut c, p)
+            }
+            std.sys.arg(mut c, program)
+            for a in args {
+                std.sys.arg(mut c, a)
+            }
+            c
+        },
+        .None => {
+            let c: std.sys.Command = std.sys.command(program)
+            for a in args {
+                std.sys.arg(mut c, a)
+            }
+            c
+        },
+    }
+}
+
+priv fn run_full(program: str, args: [str], env: Option<Vec<str>>, timeout_ms: u64) -> ExecResult needs { std.sys.Process } {
+    run_full_cwd(program, args, env, timeout_ms, "")
+}
+
+priv fn run_full_cwd(program: str, args: [str], env: Option<Vec<str>>, timeout_ms: u64, cwd: str) -> ExecResult needs { std.sys.Process } {
+    let cmd: std.sys.Command = build_command(program, args, env)
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    cmd.env = Option.None
+    if timeout_ms > 0 {
+        std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    }
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                return ExecResult { ok: false, code: -1, stdout: "", stderr: "timeout: $program timed out after ${timeout_ms}ms", timed_out: true }
+            }
+            return ExecResult { ok: false, code: -1, stdout: "", stderr: "", timed_out: false }
+        }
+    }
+    let stderr: str = if out.timed_out {
+        "timeout: $program timed out after ${timeout_ms}ms\n${out.stderr}"
+    } else {
+        out.stderr.clone()
+    }
+    ExecResult {
+        ok: !out.timed_out,
+        code: exit_code_of(out.status).to_i64().to_i32(),
+        stdout: out.stdout.clone(),
+        stderr: stderr,
+        timed_out: out.timed_out,
+    }
+}
+
+/// End address of the `__TEXT,__text` section in `bin` via `otool -l`,
+/// or `0` when `otool` is unavailable or its output does not parse.
+priv fn text_end_addr_for(bin: str) -> u64 needs { std.sys.Process } {
+    let res: ExecResult = run_full("/usr/bin/otool", ["-l", bin.clone()], Option.None, TOOL_TIMEOUT_MS)
+    if !res.ok || res.code != 0 { return 0 }
+    parse_text_end_addr(res.stdout)
+}
+
+priv fn median_u64(mut xs: Vec<u64>) -> u64 {
+    if xs.len() == 0 { return 0 }
+    xs.sort()
+    xs[xs.len() / 2]
+}
+
+/// Per-counter medians over one backend's trials (shared by LLVM and mseries).
+pub fn pmu_medians(samples: Vec<PmuSample>) -> PmuMedians {
+    let real_v: Vec<u64> = Vec.with_capacity<u64>(samples.len())
+    let insts_v: Vec<u64> = Vec.with_capacity<u64>(samples.len())
+    let cycles_v: Vec<u64> = Vec.with_capacity<u64>(samples.len())
+    let rss_v: Vec<u64> = Vec.with_capacity<u64>(samples.len())
+    for s in samples {
+        real_v.push(s.real_ms)
+        insts_v.push(s.insts)
+        cycles_v.push(s.cycles)
+        rss_v.push(s.peak_rss_bytes)
+    }
+    PmuMedians {
+        real_ms: median_u64(mut real_v),
+        insts: median_u64(mut insts_v),
+        cycles: median_u64(mut cycles_v),
+        peak_rss_bytes: median_u64(mut rss_v),
+    }
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let x: u64 = a
+    let y: u64 = b
+    while y != 0 {
+        let t: u64 = x % y
+        x = y
+        y = t
+    }
+    x
+}
+
+/// `(a * b) / (c * d)` with cross-cancellation to keep products small; `n/a` on zero.
+priv fn mul_ratio_str(a0: u64, b0: u64, c0: u64, d0: u64) -> str {
+    if c0 == 0 || d0 == 0 || b0 == 0 { return "n/a" }
+    let r: f64 = (a0.to_f64() * b0.to_f64() * 1000.0) / (c0.to_f64() * d0.to_f64())
+    let scaled: u64 = if r <= 0.0 { 0u64 } else { r.to_u64() }
+    let whole: u64 = scaled / 1000
+    let frac: u64 = scaled % 1000
+    let out: str = ""
+    out.push_u64(whole)
+    out.push(".")
+    if frac < 100 { out.push("0") }
+    if frac < 10 { out.push("0") }
+    out.push_u64(frac)
+    out
+}
+
+/// A fresh owned per-run directory for duel binaries, so concurrent duels
+/// never collide on fixed paths and cleanup only ever removes this run's tree.
+priv fn make_duel_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let td = try { std.r#test.TempDir.with_prefix("mseries-duel")? } catch { std.sys.IoError { .. } => return .None }
+    .Some(std.r#test.TempDir.keep(move td))
+}
+
+priv fn timed_trial(bin: str, run_args: [str], timeout_ms: u64) -> (ExecResult, PmuSample) needs { std.sys.Process } {
+    timed_trial_cwd(bin, run_args, timeout_ms, "")
+}
+
+priv fn timed_trial_cwd(bin: str, run_args: [str], timeout_ms: u64, cwd: str) -> (ExecResult, PmuSample) needs { std.sys.Process } {
+    let args: Vec<str> = Vec.with_capacity<str>(run_args.len() + 2)
+    args.push("-l")
+    args.push(bin.clone())
+    for a in run_args {
+        args.push(a.clone())
+    }
+    let res: ExecResult = run_full_cwd("/usr/bin/time", args.view_of(), Option.None, timeout_ms, cwd)
+    let sample: PmuSample = parse_time_l(res.stderr)
+    (res, sample)
+}
+
+/// Builds both backends for `entry`, gates ABBA parity, and prints PMU + bloat tables.
+priv fn run_duel(blood: str, entry: str, run_args: Vec<str>, rounds: u64, top_bloat: u64, scrub: bool, parity_mode: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let duel_dir: str = match make_duel_dir() {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("mseries-duel: failed to create a temporary directory")
+            return 1u8
+        },
+    }
+    defer { let _ = try std.sys.Fs.remove_tree(duel_dir.clone()) }
+    let llvm_bin: str = std.path.join(duel_dir, "llvm")
+    let llvm_sym_bin: str = std.path.join(duel_dir, "llvm_syms")
+    let ms_bin: str = std.path.join(duel_dir, "mseries")
+    let exit_only: bool = parity_mode == "exit"
+
+    // Timed builds never pass `--symbols`: DWARF/`.dSYM` overhead would skew the
+    // build-time ratio against LLVM. Symbol extraction uses a separate untimed build.
+    let llvm_args: Vec<str> = Vec.with_capacity<str>(5)
+    llvm_args.push("build")
+    llvm_args.push("--release")
+    llvm_args.push(entry.clone())
+    llvm_args.push("-o")
+    llvm_args.push(llvm_bin.clone())
+    let t0: u64 = std.perf.now_ns()
+    let ll_res: ExecResult = run_full(blood, llvm_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
+    let ll_build_ns: u64 = std.perf.now_ns() - t0
+    if !ll_res.ok || ll_res.code != 0 {
+        std.sys.Stdio.eprintln("mseries-duel: llvm build failed (exit ${ll_res.code}): ${ll_res.stdout}${ll_res.stderr}")
+        return 1u8
+    }
+
+    let ms_args: Vec<str> = Vec.with_capacity<str>(7)
+    ms_args.push("build")
+    ms_args.push("--backend")
+    ms_args.push("mseries")
+    ms_args.push(entry.clone())
+    ms_args.push("-o")
+    ms_args.push(ms_bin.clone())
+    let t1: u64 = std.perf.now_ns()
+    let ms_res: ExecResult = run_full(blood, ms_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
+    let ms_build_ns: u64 = std.perf.now_ns() - t1
+    if !ms_res.ok || ms_res.code != 0 {
+        std.sys.Stdio.eprintln("mseries-duel: mseries build failed (exit ${ms_res.code}): ${ms_res.stdout}${ms_res.stderr}")
+        return 1u8
+    }
+
+    let ll_bytes: Vec<u8> = try { std.sys.Fs.read(llvm_bin)? } catch { std.sys.IoError { .. } => return 1u8 }
+    let ms_bytes: Vec<u8> = try { std.sys.Fs.read(ms_bin)? } catch { std.sys.IoError { .. } => return 1u8 }
+    let ll_text: u64 = macho_text_size(ll_bytes.view_of())
+    let ms_text: u64 = macho_text_size(ms_bytes.view_of())
+
+    let ll_samples: Vec<PmuSample> = Vec.new()
+    let ms_samples: Vec<PmuSample> = Vec.new()
+    let base_code: i32 = 0
+    let base_hash: str = ""
+    let have_base: bool = false
+    let r: u64 = 0
+    while r < rounds {
+        let k: u64 = 0
+        while k < 4 {
+            let is_llvm: bool = k == 0 || k == 3
+            let bin: str = if is_llvm { llvm_bin.clone() } else { ms_bin.clone() }
+            let (res, sample): (ExecResult, PmuSample) = timed_trial(bin.clone(), run_args.view_of(), TRIAL_TIMEOUT_MS)
+            if res.timed_out {
+                std.sys.Stdio.eprintln("mseries-duel: timed out after ${TRIAL_TIMEOUT_MS}ms running $bin: ${res.stderr}")
+                return 1u8
+            }
+            if !res.ok {
+                std.sys.Stdio.eprintln("mseries-duel: failed to spawn /usr/bin/time for $bin")
+                return 1u8
+            }
+            if !have_base {
+                if !exit_only && res.code != 0 {
+                    std.sys.Stdio.eprintln("mseries-duel: parity requires exit 0 in stdout mode (got ${res.code} for $bin)")
+                    return 1u8
+                }
+                base_code = res.code
+                if !exit_only { base_hash = blake3_hex(std.bytes.of_str(res.stdout).view_of()) }
+                have_base = true
+            } else if !parity_ok(res, exit_only, base_code, base_hash) {
+                std.sys.Stdio.eprintln("mseries-duel: parity mismatch for $bin (exit ${res.code} vs $base_code)")
+                return 1u8
+            }
+            if is_llvm {
+                ll_samples.push(sample)
+            } else {
+                ms_samples.push(sample)
+            }
+            k += 1
+        }
+        r += 1
+    }
+
+    if scrub {
+        let envs: Vec<str> = ["BLOOD_RT_SCRUB=1", "BLOOD_RT_NOCACHE=1"]
+        let b: u64 = 0
+        while b < 2 {
+            let bin: str = if b == 0 { llvm_bin.clone() } else { ms_bin.clone() }
+            let res: ExecResult = run_full(bin.clone(), run_args.view_of(), Option.Some(envs.clone()), TRIAL_TIMEOUT_MS)
+            if res.timed_out {
+                std.sys.Stdio.eprintln("mseries-duel: scrub timed out after ${TRIAL_TIMEOUT_MS}ms running $bin: ${res.stderr}")
+                return 1u8
+            }
+            if !res.ok {
+                std.sys.Stdio.eprintln("mseries-duel: scrub spawn failed for $bin")
+                return 1u8
+            }
+            if !parity_ok(res, exit_only, base_code, base_hash) {
+                std.sys.Stdio.eprintln("mseries-duel: scrub parity mismatch for $bin (exit ${res.code} vs $base_code)")
+                return 1u8
+            }
+            b += 1
+        }
+    }
+
+    let ll_pmu: PmuMedians = pmu_medians(ll_samples)
+    let ms_pmu: PmuMedians = pmu_medians(ms_samples)
+    let ll_real: u64 = ll_pmu.real_ms
+    let ll_insts: u64 = ll_pmu.insts
+    let ll_cycles: u64 = ll_pmu.cycles
+    let ll_rss: u64 = ll_pmu.peak_rss_bytes
+    let ms_real: u64 = ms_pmu.real_ms
+    let ms_insts: u64 = ms_pmu.insts
+    let ms_cycles: u64 = ms_pmu.cycles
+    let ms_rss: u64 = ms_pmu.peak_rss_bytes
+
+    let md: str = ""
+    md.push("# mseries duel: ")
+    md.push(entry)
+    md.push("\n\n| metric | LLVM | mseries | mult (mseries/LLVM) |\n")
+    md.push("|---|---|---|---|\n")
+    md.push("| build ms | ")
+    md.push(ms_str(ll_build_ns))
+    md.push(" | ")
+    md.push(ms_str(ms_build_ns))
+    md.push(" | ")
+    md.push(ratio_str(ms_build_ns, ll_build_ns))
+    md.push(" |\n| __text B | ")
+    md.push_u64(ll_text)
+    md.push(" | ")
+    md.push_u64(ms_text)
+    md.push(" | ")
+    md.push(ratio_str(ms_text, ll_text))
+    md.push(" |\n| real ms | ")
+    md.push(ms_str(ll_real * 1_000_000))
+    md.push(" | ")
+    md.push(ms_str(ms_real * 1_000_000))
+    md.push(" | ")
+    md.push(ratio_str(ms_real, ll_real))
+    md.push(" |\n| insts | ")
+    md.push_u64(ll_insts)
+    md.push(" | ")
+    md.push_u64(ms_insts)
+    md.push(" | ")
+    md.push(ratio_str(ms_insts, ll_insts))
+    md.push(" |\n| cycles | ")
+    md.push_u64(ll_cycles)
+    md.push(" | ")
+    md.push_u64(ms_cycles)
+    md.push(" | ")
+    md.push(ratio_str(ms_cycles, ll_cycles))
+    md.push(" |\n| IPC | ")
+    md.push(ratio_str(ll_insts, ll_cycles))
+    md.push(" | ")
+    md.push(ratio_str(ms_insts, ms_cycles))
+    md.push(" | ")
+    md.push(mul_ratio_str(ms_insts, ll_cycles, ms_cycles, ll_insts))
+    md.push(" |\n| peak RSS B | ")
+    md.push_u64(ll_rss)
+    md.push(" | ")
+    md.push_u64(ms_rss)
+    md.push(" | ")
+    md.push(ratio_str(ms_rss, ll_rss))
+    md.push(" |\n| exit code | ")
+    md.push(i64_str(base_code.to_i64()))
+    md.push(" | ")
+    md.push(i64_str(base_code.to_i64()))
+    md.push(" | ")
+    if exit_only {
+        md.push("exit parity ok")
+    } else {
+        md.push("parity ok")
+    }
+    md.push(" |\n")
+
+    if top_bloat > 0 {
+        // Untimed `--symbols` build solely for `nm` symbol-size extraction.
+        let sym_args: Vec<str> = Vec.with_capacity<str>(6)
+        sym_args.push("build")
+        sym_args.push("--release")
+        sym_args.push("--symbols")
+        sym_args.push(entry.clone())
+        sym_args.push("-o")
+        sym_args.push(llvm_sym_bin.clone())
+        let sym_res: ExecResult = run_full(blood, sym_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
+        if !sym_res.ok || sym_res.code != 0 {
+            std.sys.Stdio.eprintln("mseries-duel: llvm symbols build failed (exit ${sym_res.code}): ${sym_res.stdout}${sym_res.stderr}")
+            return 1u8
+        }
+        let nm_ll_res: ExecResult = run_full("/usr/bin/nm", ["-n", llvm_sym_bin.clone()], Option.None, TOOL_TIMEOUT_MS)
+        let nm_ms_res: ExecResult = run_full("/usr/bin/nm", ["-n", ms_bin.clone()], Option.None, TOOL_TIMEOUT_MS)
+        if !nm_ll_res.ok || nm_ll_res.code != 0 || !nm_ms_res.ok || nm_ms_res.code != 0 {
+            std.sys.Stdio.eprintln("mseries-duel: nm failed (llvm ${nm_ll_res.code}, mseries ${nm_ms_res.code})")
+            return 1u8
+        }
+        let ll_spans: Vec<SymSpan> = parse_nm_text_spans(nm_ll_res.stdout, text_end_addr_for(llvm_sym_bin.clone()))
+        let ms_spans: Vec<SymSpan> = parse_nm_text_spans(nm_ms_res.stdout, text_end_addr_for(ms_bin.clone()))
+        if ll_spans.len() == 0 || ms_spans.len() == 0 {
+            std.sys.Stdio.eprintln("mseries-duel: nm produced no text symbols (llvm ${ll_spans.len()}, mseries ${ms_spans.len()})")
+            return 1u8
+        }
+        let (bloat, matched): (Vec<SymBloatRow>, u64) = diff_sym_bloat(ll_spans, ms_spans, top_bloat)
+        if matched == 0 {
+            std.sys.Stdio.eprintln("mseries-duel: no symbols matched between LLVM and mseries binaries")
+            return 1u8
+        }
+        md.push("\n| symbol | LLVM B | mseries B | delta B |\n|---|---|---|---|\n")
+        for row in bloat {
+            md.push("| ")
+            md.push(row.name)
+            md.push(" | ")
+            md.push_u64(row.ll_bytes)
+            md.push(" | ")
+            md.push_u64(row.ms_bytes)
+            md.push(" | ")
+            md.push(i64_str(row.delta_bytes))
+            md.push(" |\n")
+        }
+    }
+
+    if !write_stdout(md) { return 1u8 }
+    0u8
+}
+
+/// Builds and benchmarks every configured variant, then gates on strict parity.
+/// Candidate flags are single argv tokens (for example `--backend=mseries`); labels and
+/// flags zip by position, and a label without a flag uses `--backend=mseries`.
+pub fn main() -> u8 {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess } {
+        let words = std.os.args()
+        if suite_requested(words) { return suite_main(words) }
+        let blood: str = "blood"
+        let out_dir: str = "bench/mseries/out"
+        let json_path: str = ""
+        let warmup: u64 = 3
+        let samples: u64 = 7
+        let scale: u64 = 1
+        let compare_dev: bool = false
+        let cand_labels: Vec<str> = Vec.new()
+        let cand_flags: Vec<str> = Vec.new()
+        let duel_entry: str = ""
+        let run_args: Vec<str> = Vec.new()
+        let duel_rounds: u64 = 2
+        let top_bloat: u64 = 10
+        let scrub: bool = false
+        let parity_mode: str = "stdout"
+        let has_json: bool = false
+        let has_warmup: bool = false
+        let has_samples: bool = false
+        let has_candidate_label: bool = false
+        let has_candidate_flag: bool = false
+        let has_scale: bool = false
+        let has_duel: bool = false
+        let has_duel_rounds: bool = false
+        let has_top_bloat: bool = false
+        let has_scrub: bool = false
+        let has_parity_mode: bool = false
+        let has_run_arg: bool = false
+        let i: u64 = 0
+        let scanning: bool = true
+        while scanning {
+            match std.sys.Env.arg(i) {
+                .Some(value) => {
+                    if value == "--blood" {
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => blood = v,
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --blood requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--out-dir" {
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => out_dir = v,
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --out-dir requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--json" {
+                        has_json = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => {
+                                if json_value_rejected(v) {
+                                    std.sys.Stdio.eprintln("mseries-runner: --json requires a non-empty path")
+                                    return 2u8
+                                }
+                                json_path = v
+                            },
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --json requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--warmup" {
+                        has_warmup = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => warmup = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --warmup requires a numeric value (got '$v')"); return 2u8 } },
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --warmup requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--samples" {
+                        has_samples = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => samples = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --samples requires a numeric value (got '$v')"); return 2u8 } },
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --samples requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--scale" {
+                        has_scale = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => scale = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --scale requires a numeric value (got '$v')"); return 2u8 } },
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --scale requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--compare-dev" {
+                        compare_dev = true
+                    } else if value == "--candidate-label" {
+                        has_candidate_label = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => cand_labels.push(v),
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --candidate-label requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--candidate-flag" {
+                        has_candidate_flag = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => cand_flags.push(v),
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --candidate-flag requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--duel" {
+                        has_duel = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => duel_entry = v,
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --duel requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--run-arg" {
+                        has_run_arg = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => run_args.push(v),
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --run-arg requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--duel-rounds" {
+                        has_duel_rounds = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => duel_rounds = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --duel-rounds requires a numeric value (got '$v')"); return 2u8 } },
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --duel-rounds requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--top-bloat" {
+                        has_top_bloat = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => top_bloat = match parse_u64_opt(v) { .Some(n) => n, .None => { std.sys.Stdio.eprintln("mseries-runner: --top-bloat requires a numeric value (got '$v')"); return 2u8 } },
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --top-bloat requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else if value == "--scrub" {
+                        has_scrub = true
+                        scrub = true
+                    } else if value == "--parity-mode" {
+                        has_parity_mode = true
+                        match std.sys.Env.arg(i + 1) {
+                            .Some(v) => parity_mode = v,
+                            .None => { std.sys.Stdio.eprintln("mseries-runner: --parity-mode requires a value"); return 2u8 }
+                        }
+                        i += 1
+                    } else {
+                        std.sys.Stdio.eprintln("mseries-runner: unknown argument '$value'")
+                        return 2u8
+                    }
+                },
+                .None => scanning = false,
+            }
+            i += 1
+        }
+        if has_duel && duel_entry.len == 0 {
+            std.sys.Stdio.eprintln("mseries-runner: --duel requires a non-empty entry")
+            return 2u8
+        }
+        if json_path_rejected(has_json, json_path) {
+            std.sys.Stdio.eprintln("mseries-runner: --json requires a non-empty path")
+            return 2u8
+        }
+        if has_duel {
+            if has_json || json_path.len > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --json")
+                return 2u8
+            }
+            if has_candidate_label || cand_labels.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --candidate-label")
+                return 2u8
+            }
+            if has_candidate_flag || cand_flags.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --candidate-flag")
+                return 2u8
+            }
+            if compare_dev {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --compare-dev")
+                return 2u8
+            }
+            if has_scale {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --scale")
+                return 2u8
+            }
+            if has_warmup {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --warmup")
+                return 2u8
+            }
+            if has_samples {
+                std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --samples")
+                return 2u8
+            }
+        } else {
+            if has_duel_rounds {
+                std.sys.Stdio.eprintln("mseries-runner: --duel-rounds requires --duel")
+                return 2u8
+            }
+            if has_top_bloat {
+                std.sys.Stdio.eprintln("mseries-runner: --top-bloat requires --duel")
+                return 2u8
+            }
+            if has_scrub {
+                std.sys.Stdio.eprintln("mseries-runner: --scrub requires --duel")
+                return 2u8
+            }
+            if has_parity_mode {
+                std.sys.Stdio.eprintln("mseries-runner: --parity-mode requires --duel")
+                return 2u8
+            }
+            if has_run_arg || run_args.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --run-arg requires --duel")
+                return 2u8
+            }
+        }
+        if cand_flags.len() > cand_labels.len() {
+            std.sys.Stdio.eprintln("mseries-runner: --candidate-flag entries without a matching --candidate-label (${cand_flags.len()} flags vs ${cand_labels.len()} labels)")
+            return 2u8
+        }
+        if samples == 0 {
+            std.sys.Stdio.eprintln("mseries-runner: --samples must be >= 1")
+            return 2u8
+        }
+        try { std.sys.Fs.make_dir_all(out_dir)? } catch { e => { let _ = e; return 1u8 } }
+        if duel_entry.len > 0 {
+            if duel_rounds == 0 {
+                std.sys.Stdio.eprintln("mseries-runner: --duel-rounds must be >= 1")
+                return 2u8
+            }
+            if parity_mode != "stdout" && parity_mode != "exit" {
+                std.sys.Stdio.eprintln("mseries-runner: --parity-mode must be stdout or exit")
+                return 2u8
+            }
+            return run_duel(blood, duel_entry, run_args, duel_rounds, top_bloat, scrub, parity_mode)
+        }
+        let specs: Vec<TargetSpec> = Vec.with_capacity<TargetSpec>(2 + cand_labels.len())
+        specs.push(TargetSpec { label: "llvm-release", flag: "--release" })
+        if compare_dev {
+            specs.push(TargetSpec { label: "llvm-dev", flag: "--dev" })
+        }
+        let ci: u64 = 0
+        while ci < cand_labels.len() {
+            let flag: str = cand_flags.get_cloned(ci) ?? "--backend=mseries"
+            specs.push(TargetSpec { label: cand_labels[ci].clone(), flag: flag })
+            ci += 1
+        }
+        let kernels: Vec<bench.mseries.KernelSpec> = bench.mseries.kernel_specs()
+        let kernel_names: Vec<str> = Vec.with_capacity<str>(kernels.len())
+        for kspec in kernels {
+            kernel_names.push(kspec.name.clone())
+        }
+        let results: Vec<TargetResult> = Vec.with_capacity<TargetResult>(specs.len())
+        for spec in specs {
+            let bin_path: str = std.path.join(out_dir, spec.label)
+            let build_args: Vec<str> = Vec.with_capacity<str>(5)
+            build_args.push("build")
+            if spec.flag.len() > 0 { build_args.push(spec.flag.clone()) }
+            build_args.push("bench.mseries.workload.main")
+            build_args.push("-o")
+            build_args.push(bin_path.clone())
+            let t0: u64 = std.perf.now_ns()
+            let build_res: ExecResult = run_full(blood, build_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
+            let build_ns: u64 = std.perf.now_ns() - t0
+            if !build_res.ok || build_res.code != 0 {
+                std.sys.Stdio.eprintln("mseries-runner: build failed for ${spec.label} (exit ${build_res.code}): ${build_res.stdout}${build_res.stderr}")
+                return 1u8
+            }
+            let bytes: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { std.sys.IoError { .. } => return 1u8 }
+            let file_bytes: u64 = bytes.len()
+            let text_bytes: u64 = macho_text_size(bytes.view_of())
+            let all_res: ExecResult = run_full(bin_path.clone(), ["--all"], Option.None, TRIAL_TIMEOUT_MS)
+            if all_res.timed_out {
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --all timed out after ${TRIAL_TIMEOUT_MS}ms: ${all_res.stderr}")
+                return 1u8
+            }
+            if !all_res.ok || all_res.code != 0 {
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --all exited ${all_res.code}")
+                return 1u8
+            }
+            let all_hash: str = blake3_hex(std.bytes.of_str(all_res.stdout).view_of())
+            let bounds_res: ExecResult = run_full(bin_path.clone(), ["--trap", "trap_bounds"], Option.None, TRIAL_TIMEOUT_MS)
+            let overflow_res: ExecResult = run_full(bin_path.clone(), ["--trap", "trap_overflow"], Option.None, TRIAL_TIMEOUT_MS)
+            let traps_ok: bool = bounds_res.ok && bounds_res.code == 101 && bounds_res.stderr.contains("blood trap: bounds_check") && overflow_res.ok && overflow_res.code == 101 && overflow_res.stderr.contains("blood trap: integer_overflow")
+            if !traps_ok {
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} trap fixtures did not trap as expected (bounds ${bounds_res.code}: ${bounds_res.stderr}, overflow ${overflow_res.code}: ${overflow_res.stderr})")
+                return 1u8
+            }
+            let rows: Vec<MeasureRow> = Vec.with_capacity<MeasureRow>(kernels.len())
+            for kspec in kernels {
+                let margs: Vec<str> = Vec.with_capacity<str>(6)
+                margs.push("--measure")
+                margs.push(kspec.name.clone())
+                margs.push(u64_str(iters_for(kspec, scale)))
+                margs.push(u64_str(warmup))
+                margs.push(u64_str(samples))
+                let m_res: ExecResult = run_full(bin_path.clone(), margs.view_of(), Option.None, TRIAL_TIMEOUT_MS)
+                if !m_res.ok || m_res.code != 0 {
+                    std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} exited ${m_res.code}: ${m_res.stdout}${m_res.stderr}")
+                    return 1u8
+                }
+                match parse_measure_line(first_line(m_res.stdout)) {
+                    .Some(row) => {
+                        if row.name != kspec.name {
+                            std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} reported a row for '${row.name}'")
+                            return 1u8
+                        }
+                        rows.push(row)
+                    },
+                    .None => {
+                        std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} produced unparsable output: ${m_res.stdout}")
+                        return 1u8
+                    },
+                }
+            }
+            let missing: Vec<str> = missing_kernels(kernel_names, rows)
+            if missing.len() > 0 {
+                std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure output is missing kernel rows: ${missing.len()}")
+                return 1u8
+            }
+            results.push(TargetResult {
+                label: spec.label.clone(),
+                build_ns: build_ns,
+                file_bytes: file_bytes,
+                text_bytes: text_bytes,
+                all_hash: all_hash,
+                traps_ok: traps_ok,
+                rows: rows,
+            })
+        }
+        let parity_ok: bool = true
+        if results.len() > 0 {
+            let base_hash: str = results[0].all_hash.clone()
+            for t in results {
+                if t.all_hash != base_hash || !t.traps_ok {
+                    parity_ok = false
+                }
+            }
+            let base_rows: Vec<MeasureRow> = match results.get_cloned(0) {
+                .Some(t0) => t0.rows,
+                .None => [],
+            }
+            for t in results {
+                for brow in base_rows {
+                    if checksum_of(t.rows, brow.name) != brow.checksum {
+                        parity_ok = false
+                    }
+                }
+            }
+        }
+        let md: str = summary_markdown(results)
+        if json_path.len() > 0 {
+            let js: str = report_json(results)
+            try { std.sys.Fs.write(json_path, std.bytes.of_str(js))? } catch { e => { let _ = e; return 1u8 } }
+        }
+        if !write_stdout(md) { return 1u8 }
+        if parity_ok { 0u8 } else { 1u8 }
+    }
+}

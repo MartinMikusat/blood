@@ -7,7 +7,7 @@ Goal: keep everything Blood already does better for both humans and agents (expl
 ## Already Present / In Flight
 
 - **Do not duplicate:** `@derive(std.SoA)` already exists in `std/soa.blood` (columnar `Vec<F>` companion with `view_of` / `view_of_mut` disjoint column writes).
-- **Do not duplicate:** Zero-LLVM Apple Silicon native backend work is active on branch `feat/m-series-native-backend` (`docs/m-series-native-backend.md`).
+- **Do not duplicate:** Zero-LLVM Apple Silicon native backend work is on `main` (`docs/m-series-native-backend.md`).
 - **Keep intact:** Explicit `mut`/`move` borrowing, `needs`/`fails` effect rows, checked-by-default arithmetic, zero `unsafe` in `.blood`, and `blood lint`/`profile`.
 
 ---
@@ -80,7 +80,7 @@ Goal: keep everything Blood already does better for both humans and agents (expl
 
 - [x] **macOS `pkg/ui` native window-chrome parity with Windows (`performZoom:`, `performMiniaturize:`, titlebar drag) & per-node cursors**
   - *Observed gap (while porting `hw_slicer`):* Windows exposed `blood_win_set_titlebar(...)` (`pkg/ui/win/ui_win.h:312-320`), whereas `pkg/ui/mac/shell_mac.m` had no `performWindowDragWithEvent`, `performZoom:`, or `performMiniaturize:` APIs, triggered `Warning: Window move completed without beginning` on custom header drags, and had no per-node cursor API.
-  - *Implemented on branch `feat/macos-window-chrome` (`dc6ba2fde` → `cc1892ca8`):* Added `MacChromeHost` sidecar (`blood_mac_window_zoom`/`minimize`/`restore`/`begin_move`/`window_state`/`titlebar_inset`/`set_titlebar`, keeping the pinned 59-symbol `WindowHost` ABI untouched), ergonomic `Window.*` wrappers, `DragEvent.mods`, and per-node `View.cursor` / confirmed `FrameData.cursors` / `Scene.cursor` (`@budget(max_heap_allocs: 0)`) with automatic `Runner` / `ui.run` / `live_relayout` cursor sync and drag-capture cursor lock.
+  - *Implemented on `main` (`dc6ba2fde` → `cc1892ca8`):* Added `MacChromeHost` sidecar (`blood_mac_window_zoom`/`minimize`/`restore`/`begin_move`/`window_state`/`titlebar_inset`/`set_titlebar`, keeping the pinned 59-symbol `WindowHost` ABI untouched), ergonomic `Window.*` wrappers, `DragEvent.mods`, and per-node `View.cursor` / confirmed `FrameData.cursors` / `Scene.cursor` (`@budget(max_heap_allocs: 0)`) with automatic `Runner` / `ui.run` / `live_relayout` cursor sync and drag-capture cursor lock.
   - *Remaining follow-up:* Optional `Cmds.minimize()` / `Cmds.zoom()` sugar on `ui.Cmds` if needed by apps that don't hold `Window` directly, and `InputKind.Resize` if needed beyond `Shell.on_change`.
 
 - [ ] **Bounded-memory & concurrency-capped `blood test` runner (`--jobs N` + arena release between cohorts)**
@@ -94,5 +94,5 @@ Goal: keep everything Blood already does better for both humans and agents (expl
   - *Acceptance:* Running `blood show --layout pkg.Struct` (or equivalent canonical flag) prints exact size, alignment, and padding without manual IR reading.
 
 - [ ] **Deterministic build & parity discipline for the M-series backend**
-  - *Goal:* As `feat/m-series-native-backend` matures, gate it on bit-identical runtime hashes and Apple Silicon instruction/cycle wins against LLVM on real workloads (including `blood_slice` / `1brc` / compute kernels).
+  - *Goal:* As the native backend matures, gate it on bit-identical runtime hashes and Apple Silicon instruction/cycle wins against LLVM on real workloads (including `blood_slice` / `1brc` / compute kernels).
   - *Acceptance:* CI/bench parity check matching LLVM outputs with measured compile-time and runtime deltas.

@@ -1,0 +1,1598 @@
+namespace blood.mseries
+
+priv fn fixture(name: str) -> MirFunc {
+    MirFunc {
+        name: name.clone(), exported: false, blocks: [], slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 0, saved_gprs: [], has_calls: false,
+    }
+}
+
+priv fn mk_block(id: u32, insts: Vec<MInst>, term: MTerm) -> MBlock {
+    MBlock { id: id, insts: insts.clone(), term: term.clone() }
+}
+
+/// The destination of `inst`, or `X18` when the arm does not match (which the verifier rejects).
+priv fn dest_gpr(f: MirFunc, b: u64, i: u64) -> MReg {
+    match f.blocks[b].insts[i] {
+        MInst.MovImm { dst, .. } => dst,
+        MInst.Mov { dst, .. } => dst,
+        MInst.AluRI { dst, .. } => dst,
+        MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } => dst,
+        _ => MReg.Phys { id: 18 },
+    }
+}
+
+priv fn gpr_id(r: MReg) -> u32 {
+    match r {
+        MReg.Phys { id } => id,
+        MReg.Virt { id } => id,
+    }
+}
+
+priv fn count_slot_access(f: MirFunc, b: u64) -> u32 {
+    let n: u32 = 0
+    for i in 0..f.blocks[b].insts.len() {
+        match f.blocks[b].insts[i] {
+            MInst.LoadSlot { .. } => n += 1
+            MInst.StoreSlot { .. } => n += 1
+            _ => ()
+        }
+    }
+    n
+}
+
+test "a TLV lookup alone requires a saved link register" {
+    let f = fixture("tlv")
+    f.next_vreg = 1
+    f.blocks.push(mk_block(0, [
+        MInst.TlvAddr { dst: MReg.Virt { id: 0 }, sym: "thread_local" },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.has_calls
+}
+
+test "an interval crossing a call takes a callee-saved register" {
+    let f = fixture("crosses_call")
+    f.next_vreg = 2
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 7 },
+        MInst.CallDirect { sym: "puts", arg_count: 0, has_ret: false },
+        MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 1 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+    ]
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    assert f.saved_gprs.is_empty()
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.has_calls
+    assert f.slots.is_empty()
+    let carried = gpr_id(dest_gpr(f, 0, 0))
+    assert carried >= 19 && carried <= 28
+    assert f.saved_gprs.len() == 1 && f.saved_gprs[0] == carried
+    let local = gpr_id(dest_gpr(f, 0, 2))
+    assert local == 0
+    assert f.frame_size == 32
+}
+
+test "shifted ALU rejects unsupported operations, oversized shifts and SP in any field" {
+    let x = MReg.Phys { id: 0 }
+    let sp = MReg.Phys { id: 31 }
+    let invalid: Vec<MInst> = [
+        MInst.AluShift { op: .Mul, shift: .Lsl, amount: 1, dst: x, lhs: x, rhs: x },
+        MInst.AluShift { op: .Add, shift: .Lsr, amount: 64, dst: x, lhs: x, rhs: x },
+        MInst.AluShift { op: .Sub, shift: .Asr, amount: 1, dst: sp, lhs: x, rhs: x },
+        MInst.AluShift { op: .Or, shift: .Lsl, amount: 1, dst: x, lhs: sp, rhs: x },
+        MInst.AluShift { op: .And, shift: .Lsr, amount: 1, dst: x, lhs: x, rhs: sp },
+    ]
+    for inst in invalid {
+        let f = fixture("invalid_shift")
+        f.blocks.push(mk_block(0, [inst.clone()], MTerm.Ret))
+        assert try { let _ = verify_mir(f, true)?; false } catch { e => e.msg.len() > 0 }
+    }
+}
+
+test "bit tests reject SP and accept XZR" {
+    let sp = MReg.Phys { id: 31 }
+    let zr = MReg.Phys { id: 32 }
+    let f = fixture("bit_operands")
+    f.blocks.push(mk_block(0, [], MTerm.Tbz { reg: sp, bit: 0, then_bb: 0, else_bb: 0 }))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].term = MTerm.Tbnz { reg: sp, bit: 0, then_bb: 0, else_bb: 0 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].term = MTerm.Tbnz { reg: zr, bit: 0, then_bb: 0, else_bb: 0 }
+    verify_mir(f, true)?
+    f.blocks[0].term = MTerm.Tbz { reg: zr, bit: 0, then_bb: 0, else_bb: 0 }
+    f.blocks[0].insts.push(MInst.TstRR { lhs: sp, rhs: zr })
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.TstRR { lhs: zr, rhs: sp }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.TstRR { lhs: zr, rhs: zr }
+    verify_mir(f, true)?
+}
+
+test "zero branches and register compares reject SP while immediate compares accept it" {
+    let sp = MReg.Phys { id: 31 }
+    let zr = MReg.Phys { id: 32 }
+    let f = fixture("compare_operands")
+    f.blocks.push(mk_block(0, [], MTerm.Cbz { reg: sp, then_bb: 0, else_bb: 0 }))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].term = MTerm.Cbnz { reg: sp, then_bb: 0, else_bb: 0 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].term = MTerm.Cbnz { reg: zr, then_bb: 0, else_bb: 0 }
+    verify_mir(f, true)?
+    f.blocks[0].insts.push(MInst.CmpRR { lhs: sp, rhs: zr })
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.CmpRR { lhs: zr, rhs: sp }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.CmpRR { lhs: zr, rhs: zr }
+    verify_mir(f, true)?
+    f.blocks[0].insts[0] = MInst.CmpRI { lhs: sp, imm: 0 }
+    verify_mir(f, true)?
+}
+
+test "verify_mir bounds AddrSlot offsets to the slot and its end" {
+    let dst = MReg.Phys { id: 0 }
+    let f = fixture("addr_slot_bounds")
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [MInst.AddrSlot { dst: dst, slot: 0, offset: 8 }], MTerm.Ret))
+    mir_layout_frame(mut f)
+    verify_mir(f, true)?
+    f.blocks[0].insts[0] = MInst.AddrSlot { dst: dst, slot: 0, offset: 9 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.AddrSlot { dst: dst, slot: 0, offset: -1 }
+    assert (try verify_mir(f, true)).is_err()
+}
+
+test "vector rotates require a shift strictly inside the lane" {
+    let f = fixture("rotate_bounds")
+    let v = MFReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [MInst.VRorImm { dst: v, src: v, lane: .U16, shift: 0 }], MTerm.Ret))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VRorImm { dst: v, src: v, lane: .U16, shift: 16 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VRorImm { dst: v, src: v, lane: .U16, shift: 15 }
+    verify_mir(f, true)?
+}
+
+test "vector shifts accept exactly the encodable amounts" {
+    let f = fixture("shift_bounds")
+    let v = MFReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [MInst.VShrImm { dst: v, src: v, lane: .U16, shift: 0 }], MTerm.Ret))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VShrImm { dst: v, src: v, lane: .U16, shift: 17 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VShrImm { dst: v, src: v, lane: .U16, shift: 16 }
+    verify_mir(f, true)?
+    f.blocks[0].insts[0] = MInst.VShlImm { dst: v, src: v, lane: .U16, shift: 16 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VShlImm { dst: v, src: v, lane: .U16, shift: 0 }
+    verify_mir(f, true)?
+}
+
+test "register-form select, multiply-subtract and ALU operands reject SP" {
+    let x = MReg.Phys { id: 0 }
+    let sp = MReg.Phys { id: 31 }
+    let invalid: Vec<MInst> = [
+        MInst.CSel { cond: .Eq, dst: x, lhs: sp, rhs: x },
+        MInst.CSel { cond: .Eq, dst: x, lhs: x, rhs: sp },
+        MInst.MSub { dst: x, mul_l: sp, mul_r: x, sub_from: x },
+        MInst.MSub { dst: x, mul_l: x, mul_r: sp, sub_from: x },
+        MInst.MSub { dst: x, mul_l: x, mul_r: x, sub_from: sp },
+        MInst.AluRR { op: .Add, dst: x, lhs: sp, rhs: x },
+        MInst.AluRR { op: .Add, dst: x, lhs: x, rhs: sp },
+    ]
+    for inst in invalid {
+        let f = fixture("sp_operand")
+        f.blocks.push(mk_block(0, [inst.clone()], MTerm.Ret))
+        assert (try verify_mir(f, true)).is_err()
+    }
+    let f = fixture("sp_immediate")
+    f.blocks.push(mk_block(0, [MInst.AluRI { op: .Add, dst: x, lhs: sp, imm: 16 }], MTerm.Ret))
+    verify_mir(f, true)?
+}
+
+test "slot accesses near the integer limit are rejected without overflow" {
+    let f = fixture("slot_overflow")
+    f.slots.push(MSlot { id: 0, size: 4, align: 4, offset: 0 })
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [MInst.LoadSlot { width: .B8, dst: x, slot: 0, offset: 0 }], MTerm.Ret))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.LoadSlot { width: .B4, dst: x, slot: 0, offset: std.i64.MAX }
+    assert (try verify_mir(f, true)).is_err()
+}
+
+test "long bit branches invert the test and skip one unconditional branch" {
+    let f = fixture("long_bits")
+    let b = a64_new()
+    let target = a64_label(mut b)
+    a64_bind(mut b, target)?
+    let r = MReg.Phys { id: 16 }
+    let zero = MTerm.Tbz { reg: r, bit: 0, then_bb: 0, else_bb: 1 }
+    let nonzero = MTerm.Tbnz { reg: r, bit: 0, then_bb: 0, else_bb: 1 }
+    emit_term(mut b, zero, f, [], .Sp, [target], .Some(1), .None, .None, false)?
+    emit_term(mut b, nonzero, f, [], .Sp, [target], .Some(1), .None, .None, false)?
+    a64_finish(mut b)?
+    assert b.code.len() == 16
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0x3700_0050
+    assert std.bytes.load_u32_le(b.code.view_of(), 4) == 0x17FF_FFFF
+    assert std.bytes.load_u32_le(b.code.view_of(), 8) == 0x3600_0050
+    assert std.bytes.load_u32_le(b.code.view_of(), 12) == 0x17FF_FFFD
+}
+
+test "twenty two simultaneous loads use argument registers without spilling" {
+    let f = fixture("abi_pressure")
+    f.next_vreg = 22
+    let insts: Vec<MInst> = []
+    for id in 0u32..22u32 {
+        insts.push(MInst.Load { width: .B8, dst: .Virt { id }, base: .Phys { id: 0 }, offset: id.to_i64() * 8 })
+    }
+    for id in 0u32..22u32 {
+        insts.push(MInst.CmpRI { lhs: .Virt { id }, imm: 0 })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.is_empty()
+    let seen: Vec<bool> = Vec.filled(32, false)
+    for i in 0..22 {
+        let .Load { dst: .Phys { id }, .. } = f.blocks[0].insts[i] else {
+            fail MirVerifyError { func: "abi_pressure", msg: "missing allocated load" }
+        }
+        assert id != 0 && !seen[id.to_u64()]
+        seen[id.to_u64()] = true
+    }
+    assert seen[8]
+}
+
+test "swapped call arguments preserve both incoming values" {
+    let f = fixture("swap")
+    f.next_vreg = 2
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: a, src: .Phys { id: 0 } },
+        MInst.Mov { dst: b, src: .Phys { id: 1 } },
+        MInst.Mov { dst: .Phys { id: 0 }, src: b },
+        MInst.Mov { dst: .Phys { id: 1 }, src: a },
+        MInst.CallDirect { sym: "swap_args", arg_count: 2, has_ret: false },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    let regs: Vec<u32> = Vec.filled(32, 0u32)
+    regs[0] = 11
+    regs[1] = 22
+    for inst in f.blocks[0].insts {
+        if inst is .Mov { dst: .Phys { id: d }, src: .Phys { id: p } } {
+            let value = regs[p.to_u64()]
+            regs[d.to_u64()] = value
+        }
+    }
+    assert regs[0] == 22 && regs[1] == 11
+}
+
+test "computed integer and floating arguments coalesce with ABI copies" {
+    let f = fixture("abi_copies")
+    f.next_vreg = 1
+    f.next_vfreg = 1
+    let x = MReg.Virt { id: 0 }
+    let d = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: x, imm: 42 },
+        MInst.FMovFromGpr { dst: d, src: x, is_f32: false },
+        MInst.Mov { dst: .Phys { id: 0 }, src: x },
+        MInst.FUnary { op: .FMov, dst: .Phys { id: 0 }, src: d, is_f32: false },
+        MInst.CallDirect { sym: "consume", arg_count: 2, has_ret: false },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    verify_mir(f, true)?
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Phys { id: 0 }, .. }
+    assert f.blocks[0].insts[1] is .FMovFromGpr { dst: .Phys { id: 0 }, .. }
+}
+
+test "a back edge keeps an incoming value live past argument setup" {
+    let f = fixture("loop_argument")
+    f.next_vreg = 1
+    let v = MReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: v, src: .Phys { id: 0 } },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.Mov { dst: .Phys { id: 0 }, src: v },
+        MInst.CallDirect { sym: "consume", arg_count: 1, has_ret: true },
+    ], MTerm.Cbnz { reg: .Phys { id: 0 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert reg_in_pool(gpr_id(dest_gpr(f, 0, 0)), CALLEE_GPRS)
+}
+
+test "a physical loop live-in survives a later virtual definition" {
+    let f = fixture("fixed_loop")
+    f.next_vreg = 1
+    let v = MReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: v, src: .Phys { id: 8 } },
+        MInst.AluRI { op: .Add, dst: v, lhs: v, imm: 1 },
+    ], MTerm.Cbnz { reg: v, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert gpr_id(dest_gpr(f, 0, 0)) != 8
+}
+
+test "high register pressure spills the tail and reloads through scratch registers" {
+    let f = fixture("pressure")
+    f.next_vreg = 31
+    let insts: Vec<MInst> = []
+    // Loads must survive in registers or spill slots even when their addresses are constant.
+    for v in 0..30 {
+        insts.push(MInst.Load {
+            width: .B8, dst: MReg.Virt { id: v.to_u32() }, base: MReg.Phys { id: 0 }, offset: v.to_i64() * 8,
+        })
+    }
+    insts.push(MInst.MovImm { dst: MReg.Virt { id: 30 }, imm: 0 })
+    for v in 0..30 {
+        insts.push(MInst.AluRR {
+            op: MAluOp.Add, dst: MReg.Virt { id: 30 }, lhs: MReg.Virt { id: 30 }, rhs: MReg.Virt { id: v.to_u32() },
+        })
+    }
+    insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 30 } })
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert !f.has_calls
+    assert f.slots.len() >= 3 && f.slots.len() < 31
+    let touched = count_slot_access(f, 0)
+    assert touched >= 6
+    for i in 0..f.slots.len() {
+        assert f.slots[i].offset < 0
+    }
+    assert f.frame_size % 16 == 0
+    assert f.frame_size >= 16 + f.slots.len() * 8
+}
+
+test "a dying add input releases its register at the result write" {
+    let f = fixture("last_input")
+    f.next_vreg = 3
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let sum = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: a, imm: 1 },
+        MInst.MovImm { dst: b, imm: 2 },
+        MInst.AluRR { op: .Add, dst: sum, lhs: a, rhs: b },
+        MInst.Store { width: .B8, src: sum, base: b, offset: 0 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert dest_gpr(f, 0, 0) == dest_gpr(f, 0, 2)
+    assert dest_gpr(f, 0, 1) != dest_gpr(f, 0, 2)
+}
+
+test "a reduction updates its loop-carried register when only the copy uses the sum" {
+    for keep_sum in [false, true] {
+        let f = fixture("reduction")
+        f.next_vreg = 4
+        let acc = MReg.Virt { id: 1 }
+        let sum = MReg.Virt { id: 2 }
+        let step = MReg.Virt { id: 3 }
+        f.blocks.push(mk_block(0, [
+            MInst.MovImm { dst: acc, imm: 0 },
+            MInst.MovImm { dst: step, imm: 1 },
+        ], MTerm.Br { target: 1 }))
+        let body: Vec<MInst> = [
+            MInst.AluRR { op: .Add, dst: sum, lhs: acc, rhs: step },
+            MInst.Mov { dst: acc, src: sum },
+        ]
+        if keep_sum {
+            body.push(MInst.MovImm { dst: acc, imm: 7 })
+            body.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: sum })
+        }
+        f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+        f.blocks.push(mk_block(2, [], MTerm.Ret))
+        mir_regalloc_linear(mut f)
+        verify_mir(f, true)?
+        let initial = dest_gpr(f, 0, 0)
+        let result = dest_gpr(f, 1, 0)
+        if keep_sum {
+            assert initial != result
+        } else {
+            assert initial == result
+            let stats = MirOptStats {}
+            mir_optimize_post_ra(mut f, mut stats)
+            assert f.blocks[1].insts.len() == 1
+            assert f.blocks[1].insts[0] is .AluRR { op: .Add, .. }
+            verify_mir(f, true)?
+        }
+    }
+}
+
+test "vector FMA preserves dying multipliers while seeding the destination" {
+    let f = fixture("vector_fma")
+    f.next_vfreg = 4
+    let base = MReg.Phys { id: 0 }
+    let left = MFReg.Virt { id: 0 }
+    let right = MFReg.Virt { id: 1 }
+    let acc = MFReg.Virt { id: 2 }
+    let result = MFReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.VLoad { dst: left, base, offset: 0 },
+        MInst.VLoad { dst: right, base, offset: 16 },
+        MInst.VLoad { dst: acc, base, offset: 32 },
+        MInst.VFma { lane: .F64, dst: result, mul_l: left, mul_r: right, add: acc },
+        MInst.VStore { src: result, base, offset: 48 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    match f.blocks[0].insts[3] {
+        .VFma { dst, mul_l, mul_r, add, .. } => {
+            assert dst == add && dst != mul_l && dst != mul_r
+        }
+        _ => fail MirVerifyError { func: "vector_fma", msg: "expected vector FMA" }
+    }
+}
+
+test "private clobbers exclude restored registers and include both register banks" {
+    let f = fixture("writes")
+    f.saved_gprs.push(19)
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: .Phys { id: 2 }, imm: 1 },
+        MInst.MovImm { dst: .Phys { id: 19 }, imm: 2 },
+        MInst.FMovFromGpr { dst: .Phys { id: 8 }, src: .Phys { id: 2 }, is_f32: false },
+        MInst.FMovFromGpr { dst: .Phys { id: 3 }, src: .Phys { id: 4 }, is_f32: true },
+        MInst.VMov { dst: .Phys { id: 17 }, src: .Phys { id: 16 } },
+    ], MTerm.Ret))
+    let scratch = (3u64 << 16) | (7u64 << 61)
+    let expected = scratch | (1u64 << 2) | (1u64 << 35) | (1u64 << 49)
+    assert mir_compute_clobbers(f, Map.new()) == expected
+    // A full vector write would destroy the upper half even with a D save.
+    f.blocks[0].insts.push(.VMov { dst: .Phys { id: 8 }, src: .Phys { id: 16 } })
+    assert mir_compute_clobbers(f, Map.new()) == (expected | (1u64 << 40))
+}
+
+priv fn mir_ipra_caller() -> MirFunc {
+    let f = fixture("caller")
+    f.next_vreg = 1
+    f.next_vfreg = 1
+    let x = MReg.Virt { id: 0 }
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: x, imm: 7 },
+        MInst.VDup { dst: v, src: x, lane: .U32 },
+        MInst.CallDirect { sym: "leaf", arg_count: 0, has_ret: false },
+        MInst.Store { width: .B8, src: x, base: .Phys { id: 20 }, offset: 0 },
+        MInst.VStore { src: v, base: .Phys { id: 20 }, offset: 16 },
+    ], MTerm.Ret))
+    f
+}
+
+test "a private leaf leaves a caller register and a full vector live without spills" {
+    let leaf = fixture("leaf")
+    leaf.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: .Phys { id: 0 }, imm: 1 },
+        MInst.MovImm { dst: .Phys { id: 1 }, imm: 2 },
+    ], MTerm.Ret))
+    let masks: Map<str, u64> = Map.new()
+    let leaf_mask = mir_compute_clobbers(leaf, masks)
+    masks.insert("leaf", leaf_mask)
+    let f = mir_ipra_caller()
+    mir_regalloc_linear_with_clobbers(mut f, masks)
+    verify_mir(f, true)?
+    assert f.saved_gprs.is_empty()
+    assert f.slots.is_empty()
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Phys { id: 9 }, .. }
+    assert f.blocks[0].insts[1] is .VDup { dst: .Phys { id: 16 }, .. }
+    assert f.blocks[0].insts[3] is .Store { src: .Phys { id: 9 }, .. }
+    assert f.blocks[0].insts[4] is .VStore { src: .Phys { id: 16 }, .. }
+    let expected = leaf_mask | (1u64 << 9) | (1u64 << 48) | (1u64 << 30)
+    assert mir_compute_clobbers(f, masks) == expected
+}
+
+test "a private call blocks only the registers its body destroys" {
+    let masks: Map<str, u64> = Map.new()
+    masks.insert("leaf", (1u64 << 9) | (1u64 << 48))
+    let f = mir_ipra_caller()
+    mir_regalloc_linear_with_clobbers(mut f, masks)
+    verify_mir(f, true)?
+    assert f.saved_gprs.is_empty()
+    assert f.slots.is_empty()
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Phys { id: 10 }, .. }
+    assert f.blocks[0].insts[1] is .VDup { dst: .Phys { id: 17 }, .. }
+}
+
+test "an unknown callee still requires a saved integer and a full vector spill" {
+    let masks: Map<str, u64> = Map.new()
+    masks.insert("other", 0)
+    let f = mir_ipra_caller()
+    mir_regalloc_linear_with_clobbers(mut f, masks)
+    verify_mir(f, true)?
+    assert f.saved_gprs.len() == 1
+    assert gpr_id(dest_gpr(f, 0, 0)) == f.saved_gprs[0]
+    assert f.slots.len() == 1
+    assert f.slots[0].size == 16
+    assert mir_compute_clobbers(f, masks) == (MIR_FULL_CALL_CLOBBERS | (1u64 << 30))
+}
+
+test "a vector live across a direct call spills and reloads all 128 bits" {
+    let f = fixture("vector_call")
+    f.next_vfreg = 1
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.VBin { op: .Zip1, lane: .U32, dst: v, lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false },
+        MInst.VStore { src: v, base: .Phys { id: 19 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() == 1
+    assert f.slots[0].size == 16
+    assert f.slots[0].align == 16
+    assert f.blocks[0].insts[1] is .VStoreSlot { slot: 0, .. }
+    assert f.blocks[0].insts[2] is .CallDirect
+    assert f.blocks[0].insts[3] is .VLoadSlot { slot: 0, .. }
+}
+
+test "a scalar argument transfer leaves the pending vector argument intact" {
+    let f = fixture("mixed_args")
+    f.next_vfreg = 1
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.VLoad { dst: v, base: .Phys { id: 0 }, offset: 0 },
+        MInst.FMovFromGpr { dst: .Phys { id: 0 }, src: .Phys { id: 1 }, is_f32: false },
+        MInst.VMov { dst: .Phys { id: 1 }, src: v },
+        MInst.CallDirect { sym: "mixed", arg_count: 2, has_ret: false },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    match f.blocks[0].insts[2] {
+        .VMov { src: .Phys { id }, .. } => assert id == 1
+        _ => fail MirVerifyError { func: "mixed_args", msg: "missing vector transfer" }
+    }
+}
+
+test "a vector spills when hotter scalars fill both pools" {
+    // 29 live scalar F64 intervals fill the scalar pools (V0..V28).
+    let ivs: Vec<MInterval> = []
+    for i in 0..29 {
+        ivs.push(MInterval { vreg: i.to_u32(), start: i.to_u32(), end: 1000, weight: 10 })
+    }
+    // Neither cold interval can evict a hotter scalar.
+    ivs.push(MInterval { vreg: 29, start: 29, end: 30, weight: 0, is_vec: true })
+    ivs.push(MInterval { vreg: 30, start: 30, end: 1000, weight: 1 })
+    let used: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
+    let out = alloc_intervals(move ivs, CALLER_FPRS, CALLEE_FPRS, mut used)
+    for j in 0..out.len() {
+        if j < 29 {
+            assert !out[j].spill
+            assert out[j].phys <= 28
+        }
+        if out[j].vreg >= 29 {
+            assert out[j].spill
+        }
+    }
+}
+
+test "a spilled movemask gets a frame offset even without a later reload" {
+    let f = fixture("mask_spill")
+    f.next_vreg = 26
+    let insts: Vec<MInst> = []
+    for i in 0..25 {
+        insts.push(MInst.Load { width: .B8, dst: .Virt { id: i.to_u32() }, base: .Phys { id: 0 }, offset: 0 })
+    }
+    insts.push(MInst.VMovemask { dst: .Virt { id: 25 }, src: .Phys { id: 0 }, lane: .U8 })
+    for i in 0..25 {
+        insts.push(MInst.CmpRI { lhs: .Virt { id: i.to_u32() }, imm: 0 })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.blocks[0].insts[26] is .StoreSlot { slot: 0, .. }
+    assert f.slots[0].offset < 0
+    f.slots[0].offset = 0
+    assert (try verify_mir(f, true)).is_err()
+}
+
+test "a call at a backward branch target clobbers both register classes" {
+    let f = fixture("header_call")
+    f.next_vreg = 1
+    f.next_vfreg = 1
+    let addr = MReg.Virt { id: 0 }
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [], MTerm.Br { target: 2 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false },
+        MInst.VStore { src: v, base: addr, offset: 0 },
+    ], MTerm.Ret))
+    f.blocks.push(mk_block(2, [
+        MInst.Mov { dst: addr, src: .Phys { id: 0 } },
+        MInst.VLoad { dst: v, base: .Phys { id: 1 }, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert reg_in_pool(gpr_id(dest_gpr(f, 2, 0)), CALLEE_GPRS)
+    assert f.blocks[2].insts[2] is .VStoreSlot { slot: 0, .. }
+    assert f.blocks[1].insts[1] is .VLoadSlot { slot: 0, .. }
+}
+
+test "a spilled vector FMA shares its result scratch with the addend" {
+    let f = fixture("vector_fma_spill")
+    f.next_vfreg = 4
+    f.blocks.push(mk_block(0, [
+        MInst.VFma {
+            lane: .F32, dst: .Virt { id: 3 }, mul_l: .Virt { id: 0 },
+            mul_r: .Virt { id: 1 }, add: .Virt { id: 2 },
+        },
+    ], MTerm.Ret))
+    rewrite_block(mut f, 0, RegMap {}, RegMap { slot: [0, 1, 2, 3] })
+    assert f.blocks[0].insts[3] is .VFma {
+        dst: .Phys { id: 30 }, mul_l: .Phys { id: 31 }, mul_r: .Phys { id: 29 }, add: .Phys { id: 30 }, ..
+    }
+    assert f.blocks[0].insts[4] is .VStoreSlot { src: .Phys { id: 30 }, slot: 3, .. }
+}
+
+priv fn allocate_one_gpr(f: MirFunc) -> Vec<MInterval> {
+    let scan = scan_func(f, Map.new())
+    let ivs = gpr_intervals(mut scan, f.next_vreg.to_u64())
+    let used: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
+    let pool: [u32; 1] = [9]
+    alloc_intervals(move ivs, pool, pool[0..0], mut used)
+}
+
+test "one inner loop use beats two outer loop uses under register pressure" {
+    let f = fixture("nested_pressure")
+    f.next_vreg = 2
+    let outer = MReg.Virt { id: 0 }
+    let inner = MReg.Virt { id: 1 }
+    let base = MReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.Load { width: .B8, dst: outer, base, offset: 0 },
+        MInst.Load { width: .B8, dst: inner, base, offset: 8 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CmpRI { lhs: outer, imm: 0 },
+    ], MTerm.Br { target: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.CmpRI { lhs: inner, imm: 0 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 2, else_bb: 3 }))
+    f.blocks.push(mk_block(3, [
+        MInst.CmpRI { lhs: outer, imm: 1 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 4 }))
+    f.blocks.push(mk_block(4, [], MTerm.Ret))
+    let ivs = allocate_one_gpr(f)
+    assert ivs[0].spill
+    assert !ivs[1].spill
+}
+
+test "a loop constant spills before an equally hot loaded value" {
+    let f = fixture("constant_pressure")
+    f.next_vreg = 2
+    let constant = MReg.Virt { id: 0 }
+    let loaded = MReg.Virt { id: 1 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: constant, imm: 42 },
+        MInst.Load { width: .B8, dst: loaded, base: MReg.Phys { id: 0 }, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CmpRR { lhs: loaded, rhs: constant },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    let ivs = allocate_one_gpr(f)
+    assert ivs[0].spill
+    assert !ivs[1].spill
+}
+
+test "coalescing rechecks the store rewritten by an earlier accumulator update" {
+    let f = fixture("stale_update")
+    f.next_vreg = 3
+    let acc = MReg.Virt { id: 0 }
+    let t1 = MReg.Virt { id: 1 }
+    let t2 = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: t1, lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.Mov { dst: acc, src: t1 },
+        MInst.AluRI { op: .Add, dst: t2, lhs: acc, imm: 1 },
+        MInst.Store { width: .B8, src: t1, base: .Phys { id: 2 }, offset: 0 },
+        MInst.Mov { dst: acc, src: t2 },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 0) == acc
+    assert f.blocks[0].insts[1] is .Nop
+    assert dest_gpr(f, 0, 2) == t2
+    assert f.blocks[0].insts[3] is .Store { src: .Virt { id: 0 }, .. }
+    assert f.blocks[0].insts[4] is .Mov { dst: .Virt { id: 0 }, src: .Virt { id: 2 } }
+}
+
+test "integer accumulator updates coalesce across independent comparisons and copies" {
+    let f = fixture("integer_updates")
+    f.next_vreg = 4
+    let sum = MReg.Virt { id: 0 }
+    let count = MReg.Virt { id: 1 }
+    let next_sum = MReg.Virt { id: 2 }
+    let next_count = MReg.Virt { id: 3 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: next_sum, lhs: x, rhs: sum },
+        MInst.CmpRR { lhs: x, rhs: count },
+        MInst.AluRI { op: .Add, dst: next_count, lhs: count, imm: 1 },
+        MInst.CmpRI { lhs: x, imm: 0 },
+        MInst.Mov { dst: sum, src: next_sum },
+        MInst.Mov { dst: count, src: next_count },
+    ], MTerm.Br { target: 0 }))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 0) == sum
+    assert dest_gpr(f, 0, 2) == count
+    assert f.blocks[0].insts[4] is .Nop
+    assert f.blocks[0].insts[5] is .Nop
+    assert !scan.seen[2]
+    assert !scan.seen[3]
+}
+
+test "integer updates preserve intervening writes and rewrite terminator uses" {
+    let f = fixture("blocked_updates")
+    f.next_vreg = 3
+    let acc = MReg.Virt { id: 0 }
+    let first = MReg.Virt { id: 1 }
+    let second = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRI { op: .Add, dst: first, lhs: acc, imm: 1 },
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.Mov { dst: acc, src: first },
+        MInst.AluRI { op: .Add, dst: second, lhs: acc, imm: 2 },
+        MInst.Mov { dst: acc, src: second },
+    ], MTerm.Cbnz { reg: second, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[0].insts[2] is .Mov
+    assert dest_gpr(f, 0, 3) == acc
+    assert f.blocks[0].insts[4] is .Nop
+    assert f.blocks[0].term is MTerm.Cbnz { reg: MReg.Virt { id: 0 }, .. }
+    assert !scan.seen[2]
+}
+
+test "a two-step unrolled accumulator folds the trailing copy into the accumulator" {
+    let f = fixture("unrolled_acc")
+    f.next_vreg = 5
+    let acc = MReg.Virt { id: 0 }
+    let v1 = MReg.Virt { id: 1 }
+    let t1 = MReg.Virt { id: 2 }
+    let v2 = MReg.Virt { id: 3 }
+    let t2 = MReg.Virt { id: 4 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: t1, lhs: acc, rhs: v1 },
+        MInst.AluRR { op: .Add, dst: t2, lhs: t1, rhs: v2 },
+        MInst.CmpRI { lhs: v1, imm: 0 },
+        MInst.Mov { dst: acc, src: t2 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.Store { width: .B8, src: t2, base: v1, offset: 0 },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 1) == acc
+    assert f.blocks[0].insts[3] is .Nop
+    assert f.blocks[1].insts[0] is .Store { src: MReg.Virt { id: 0 }, .. }
+    assert !scan.seen[4]
+}
+
+test "an unrolled induction step folds the trailing copy into the index" {
+    let f = fixture("unrolled_iv")
+    f.next_vreg = 3
+    let i = MReg.Virt { id: 0 }
+    let t = MReg.Virt { id: 1 }
+    let limit = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.CmpRI { lhs: i, imm: 0 },
+        MInst.AluRI { op: .Add, dst: t, lhs: i, imm: 2 },
+        MInst.CmpRR { lhs: t, rhs: limit },
+        MInst.Mov { dst: i, src: t },
+    ], MTerm.BrCond { cond: .Ls, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CmpRR { lhs: t, rhs: limit },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 1) == i
+    assert f.blocks[0].insts[3] is .Nop
+    assert f.blocks[0].insts[2] is .CmpRR { lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } }
+    assert f.blocks[1].insts[0] is .CmpRR { lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } }
+    assert !scan.seen[1]
+}
+
+test "an update whose producer ignores a still-live accumulator keeps the copy" {
+    let f = fixture("live_acc")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let t1 = MReg.Virt { id: 1 }
+    let t2 = MReg.Virt { id: 2 }
+    let other = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: t1, lhs: acc, rhs: other },
+        MInst.AluRR { op: .Add, dst: t2, lhs: t1, rhs: other },
+        MInst.CmpRR { lhs: acc, rhs: other },
+        MInst.Mov { dst: acc, src: t2 },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 1) == t2
+    assert f.blocks[0].insts[3] is .Mov
+    assert scan.seen[2]
+}
+
+test "floating updates cross integer comparisons but preserve reads of the old accumulator" {
+    let f = fixture("floating_updates")
+    f.next_vfreg = 3
+    let acc = MFReg.Virt { id: 0 }
+    let first = MFReg.Virt { id: 1 }
+    let second = MFReg.Virt { id: 2 }
+    let x = MFReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.FAlu { op: .FAdd, dst: first, lhs: acc, rhs: x, is_f32: false },
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.FUnary { op: .FMov, dst: acc, src: first, is_f32: false },
+        MInst.FAlu { op: .FAdd, dst: second, lhs: acc, rhs: x, is_f32: false },
+        MInst.FCmp { lhs: acc, rhs: x, is_f32: false },
+        MInst.FUnary { op: .FMov, dst: acc, src: second, is_f32: false },
+    ], MTerm.Br { target: 0 }))
+    let scan = scan_func(f, Map.new())
+    coalesce_fupdates(mut f, mut scan)
+    assert f.blocks[0].insts[0] is .FAlu { dst: .Virt { id: 0 }, .. }
+    assert f.blocks[0].insts[2] is .Nop
+    assert !scan.seen_f[1]
+    assert f.blocks[0].insts[3] is .FAlu { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[0].insts[5] is .FUnary { op: .FMov, .. }
+    assert scan.seen_f[2]
+}
+
+test "floating coalescing rechecks the compare rewritten by an earlier accumulator update" {
+    let f = fixture("stale_fupdate")
+    f.next_vfreg = 3
+    let acc = MFReg.Virt { id: 0 }
+    let t1 = MFReg.Virt { id: 1 }
+    let t2 = MFReg.Virt { id: 2 }
+    let x = MFReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.FAlu { op: .FAdd, dst: t1, lhs: acc, rhs: x, is_f32: false },
+        MInst.FUnary { op: .FMov, dst: acc, src: t1, is_f32: false },
+        MInst.FAlu { op: .FAdd, dst: t2, lhs: acc, rhs: x, is_f32: false },
+        MInst.FCmp { lhs: t1, rhs: x, is_f32: false },
+        MInst.FUnary { op: .FMov, dst: acc, src: t2, is_f32: false },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_fupdates(mut f, mut scan)
+    // Folding t1 makes the compare read acc, so t2 must stay separate.
+    assert f.blocks[0].insts[0] is .FAlu { dst: .Virt { id: 0 }, .. }
+    assert f.blocks[0].insts[1] is .Nop
+    assert f.blocks[0].insts[2] is .FAlu { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[0].insts[3] is .FCmp { lhs: .Virt { id: 0 }, .. }
+    assert f.blocks[0].insts[4] is .FUnary { op: .FMov, dst: .Virt { id: 0 }, src: .Virt { id: 2 }, .. }
+    assert scan.seen_f[2]
+}
+
+test "integer accumulator updates coalesce into loop exit reads" {
+    let f = fixture("loop_exit_updates")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let step = MReg.Virt { id: 1 }
+    let tmp = MReg.Virt { id: 2 }
+    let exit_acc = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.MovImm { dst: step, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: acc, rhs: step },
+        MInst.CmpRR { lhs: tmp, rhs: step },
+        MInst.Mov { dst: acc, src: tmp },
+    ], MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.Mov { dst: exit_acc, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 0 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 }, .. }
+    assert f.blocks[1].insts[1] is .CmpRR { lhs: .Virt { id: 0 }, .. }
+    assert f.blocks[1].insts[2] is .Nop
+    assert f.blocks[2].insts[0] is .Mov { dst: .Virt { id: 3 }, src: .Virt { id: 0 } }
+    assert !scan.seen[2]
+    assert scan.hi[0] >= scan.hi[2]
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "integer updates reject exit blocks with multiple predecessors" {
+    let f = fixture("multi_pred_exit")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let step = MReg.Virt { id: 1 }
+    let tmp = MReg.Virt { id: 2 }
+    let exit_acc = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.MovImm { dst: step, imm: 1 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: acc, rhs: step },
+        MInst.CmpRR { lhs: tmp, rhs: step },
+        MInst.Mov { dst: acc, src: tmp },
+    ], MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.Mov { dst: exit_acc, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[1].insts[2] is .Mov
+    assert f.blocks[2].insts[0] is .Mov { dst: .Virt { id: 3 }, src: .Virt { id: 2 } }
+    assert scan.seen[2]
+}
+
+test "integer updates reject exit blocks that redefine the accumulator before reading the temporary" {
+    let f = fixture("exit_acc_redefined")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let step = MReg.Virt { id: 1 }
+    let tmp = MReg.Virt { id: 2 }
+    let exit_acc = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.MovImm { dst: step, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: acc, rhs: step },
+        MInst.CmpRR { lhs: tmp, rhs: step },
+        MInst.Mov { dst: acc, src: tmp },
+    ], MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.MovImm { dst: acc, imm: 7 },
+        MInst.Mov { dst: exit_acc, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[1].insts[2] is .Mov
+    assert f.blocks[2].insts[1] is .Mov { dst: .Virt { id: 3 }, src: .Virt { id: 2 } }
+    assert scan.seen[2]
+}
+
+test "a back edge extends a loop-carried interval across the whole body" {
+    let f = fixture("loop_carried")
+    f.next_vreg = 2
+    let pre: Vec<MInst> = [MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 }]
+    f.blocks.push(mk_block(0, pre, MTerm.Br { target: 1 }))
+    let body: Vec<MInst> = [MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 1 }]
+    f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: MReg.Virt { id: 1 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    let ivs = gpr_intervals(mut scan, f.next_vreg.to_u64())
+    let v0_start: u32 = 0
+    let v0_end: u32 = 0
+    let v1_end: u32 = 0
+    for i in 0..ivs.len() {
+        if ivs[i].vreg == 0 {
+            v0_start = ivs[i].start
+            v0_end = ivs[i].end
+        }
+        if ivs[i].vreg == 1 { v1_end = ivs[i].end }
+    }
+    assert v0_start == 0
+    assert v0_end == 6
+    assert v1_end == 6
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.is_empty()
+    assert f.saved_gprs.is_empty()
+    assert f.frame_size == 16
+}
+
+test "allocation leaves no virtual register and no x18 behind" {
+    let f = fixture("allocated")
+    f.next_vreg = 4
+    f.next_vfreg = 2
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 3 },
+        MInst.FMovFromGpr { dst: MFReg.Virt { id: 0 }, src: MReg.Virt { id: 0 }, is_f32: false },
+        MInst.FAlu { op: MFAluOp.FAdd, dst: MFReg.Virt { id: 1 }, lhs: MFReg.Virt { id: 0 }, rhs: MFReg.Virt { id: 0 }, is_f32: false },
+        MInst.FCvtToInt { dst: MReg.Virt { id: 1 }, src: MFReg.Virt { id: 0 }, is_signed: true, round_away: false, is_f32: false },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Virt { id: 2 }, slot: 0, offset: 0 },
+        MInst.AddrSym { dst: MReg.Virt { id: 3 }, sym: "symbol" },
+        MInst.CmpRR { lhs: MReg.Virt { id: 2 }, rhs: MReg.Virt { id: 3 } },
+        MInst.CSet { dst: MReg.Phys { id: 0 }, cond: MCond.Eq },
+    ]
+    f.blocks.push(mk_block(0, insts, MTerm.Cbz { reg: MReg.Virt { id: 2 }, then_bb: 1, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() == 1
+    assert f.slots[0].offset == -24
+    assert f.frame_size == 32
+    assert count_slot_access(f, 0) >= 2
+    assert count_slot_access(f, 1) == 0
+}
+
+test "the verifier names the rule a broken function breaks" {
+    let empty = fixture("empty")
+    assert try { let _ = verify_mir(empty, false)?; false } catch { e => e.msg.len() > 0 }
+    let bad_x18 = fixture("bad_x18")
+    bad_x18.blocks.push(mk_block(0, [MInst.Mov { dst: MReg.Phys { id: 18 }, src: MReg.Phys { id: 0 } }], MTerm.Ret))
+    assert try { let _ = verify_mir(bad_x18, false)?; false } catch { e => e.msg.len() > 0 }
+    let bad_target = fixture("bad_target")
+    bad_target.blocks.push(mk_block(0, [], MTerm.Br { target: 7 }))
+    assert try { let _ = verify_mir(bad_target, false)?; false } catch { e => e.msg.len() > 0 }
+    let bad_slot = fixture("bad_slot")
+    bad_slot.blocks.push(mk_block(0, [MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 2, offset: 0 }], MTerm.Ret))
+    assert try { let _ = verify_mir(bad_slot, false)?; false } catch { e => e.msg.len() > 0 }
+    let pre_ra = fixture("pre_ra")
+    pre_ra.next_vreg = 1
+    pre_ra.blocks.push(mk_block(0, [MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } }], MTerm.Ret))
+    assert try { let _ = verify_mir(pre_ra, false)?; true } catch { e => false }
+    assert try { let _ = verify_mir(pre_ra, true)?; false } catch { e => e.msg.len() > 0 }
+}
+
+test "frame layout keeps every slot aligned and the frame a multiple of 16" {
+    let f = fixture("frame")
+    f.saved_gprs.push(19)
+    f.saved_gprs.push(20)
+    f.slots.push(MSlot { id: 0, size: 4, align: 4, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 16, align: 16, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 1, align: 1, offset: 0 })
+    mir_layout_frame(mut f)
+    assert f.saved_gprs.len() == 2
+    assert f.slots[0].offset == -36
+    assert f.slots[1].offset == -64
+    assert f.slots[2].offset == -65
+    assert f.frame_size == 80
+}
+
+test "call-crossing intervals spill rather than taking caller-saved registers" {
+    let f = fixture("many_cross_call")
+    f.next_vreg = 12
+    let insts: Vec<MInst> = []
+    for i in 0u32..12u32 {
+        insts.push(MInst.MovImm { dst: MReg.Virt { id: i }, imm: i.to_u64() + 1 })
+    }
+    insts.push(MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false })
+    for i in 0u32..12u32 {
+        insts.push(MInst.AluRR { op: MAluOp.Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: i } })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    // Only 10 callee-saved GPRs exist, so at least 2 cannot stay in registers; but every
+    // value is a single-def MovImm constant, so those rematerialize into X16/X17 at their
+    // uses instead of taking spill slots, and no MovImm may land in X9..X15.
+    assert f.slots.is_empty()
+    let remat_uses: u32 = 0
+    for inst in f.blocks[0].insts {
+        if inst is MInst.MovImm { dst: MReg.Phys { id }, .. } {
+            assert id > 15
+            if id == 16 || id == 17 { remat_uses += 1 }
+        }
+    }
+    assert remat_uses >= 2
+}
+
+test "disjoint slots reuse frame space even when declared out of program order" {
+    let f = fixture("unordered_slots")
+    f.next_vreg = 2
+    // Slot 0 is used after slot 1; slot 2 is smaller than slot 0 and disjoint.
+    f.slots.push(MSlot { id: 0, size: 64, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 128, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 32, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 1, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Virt { id: 0 }, slot: 1, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 0 }, slot: 2, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Virt { id: 1 }, slot: 2, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset == f.slots[1].offset
+    assert f.slots[2].offset == f.slots[1].offset
+    assert f.frame_size == 144
+}
+
+test "disjoint non-escaping AddrSlot slots used for load/store and memcpy reuse space" {
+    let f = fixture("addr_slot_reuse")
+    f.next_vreg = 6
+    f.slots.push(MSlot { id: 0, size: 4096, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 4096, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 4096, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        // Slot 0: pure local AddrSlot + Store + Load.
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.Store { width: MWidth.B8, src: MReg.Phys { id: 0 }, base: MReg.Virt { id: 0 }, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: 1 }, base: MReg.Virt { id: 0 }, offset: 0 },
+        // Slot 1: passed to memcpy with ignored return value.
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 1, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+        MInst.Mov { dst: MReg.Phys { id: 1 }, src: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memcpy", arg_count: 3, has_ret: true },
+        // Slot 2: passed to memcpy in a second block after branch.
+        MInst.AddrSlot { dst: MReg.Virt { id: 3 }, slot: 2, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 3 } },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 2, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset == f.slots[1].offset
+    assert f.slots[1].offset == f.slots[2].offset
+    assert f.frame_size <= 4144
+}
+
+test "escaping AddrSlot slots never alias each other" {
+    let f = fixture("addr_slot_escape")
+    f.next_vreg = 4
+    f.slots.push(MSlot { id: 0, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 2, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 3, size: 1024, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        // Slot 0 escapes via unknown CallDirect.
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } },
+        MInst.CallDirect { sym: "unknown_capture", arg_count: 1, has_ret: false },
+        // Slot 1 escapes via StoreSlot into memory.
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Virt { id: 1 }, slot: 2, offset: 0 },
+        // Slot 3 escapes because memcpy's returned X0 is read and passed to unknown_capture.
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 3, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 1024 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+        MInst.Mov { dst: MReg.Virt { id: 3 }, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 3 } },
+        MInst.CallDirect { sym: "unknown_capture", arg_count: 1, has_ret: false },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.slots[0].offset != f.slots[2].offset
+    assert f.slots[0].offset != f.slots[3].offset
+    assert f.slots[1].offset != f.slots[2].offset
+    assert f.slots[1].offset != f.slots[3].offset
+    assert f.slots[2].offset != f.slots[3].offset
+    assert f.frame_size >= 16 + 4 * 1024
+}
+
+test "loop back-edges prevent aliasing slots live across the loop" {
+    let f = fixture("slot_loop_backedge")
+    f.next_vreg = 3
+    f.slots.push(MSlot { id: 0, size: 256, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 256, align: 8, offset: 0 })
+    // Block 0 takes addr of slot 0; block 1 accesses slot 0 and slot 1 inside a loop.
+    f.blocks.push(mk_block(0, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: 2 }, base: MReg.Virt { id: 1 }, offset: 0 },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 2 }, base: MReg.Virt { id: 0 }, offset: 0 },
+    ], MTerm.Cbnz { reg: MReg.Virt { id: 2 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 0 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.frame_size >= 16 + 512
+}
+
+test "slot origin overflow poisons merged slots so they never alias" {
+    let f = fixture("origin_overflow")
+    f.next_vreg = 6
+    for i in 0u32..5u32 {
+        f.slots.push(MSlot { id: i, size: 128, align: 8, offset: 0 })
+    }
+    f.blocks.push(mk_block(0, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 2, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 3 }, slot: 3, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 4 }, slot: 4, offset: 0 },
+        // Merge 5 distinct slot addresses into v5 (exceeds OriginSet cap of 4).
+        MInst.Mov { dst: MReg.Virt { id: 5 }, src: MReg.Virt { id: 0 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Eq, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 1 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Ne, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 2 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Lt, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 3 } },
+        MInst.CSel { dst: MReg.Virt { id: 5 }, cond: MCond.Gt, lhs: MReg.Virt { id: 5 }, rhs: MReg.Virt { id: 4 } },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 5 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    for i in 0..5 {
+        for j in (i + 1)..5 {
+            assert f.slots[i].offset != f.slots[j].offset
+        }
+    }
+    assert f.frame_size >= 16 + 5 * 128
+}
+
+test "deep chained back-edges converge without cutting off at 8 rounds" {
+    let f = fixture("deep_backedges")
+    f.next_vreg = 2
+    f.slots.push(MSlot { id: 0, size: 64, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 64, align: 8, offset: 0 })
+    // 10 overlapping chained back-edges; slot 0 is touched in bb 10 and bb 11,
+    // slot 1 is touched only in bb 0 (must still be kept separate from slot 0!).
+    f.blocks.push(mk_block(0, [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 1, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    for b in 1u32..11u32 {
+        let insts: Vec<MInst> = if b == 10 {
+            [MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 0, offset: 0 }]
+        } else {
+            []
+        }
+        f.blocks.push(mk_block(b, insts, MTerm.Cbnz { reg: MReg.Phys { id: 0 }, then_bb: b - 1, else_bb: b + 1 }))
+    }
+    f.blocks.push(mk_block(11, [
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.frame_size >= 16 + 128
+}
+
+test "trampoline blocks appended at function end do not prevent disjoint slot reuse" {
+    let f = fixture("trampoline_reuse")
+    f.next_vreg = 4
+    f.slots.push(MSlot { id: 0, size: 4096, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 4096, align: 8, offset: 0 })
+    // bb0 branches to bb3 (a trampoline at the end) which jumps back to bb1.
+    // bb1 and bb2 each hold a disjoint 4096-byte memcpy buffer.
+    f.blocks.push(mk_block(0, [], MTerm.BrCond { cond: MCond.Eq, then_bb: 3, else_bb: 2 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 0 }, offset: 0 },
+    ], MTerm.Ret))
+    f.blocks.push(mk_block(2, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 1, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 4096 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 0 }, base: MReg.Virt { id: 1 }, offset: 0 },
+    ], MTerm.Ret))
+    f.blocks.push(mk_block(3, [
+        MInst.MovImm { dst: MReg.Virt { id: 2 }, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset == f.slots[1].offset
+    assert f.frame_size <= 4144
+}
+
+test "branch back to bb0 reading X0 marks returned memset pointer escaping" {
+    let f = fixture("bb0_livein_x0")
+    f.next_vreg = 3
+    f.slots.push(MSlot { id: 0, size: 1024, align: 8, offset: 0 })
+    f.slots.push(MSlot { id: 1, size: 1024, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        // Reads X0 before writing it; if bb1 branches back to bb0, X0 from memset escapes.
+        MInst.Mov { dst: MReg.Virt { id: 0 }, src: MReg.Phys { id: 0 } },
+        MInst.AddrSlot { dst: MReg.Virt { id: 1 }, slot: 0, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 1024 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+    ], MTerm.BrCond { cond: MCond.Eq, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 2 }, slot: 1, offset: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 0 },
+        MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 1024 },
+        MInst.CallDirect { sym: "memset", arg_count: 3, has_ret: true },
+    ], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[0].offset != f.slots[1].offset
+    assert f.frame_size >= 16 + 2048
+}
+
+test "hot loop slot packs below the cold large slot in the frame" {
+    let f = fixture("hot_slot_packing")
+    f.next_vreg = 1
+    // Declared first but accessed once, outside any loop.
+    f.slots.push(MSlot { id: 0, size: 1024, align: 8, offset: 0 })
+    // Declared second but addressed three times inside the loop back edge.
+    f.slots.push(MSlot { id: 1, size: 8, align: 8, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 1, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 1, offset: 0 },
+        MInst.AddrSlot { dst: MReg.Virt { id: 0 }, slot: 1, offset: 0 },
+    ], MTerm.Cbz { reg: MReg.Phys { id: 0 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    mir_layout_frame(mut f)
+    assert f.slots[1].offset == -24
+    assert f.slots[1].offset > -0x1f8
+    assert f.slots[0].offset == -1048
+    assert f.slots[0].offset < f.slots[1].offset
+    assert f.frame_size % 16 == 0
+}
+
+test "spilled stack and symbol addresses rebuild in separate scratch registers" {
+    let f = fixture("remat_addresses")
+    f.next_vreg = 12
+    f.slots.push(MSlot { id: 0, size: 8192, align: 8, offset: 0 })
+    let insts: Vec<MInst> = []
+    // Occupy all ten callee-saved registers with earlier-ending intervals.
+    for i in 0u32..10u32 {
+        insts.push(MInst.Load { width: .B8, dst: MReg.Virt { id: i }, base: MReg.Phys { id: 0 }, offset: i.to_i64() * 8 })
+    }
+    let local = MReg.Virt { id: 10 }
+    let global_addr = MReg.Virt { id: 11 }
+    insts.push(MInst.AddrSlot { dst: local, slot: 0, offset: 8 })
+    insts.push(MInst.AddrSym { dst: global_addr, sym: "global_data" })
+    insts.push(MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false })
+    for i in 0u32..10u32 {
+        insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: i } })
+    }
+    insts.push(MInst.Store { width: .B8, src: global_addr, base: local, offset: 0 })
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() == 1
+    assert count_slot_access(f, 0) == 0
+    assert f.blocks[0].insts[10] is MInst.Nop
+    assert f.blocks[0].insts[11] is MInst.Nop
+    let end = f.blocks[0].insts.len()
+    if f.blocks[0].insts[end - 3] is MInst.AddrSym { dst: MReg.Phys { id: 16 }, sym } {
+        assert sym == "global_data"
+    } else {
+        fail MirVerifyError { func: "remat_addresses", msg: "missing symbol address before store" }
+    }
+    assert f.blocks[0].insts[end - 2] is MInst.AddrSlot { dst: MReg.Phys { id: 17 }, slot: 0, offset: 8 }
+    assert f.blocks[0].insts[end - 1] is MInst.Store { src: MReg.Phys { id: 16 }, base: MReg.Phys { id: 17 }, .. }
+}
+
+test "XZR is invalid as a memory base or load destination" {
+    let f = fixture("invalid_zero_register")
+    let zero = MReg.Phys { id: 32 }
+    f.blocks.push(mk_block(0, [
+        MInst.Store { width: .B8, src: zero, base: zero, offset: 0 },
+    ], MTerm.Ret))
+    assert try { let _ = verify_mir(f, true)?; false } catch { e => e.msg.len() > 0 }
+    f.blocks[0].insts[0] = MInst.LoadIdx {
+        width: .B8, dst: zero, base: MReg.Phys { id: 0 }, idx: MReg.Phys { id: 1 }, scaled: true,
+    }
+    assert try { let _ = verify_mir(f, true)?; false } catch { e => e.msg.len() > 0 }
+}
+
+test "spilled MovImm constants rematerialize at uses including Cbz" {
+    let f = fixture("remat_cbz")
+    f.next_vreg = 12
+    let insts: Vec<MInst> = []
+    for i in 0u32..12u32 {
+        insts.push(MInst.MovImm { dst: MReg.Virt { id: i }, imm: i.to_u64() + 1 })
+    }
+    insts.push(MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false })
+    for i in 0u32..11u32 {
+        insts.push(MInst.AluRR { op: MAluOp.Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: i } })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Cbz { reg: MReg.Virt { id: 11 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.is_empty()
+    assert count_slot_access(f, 0) == 0
+    let scratch_uses: u32 = 0
+    let saw_cbz_const: bool = false
+    for inst in f.blocks[0].insts {
+        if inst is MInst.MovImm { dst: MReg.Phys { id }, imm } {
+            if id == 16 || id == 17 {
+                scratch_uses += 1
+                if imm == 12 { saw_cbz_const = true }
+            }
+        }
+    }
+    assert scratch_uses >= 2
+    assert saw_cbz_const
+}
+
+test "a redefined MovImm constant is not rematerialized and spills" {
+    let f = fixture("remat_multi_def")
+    f.next_vreg = 12
+    let insts: Vec<MInst> = []
+    for i in 0u32..12u32 {
+        insts.push(MInst.MovImm { dst: MReg.Virt { id: i }, imm: i.to_u64() + 1 })
+    }
+    for i in 0u32..12u32 {
+        insts.push(MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: i }, lhs: MReg.Virt { id: i }, imm: 1 })
+    }
+    insts.push(MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false })
+    for i in 0u32..12u32 {
+        insts.push(MInst.AluRR { op: MAluOp.Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: i } })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() >= 2
+    assert count_slot_access(f, 0) >= 2
+}
+
+test "mov_imm_cost counts ARM64 wide-move chunks" {
+    assert mov_imm_cost(0) == 1
+    assert mov_imm_cost(42) == 1
+    assert mov_imm_cost(0xFFFF) == 1
+    assert mov_imm_cost(std.u64.MAX) == 1
+    assert mov_imm_cost(0x1234_0000_0000) == 1
+    assert mov_imm_cost(0xFFFF_FFFF_FFFF_0000) == 1
+    assert mov_imm_cost(0x0001_0000_0001) == 2
+    assert mov_imm_cost(0x0003_0002_0001) == 3
+    assert mov_imm_cost(0x9E37_79B9_7F4A_7C15) == 4
+}
+
+test "a hoisted 4-chunk loop constant stays in a register while a 1-chunk constant rematerializes" {
+    let expensive: u64 = 0x9E37_79B9_7F4A_7C15
+    let f = fixture("loop_const_remat")
+    // The accumulator occupies X0. Fill all other registers before the loop.
+    f.next_vreg = 27
+    let pre: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: expensive },
+        MInst.MovImm { dst: MReg.Virt { id: 1 }, imm: 42 },
+    ]
+    for v in 2u32..25u32 {
+        pre.push(MInst.Load {
+            width: .B8, dst: MReg.Virt { id: v }, base: MReg.Phys { id: 0 }, offset: (v.to_i64() - 2) * 8,
+        })
+    }
+    f.blocks.push(mk_block(0, pre, MTerm.Br { target: 1 }))
+    let body: Vec<MInst> = [
+        MInst.AluRR { op: .Add, dst: MReg.Virt { id: 25 }, lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } },
+        MInst.AluRR { op: .Add, dst: MReg.Virt { id: 26 }, lhs: MReg.Virt { id: 25 }, rhs: MReg.Virt { id: 1 } },
+    ]
+    for v in 3u32..25u32 {
+        body.push(MInst.AluRR {
+            op: .Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: v },
+        })
+    }
+    f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: MReg.Virt { id: 26 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    // The expensive constant keeps its register: defined once in the preheader and
+    // never rebuilt into a scratch inside the loop body.
+    let expensive_home: u32 = 32
+    for block in 0..f.blocks.len() {
+        for inst in f.blocks[block].insts {
+            if inst is MInst.MovImm { dst: MReg.Phys { id }, imm } && imm == expensive {
+                assert block == 0
+                assert id != 16 && id != 17
+                expensive_home = id
+            }
+        }
+    }
+    assert expensive_home != 32
+    // The 1-instruction constant is still evicted and rematerialized at its loop use.
+    let cheap_remat: bool = false
+    for inst in f.blocks[1].insts {
+        if inst is MInst.MovImm { dst: MReg.Phys { id }, imm } && imm == 42 && (id == 16 || id == 17) {
+            cheap_remat = true
+        }
+    }
+    assert cheap_remat
+}
+
+test "FPR FMov and VMov copies coalesce onto their source register" {
+    let f = fixture("fpr_coalesce")
+    f.next_vfreg = 6
+    f.blocks.push(mk_block(0, [
+        MInst.FMovFromGpr { dst: MFReg.Virt { id: 0 }, src: MReg.Phys { id: 0 }, is_f32: false },
+        MInst.FUnary { op: MFUnaryOp.FMov, dst: MFReg.Virt { id: 1 }, src: MFReg.Virt { id: 0 }, is_f32: false },
+        MInst.FAlu { op: MFAluOp.FAdd, dst: MFReg.Virt { id: 2 }, lhs: MFReg.Virt { id: 1 }, rhs: MFReg.Virt { id: 1 }, is_f32: false },
+        MInst.FMovToGpr { dst: MReg.Phys { id: 0 }, src: MFReg.Virt { id: 2 }, is_f32: false },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.VLoad { dst: MFReg.Virt { id: 3 }, base: MReg.Phys { id: 0 }, offset: 0 },
+        MInst.VMov { dst: MFReg.Virt { id: 4 }, src: MFReg.Virt { id: 3 } },
+        MInst.VBin { op: MVecBinOp.Add, lane: MLane.F64, dst: MFReg.Virt { id: 5 }, lhs: MFReg.Virt { id: 4 }, rhs: MFReg.Virt { id: 4 } },
+        MInst.VStore { src: MFReg.Virt { id: 5 }, base: MReg.Phys { id: 0 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    let fmov_self: bool = false
+    for inst in f.blocks[0].insts {
+        if inst is MInst.FUnary { op: MFUnaryOp.FMov, dst, src, .. } {
+            if dst == src { fmov_self = true }
+        }
+    }
+    assert fmov_self
+    let vmov_self: bool = false
+    for inst in f.blocks[1].insts {
+        if inst is MInst.VMov { dst, src } {
+            if dst == src { vmov_self = true }
+        }
+    }
+    assert vmov_self
+}
+
+test "atomic operations and unsigned high multiply allocate as a leaf" {
+    let f = fixture("atomic_leaf")
+    f.next_vreg = 4
+    let addr = MReg.Virt { id: 0 }
+    let val = MReg.Virt { id: 1 }
+    let old = MReg.Virt { id: 2 }
+    let high = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: addr, src: MReg.Phys { id: 0 } },
+        MInst.AtomicLoad { width: .B8, dst: val, addr },
+        MInst.AtomicAdd { width: .B8, dst: old, addr, delta: val },
+        MInst.AluRR { op: .UMulH, dst: high, lhs: old, rhs: val },
+        MInst.AtomicStore { width: .B8, addr, val: high },
+        MInst.AtomicFence,
+    ], .Ret))
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    let (_, base, _) = frame_info(f)?
+    assert !f.has_calls && base == Gpr.Sp
+}
+
+test "fast dead-accumulator update extends acc interval to cover intervening live values" {
+    let f = fixture("fast_dead_acc_interference")
+    f.next_vreg = 6
+    let ptr = MReg.Virt { id: 0 }
+    let start = MReg.Virt { id: 1 }
+    let end = MReg.Virt { id: 2 }
+    let tmp = MReg.Virt { id: 3 }
+    let out_ptr = MReg.Virt { id: 4 }
+    let out_len = MReg.Virt { id: 5 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: ptr, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: start, src: MReg.Phys { id: 1 } },
+        MInst.AluRI { op: .Add, dst: end, lhs: start, imm: 10 },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: ptr, rhs: start },
+        MInst.AluRR { op: .Sub, dst: out_len, lhs: end, rhs: start },
+        MInst.Mov { dst: out_ptr, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: out_ptr },
+        MInst.Mov { dst: MReg.Phys { id: 1 }, src: out_len },
+    ], MTerm.Ret))
+    let scan = scan_func(f, Map.new())
+    coalesce_updates(mut f, mut scan)
+    // out_ptr (4) folded into inst 3; its live range must now start at or before end's last use (inst 4).
+    assert scan.lo[4] <= scan.lo[3]
+    assert scan.lo[4] < scan.hi[2]
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    // Physical reg written by inst 3 (out_ptr) must not clobber inst 4's lhs (end).
+    let MInst.AluRR { dst: d3, .. } = f.blocks[0].insts[3] else { assert false; return }
+    let MInst.AluRR { lhs: l4, .. } = f.blocks[0].insts[4] else { assert false; return }
+    assert d3 != l4
+}
+
+test "verify_mir rejects StoreSlot and LoadSlot exceeding slot size" {
+    let f = fixture("slot_overflow")
+    f.slots.push(MSlot { id: 0, size: 1, align: 1, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    assert (try { verify_mir(f, true)?; true } catch { MirVerifyError { .. } => false }) == false
+
+    let f2 = fixture("slot_offset_overflow")
+    f2.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    f2.blocks.push(mk_block(0, [
+        MInst.LoadSlot { width: MWidth.B4, dst: MReg.Phys { id: 0 }, slot: 0, offset: 6 },
+    ], MTerm.Ret))
+    assert (try { verify_mir(f2, true)?; true } catch { MirVerifyError { .. } => false }) == false
+}

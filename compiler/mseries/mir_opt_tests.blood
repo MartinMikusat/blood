@@ -1,0 +1,2688 @@
+/// Tests for the MIR peephole and layout optimization passes.
+namespace blood.mseries
+
+priv fn mir_opt_t_func(name: str) -> MirFunc {
+    MirFunc {
+        name: name.clone(), exported: false, blocks: [], slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 0, saved_gprs: [], has_calls: false,
+    }
+}
+
+priv fn mir_opt_t_post_ra_func(name: str) -> MirFunc {
+    let f = mir_opt_t_func(name)
+    f.frame_size = 16
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: -8 })
+    f
+}
+
+priv fn mir_opt_t_block(id: u32, insts: Vec<MInst>, term: MTerm) -> MBlock {
+    MBlock { id: id, insts: insts.clone(), term: term.clone() }
+}
+
+test "negative F32 loads invalidate scratch immediates and cached slot reloads" {
+    let x16 = MReg.Phys { id: 16 }
+    let load = MInst.FLoad { dst: .Phys { id: 0 }, base: .Phys { id: 9 }, offset: -4, is_f32: true }
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: x16, imm: 42 },
+        load.clone(),
+        MInst.MovImm { dst: x16, imm: 42 },
+    ]
+    let stats = MirOptStats {}
+    cse_mov_imm(mut insts, mut stats)
+    assert insts[2] is .MovImm { dst: .Phys { id: 16 }, imm: 42 }
+    let reloads: Vec<MInst> = [
+        MInst.LoadSlot { width: .B8, dst: x16, slot: 0, offset: 0 },
+        load.clone(),
+        MInst.LoadSlot { width: .B8, dst: x16, slot: 0, offset: 0 },
+    ]
+    clean_allocated_block(mut reloads, mut stats, .Ret)
+    assert reloads.len() == 3
+    assert reloads[2] is .LoadSlot { dst: .Phys { id: 16 }, .. }
+    assert float_offset_direct(-4, false)
+    assert float_offset_direct(16380, true)
+    assert !float_offset_direct(16384, true)
+    assert !float_offset_direct(2, true)
+    assert float_offset_direct(32760, false)
+    assert !float_offset_direct(32768, false)
+}
+
+test "mir_opt schedules compares across edge copies unless they overwrite an operand" {
+    let f = mir_opt_t_func("compare_copies")
+    let x = MReg.Phys { id: 28 }
+    let y = MReg.Phys { id: 27 }
+    let v = MFReg.Phys { id: 1 }
+    let w = MFReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: x, rhs: y },
+        MInst.Mov { dst: .Phys { id: 15 }, src: .Phys { id: 20 } },
+        MInst.Mov { dst: .Phys { id: 21 }, src: x },
+    ], MTerm.BrCond { cond: .Ls, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.CmpRR { lhs: x, rhs: y },
+        MInst.Mov { dst: y, src: x },
+    ], MTerm.BrCond { cond: .Ls, then_bb: 2, else_bb: 3 }))
+    f.blocks.push(mir_opt_t_block(2, [
+        MInst.FCmp { lhs: v, rhs: w, is_f32: true },
+        MInst.VMov { dst: v, src: w },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 3 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.compares_scheduled == 1
+    assert f.blocks[0].insts[0] is .Mov { dst: .Phys { id: 15 }, .. }
+    assert f.blocks[0].insts[1] is .Mov { dst: .Phys { id: 21 }, .. }
+    assert f.blocks[0].insts[2] is .CmpRR { .. }
+    assert f.blocks[1].insts[0] is .CmpRR { .. }
+    assert f.blocks[2].insts[0] is .FCmp { .. }
+}
+
+test "mir_opt forwards indexed float loads until a store may alias them" {
+    let f = mir_opt_t_func("float_reloads")
+    let base = MReg.Phys { id: 15 }
+    let idx = MReg.Phys { id: 26 }
+    let a = MFReg.Phys { id: 28 }
+    let b = MFReg.Phys { id: 8 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.FLoadIdx { dst: a, base, idx, scaled: true, is_f32: true },
+        MInst.FLoadIdx { dst: b, base, idx, scaled: true, is_f32: true },
+        MInst.Store { width: .B4, src: idx, base, offset: 0 },
+        MInst.FLoadIdx { dst: b, base, idx, scaled: true, is_f32: true },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.float_loads_forwarded == 1
+    assert f.blocks[0].insts[1] is .FUnary {
+        op: .FMov, dst: .Phys { id: 8 }, src: .Phys { id: 28 }, is_f32: true,
+    }
+    assert f.blocks[0].insts[3] is .FLoadIdx { .. }
+}
+
+test "mir_opt preserves separate FMul and FAdd for Blood two-rounding semantics" {
+    let f = mir_opt_t_func("no_fmadd_contraction")
+    f.next_vfreg = 2
+    let a = MFReg.Phys { id: 0 }
+    let b = MFReg.Phys { id: 1 }
+    let acc = MFReg.Phys { id: 2 }
+    let p = MFReg.Virt { id: 0 }
+    let q = MFReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.FAlu { op: .FMul, dst: p, lhs: a, rhs: b, is_f32: false },
+        MInst.FAlu { op: .FAdd, dst: acc, lhs: acc, rhs: p, is_f32: false },
+        MInst.FAlu { op: .FMul, dst: q, lhs: b, rhs: b, is_f32: true },
+        MInst.FAlu { op: .FAdd, dst: a, lhs: q, rhs: a, is_f32: true },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.fmadd_fused == 0
+    assert f.blocks[0].insts.len() == 4
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt keeps products with another block use or mixed widths" {
+    let f = mir_opt_t_func("keep_products")
+    f.next_vfreg = 2
+    let a = MFReg.Phys { id: 0 }
+    let p = MFReg.Virt { id: 0 }
+    let q = MFReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.FAlu { op: .FMul, dst: p, lhs: a, rhs: a, is_f32: false },
+        MInst.FAlu { op: .FAdd, dst: a, lhs: p, rhs: a, is_f32: false },
+        MInst.FAlu { op: .FMul, dst: q, lhs: a, rhs: a, is_f32: true },
+        MInst.FAlu { op: .FAdd, dst: a, lhs: q, rhs: a, is_f32: false },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [MInst.FCmp { lhs: p, rhs: a, is_f32: false }], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.fmadd_fused == 0
+    assert f.blocks[0].insts.len() == 4
+}
+
+test "mir_opt fuses the product subtracted from the dividend" {
+    let f = mir_opt_t_func("remainder")
+    f.next_vreg = 2
+    let x = MReg.Phys { id: 0 }
+    let y = MReg.Phys { id: 1 }
+    let q = MReg.Virt { id: 0 }
+    let p = MReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRR { op: .UDiv, dst: q, lhs: x, rhs: y },
+        MInst.AluRR { op: .Mul, dst: p, lhs: q, rhs: y },
+        MInst.AluRR { op: .Sub, dst: x, lhs: x, rhs: p },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.msub_fused == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        .MSub { dst, mul_l, mul_r, sub_from } => {
+            assert dst == x && mul_l == q && mul_r == y && sub_from == x
+        }
+        _ => fail MirVerifyError { func: "remainder", msg: "expected MSUB" }
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt extracts low fields after folding immediate shifts and masks" {
+    let f = mir_opt_t_func("extract_fields")
+    f.next_vreg = 4
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let count = MReg.Virt { id: 2 }
+    let mask = MReg.Virt { id: 3 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .Lsr, dst: a, lhs: x, imm: 8 },
+        MInst.AluRI { op: .And, dst: .Phys { id: 1 }, lhs: a, imm: 0xff },
+        MInst.MovImm { dst: count, imm: 12 },
+        MInst.AluRR { op: .Lsr, dst: b, lhs: x, rhs: count },
+        MInst.MovImm { dst: mask, imm: 0x1f },
+        MInst.AluRR { op: .And, dst: .Phys { id: 2 }, lhs: b, rhs: mask },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.ubfx_fused == 2
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is .Ubfx { dst: .Phys { id: 1 }, src: .Phys { id: 0 }, lsb: 8, width: 8 }
+    assert f.blocks[0].insts[1] is .Ubfx { dst: .Phys { id: 2 }, src: .Phys { id: 0 }, lsb: 12, width: 5 }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt keeps shared shifts, non-low masks and shifts across a source overwrite" {
+    let f = mir_opt_t_func("keep_shifts")
+    f.next_vreg = 3
+    let x = MReg.Phys { id: 0 }
+    let out = MReg.Phys { id: 1 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .Lsr, dst: a, lhs: x, imm: 8 },
+        MInst.AluRI { op: .And, dst: out, lhs: a, imm: 0xff },
+        MInst.AluRI { op: .And, dst: out, lhs: a, imm: 0x1f },
+        MInst.AluRI { op: .Lsr, dst: b, lhs: x, imm: 12 },
+        MInst.AluRI { op: .And, dst: out, lhs: b, imm: 0xf0 },
+        MInst.AluRI { op: .Lsr, dst: c, lhs: x, imm: 8 },
+        MInst.MovImm { dst: x, imm: 7 },
+        MInst.AluRI { op: .And, dst: out, lhs: c, imm: 0xff },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.ubfx_fused == 0
+    assert f.blocks[0].insts.len() == 8
+}
+
+test "mir_opt uses the exact extracted width to remove masks and extends" {
+    let f = mir_opt_t_func("extract_width")
+    f.next_vreg = 1
+    let x = MReg.Phys { id: 0 }
+    let field = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Ubfx { dst: field, src: x, lsb: 12, width: 5 },
+        MInst.AluRI { op: .And, dst: .Phys { id: 1 }, lhs: field, imm: 0x1f },
+        MInst.Unary { op: .Uxtw, dst: .Phys { id: 2 }, src: field },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 2
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt folds xor with a shifted copy of the same input" {
+    let f = mir_opt_t_func("shift_xor")
+    f.next_vreg = 2
+    let x = MReg.Virt { id: 0 }
+    let tmp = MReg.Virt { id: 1 }
+    let out = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x, src: out },
+        MInst.AluRI { op: .Lsr, dst: tmp, lhs: x, imm: 30 },
+        MInst.MovImm { dst: .Phys { id: 1 }, imm: 7 },
+        MInst.AluRR { op: .Xor, dst: out, lhs: x, rhs: tmp },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.alu_shift_fused == 1
+    assert f.blocks[0].insts.len() == 3
+    match f.blocks[0].insts[2] {
+        .AluShift { op: .Xor, shift: .Lsr, amount: 30, dst, lhs, rhs } => {
+            assert dst == out && lhs == x && rhs == x
+        }
+        _ => fail MirVerifyError { func: "shift_xor", msg: "expected shifted EOR" }
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt commutes a shifted left input for add but preserves subtraction order" {
+    let x = MReg.Phys { id: 0 }
+    let y = MReg.Phys { id: 1 }
+    let tmp = MReg.Virt { id: 0 }
+    for op in [MAluOp.Add, MAluOp.Sub] {
+        let f = mir_opt_t_func("shift_left")
+        f.next_vreg = 1
+        f.blocks.push(mir_opt_t_block(0, [
+            MInst.AluRI { op: .Lsl, dst: tmp, lhs: x, imm: 3 },
+            MInst.AluRR { op, dst: y, lhs: tmp, rhs: y },
+        ], MTerm.Ret))
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        if op == MAluOp.Add {
+            assert f.blocks[0].insts.len() == 1
+            assert f.blocks[0].insts[0] is .AluShift {
+                op: .Add, shift: .Lsl, amount: 3, dst: .Phys { id: 1 }, lhs: .Phys { id: 1 }, rhs: .Phys { id: 0 },
+            }
+        } else {
+            assert f.blocks[0].insts.len() == 2
+            assert f.blocks[0].insts[0] is .AluRI { op: .Lsl, .. }
+            assert f.blocks[0].insts[1] is .AluRR { op: .Sub, lhs: .Virt { id: 0 }, rhs: .Phys { id: 1 }, .. }
+        }
+    }
+}
+
+test "mir_opt preserves a shift across a source overwrite or another use" {
+    let f = mir_opt_t_func("shift_live")
+    f.next_vreg = 3
+    let x = MReg.Virt { id: 0 }
+    let tmp = MReg.Virt { id: 1 }
+    let shared = MReg.Virt { id: 2 }
+    let out = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x, src: out },
+        MInst.AluRI { op: .Asr, dst: tmp, lhs: x, imm: 63 },
+        MInst.AluRI { op: .Add, dst: x, lhs: x, imm: 1 },
+        MInst.AluRR { op: .Sub, dst: out, lhs: x, rhs: tmp },
+        MInst.AluRI { op: .Lsl, dst: shared, lhs: x, imm: 2 },
+        MInst.AluRR { op: .And, dst: out, lhs: out, rhs: shared },
+        MInst.AluRR { op: .Or, dst: out, lhs: out, rhs: shared },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.alu_shift_fused == 0
+    assert f.blocks[0].insts.len() == 7
+    assert f.blocks[0].insts[1] is .AluRI { op: .Asr, .. }
+    assert f.blocks[0].insts[4] is .AluRI { op: .Lsl, .. }
+}
+
+test "mir_opt folds complementary shifts in either OR order and keeps unequal counts" {
+    let f = mir_opt_t_func("rotate")
+    f.next_vreg = 7
+    let x = MReg.Virt { id: 0 }
+    let out = MReg.Phys { id: 0 }
+    let insts: Vec<MInst> = [MInst.Mov { dst: x, src: out }]
+    for i in 0..3 {
+        let l = MReg.Virt { id: i.to_u32() * 2 + 1 }
+        let r = MReg.Virt { id: i.to_u32() * 2 + 2 }
+        let shift: u64 = if i == 2 { 36 } else { 37 }
+        insts.push(MInst.AluRI { op: .Lsl, dst: l, lhs: x, imm: 27 })
+        insts.push(MInst.AluRI { op: .Lsr, dst: r, lhs: x, imm: shift })
+        insts.push(MInst.AluRR { op: .Or, dst: out, lhs: if i == 1 { r } else { l }, rhs: if i == 1 { l } else { r } })
+    }
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.ror_fused == 2
+    assert f.blocks[0].insts.len() == 5
+    for i in 1..3 {
+        match f.blocks[0].insts[i] {
+            .AluRI { op: .Ror, dst, lhs, imm } => assert dst == out && lhs == x && imm == 37
+            _ => fail MirVerifyError { func: "rotate", msg: "expected ROR" }
+        }
+    }
+    assert f.blocks[0].insts[3] is .AluRI { op: .Lsl, imm: 27, .. }
+    assert f.blocks[0].insts[4] is .AluShift { op: .Or, shift: .Lsr, amount: 36, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir rewrite preserves all three spilled multiply inputs" {
+    let f = mir_opt_t_func("spill_products")
+    f.next_vreg = 3
+    f.next_vfreg = 3
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MSub {
+            dst: .Phys { id: 0 }, mul_l: .Virt { id: 0 }, mul_r: .Virt { id: 1 }, sub_from: .Virt { id: 2 },
+        },
+        MInst.FMAdd {
+            dst: .Phys { id: 0 }, mul_l: .Virt { id: 0 }, mul_r: .Virt { id: 1 }, add: .Virt { id: 2 }, is_f32: true,
+        },
+    ], MTerm.Ret))
+    let gm = RegMap { slot: [0, 1, 2] }
+    let fm = RegMap { slot: [3, 4, 5] }
+    rewrite_block(mut f, 0, gm, fm)
+    let insts = std.mem.take(mut f.blocks[0].insts)
+    assert insts.len() == 12
+    assert insts[2] is .AluRR { op: .Mul, dst: .Phys { id: 16 }, .. }
+    assert insts[3] is .LoadSlot { slot: 2, dst: .Phys { id: 17 }, .. }
+    assert insts[4] is .AluRR { op: .Sub, lhs: .Phys { id: 17 }, rhs: .Phys { id: 16 }, .. }
+    match insts[11] {
+        .FMAdd { mul_l, mul_r, add, is_f32, .. } => {
+            assert is_f32 && mul_l != mul_r && mul_l != add && mul_r != add
+        }
+        _ => fail MirVerifyError { func: "spill_products", msg: "expected fused reloads" }
+    }
+}
+
+test "mir_opt pre-ra folds single-use immediates into AluRI and CmpRI" {
+    let f = mir_opt_t_func("imm_fold")
+    f.next_vreg = 4
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 42 },
+        MInst.MovImm { dst: MReg.Virt { id: 1 }, imm: 7 },
+        MInst.AluRR { op: MAluOp.Add, dst: MReg.Virt { id: 2 }, lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 1 } },
+        MInst.MovImm { dst: MReg.Virt { id: 3 }, imm: 9 },
+        MInst.CmpRR { lhs: MReg.Virt { id: 2 }, rhs: MReg.Virt { id: 3 } },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded >= 2
+    assert stats.imm_folded == 2
+    assert f.blocks[0].insts.len() == 4
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt folds a preheader shift count and removes its definition" {
+    let f = mir_opt_t_func("hoisted_shift")
+    f.next_vreg = 1
+    let count = MReg.Virt { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [MInst.MovImm { dst: count, imm: 27 }], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.AluRR { op: MAluOp.Lsr, dst: x, lhs: x, rhs: count },
+    ], MTerm.Cbnz { reg: x, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.is_empty()
+    assert f.blocks[1].insts.len() == 1
+    match f.blocks[1].insts[0] {
+        MInst.AluRI { op, dst, lhs, imm } => {
+            assert op == MAluOp.Lsr
+            assert imm == 27
+            assert lhs == x
+            assert dst == x
+        }
+        _ => fail MirVerifyError { func: "hoisted_shift", msg: "expected immediate shift" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt folds shared constants but preserves other uses and multiple definitions" {
+    let f = mir_opt_t_func("shared_constant")
+    f.next_vreg = 2
+    let one = MReg.Virt { id: 0 }
+    let varying = MReg.Virt { id: 1 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: one, imm: 1 },
+        MInst.MovImm { dst: varying, imm: 2 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.MovImm { dst: varying, imm: 3 },
+        MInst.AluRR { op: MAluOp.Add, dst: x, lhs: one, rhs: x },
+        MInst.AluRR { op: MAluOp.Sub, dst: x, lhs: x, rhs: varying },
+        MInst.CmpRR { lhs: x, rhs: one },
+        MInst.Store { width: .B8, src: one, base: x, offset: 0 },
+    ], MTerm.Cbz { reg: varying, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded == 2
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[1].insts[1] is MInst.AluRI { .. }
+    assert f.blocks[1].insts[2] is MInst.AluRR { .. }
+    assert f.blocks[1].insts[3] is MInst.CmpRI { .. }
+    assert f.blocks[1].term is MTerm.Cbz { .. }
+    verify_mir(f, false)?
+}
+
+priv fn mir_opt_t_compare() -> MirFunc {
+    let f = mir_opt_t_func("compare_branch")
+    f.next_vreg = 1
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.CSet { dst: c, cond: MCond.Lo },
+    ], MTerm.Cbz { reg: c, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    f
+}
+
+test "mir_opt folds scaled and byte offsets for integer, float and vector memory" {
+    let f = mir_opt_t_func("indexed")
+    f.next_vreg = 7
+    let base = MReg.Virt { id: 0 }
+    let idx = MReg.Virt { id: 1 }
+    let off = MReg.Virt { id: 2 }
+    let ptr = MReg.Virt { id: 3 }
+    let vec_off = MReg.Virt { id: 4 }
+    let vec_ptr = MReg.Virt { id: 5 }
+    let raw = MReg.Virt { id: 6 }
+    let x = MReg.Phys { id: 2 }
+    let v = MFReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: idx, src: MReg.Phys { id: 1 } },
+        MInst.AluRI { op: .Lsl, dst: off, lhs: idx, imm: 3 },
+        MInst.AluRR { op: .Add, dst: ptr, lhs: off, rhs: base },
+        MInst.Load { width: .B8, dst: x, base: ptr, offset: 0 },
+        MInst.Store { width: .B8, src: x, base: ptr, offset: 0 },
+        MInst.FLoad { dst: v, base: ptr, offset: 0, is_f32: false },
+        MInst.FStore { src: v, base: ptr, offset: 0, is_f32: false },
+        MInst.AluRI { op: .Lsl, dst: vec_off, lhs: idx, imm: 4 },
+        MInst.AluRR { op: .Add, dst: vec_ptr, lhs: base, rhs: vec_off },
+        MInst.VLoad { dst: v, base: vec_ptr, offset: 0 },
+        MInst.VStore { src: v, base: vec_ptr, offset: 0 },
+        MInst.AluRR { op: .Add, dst: raw, lhs: base, rhs: idx },
+        MInst.Load { width: .B1, dst: x, base: raw, offset: 0 },
+        MInst.Store { width: .B2, src: x, base: raw, offset: 0 },
+        MInst.FLoad { dst: v, base: raw, offset: 0, is_f32: true },
+        MInst.VLoad { dst: v, base: raw, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 10
+    assert f.blocks[0].insts.len() == 12
+    assert f.blocks[0].insts[2] is .LoadIdx { base: .Virt { id: 0 }, idx: .Virt { id: 1 }, scaled: true, .. }
+    assert f.blocks[0].insts[3] is .StoreIdx { width: .B8, scaled: true, .. }
+    assert f.blocks[0].insts[4] is .FLoadIdx { is_f32: false, scaled: true, .. }
+    assert f.blocks[0].insts[5] is .FStoreIdx { scaled: true, .. }
+    assert f.blocks[0].insts[6] is .VLoadIdx { idx: .Virt { id: 1 }, scaled: true, .. }
+    assert f.blocks[0].insts[7] is .VStoreIdx { scaled: true, .. }
+    assert f.blocks[0].insts[8] is .LoadIdx { width: .B1, scaled: false, .. }
+    assert f.blocks[0].insts[9] is .StoreIdx { scaled: false, .. }
+    assert f.blocks[0].insts[10] is .FLoadIdx { is_f32: true, scaled: false, .. }
+    assert f.blocks[0].insts[11] is .VLoadIdx { scaled: false, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt folds a shared shift across blocks into new and existing indexed loads" {
+    let f = mir_opt_t_func("shared_index")
+    f.next_vreg = 4
+    let base = MReg.Virt { id: 0 }
+    let raw = MReg.Virt { id: 1 }
+    let off = MReg.Virt { id: 2 }
+    let ptr = MReg.Virt { id: 3 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: raw, src: MReg.Phys { id: 1 } },
+        MInst.AluRI { op: .Lsl, dst: off, lhs: raw, imm: 3 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.AluRR { op: .Add, dst: ptr, lhs: base, rhs: off },
+        MInst.Load { width: .B8, dst: MReg.Phys { id: 2 }, base: ptr, offset: 0 },
+        MInst.LoadIdx { width: .B8, dst: MReg.Phys { id: 3 }, base, idx: off, scaled: false },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[1] is .Mov { dst: .Virt { id: 1 }, .. }
+    assert f.blocks[1].insts.len() == 2
+    for inst in f.blocks[1].insts {
+        assert inst is .LoadIdx { base: .Virt { id: 0 }, idx: .Virt { id: 1 }, scaled: true, .. }
+    }
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt scales loop indices only up to the induction update" {
+    for early in [false, true] {
+        let f = mir_opt_t_func("loop_index")
+        f.next_vreg = 4
+        let base = MReg.Virt { id: 0 }
+        let raw = MReg.Virt { id: 1 }
+        let off = MReg.Virt { id: 2 }
+        let ptr = MReg.Virt { id: 3 }
+        f.blocks.push(mir_opt_t_block(0, [
+            MInst.Mov { dst: base, src: MReg.Phys { id: 0 } },
+            MInst.Mov { dst: raw, src: MReg.Phys { id: 1 } },
+        ], MTerm.Br { target: 1 }))
+        let insts: Vec<MInst> = [
+            MInst.AluRI { op: .Lsl, dst: off, lhs: raw, imm: 3 },
+            MInst.AluRR { op: .Add, dst: ptr, lhs: base, rhs: off },
+        ]
+        let update = MInst.AluRI { op: .Add, dst: raw, lhs: raw, imm: 1 }
+        if early { insts.push(update.clone()) }
+        insts.push(MInst.LoadIdx { width: .B8, dst: MReg.Phys { id: 2 }, base, idx: off, scaled: false })
+        insts.push(MInst.Load { width: .B8, dst: MReg.Phys { id: 3 }, base: ptr, offset: 0 })
+        if !early { insts.push(move update) }
+        f.blocks.push(mir_opt_t_block(1, insts, MTerm.Cbnz { reg: raw, then_bb: 1, else_bb: 2 }))
+        f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        if early {
+            assert f.blocks[1].insts[0] is .AluRI { op: .Lsl, .. }
+            for i in 2..4 {
+                assert f.blocks[1].insts[i] is .LoadIdx { idx: .Virt { id: 2 }, scaled: false, .. }
+            }
+        } else {
+            assert f.blocks[1].insts.len() == 3
+            for i in 0..2 {
+                assert f.blocks[1].insts[i] is .LoadIdx { idx: .Virt { id: 1 }, scaled: true, .. }
+            }
+        }
+    }
+}
+
+test "mir_opt scales an existing indexed store only when the raw index is stable" {
+    for redefine in [false, true] {
+        let f = mir_opt_t_func("stable_index")
+        f.next_vreg = 2
+        let raw = MReg.Virt { id: 0 }
+        let off = MReg.Virt { id: 1 }
+        let insts: Vec<MInst> = [
+            MInst.Mov { dst: raw, src: MReg.Phys { id: 0 } },
+            MInst.AluRI { op: .Lsl, dst: off, lhs: raw, imm: 3 },
+        ]
+        if redefine { insts.push(MInst.Mov { dst: raw, src: MReg.Phys { id: 1 } }) }
+        insts.push(MInst.StoreIdx { width: .B8, src: raw, base: MReg.Phys { id: 2 }, idx: off, scaled: false })
+        f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        if redefine {
+            assert f.blocks[0].insts[1] is .AluRI { op: .Lsl, .. }
+            assert f.blocks[0].insts[3] is .StoreIdx { idx: .Virt { id: 1 }, scaled: false, .. }
+        } else {
+            assert f.blocks[0].insts[1] is .StoreIdx { idx: .Virt { id: 0 }, scaled: true, .. }
+        }
+        mir_regalloc_linear(mut f)
+        verify_mir(f, true)?
+    }
+}
+
+test "mir_opt keeps mismatched shifts and nonzero displacements" {
+    let f = mir_opt_t_func("indexed_displacement")
+    f.next_vreg = 4
+    let base = MReg.Virt { id: 0 }
+    let idx = MReg.Virt { id: 1 }
+    let off = MReg.Virt { id: 2 }
+    let ptr = MReg.Virt { id: 3 }
+    let dst = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: idx, src: MReg.Phys { id: 1 } },
+        MInst.AluRI { op: .Lsl, dst: off, lhs: idx, imm: 2 },
+        MInst.AluRR { op: .Add, dst: ptr, lhs: base, rhs: off },
+        MInst.Load { width: .B8, dst, base: ptr, offset: 0 },
+        MInst.Load { width: .B4, dst, base: ptr, offset: 4 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 6
+    assert f.blocks[0].insts[4] is .LoadIdx { idx: .Virt { id: 2 }, scaled: false, .. }
+    assert f.blocks[0].insts[5] is .Load { offset: 4, .. }
+}
+
+test "mir_opt branches on floating flags including unordered complements" {
+    for invert in [false, true] {
+        let f = mir_opt_t_compare()
+        let reg = MReg.Virt { id: 0 }
+        f.blocks[0].insts[0] = MInst.FCmp {
+            lhs: MFReg.Phys { id: 0 }, rhs: MFReg.Phys { id: 1 }, is_f32: false,
+        }
+        if !invert { f.blocks[0].term = MTerm.Cbnz { reg, then_bb: 1, else_bb: 2 } }
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        assert f.blocks[0].insts.len() == 1
+        assert f.blocks[0].insts[0] is .FCmp
+        if invert { assert f.blocks[0].term is .BrCond { cond: .Hs, .. } }
+        else { assert f.blocks[0].term is .BrCond { cond: .Lo, .. } }
+    }
+}
+
+test "mir_opt selects directly on compare flags for both boolean polarities" {
+    for polarity in [MCond.Ne, MCond.Eq] {
+        let f = mir_opt_t_compare()
+        f.blocks[0].term = MTerm.Ret
+        f.blocks[0].insts.push(MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 })
+        f.blocks[0].insts.push(MInst.CSel {
+            dst: MReg.Phys { id: 2 }, cond: polarity, lhs: MReg.Phys { id: 3 }, rhs: MReg.Phys { id: 4 },
+        })
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        assert f.blocks[0].insts.len() == 2
+        assert f.blocks[0].insts[0] is .CmpRR
+        assert f.blocks[0].insts[1] is .CSel { lhs: .Phys { id: 3 }, rhs: .Phys { id: 4 }, .. }
+        if polarity is .Ne { assert f.blocks[0].insts[1] is .CSel { cond: .Lo, .. } }
+        else { assert f.blocks[0].insts[1] is .CSel { cond: .Hs, .. } }
+    }
+}
+
+test "mir_opt fuses CSet Lo and a nonzero comparison into BrCond Lo" {
+    let f = mir_opt_t_compare()
+    f.blocks[0].insts.push(MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 })
+    f.blocks[0].term = MTerm.BrCond { cond: MCond.Ne, then_bb: 1, else_bb: 2 }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.CmpRR { .. }
+    match f.blocks[0].term.clone() {
+        MTerm.BrCond { cond, then_bb, else_bb } => {
+            assert cond == MCond.Lo
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "compare_branch", msg: "expected BrCond Lo" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt inverts CSet Lo followed by Cbz into BrCond Hs" {
+    let f = mir_opt_t_compare()
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.CmpRR { .. }
+    match f.blocks[0].term.clone() {
+        MTerm.BrCond { cond, then_bb, else_bb } => {
+            assert cond == MCond.Hs
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "compare_branch", msg: "expected BrCond Hs" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt keeps CSet when a successor reads its result" {
+    let f = mir_opt_t_compare()
+    f.blocks[1].insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 0 } })
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].term is MTerm.Cbz { .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt fuses CSet and CmpRI zero into CSel across an add" {
+    for polarity in [MCond.Ne, MCond.Eq] {
+        let f = mir_opt_t_func("cset_csel")
+        f.next_vreg = 1
+        let c = MReg.Virt { id: 0 }
+        f.blocks.push(mir_opt_t_block(0, [
+            MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+            MInst.CSet { dst: c, cond: MCond.Lo },
+            MInst.AluRI { op: .Add, dst: MReg.Phys { id: 2 }, lhs: MReg.Phys { id: 4 }, imm: 1 },
+            MInst.CmpRI { lhs: c, imm: 0 },
+            MInst.CSel {
+                dst: MReg.Phys { id: 3 }, cond: polarity,
+                lhs: MReg.Phys { id: 5 }, rhs: MReg.Phys { id: 6 },
+            },
+        ], MTerm.Ret))
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        assert stats.cbz_folded == 1
+        assert f.blocks[0].insts[0] is MInst.CmpRR { .. }
+        assert f.blocks[0].insts[1] is MInst.Nop
+        assert f.blocks[0].insts[2] is MInst.AluRI { .. }
+        assert f.blocks[0].insts[3] is MInst.Nop
+        assert f.blocks[0].insts[4] is MInst.CSel { lhs: .Phys { id: 5 }, rhs: .Phys { id: 6 }, .. }
+        if polarity is MCond.Ne { assert f.blocks[0].insts[4] is MInst.CSel { cond: .Lo, .. } }
+        else { assert f.blocks[0].insts[4] is MInst.CSel { cond: .Hs, .. } }
+    }
+}
+
+test "mir_opt keeps CSet when flags are clobbered before CmpRI zero" {
+    let f = mir_opt_t_func("cset_csel_clobber")
+    f.next_vreg = 1
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.CSet { dst: c, cond: MCond.Lo },
+        MInst.CmpRI { lhs: MReg.Phys { id: 4 }, imm: 1 },
+        MInst.CmpRI { lhs: c, imm: 0 },
+        MInst.CSel {
+            dst: MReg.Phys { id: 3 }, cond: MCond.Ne,
+            lhs: MReg.Phys { id: 5 }, rhs: MReg.Phys { id: 6 },
+        },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 0
+    assert f.blocks[0].insts[1] is MInst.CSet { .. }
+    assert f.blocks[0].insts[3] is MInst.CmpRI { .. }
+    assert f.blocks[0].insts[4] is MInst.CSel { cond: .Ne, .. }
+}
+
+test "mir_opt keeps CSet when a later CSel reads the zero-test flags" {
+    let f = mir_opt_t_func("cset_csel_later")
+    f.next_vreg = 1
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.CSet { dst: c, cond: MCond.Lo },
+        MInst.CmpRI { lhs: c, imm: 0 },
+        MInst.CSel {
+            dst: MReg.Phys { id: 3 }, cond: MCond.Ne,
+            lhs: MReg.Phys { id: 5 }, rhs: MReg.Phys { id: 6 },
+        },
+        MInst.CSel {
+            dst: MReg.Phys { id: 7 }, cond: MCond.Eq,
+            lhs: MReg.Phys { id: 8 }, rhs: MReg.Phys { id: 9 },
+        },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 0
+    assert f.blocks[0].insts[1] is MInst.CSet { .. }
+    assert f.blocks[0].insts[2] is MInst.CmpRI { .. }
+    assert f.blocks[0].insts[3] is MInst.CSel { cond: .Ne, .. }
+    assert f.blocks[0].insts[4] is MInst.CSel { cond: .Eq, .. }
+}
+
+test "mir_opt collapses identical overwritten stores in a block" {
+    let f = mir_opt_t_func("dedup_store")
+    let w9 = MReg.Phys { id: 9 }
+    let base = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Store { width: .B1, src: w9, base: base, offset: 40 },
+        MInst.Store { width: .B1, src: w9, base: base, offset: 40 },
+        MInst.Store { width: .B1, src: w9, base: base, offset: 40 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 2
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.Store { width: .B1, offset: 40, .. }
+    verify_mir(f, true)?
+}
+
+test "mir_opt keeps stores separated by a load or base write" {
+    let f = mir_opt_t_func("keep_store_load")
+    let src = MReg.Phys { id: 9 }
+    let dst = MReg.Phys { id: 10 }
+    let base = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+        MInst.Load { width: .B1, dst: dst, base: base, offset: 40 },
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 0
+    assert f.blocks[0].insts.len() == 3
+
+    let g = mir_opt_t_func("keep_store_base")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+        MInst.AluRI { op: .Add, dst: base, lhs: base, imm: 8 },
+        MInst.Store { width: .B1, src: src, base: base, offset: 40 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut stats2)
+    assert stats2.dead_insts_removed == 0
+    assert g.blocks[0].insts.len() == 3
+}
+
+test "mir_opt threads jumps after eliminating redundant moves" {
+    let f = mir_opt_t_func("thread_jump")
+    let x = MReg.Phys { id: 0 }
+    let y = MReg.Phys { id: 1 }
+    let z = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x, src: y },
+        MInst.Mov { dst: x, src: z },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [MInst.Mov { dst: y, src: y }], MTerm.Br { target: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    match f.blocks[0].insts[0] {
+        MInst.Mov { src, .. } => assert src == z
+        _ => fail MirVerifyError { func: "thread_jump", msg: "expected final move" },
+    }
+    assert f.blocks.len() == 2
+    assert f.blocks[1].insts.is_empty()
+    assert f.blocks[1].term is MTerm.Ret
+    match f.blocks[0].term.clone() {
+        MTerm.Br { target } => assert target == 1
+        _ => fail MirVerifyError { func: "thread_jump", msg: "expected direct jump" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra removes zero-identity AluRI" {
+    let f = mir_opt_t_func("add_zero")
+    f.next_vreg = 2
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 },
+        MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 0 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 1 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.add_zero_removed == 1
+    match f.blocks[0].insts[1] {
+        MInst.Mov { .. } => ()
+        _ => fail MirVerifyError { func: "add_zero", msg: "zero AluRI was not rewritten to Mov" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt resolves constant zero branches through copies and removes dead constants" {
+    for i in 0..4 {
+        let f = mir_opt_t_func("constant_branch")
+        f.next_vreg = 2
+        let value = MReg.Virt { id: 0 }
+        let reg = MReg.Virt { id: 1 }
+        let imm = if i < 2 { 0u64 } else { std.u64.MAX }
+        let term = if i % 2 == 0 {
+            MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }
+        } else {
+            MTerm.Cbnz { reg, then_bb: 1, else_bb: 2 }
+        }
+        f.blocks.push(mir_opt_t_block(0, [
+            MInst.MovImm { dst: value, imm },
+            MInst.Mov { dst: reg, src: value },
+        ], term))
+        f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+        f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+        let stats = MirOptStats {}
+        mir_optimize_pre_ra(mut f, mut stats)
+        verify_mir(f, false)?
+        assert f.blocks[0].insts.is_empty()
+        if i == 0 || i == 3 {
+            assert f.blocks[0].term is MTerm.Br { target: 1 }
+        } else {
+            assert f.blocks[0].term is MTerm.Br { target: 2 }
+        }
+    }
+}
+
+test "mir_opt stores zero from XZR and forwards slot loads as immediate zero" {
+    let f = mir_opt_t_func("zero_stores")
+    f.next_vreg = 1
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    let src = MReg.Virt { id: 0 }
+    let base = MReg.Phys { id: 0 }
+    let idx = MReg.Phys { id: 1 }
+    let dst = MReg.Phys { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: src, imm: 0 },
+        MInst.Store { width: .B4, src, base, offset: -4 },
+        MInst.StoreIdx { width: .B2, src, base, idx, scaled: true },
+        MInst.StoreSlot { width: .B1, src, slot: 0, offset: 3 },
+        MInst.LoadSlot { width: .B1, dst, slot: 0, offset: 3 },
+        MInst.StoreSlot { width: .B8, src, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: .B8, dst, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    verify_mir(f, false)?
+    assert f.blocks[0].insts.len() == 6
+    assert f.blocks[0].insts[0] is MInst.Store { src: MReg.Phys { id: 32 }, width: .B4, .. }
+    assert f.blocks[0].insts[1] is MInst.StoreIdx { src: MReg.Phys { id: 32 }, scaled: true, .. }
+    assert f.blocks[0].insts[2] is MInst.StoreSlot { src: MReg.Phys { id: 32 }, offset: 3, .. }
+    assert f.blocks[0].insts[4] is MInst.StoreSlot { src: MReg.Phys { id: 32 }, offset: 0, .. }
+    mir_regalloc_linear(mut f)
+    mir_optimize_post_ra(mut f, mut stats)
+    verify_mir(f, true)?
+    assert stats.store_load_forwarded == 2
+    assert f.blocks[0].insts[3] is MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 0 }
+    // The second forwarded `MovImm { dst: x2, imm: 0 }` is identical and CSE'd away.
+    assert f.blocks[0].insts[5] is MInst.Nop
+}
+
+test "mir_opt folds a single-bit AND and Cbz into Tbz" {
+    let f = mir_opt_t_func("and_tbz")
+    f.next_vreg = 1
+    let reg = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .And, dst: reg, lhs: .Phys { id: 2 }, imm: 1u64 << 63 },
+    ], MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.is_empty()
+    assert f.blocks[0].term is .Tbz { reg: .Phys { id: 2 }, bit: 63, then_bb: 1, else_bb: 2 }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt folds a single-bit AND and Cbnz into Tbnz" {
+    let f = mir_opt_t_func("and_tbnz")
+    f.next_vreg = 2
+    let reg = MReg.Virt { id: 0 }
+    let src = MReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Load { width: .B8, dst: src, base: .Phys { id: 0 }, offset: 0 },
+        MInst.AluRI { op: .And, dst: reg, lhs: src, imm: 1u64 << 5 },
+    ], MTerm.Cbnz { reg, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].term is .Tbnz { reg: .Virt { id: 1 }, bit: 5, then_bb: 1, else_bb: 2 }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt folds a register AND and Cbz into TST and BrCond Eq" {
+    let f = mir_opt_t_func("and_tst")
+    f.next_vreg = 1
+    let reg = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRR { op: .And, dst: reg, lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+    ], MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is .TstRR { lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } }
+    assert f.blocks[0].term is .BrCond { cond: .Eq, then_bb: 1, else_bb: 2 }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+
+test "mir_opt pre-ra folds CmpRI 0 and BrCond Eq into Cbz" {
+    let f = mir_opt_t_func("cbz_fold")
+    f.next_vreg = 1
+    let entry: Vec<MInst> = [
+        MInst.Load { width: .B8, dst: MReg.Virt { id: 0 }, base: MReg.Phys { id: 0 }, offset: 0 },
+        MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, entry, MTerm.BrCond { cond: MCond.Eq, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 1
+    assert f.blocks[0].insts.len() == 1
+    match f.blocks[0].term.clone() {
+        MTerm.Cbz { then_bb, else_bb, .. } => {
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "cbz_fold", msg: "BrCond Eq did not fold to Cbz" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds CmpRI 0 and BrCond Ne into Cbnz" {
+    let f = mir_opt_t_func("cbnz_fold")
+    f.next_vreg = 1
+    let entry: Vec<MInst> = [
+        MInst.Load { width: .B8, dst: MReg.Virt { id: 0 }, base: MReg.Phys { id: 0 }, offset: 0 },
+        MInst.CmpRI { lhs: MReg.Virt { id: 0 }, imm: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, entry, MTerm.BrCond { cond: MCond.Ne, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.cbz_folded == 1
+    match f.blocks[0].term.clone() {
+        MTerm.Cbnz { then_bb, else_bb, .. } => {
+            assert then_bb == 1
+            assert else_bb == 2
+        }
+        _ => fail MirVerifyError { func: "cbnz_fold", msg: "BrCond Ne did not fold to Cbnz" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra propagates chained single-definition copies into operands and terminators" {
+    let f = mir_opt_t_func("copy_chain")
+    f.next_vreg = 3
+    let s = MReg.Virt { id: 0 }
+    let d1 = MReg.Virt { id: 1 }
+    let d2 = MReg.Virt { id: 2 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Load { width: MWidth.B8, dst: s, base: x, offset: 0 },
+        MInst.Mov { dst: d1, src: s },
+        MInst.Mov { dst: d2, src: d1 },
+        MInst.Store { width: MWidth.B8, src: d2, base: d1, offset: 8 },
+    ], MTerm.Cbnz { reg: d2, then_bb: 1, else_bb: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [MInst.Mov { dst: x, src: d2 }], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.copies_propagated == 2
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Store { src, base, .. } => {
+            assert src == s
+            assert base == s
+        }
+        _ => fail MirVerifyError { func: "copy_chain", msg: "expected store" },
+    }
+    match f.blocks[0].term.clone() {
+        MTerm.Cbnz { reg, .. } => assert reg == s
+        _ => fail MirVerifyError { func: "copy_chain", msg: "expected Cbnz" },
+    }
+    match f.blocks[1].insts[0] {
+        MInst.Mov { dst, src } => {
+            assert dst == x
+            assert src == s
+        }
+        _ => fail MirVerifyError { func: "copy_chain", msg: "expected return move" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra keeps copies from physical and multiply defined registers" {
+    let f = mir_opt_t_func("copy_blocked")
+    f.next_vreg = 5
+    let from_phys = MReg.Virt { id: 0 }
+    let varying = MReg.Virt { id: 1 }
+    let saved = MReg.Virt { id: 2 }
+    let merged = MReg.Virt { id: 3 }
+    let single = MReg.Virt { id: 4 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: from_phys, src: x },
+        MInst.Load { width: MWidth.B8, dst: varying, base: from_phys, offset: 0 },
+        MInst.Mov { dst: saved, src: varying },
+        MInst.Load { width: MWidth.B8, dst: varying, base: from_phys, offset: 8 },
+        MInst.Load { width: MWidth.B8, dst: single, base: from_phys, offset: 16 },
+        MInst.Mov { dst: merged, src: single },
+        MInst.Store { width: MWidth.B8, src: merged, base: from_phys, offset: 24 },
+        MInst.Mov { dst: merged, src: varying },
+        MInst.CallDirect { sym: "clobber", arg_count: 0, has_ret: false },
+        MInst.Store { width: MWidth.B8, src: saved, base: from_phys, offset: 32 },
+        MInst.Store { width: MWidth.B8, src: merged, base: from_phys, offset: 40 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.copies_propagated == 0
+    assert stats.dead_insts_removed == 0
+    assert f.blocks[0].insts.len() == 11
+    match f.blocks[0].insts[9] {
+        MInst.Store { src, base, .. } => {
+            assert src == saved
+            assert base == from_phys
+        }
+        _ => fail MirVerifyError { func: "copy_blocked", msg: "expected store" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt pre-ra removes a dead pure chain and keeps side effects" {
+    let f = mir_opt_t_func("dead_chain")
+    f.next_vreg = 7
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 },
+        MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 1 },
+        MInst.MovImm { dst: MReg.Virt { id: 2 }, imm: 9 },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 2 }, base: x, offset: 0 },
+        MInst.Load { width: .B8, dst: MReg.Virt { id: 3 }, base: x, offset: 0 },
+        MInst.Mov { dst: MReg.Virt { id: 4 }, src: MReg.Phys { id: 1 } },
+        MInst.LoadIdx {
+            width: .B8, dst: MReg.Virt { id: 5 }, base: MReg.Virt { id: 3 },
+            idx: MReg.Virt { id: 4 }, scaled: true,
+        },
+        MInst.AtomicLoad { width: .B8, dst: MReg.Virt { id: 6 }, addr: x },
+        MInst.CallDirect { sym: "effect", arg_count: 0, has_ret: false },
+        MInst.MovImm { dst: x, imm: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 5
+    assert f.blocks[0].insts.len() == 5
+    assert f.blocks[0].insts[0] is MInst.MovImm { .. }
+    assert f.blocks[0].insts[1] is MInst.Store { .. }
+    assert f.blocks[0].insts[2] is MInst.AtomicLoad { .. }
+    assert f.blocks[0].insts[3] is MInst.CallDirect { .. }
+    assert f.blocks[0].insts[4] is MInst.MovImm { .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds AluRI add into load offset and removes add" {
+    let f = mir_opt_t_func("addr_fold")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 16 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 1
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == base
+            assert offset == 24
+        }
+        _ => fail MirVerifyError { func: "addr_fold", msg: "expected folded load" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra leaves out-of-range address fold alone" {
+    let f = mir_opt_t_func("addr_range")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 300 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 0
+    assert f.blocks[0].insts.len() == 3
+    match f.blocks[0].insts[2] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == addr
+            assert offset == 8
+        }
+        _ => fail MirVerifyError { func: "addr_range", msg: "expected unchanged load" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt pre-ra does not fold address from multi-def or physical base" {
+    let f = mir_opt_t_func("addr_blocked")
+    f.next_vreg = 3
+    let multi = MReg.Virt { id: 0 }
+    let addr1 = MReg.Virt { id: 1 }
+    let addr2 = MReg.Virt { id: 2 }
+    let val = MReg.Phys { id: 1 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: multi, imm: 1 },
+        MInst.MovImm { dst: multi, imm: 2 },
+        MInst.AluRI { op: MAluOp.Add, dst: addr1, lhs: multi, imm: 16 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr1, offset: 8 },
+        MInst.AluRI { op: MAluOp.Add, dst: addr2, lhs: x, imm: 16 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr2, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 0
+    match f.blocks[0].insts[3] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == addr1
+            assert offset == 8
+        }
+        _ => fail MirVerifyError { func: "addr_blocked", msg: "expected multi-def load" },
+    }
+    match f.blocks[0].insts[5] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == addr2
+            assert offset == 8
+        }
+        _ => fail MirVerifyError { func: "addr_blocked", msg: "expected physical-base load" },
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt pre-ra removes dead LoadSlot but keeps used LoadSlot and Load" {
+    let f = mir_opt_t_func("dead_loadslot")
+    f.next_vreg = 2
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: -8 })
+    let dead = MReg.Virt { id: 0 }
+    let used = MReg.Virt { id: 1 }
+    let loaded = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: MWidth.B8, dst: dead, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: used, slot: 0, offset: 0 },
+        MInst.Store { width: MWidth.B8, src: used, base: x, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: loaded, base: x, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[0] is MInst.LoadSlot { .. }
+    assert f.blocks[0].insts[1] is MInst.Store { .. }
+    assert f.blocks[0].insts[2] is MInst.Load { .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt post-ra drops self-moves" {
+    let f = mir_opt_t_func("self_mov")
+    let insts: Vec<MInst> = [
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Phys { id: 0 } },
+        MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 3 },
+        MInst.Mov { dst: MReg.Phys { id: 2 }, src: MReg.Phys { id: 1 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.self_movs_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra forwards adjacent store-to-load through slots" {
+    let f = mir_opt_t_post_ra_func("store_load")
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 2 }, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 2
+    assert f.blocks[0].insts.len() == 3
+    let want_dst = MReg.Phys { id: 2 }
+    let want_src = MReg.Phys { id: 1 }
+    match f.blocks[0].insts[1] {
+        MInst.Mov { dst, src } => {
+            assert dst == want_dst
+            assert src == want_src
+        }
+        _ => fail MirVerifyError { func: "store_load", msg: "forwarded load was not rewritten to Mov" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra shares identical empty traps in a cold suffix" {
+    let f = mir_opt_t_func("same_trap")
+    let reg = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Trap { kind: 0, site: 7 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Trap { kind: 0, site: 7 }))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks.len() == 2
+    assert f.blocks[0].term is MTerm.Cbz { then_bb: 1, else_bb: 1, .. }
+    assert f.blocks[1].term is MTerm.Trap { kind: 0, site: 7 }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra preserves distinct trap sites and kinds when sinking duplicates" {
+    let f = mir_opt_t_func("distinct_traps")
+    let reg = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Trap { kind: 0, site: 7 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Cbnz { reg, then_bb: 3, else_bb: 4 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Trap { kind: 0, site: 8 }))
+    f.blocks.push(mir_opt_t_block(4, [], MTerm.Cbz { reg, then_bb: 5, else_bb: 6 }))
+    f.blocks.push(mir_opt_t_block(5, [], MTerm.Trap { kind: 0, site: 7 }))
+    f.blocks.push(mir_opt_t_block(6, [], MTerm.Trap { kind: 1, site: 7 }))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks.len() == 6
+    assert f.blocks[0].term is MTerm.Cbz { then_bb: 3, else_bb: 1, .. }
+    assert f.blocks[1].term is MTerm.Cbnz { then_bb: 4, else_bb: 2, .. }
+    assert f.blocks[2].term is MTerm.Cbz { then_bb: 3, else_bb: 5, .. }
+    assert f.blocks[3].term is MTerm.Trap { kind: 0, site: 7 }
+    assert f.blocks[4].term is MTerm.Trap { kind: 0, site: 8 }
+    assert f.blocks[5].term is MTerm.Trap { kind: 1, site: 7 }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra sinks cold trap blocks and remaps targets" {
+    let f = mir_opt_t_func("trap_sink")
+    let reg = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Trap { kind: 1, site: 4 }))
+    f.blocks.push(mir_opt_t_block(2, [MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 1 }], MTerm.Br { target: 3 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.cold_traps_sunk == 1
+    assert f.blocks.len() == 4
+    for i in 0..f.blocks.len() {
+        assert f.blocks[i].id == i.to_u32()
+    }
+    match f.blocks[0].term.clone() {
+        MTerm.Cbz { then_bb, else_bb, .. } => {
+            assert then_bb == 3
+            assert else_bb == 1
+        }
+        _ => fail MirVerifyError { func: "trap_sink", msg: "entry terminator was not remapped" },
+    }
+    match f.blocks[1].term.clone() {
+        MTerm.Br { target } => assert target == 2
+        _ => fail MirVerifyError { func: "trap_sink", msg: "non-trap terminator was not remapped" },
+    }
+    match f.blocks[3].term.clone() {
+        MTerm.Trap { .. } => ()
+        _ => fail MirVerifyError { func: "trap_sink", msg: "trap block was not sunk to the end" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mov copy coalescing turns the copy into a removable self-move" {
+    let f = mir_opt_t_func("mov_coalesce")
+    f.next_vreg = 3
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 5 },
+        MInst.Mov { dst: MReg.Virt { id: 1 }, src: MReg.Virt { id: 0 } },
+        MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 2 }, lhs: MReg.Virt { id: 1 }, imm: 1 },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 2 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.self_movs_removed == 2
+    assert f.blocks[0].insts.len() == 2
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra removes redundant consecutive extends" {
+    let f = mir_opt_t_func("redundant_extend")
+    let r0 = MReg.Phys { id: 0 }
+    let r1 = MReg.Phys { id: 1 }
+    let insts: Vec<MInst> = [
+        MInst.Unary { op: MUnaryOp.Uxtb, dst: r1, src: r0 },
+        MInst.Unary { op: MUnaryOp.Uxtb, dst: r1, src: r1 },
+        MInst.Unary { op: MUnaryOp.Uxth, dst: r1, src: r1 },
+        MInst.Unary { op: MUnaryOp.Sxtb, dst: r1, src: r1 },
+        MInst.Unary { op: MUnaryOp.Uxtb, dst: r1, src: r1 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.extend_removed == 2
+    assert f.blocks[0].insts.len() == 3
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds extends already guaranteed by load width and mask" {
+    let f = mir_opt_t_func("redundant_narrow_extend")
+    f.next_vreg = 7
+    let x = MReg.Phys { id: 0 }
+    let insts: Vec<MInst> = [
+        MInst.Load { width: MWidth.B1, dst: MReg.Virt { id: 0 }, base: x, offset: 0 },
+        MInst.Unary { op: MUnaryOp.Uxtb, dst: MReg.Virt { id: 1 }, src: MReg.Virt { id: 0 } },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 1 }, base: x, offset: 16 },
+        MInst.Load { width: MWidth.B2, dst: MReg.Virt { id: 2 }, base: x, offset: 8 },
+        MInst.Unary { op: MUnaryOp.Uxtb, dst: MReg.Virt { id: 3 }, src: MReg.Virt { id: 2 } },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 3 }, base: x, offset: 24 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: 4 }, base: x, offset: 32 },
+        MInst.AluRI { op: MAluOp.And, dst: MReg.Virt { id: 5 }, lhs: MReg.Virt { id: 4 }, imm: 0xffff },
+        MInst.Unary { op: MUnaryOp.Uxth, dst: MReg.Virt { id: 6 }, src: MReg.Virt { id: 5 } },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 6 }, base: x, offset: 40 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 2
+    assert f.blocks[0].insts.len() == 8
+    assert f.blocks[0].insts[3] is MInst.Unary { op: MUnaryOp.Uxtb, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds repeated signed extends" {
+    let f = mir_opt_t_func("redundant_signed_extend")
+    f.next_vreg = 3
+    let x = MReg.Phys { id: 0 }
+    let insts: Vec<MInst> = [
+        MInst.Load { width: MWidth.B8, dst: MReg.Virt { id: 0 }, base: x, offset: 0 },
+        MInst.Unary { op: MUnaryOp.Sxtb, dst: MReg.Virt { id: 1 }, src: MReg.Virt { id: 0 } },
+        MInst.Unary { op: MUnaryOp.Sxtb, dst: MReg.Virt { id: 2 }, src: MReg.Virt { id: 1 } },
+        MInst.Store { width: MWidth.B8, src: MReg.Virt { id: 2 }, base: x, offset: 8 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.Unary { op: MUnaryOp.Sxtb, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds MovImm 42 into CmpRI" {
+    let f = mir_opt_t_func("cmp_imm42")
+    f.next_vreg = 1
+    let x = MReg.Phys { id: 0 }
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: 42 },
+        MInst.CmpRR { lhs: x, rhs: MReg.Virt { id: 0 } },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded == 1
+    assert f.blocks[0].insts.len() == 1
+    match f.blocks[0].insts[0] {
+        MInst.CmpRI { lhs, imm } => {
+            assert lhs == x
+            assert imm == 42
+        }
+        _ => fail MirVerifyError { func: "cmp_imm42", msg: "expected CmpRI 42" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra forwards a B4 slot store to a Uxtw, not a plain mov" {
+    let f = mir_opt_t_post_ra_func("narrow_store_load")
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B4, src: MReg.Phys { id: 1 }, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B4, dst: MReg.Phys { id: 2 }, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxtw
+            assert dst == MReg.Phys { id: 2 }
+            assert src == MReg.Phys { id: 1 }
+        }
+        _ => fail MirVerifyError { func: "narrow_store_load", msg: "B4 forwarded load was not rewritten to Uxtw" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra drops redundant slot reloads across non-clobbering loads" {
+    let f = mir_opt_t_post_ra_func("dup_reload")
+    let base = MReg.Phys { id: 16 }
+    let insts: Vec<MInst> = [
+        MInst.LoadSlot { width: MWidth.B8, dst: base, slot: 0, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 9 }, base: base, offset: 24 },
+        MInst.LoadSlot { width: MWidth.B8, dst: base, slot: 0, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 10 }, base: base, offset: 16 },
+        MInst.LoadSlot { width: MWidth.B8, dst: base, slot: 0, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 11 }, base: base, offset: 8 },
+        MInst.LoadSlot { width: MWidth.B8, dst: base, slot: 0, offset: 0 },
+        MInst.Load { width: MWidth.B8, dst: MReg.Phys { id: 12 }, base: base, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 3
+    assert f.blocks[0].insts.len() == 5
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra keeps slot reloads after a store or a call" {
+    let f = mir_opt_t_post_ra_func("reload_after_store")
+    let x16 = MReg.Phys { id: 16 }
+    let x9 = MReg.Phys { id: 9 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: MWidth.B8, dst: x16, slot: 0, offset: 0 },
+        MInst.Store { width: MWidth.B8, src: x9, base: x9, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B8, dst: x16, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 0
+    assert f.blocks[0].insts.len() == 3
+    verify_mir(f, true)?
+    let g = mir_opt_t_post_ra_func("reload_after_call")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: MWidth.B8, dst: x16, slot: 0, offset: 0 },
+        MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false },
+        MInst.LoadSlot { width: MWidth.B8, dst: x16, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    let gstats = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut gstats)
+    assert gstats.store_load_forwarded == 0
+    assert g.blocks[0].insts.len() == 3
+    verify_mir(g, true)?
+}
+
+test "mir_opt post-ra forwards B1/B2/B4 slot stores with zero-extends" {
+    let f = mir_opt_t_post_ra_func("narrow_forward_all")
+    let x1 = MReg.Phys { id: 1 }
+    let x2 = MReg.Phys { id: 2 }
+    let x9 = MReg.Phys { id: 9 }
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B1, src: x1, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B1, dst: x2, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B2, src: x1, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B2, dst: x2, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B4, src: x1, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B4, dst: x2, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B1, src: x9, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B1, dst: x9, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 4
+    assert f.blocks[0].insts.len() == 8
+    match f.blocks[0].insts[1] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxtb
+            assert dst == x2
+            assert src == x1
+        }
+        _ => fail MirVerifyError { func: "narrow_forward_all", msg: "B1 forward was not a Uxtb" },
+    }
+    match f.blocks[0].insts[3] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxth
+            assert dst == x2
+            assert src == x1
+        }
+        _ => fail MirVerifyError { func: "narrow_forward_all", msg: "B2 forward was not a Uxth" },
+    }
+    match f.blocks[0].insts[5] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxtw
+            assert dst == x2
+            assert src == x1
+        }
+        _ => fail MirVerifyError { func: "narrow_forward_all", msg: "B4 forward was not a Uxtw" },
+    }
+    match f.blocks[0].insts[7] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxtb
+            assert dst == x9
+            assert src == x9
+        }
+        _ => fail MirVerifyError { func: "narrow_forward_all", msg: "same-reg B1 forward was not a Uxtb" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra drops overwritten consecutive slot stores" {
+    let f = mir_opt_t_post_ra_func("dead_store")
+    let x1 = MReg.Phys { id: 1 }
+    let x2 = MReg.Phys { id: 2 }
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B1, src: x1, slot: 0, offset: 3 },
+        MInst.StoreSlot { width: MWidth.B1, src: x2, slot: 0, offset: 3 },
+        MInst.StoreSlot { width: MWidth.B8, src: x1, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: MWidth.B8, src: x2, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 2
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is MInst.StoreSlot { width: MWidth.B1, src: MReg.Phys { id: 2 }, slot: 0, offset: 3 }
+    assert f.blocks[0].insts[1] is MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 2 }, slot: 0, offset: 0 }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra forwards B1 store into same register and elides repeat load" {
+    let f = mir_opt_t_post_ra_func("same_reg_narrow_forward")
+    let x9 = MReg.Phys { id: 9 }
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B1, src: x9, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B1, dst: x9, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: MWidth.B1, dst: x9, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.store_load_forwarded == 2
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxtb
+            assert dst == x9
+            assert src == x9
+        }
+        _ => fail MirVerifyError { func: "same_reg_narrow_forward", msg: "expected Uxtb x9, x9" },
+    }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra drops dead slot store across a preserving extend" {
+    let f = mir_opt_t_post_ra_func("dead_store_across_extend")
+    let x9 = MReg.Phys { id: 9 }
+    let insts: Vec<MInst> = [
+        MInst.StoreSlot { width: MWidth.B1, src: x9, slot: 0, offset: 0 },
+        MInst.Unary { op: MUnaryOp.Uxtb, dst: x9, src: x9 },
+        MInst.StoreSlot { width: MWidth.B1, src: x9, slot: 0, offset: 0 },
+    ]
+    f.blocks.push(mir_opt_t_block(0, insts, MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[0] {
+        MInst.Unary { op, dst, src } => {
+            assert op == MUnaryOp.Uxtb
+            assert dst == x9
+            assert src == x9
+        }
+        _ => fail MirVerifyError { func: "dead_store_across_extend", msg: "expected Uxtb x9, x9" },
+    }
+    assert f.blocks[0].insts[1] is MInst.StoreSlot { width: MWidth.B1, src: MReg.Phys { id: 9 }, slot: 0, offset: 0 }
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra folds scratch mov before dead slot store" {
+    let f = mir_opt_t_post_ra_func("fold_store_scratch")
+    let x10 = MReg.Phys { id: 10 }
+    let x16 = MReg.Phys { id: 16 }
+    let x3 = MReg.Phys { id: 3 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x16, src: x10 },
+        MInst.StoreSlot { width: MWidth.B8, src: x16, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 10 }, slot: 0, offset: 0 }
+    verify_mir(f, true)?
+
+    let g = mir_opt_t_post_ra_func("keep_store_scratch_read")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x16, src: x10 },
+        MInst.StoreSlot { width: MWidth.B8, src: x16, slot: 0, offset: 0 },
+        MInst.AluRI { op: MAluOp.Add, dst: x3, lhs: x16, imm: 1 },
+    ], MTerm.Ret))
+    let gstats = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut gstats)
+    assert g.blocks[0].insts.len() == 3
+    assert g.blocks[0].insts[0] is MInst.Mov { dst: MReg.Phys { id: 16 }, src: MReg.Phys { id: 10 } }
+    verify_mir(g, true)?
+
+    let h = mir_opt_t_post_ra_func("keep_store_scratch_term")
+    h.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: x16, src: x10 },
+        MInst.StoreSlot { width: MWidth.B8, src: x16, slot: 0, offset: 0 },
+    ], MTerm.Cbz { reg: x16, then_bb: 1, else_bb: 2 }))
+    h.blocks.push(mir_opt_t_block(1, [], MTerm.Ret))
+    h.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let hstats = MirOptStats {}
+    mir_optimize_post_ra(mut h, mut hstats)
+    assert h.blocks[0].insts.len() == 2
+    assert h.blocks[0].insts[0] is MInst.Mov { dst: MReg.Phys { id: 16 }, src: MReg.Phys { id: 10 } }
+    verify_mir(h, true)?
+}
+
+test "mir_opt post-ra folds scratch mov after dead slot load" {
+    let f = mir_opt_t_post_ra_func("fold_load_scratch")
+    let x16 = MReg.Phys { id: 16 }
+    let x26 = MReg.Phys { id: 26 }
+    let x3 = MReg.Phys { id: 3 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: MWidth.B8, dst: x16, slot: 0, offset: 0 },
+        MInst.Mov { dst: x26, src: x16 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 26 }, slot: 0, offset: 0 }
+    verify_mir(f, true)?
+
+    let g = mir_opt_t_post_ra_func("keep_load_scratch_read")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: MWidth.B8, dst: x16, slot: 0, offset: 0 },
+        MInst.Mov { dst: x26, src: x16 },
+        MInst.AluRI { op: MAluOp.Add, dst: x3, lhs: x16, imm: 1 },
+    ], MTerm.Ret))
+    let gstats = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut gstats)
+    assert g.blocks[0].insts.len() == 3
+    assert g.blocks[0].insts[0] is MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 16 }, slot: 0, offset: 0 }
+    assert g.blocks[0].insts[1] is MInst.Mov { dst: MReg.Phys { id: 26 }, src: MReg.Phys { id: 16 } }
+    verify_mir(g, true)?
+}
+
+test "mir_opt pre-ra folds large direct offset into load and deletes add" {
+    let f = mir_opt_t_func("addr_fold_large_load")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 384 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 1
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Load { width, base: b, offset, .. } => {
+            assert width == MWidth.B8
+            assert b == base
+            assert offset == 384
+        }
+        _ => fail MirVerifyError { func: "addr_fold_large_load", msg: "expected folded load" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds large direct offset into byte store" {
+    let f = mir_opt_t_func("addr_fold_large_store")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 1 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 384 },
+        MInst.Store { width: MWidth.B1, src: val, base: addr, offset: 4 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 1
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Store { width, src, base: b, offset } => {
+            assert width == MWidth.B1
+            assert src == val
+            assert b == base
+            assert offset == 388
+        }
+        _ => fail MirVerifyError { func: "addr_fold_large_store", msg: "expected folded store" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra rejects multi-def base and huge address offsets" {
+    let f = mir_opt_t_func("addr_fold_multi_base")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 384 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 0
+    match f.blocks[0].insts[3] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == addr
+            assert offset == 0
+        }
+        _ => fail MirVerifyError { func: "addr_fold_multi_base", msg: "expected unchanged load" },
+    }
+    verify_mir(f, false)?
+
+    let g = mir_opt_t_func("addr_fold_huge_imm")
+    g.next_vreg = 2
+    let gbase = MReg.Virt { id: 0 }
+    let gaddr = MReg.Virt { id: 1 }
+    let gval = MReg.Phys { id: 0 }
+    let gx = MReg.Phys { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: gbase, src: gx },
+        MInst.AluRI { op: MAluOp.Add, dst: gaddr, lhs: gbase, imm: 100000 },
+        MInst.Load { width: MWidth.B8, dst: gval, base: gaddr, offset: 0 },
+    ], MTerm.Ret))
+    let gstats = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut gstats)
+    assert gstats.addr_folded == 0
+    match g.blocks[0].insts[2] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == gaddr
+            assert offset == 0
+        }
+        _ => fail MirVerifyError { func: "addr_fold_huge_imm", msg: "expected unchanged huge-offset load" },
+    }
+    verify_mir(g, false)?
+}
+
+test "mir_opt pre-ra folds Uxtw after a B4 load and propagates the copy" {
+    let f = mir_opt_t_func("zext_load_w4")
+    f.next_vreg = 2
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Load { width: MWidth.B4, dst: a, base: x, offset: 0 },
+        MInst.Unary { op: MUnaryOp.Uxtw, dst: b, src: a },
+        MInst.Store { width: MWidth.B8, src: b, base: x, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is MInst.Load { width: MWidth.B4, .. }
+    assert f.blocks[0].insts[1] is MInst.Store { src: .Virt { id: 0 }, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds Uxtw after Ctz and keeps the Ctz" {
+    let f = mir_opt_t_func("zext_ctz")
+    f.next_vreg = 3
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: a, imm: 0x1234 },
+        MInst.Unary { op: MUnaryOp.Ctz, dst: b, src: a },
+        MInst.Unary { op: MUnaryOp.Uxtw, dst: c, src: b },
+        MInst.Store { width: MWidth.B8, src: c, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.Unary { op: MUnaryOp.Ctz, .. }
+    assert f.blocks[0].insts[2] is MInst.Store { src: .Virt { id: 1 }, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds And mask after Lsr by 32" {
+    let f = mir_opt_t_func("mask_after_lsr32")
+    f.next_vreg = 3
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: a, src: x },
+        MInst.AluRI { op: MAluOp.Lsr, dst: b, lhs: a, imm: 32 },
+        MInst.AluRI { op: MAluOp.And, dst: c, lhs: b, imm: 0xffff_ffff },
+        MInst.Store { width: MWidth.B8, src: c, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.AluRI { op: MAluOp.Lsr, imm: 32, .. }
+    assert f.blocks[0].insts[2] is MInst.Store { src: .Virt { id: 1 }, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "LSR by 64 preserves the high bits and still needs Uxtw" {
+    let f = mir_opt_t_func("wrapped_lsr")
+    f.next_vreg = 1
+    let t = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .Lsr, dst: t, lhs: .Phys { id: 0 }, imm: 64 },
+        MInst.Unary { op: .Uxtw, dst: .Phys { id: 0 }, src: t },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_opt_elim_zext(mut f, [1], mut stats)
+    assert f.blocks[0].insts[1] is .Unary { op: .Uxtw, .. }
+}
+
+test "mir_opt pre-ra keeps Uxtw after a B8 load" {
+    let f = mir_opt_t_func("keep_zext_w8")
+    f.next_vreg = 2
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Load { width: MWidth.B8, dst: a, base: x, offset: 0 },
+        MInst.Unary { op: MUnaryOp.Uxtw, dst: b, src: a },
+        MInst.Store { width: MWidth.B8, src: b, base: x, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 0
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.Unary { op: MUnaryOp.Uxtw, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt pre-ra keeps Uxtw when the source is multiply defined" {
+    let f = mir_opt_t_func("keep_zext_multi")
+    f.next_vreg = 2
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Cbz { reg: x, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(1, [MInst.MovImm { dst: a, imm: 5 }], MTerm.Br { target: 3 }))
+    f.blocks.push(mir_opt_t_block(2, [MInst.Load { width: MWidth.B8, dst: a, base: x, offset: 0 }], MTerm.Br { target: 3 }))
+    f.blocks.push(mir_opt_t_block(3, [
+        MInst.Unary { op: MUnaryOp.Uxtw, dst: b, src: a },
+        MInst.Store { width: MWidth.B8, src: b, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 0
+    assert f.blocks[3].insts[0] is MInst.Unary { op: MUnaryOp.Uxtw, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt pre-ra does not touch Sxtw on a narrow source" {
+    let f = mir_opt_t_func("keep_sxtw")
+    f.next_vreg = 2
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Load { width: MWidth.B4, dst: a, base: x, offset: 0 },
+        MInst.Unary { op: MUnaryOp.Sxtw, dst: b, src: a },
+        MInst.Store { width: MWidth.B8, src: b, base: x, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 0
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.Unary { op: MUnaryOp.Sxtw, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt pre-ra folds algebraic identity AluRI ops into copies" {
+    let f = mir_opt_t_func("identity_ops")
+    f.next_vreg = 4
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    let d = MReg.Virt { id: 3 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: a, src: x },
+        MInst.AluRI { op: MAluOp.Or, dst: b, lhs: a, imm: 0 },
+        MInst.AluRI { op: MAluOp.Lsr, dst: c, lhs: b, imm: 0 },
+        MInst.AluRI { op: MAluOp.Mul, dst: d, lhs: c, imm: 1 },
+        MInst.Store { width: MWidth.B8, src: d, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.add_zero_removed == 3
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[1] is MInst.Store { src: .Virt { id: 0 }, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt post-ra prunes unreachable empty jump trampolines" {
+    let f = mir_opt_t_func("prune_trampoline")
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Br { target: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks.len() == 2
+    assert f.blocks[0].term is MTerm.Br { target: 1 }
+    assert f.blocks[1].term is MTerm.Ret
+    verify_mir(f, true)?
+}
+
+test "mir_opt folds unscaled add plus load and store at zero offset" {
+    let f = mir_opt_t_func("unscaled_add_mem")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: x0, rhs: x1 },
+        MInst.Load { width: .B8, dst: MReg.Phys { id: 2 }, base: tmp, offset: 0 },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: x0, rhs: x1 },
+        MInst.Store { width: .B4, src: MReg.Phys { id: 2 }, base: tmp, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 2
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is .LoadIdx {
+        width: .B8, base: .Phys { id: 0 }, idx: .Phys { id: 1 }, scaled: false, ..
+    }
+    assert f.blocks[0].insts[1] is .StoreIdx {
+        width: .B4, base: .Phys { id: 0 }, idx: .Phys { id: 1 }, scaled: false, ..
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt keeps add plus memory with a nonzero offset" {
+    let f = mir_opt_t_func("nonzero_add_mem")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: x0, rhs: x1 },
+        MInst.Load { width: .B8, dst: MReg.Phys { id: 2 }, base: tmp, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 0
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is .AluRR { op: .Add, .. }
+    assert f.blocks[0].insts[1] is .Load { offset: 8, .. }
+}
+
+test "mir_opt eliminates uxtw before a 32-bit mask and 32-bit store" {
+    let f = mir_opt_t_func("narrow_uxtw")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp, src: x0 },
+        MInst.AluRI { op: .And, dst: MReg.Phys { id: 1 }, lhs: tmp, imm: 0xff000000 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts[0] is .Mov { dst: .Virt { id: 0 }, src: .Phys { id: 0 } }
+
+    let g = mir_opt_t_func("narrow_uxtw_store")
+    g.next_vreg = 1
+    let tmp2 = MReg.Virt { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp2, src: x0 },
+        MInst.Store { width: .B4, src: tmp2, base: MReg.Phys { id: 1 }, offset: 0 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut stats2)
+    assert stats2.extend_removed == 1
+    assert g.blocks[0].insts[0] is .Mov { dst: .Virt { id: 0 }, src: .Phys { id: 0 } }
+}
+
+test "mir_opt keeps uxtw before a 64-bit store or wider mask" {
+    let f = mir_opt_t_func("keep_narrow_uxtw")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp, src: x0 },
+        MInst.Store { width: .B8, src: tmp, base: MReg.Phys { id: 1 }, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 0
+    assert f.blocks[0].insts[0] is .Unary { op: .Uxtw, .. }
+
+    let g = mir_opt_t_func("keep_wide_mask_uxtw")
+    g.next_vreg = 1
+    let tmp2 = MReg.Virt { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp2, src: x0 },
+        MInst.AluRI { op: .And, dst: MReg.Phys { id: 1 }, lhs: tmp2, imm: 0x100000000 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut stats2)
+    assert stats2.extend_removed == 0
+    assert g.blocks[0].insts[0] is .Unary { op: .Uxtw, .. }
+}
+
+test "mir_opt post-ra cse removes duplicate movimm in one block" {
+    let f = mir_opt_t_func("cse_movimm")
+    let x17 = MReg.Phys { id: 17 }
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+        MInst.AluRR { op: .Add, dst: x0, lhs: x0, rhs: x1 },
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed >= 1
+    assert f.blocks[0].insts[0] is MInst.MovImm { dst: .Phys { id: 17 }, .. }
+    assert f.blocks[0].insts[2] is MInst.Nop
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra keeps movimm after a clobbering write or call" {
+    let x17 = MReg.Phys { id: 17 }
+    let x0 = MReg.Phys { id: 0 }
+    let f = mir_opt_t_func("keep_movimm_write")
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+        MInst.AluRR { op: .Add, dst: x17, lhs: x17, rhs: x0 },
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 0
+    assert f.blocks[0].insts[2] is MInst.MovImm { dst: .Phys { id: 17 }, .. }
+    verify_mir(f, true)?
+
+    let g = mir_opt_t_func("keep_movimm_call")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+        MInst.CallDirect { sym: "callee", arg_count: 0, has_ret: false },
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut stats2)
+    assert stats2.dead_insts_removed == 0
+    assert g.blocks[0].insts[2] is MInst.MovImm { dst: .Phys { id: 17 }, .. }
+    verify_mir(g, true)?
+}
+
+test "mir_opt eliminates uxtb after lsr of a 32-bit value" {
+    let x = MReg.Phys { id: 0 }
+    let f = mir_opt_t_func("narrow_lsr_load")
+    f.next_vreg = 3
+    let w = MReg.Virt { id: 0 }
+    let sh = MReg.Virt { id: 1 }
+    let b = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Load { width: .B4, dst: w, base: x, offset: 0 },
+        MInst.AluRI { op: .Lsr, dst: sh, lhs: w, imm: 24 },
+        MInst.Unary { op: .Uxtb, dst: b, src: sh },
+        MInst.Store { width: .B8, src: b, base: x, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.AluRI { op: .Lsr, imm: 24, .. }
+    verify_mir(f, false)?
+
+    let g = mir_opt_t_func("narrow_lsr_and")
+    g.next_vreg = 5
+    let m = MReg.Virt { id: 0 }
+    let sh2 = MReg.Virt { id: 1 }
+    let b2 = MReg.Virt { id: 2 }
+    let keep = MReg.Virt { id: 3 }
+    let b3 = MReg.Virt { id: 4 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .And, dst: m, lhs: x, imm: 0xffffffff },
+        MInst.AluRI { op: .Lsr, dst: sh2, lhs: m, imm: 24 },
+        MInst.Unary { op: .Uxtb, dst: b2, src: sh2 },
+        MInst.Store { width: .B8, src: b2, base: x, offset: 8 },
+        MInst.AluRI { op: .Lsr, dst: keep, lhs: m, imm: 16 },
+        MInst.Unary { op: .Uxtb, dst: b3, src: keep },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut stats2)
+    assert stats2.extend_removed == 1
+    verify_mir(g, false)?
+}
+
+test "the TLV resolver invalidates a physical base in chained adds" {
+    let t = MReg.Virt { id: 0 }
+    let block = mir_opt_t_block(0, [
+        MInst.AluRI { op: .Add, dst: t, lhs: .Phys { id: 0 }, imm: 8 },
+        MInst.TlvAddr { dst: .Phys { id: 9 }, sym: "tls_value" },
+        MInst.AluRI { op: .Add, dst: .Phys { id: 1 }, lhs: t, imm: 4 },
+    ], MTerm.Ret)
+    let stats = MirOptStats {}
+    fold_chained_add_sub(mut block, [1], mut stats)
+    assert block.insts[2] is .AluRI { op: .Add, lhs: .Virt { id: 0 }, imm: 4, .. }
+}
+
+test "mir_opt folds chained add and sub immediates" {
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    let tmp = MReg.Virt { id: 0 }
+    let f = mir_opt_t_func("chained_add_sub")
+    f.next_vreg = 1
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .Add, dst: tmp, lhs: x1, imm: 0x8010 },
+        MInst.AluRI { op: .Sub, dst: x0, lhs: tmp, imm: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded == 1
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is MInst.AluRI { op: .Add, dst: .Phys { id: 0 }, lhs: .Phys { id: 1 }, imm: 0x8008 }
+    verify_mir(f, false)?
+
+    let g = mir_opt_t_func("chained_add_cancel")
+    g.next_vreg = 1
+    let tmp2 = MReg.Virt { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .Add, dst: tmp2, lhs: x1, imm: 8 },
+        MInst.AluRI { op: .Sub, dst: x0, lhs: tmp2, imm: 8 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut stats2)
+    assert stats2.imm_folded == 1
+    assert g.blocks[0].insts.len() == 1
+    assert g.blocks[0].insts[0] is MInst.Mov { dst: .Phys { id: 0 }, src: .Phys { id: 1 } }
+    verify_mir(g, false)?
+
+    let h = mir_opt_t_func("chained_phys_clobber")
+    h.next_vreg = 1
+    let tmp3 = MReg.Virt { id: 0 }
+    h.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRI { op: .Add, dst: tmp3, lhs: x1, imm: 8 },
+        MInst.AluRI { op: .Add, dst: x1, lhs: x1, imm: 4 },
+        MInst.AluRI { op: .Sub, dst: x0, lhs: tmp3, imm: 8 },
+    ], MTerm.Ret))
+    let stats3 = MirOptStats {}
+    mir_optimize_pre_ra(mut h, mut stats3)
+    assert stats3.imm_folded == 0
+    assert h.blocks[0].insts.len() == 3
+    assert h.blocks[0].insts[2] is MInst.AluRI { op: .Sub, lhs: .Virt { id: 0 }, imm: 8, .. }
+    verify_mir(h, false)?
+}
+
+test "mir_opt folds duplicate And masks" {
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    let f = mir_opt_t_func("dup_and_mask")
+    f.next_vreg = 3
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: a, src: x },
+        MInst.AluRI { op: .And, dst: b, lhs: a, imm: 0x7fff },
+        MInst.AluRI { op: .And, dst: c, lhs: b, imm: 0x7fff },
+        MInst.Store { width: MWidth.B8, src: c, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.AluRI { op: .And, imm: 0x7fff, .. }
+    assert f.blocks[0].insts[2] is MInst.Store { src: .Virt { id: 1 }, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt folds chained And masks onto the base" {
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    let f = mir_opt_t_func("chain_and_mask")
+    f.next_vreg = 3
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: a, src: x },
+        MInst.AluRI { op: .And, dst: b, lhs: a, imm: 0xffff },
+        MInst.AluRI { op: .And, dst: c, lhs: b, imm: 0x7ff0 },
+        MInst.Store { width: MWidth.B8, src: c, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.imm_folded == 1
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[1] is MInst.AluRI { op: .And, lhs: .Virt { id: 0 }, imm: 0x7ff0, .. }
+    assert f.blocks[0].insts[2] is MInst.Store { src: .Virt { id: 2 }, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt eliminates Uxtw before Lsl feeding Uxtw" {
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    let f = mir_opt_t_func("narrow_uxtw_lsl_uxtw")
+    f.next_vreg = 3
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: a, src: x },
+        MInst.AluRI { op: .Lsl, dst: b, lhs: a, imm: 23 },
+        MInst.Unary { op: .Uxtw, dst: c, src: b },
+        MInst.Store { width: MWidth.B8, src: c, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts[0] is MInst.Mov { dst: .Virt { id: 0 }, src: .Phys { id: 0 } }
+    assert f.blocks[0].insts[1] is MInst.AluRI { op: .Lsl, lhs: .Virt { id: 0 }, imm: 23, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt keeps Uxtw before Lsl feeding a B8 store" {
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let f = mir_opt_t_func("keep_uxtw_lsl_store8")
+    f.next_vreg = 2
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: a, src: x },
+        MInst.AluRI { op: .Lsl, dst: b, lhs: a, imm: 23 },
+        MInst.Store { width: MWidth.B8, src: b, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 0
+    assert f.blocks[0].insts[0] is MInst.Unary { op: .Uxtw, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt keeps Uxtw before Lsr feeding Uxtw" {
+    let x = MReg.Phys { id: 0 }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let c = MReg.Virt { id: 2 }
+    let f = mir_opt_t_func("keep_uxtw_lsr_uxtw")
+    f.next_vreg = 3
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: a, src: x },
+        MInst.AluRI { op: .Lsr, dst: b, lhs: a, imm: 4 },
+        MInst.Unary { op: .Uxtw, dst: c, src: b },
+        MInst.Store { width: MWidth.B8, src: c, base: x, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    // First Uxtw must stay (Lsr reads upper bits); trailing Uxtw is redundant after Lsr #4 of a 32-bit value.
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts[0] is MInst.Unary { op: .Uxtw, .. }
+    verify_mir(f, false)?
+}
+
+test "mir_opt post-ra MovImm CSE clears x16/x17 across slot stores" {
+    let x16 = MReg.Phys { id: 16 }
+    let x10 = MReg.Phys { id: 10 }
+    let x26 = MReg.Phys { id: 26 }
+    let f = mir_opt_t_post_ra_func("movimm_cse_scratch_clobber")
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x16, imm: std.u64.MAX },
+        MInst.StoreSlot { width: MWidth.B8, src: x10, slot: 0, offset: 0 },
+        MInst.MovImm { dst: x16, imm: std.u64.MAX },
+        MInst.Mov { dst: x26, src: x16 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks[0].insts[2] is MInst.MovImm { dst: .Phys { id: 16 }, imm: 18446744073709551615 }
+    verify_mir(f, true)?
+}
+
+test "mir_opt lowers unsigned pow2 remainder to a mask and division to a shift" {
+    let f = mir_opt_t_func("urem_pow2")
+    f.next_vreg = 3
+    let x = MReg.Phys { id: 0 }
+    let c = MReg.Virt { id: 0 }
+    let q = MReg.Virt { id: 1 }
+    let p = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: c, imm: 8 },
+        MInst.AluRR { op: .UDiv, dst: q, lhs: x, rhs: c },
+        MInst.AluRR { op: .Mul, dst: p, lhs: q, rhs: c },
+        MInst.AluRR { op: .Sub, dst: .Phys { id: 1 }, lhs: x, rhs: p },
+        MInst.AluRR { op: .UDiv, dst: .Phys { id: 2 }, lhs: x, rhs: c },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts[0] is .AluRI { op: .And, dst: .Phys { id: 1 }, lhs: .Phys { id: 0 }, imm: 7 }
+    assert f.blocks[0].insts[1] is .AluRI { op: .Lsr, dst: .Phys { id: 2 }, lhs: .Phys { id: 0 }, imm: 3 }
+    assert f.blocks[0].insts.len() == 2
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt lowers signed pow2 division with the negative bias sequence" {
+    let f = mir_opt_t_func("sdiv_pow2")
+    f.next_vreg = 1
+    let x = MReg.Phys { id: 0 }
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: c, imm: 8 },
+        MInst.AluRR { op: .SDiv, dst: .Phys { id: 1 }, lhs: x, rhs: c },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 4
+    assert f.blocks[0].insts[0] is .AluRI { op: .Asr, lhs: .Phys { id: 0 }, imm: 63, .. }
+    assert f.blocks[0].insts[1] is .AluRI { op: .And, imm: 7, .. }
+    assert f.blocks[0].insts[3] is .AluRI { op: .Asr, dst: .Phys { id: 1 }, imm: 3, .. }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt lowers signed division by a negative power of two" {
+    let f = mir_opt_t_func("sdiv_neg_pow2")
+    f.next_vreg = 1
+    let x = MReg.Phys { id: 0 }
+    let c = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: c, imm: 18446744073709551608 },
+        MInst.AluRR { op: .SDiv, dst: .Phys { id: 1 }, lhs: x, rhs: c },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert f.blocks[0].insts.len() == 5
+    assert f.blocks[0].insts[4] is .Unary { op: .Neg, dst: .Phys { id: 1 }, src: .Phys { id: 1 } }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt removes signed division from a power-of-two remainder" {
+    let f = mir_opt_t_func("srem_pow2")
+    f.next_vreg = 3
+    let x = MReg.Phys { id: 0 }
+    let c = MReg.Virt { id: 0 }
+    let q = MReg.Virt { id: 1 }
+    let p = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: c, imm: 8 },
+        MInst.AluRR { op: .SDiv, dst: q, lhs: x, rhs: c },
+        MInst.AluRR { op: .Mul, dst: p, lhs: q, rhs: c },
+        MInst.AluRR { op: .Sub, dst: .Phys { id: 1 }, lhs: x, rhs: p },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    let has_sdiv = false
+    let has_msub = false
+    for inst in f.blocks[0].insts {
+        if inst is .AluRR { op: .SDiv, .. } { has_sdiv = true }
+        if inst is .MSub { dst: .Phys { id: 1 }, .. } { has_msub = true }
+    }
+    assert !has_sdiv
+    assert has_msub
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt groups slot accesses across pure instructions post-ra" {
+    let f = mir_opt_t_post_ra_func("group_pairs")
+    f.slots[0].size = 16
+    f.slots[0].offset = -16
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    let x2 = MReg.Phys { id: 2 }
+    let x3 = MReg.Phys { id: 3 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: .B8, dst: x0, slot: 0, offset: 0 },
+        MInst.AluRI { op: .Add, dst: x2, lhs: x3, imm: 5 },
+        MInst.LoadSlot { width: .B8, dst: x1, slot: 0, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.mem_pairs_grouped == 1
+    assert f.blocks[0].insts[0] is .AluRI { op: .Add, dst: .Phys { id: 2 }, .. }
+    assert f.blocks[0].insts[1] is .LoadSlot { dst: .Phys { id: 0 }, offset: 0, .. }
+    assert f.blocks[0].insts[2] is .LoadSlot { dst: .Phys { id: 1 }, offset: 8, .. }
+    verify_mir(f, true)?
+}
+
+test "mir_opt does not group slot accesses across a destination conflict" {
+    let f = mir_opt_t_post_ra_func("group_blocked")
+    f.slots[0].size = 16
+    f.slots[0].offset = -16
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.LoadSlot { width: .B8, dst: x0, slot: 0, offset: 0 },
+        MInst.AluRI { op: .Add, dst: x0, lhs: x1, imm: 5 },
+        MInst.LoadSlot { width: .B8, dst: x1, slot: 0, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.mem_pairs_grouped == 0
+    assert f.blocks[0].insts[1] is .AluRI { op: .Add, dst: .Phys { id: 0 }, .. }
+    verify_mir(f, true)?
+}
+
+test "mir_opt hoists a large loop MovImm into the unique preheader" {
+    let f = mir_opt_t_func("hoist_magic")
+    f.next_vreg = 1
+    let magic = MReg.Virt { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.MovImm { dst: magic, imm: 0x2492_4924_9249_2493u64 },
+        MInst.AluRR { op: .Mul, dst: .Phys { id: 0 }, lhs: .Phys { id: 1 }, rhs: magic },
+    ], MTerm.Cbz { reg: .Phys { id: 2 }, then_bb: 3, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [
+        MInst.AluRI { op: .Sub, dst: .Phys { id: 2 }, lhs: .Phys { id: 2 }, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.loop_imms_hoisted == 1
+    assert f.blocks[0].insts.len() == 1
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Virt { id: 0 }, imm: 0x2492_4924_9249_2493u64 }
+    assert f.blocks[1].insts.len() == 1
+    assert f.blocks[1].insts[0] is .AluRR { op: .Mul, .. }
+}
+
+test "mir_opt keeps small and multiply-defined loop MovImms in place" {
+    let f = mir_opt_t_func("hoist_small")
+    f.next_vreg = 2
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [
+        MInst.MovImm { dst: .Virt { id: 0 }, imm: 42 },
+        MInst.MovImm { dst: .Virt { id: 1 }, imm: 0xAAAA_AAAA_AAAA_AAABu64 },
+        MInst.MovImm { dst: .Virt { id: 1 }, imm: 0xAAAA_AAAA_AAAA_AAABu64 },
+        MInst.AluRR { op: .Mul, dst: .Phys { id: 0 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+    ], MTerm.Cbz { reg: .Phys { id: 2 }, then_bb: 3, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [
+        MInst.AluRI { op: .Sub, dst: .Phys { id: 2 }, lhs: .Phys { id: 2 }, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.loop_imms_hoisted == 0
+    assert f.blocks[0].insts.len() == 0
+}
+
+test "mir_opt hoists at most six large loop MovImms per loop" {
+    let f = mir_opt_t_func("hoist_cap")
+    f.next_vreg = 7
+    let insts: Vec<MInst> = []
+    let i = 0u32
+    while i < 7 {
+        insts.push(MInst.MovImm { dst: .Virt { id: i }, imm: 0x2492_4924_9249_2493u64 + i.to_u64() })
+        insts.push(MInst.AluRR { op: .Mul, dst: .Phys { id: 0 }, lhs: .Virt { id: i }, rhs: .Phys { id: 1 } })
+        i += 1
+    }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, insts, MTerm.Cbz { reg: .Phys { id: 2 }, then_bb: 3, else_bb: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [
+        MInst.AluRI { op: .Sub, dst: .Phys { id: 2 }, lhs: .Phys { id: 2 }, imm: 1 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.loop_imms_hoisted == 6
+    assert f.blocks[0].insts.len() == 6
+    assert f.blocks[1].insts.len() == 8
+}
+
+test "mir_opt folds a Bool CmpRI zero plus 1 0 CSel into a move" {
+    let f = mir_opt_t_func("bool_chain_mov")
+    f.next_vreg = 3
+    let b = MReg.Virt { id: 0 }
+    let one = MReg.Virt { id: 1 }
+    let zero = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.CSet { dst: b, cond: .Lo },
+        MInst.MovImm { dst: one, imm: 1 },
+        MInst.MovImm { dst: zero, imm: 0 },
+        MInst.CmpRI { lhs: b, imm: 0 },
+        MInst.CSel { dst: .Phys { id: 3 }, cond: .Ne, lhs: one, rhs: zero },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.bool_chains_folded == 1
+    assert f.blocks[0].insts[4] is .Nop
+    assert f.blocks[0].insts[5] is .Mov { dst: .Phys { id: 3 }, src: .Virt { id: 0 } }
+}
+
+test "mir_opt folds Bool CSels to And and inverted Bool CSels to Xor" {
+    let g = mir_opt_t_func("bool_chain_and")
+    g.next_vreg = 3
+    let b1 = MReg.Virt { id: 0 }
+    let b2 = MReg.Virt { id: 1 }
+    let zero = MReg.Virt { id: 2 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.CSet { dst: b1, cond: .Lo },
+        MInst.CmpRR { lhs: .Phys { id: 0 }, rhs: .Phys { id: 2 } },
+        MInst.CSet { dst: b2, cond: .Ge },
+        MInst.MovImm { dst: zero, imm: 0 },
+        MInst.CmpRI { lhs: b1, imm: 0 },
+        MInst.CSel { dst: .Phys { id: 3 }, cond: .Ne, lhs: b2, rhs: zero },
+    ], MTerm.Ret))
+    let gstats = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut gstats)
+    assert gstats.bool_chains_folded == 1
+    assert g.blocks[0].insts[6] is .AluRR { op: .And, dst: .Phys { id: 3 }, lhs: .Virt { id: 1 }, rhs: .Virt { id: 0 } }
+    let h = mir_opt_t_func("bool_chain_xor")
+    h.next_vreg = 3
+    let hb = MReg.Virt { id: 0 }
+    let hone = MReg.Virt { id: 1 }
+    let hzero = MReg.Virt { id: 2 }
+    h.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.CSet { dst: hb, cond: .Lo },
+        MInst.MovImm { dst: hone, imm: 1 },
+        MInst.MovImm { dst: hzero, imm: 0 },
+        MInst.CmpRI { lhs: hb, imm: 0 },
+        MInst.CSel { dst: .Phys { id: 3 }, cond: .Eq, lhs: hone, rhs: hzero },
+    ], MTerm.Ret))
+    let hstats = MirOptStats {}
+    mir_optimize_pre_ra(mut h, mut hstats)
+    assert hstats.bool_chains_folded == 1
+    assert h.blocks[0].insts[5] is .AluRR { op: .Xor, dst: .Phys { id: 3 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } }
+}
+
+test "mir_opt keeps a Bool chain when flags stay live after the select" {
+    let f = mir_opt_t_func("bool_chain_live_flags")
+    f.next_vreg = 3
+    let b = MReg.Virt { id: 0 }
+    let one = MReg.Virt { id: 1 }
+    let zero = MReg.Virt { id: 2 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.CmpRR { lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.CSet { dst: b, cond: .Lo },
+        MInst.MovImm { dst: one, imm: 1 },
+        MInst.MovImm { dst: zero, imm: 0 },
+        MInst.CmpRI { lhs: b, imm: 0 },
+        MInst.CSel { dst: .Phys { id: 3 }, cond: .Ne, lhs: one, rhs: zero },
+        MInst.CSel { dst: .Phys { id: 4 }, cond: .Eq, lhs: .Phys { id: 5 }, rhs: .Phys { id: 6 } },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.bool_chains_folded == 0
+    assert f.blocks[0].insts[5] is .CSel { cond: .Ne, .. }
+}

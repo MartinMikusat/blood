@@ -1,0 +1,870 @@
+namespace blood.mseries
+
+priv fn lmir_test_inst(dst: u32, ty: SsaTy, op: SsaOp) -> SsaInst {
+    SsaInst { dst: Option.Some(SsaVal { id: dst }), ty: ty, op: op.clone(), facts: SsaFacts {} }
+}
+
+priv fn lmir_alloc_checked(f: SsaFunc) -> MirFunc fails { SsaVerifyError, MirVerifyError } {
+    let m = ssa_lower_to_mir(f)?
+    mir_regalloc_linear(mut m)
+    verify_mir(m, true)?
+    m
+}
+
+/// Entry shape for optimizer tests: constants feed a foldable add, a copy of it, a dead
+/// product, and a dead copy of that product; the copy is what gets returned.
+priv fn lmir_test_opt_func() -> SsaFunc {
+    let a = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.I64 }
+    let b = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.I64 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            lmir_test_inst(2, SsaTy.I64, SsaOp.ConstInt { val: 3 }),
+            lmir_test_inst(3, SsaTy.I64, SsaOp.ConstInt { val: 4 }),
+            lmir_test_inst(4, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 2 }, rhs: SsaVal { id: 3 } }),
+            lmir_test_inst(5, SsaTy.I64, SsaOp.Copy { src: SsaVal { id: 4 } }),
+            lmir_test_inst(6, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 5 }, rhs: SsaVal { id: 3 } }),
+            lmir_test_inst(7, SsaTy.I64, SsaOp.Copy { src: SsaVal { id: 6 } }),
+            lmir_test_inst(8, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 5 }, rhs: b.val })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 8 }) }
+    }
+    SsaFunc {
+        name: "opt_target",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [a, b],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry],
+        next_val: 9
+    }
+}
+
+/// Loop over `1..=10` with block parameters. The back edge swaps its two arguments
+/// (`acc`, `i`), so the parallel copies genuinely cycle and need a temp register.
+priv fn lmir_test_loop_func() -> SsaFunc {
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            lmir_test_inst(0, SsaTy.I64, SsaOp.ConstInt { val: 0 }),
+            lmir_test_inst(1, SsaTy.I64, SsaOp.ConstInt { val: 1 }),
+            lmir_test_inst(2, SsaTy.I64, SsaOp.ConstInt { val: 10 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 0 }, SsaVal { id: 0 }] }
+    }
+    let i_param = SsaBlockParam { val: SsaVal { id: 3 }, ty: SsaTy.I64 }
+    let acc_param = SsaBlockParam { val: SsaVal { id: 4 }, ty: SsaTy.I64 }
+    let loop_block = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [i_param, acc_param],
+        insts: [
+            lmir_test_inst(5, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 3 }, rhs: SsaVal { id: 1 } }),
+            lmir_test_inst(6, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 4 }, rhs: SsaVal { id: 5 } }),
+            lmir_test_inst(7, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LeU, lhs: SsaVal { id: 5 }, rhs: SsaVal { id: 2 } })
+        ],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 7 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [SsaVal { id: 4 }, SsaVal { id: 3 }],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [SsaVal { id: 6 }],
+            cold_else: false
+        }
+    }
+    let res_param = SsaBlockParam { val: SsaVal { id: 8 }, ty: SsaTy.I64 }
+    let exit_block = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [res_param],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 8 }) }
+    }
+    SsaFunc {
+        name: "loop_sum",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry, loop_block, exit_block],
+        next_val: 9
+    }
+}
+
+/// Float arithmetic (`FAdd`, `FRound`, `FptosiSat`) plus a mixed int/float call.
+priv fn lmir_test_call_float_func() -> SsaFunc {
+    let x = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.F64 }
+    let n = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.I64 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            lmir_test_inst(2, SsaTy.F64, SsaOp.ConstFloat { bits: 0x4000_0000_0000_0000 }),
+            lmir_test_inst(3, SsaTy.F64, SsaOp.Bin { op: SsaBinOp.FAdd, lhs: SsaVal { id: 0 }, rhs: SsaVal { id: 2 } }),
+            lmir_test_inst(4, SsaTy.F64, SsaOp.Un { op: SsaUnOp.FRound, src: SsaVal { id: 3 } }),
+            lmir_test_inst(5, SsaTy.I64, SsaOp.Call { sym: "callee", args: [SsaVal { id: 1 }, SsaVal { id: 0 }], is_c_abi: false }),
+            lmir_test_inst(6, SsaTy.I64, SsaOp.Cast { op: SsaCastOp.FptosiSat, src: SsaVal { id: 4 } }),
+            lmir_test_inst(7, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 6 }, rhs: SsaVal { id: 5 } })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 7 }) }
+    }
+    SsaFunc {
+        name: "call_float",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [x, n],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry],
+        next_val: 8
+    }
+}
+
+/// Two-case `Switch` plus a `Select` computed in the entry block.
+priv fn lmir_test_switch_func() -> SsaFunc {
+    let discr = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.I64 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            lmir_test_inst(1, SsaTy.I64, SsaOp.ConstInt { val: 10 }),
+            lmir_test_inst(2, SsaTy.I64, SsaOp.ConstInt { val: 20 }),
+            lmir_test_inst(3, SsaTy.I64, SsaOp.Select { cond: SsaVal { id: 0 }, then_v: SsaVal { id: 1 }, else_v: SsaVal { id: 2 } })
+        ],
+        term: SsaTerm.Switch {
+            discr: SsaVal { id: 0 },
+            cases: [(1, SsaBlockId { id: 1 }), (2, SsaBlockId { id: 2 })],
+            default_bb: SsaBlockId { id: 3 }
+        }
+    }
+    let case_one = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    let case_two = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [lmir_test_inst(4, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 3 }, rhs: SsaVal { id: 3 } })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 4 }) }
+    }
+    let default_block = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 2 }) }
+    }
+    SsaFunc {
+        name: "switch_select",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [discr],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry, case_one, case_two, default_block],
+        next_val: 5
+    }
+}
+
+test "ssa_optimize folds constants, propagates copies, and eliminates dead code" {
+    let f = lmir_test_opt_func()
+    let stats = SsaOptStats {}
+    ssa_optimize(mut f, true, mut stats)
+    assert stats.const_folded > 0
+    assert stats.copy_propagated > 0
+    assert stats.dce_removed > 0
+    verify_ssa_func(f, false)?
+}
+
+test "ssa_optimize without the flag only lowers semantic ops" {
+    let f = lmir_test_opt_func()
+    let stats = SsaOptStats {}
+    ssa_optimize(mut f, false, mut stats)
+    assert stats.const_folded == 0
+    assert stats.copy_propagated == 0
+    assert stats.dce_removed == 0
+    verify_ssa_func(f, false)?
+}
+
+test "loop with block parameters lowers, allocates, and verifies" {
+    let m = lmir_alloc_checked(lmir_test_loop_func())?
+    assert m.blocks.len() >= 3
+}
+
+test "rotated loop copies next values before branching directly back to itself" {
+    let f = lmir_test_loop_func()
+    f.name = "user_entry"
+    f.blocks[1].term = SsaTerm.Branch {
+        cond: SsaVal { id: 7 }, then_bb: SsaBlockId { id: 1 },
+        then_args: [SsaVal { id: 5 }, SsaVal { id: 6 }],
+        else_bb: SsaBlockId { id: 2 }, else_args: [SsaVal { id: 6 }], cold_else: false,
+    }
+    let m = ssa_lower_to_mir(f)?
+    assert m.blocks.len() == 4
+    assert m.blocks[1].term is .BrCond { cond: .Ne, then_bb: 1, else_bb: 2 }
+    let n = m.blocks[1].insts.len()
+    assert m.blocks[1].insts[n - 1] is .CmpRI { lhs: .Virt { id: 7 }, imm: 0 }
+    assert m.blocks[2].term is .Br { target: 3 }
+    if apple_silicon() {
+        let entry = lmir_alloc_checked(f)?
+        let out = run_native_funcs([entry])?
+        // The inclusive back-edge test takes one final iteration with i = 10.
+        assert out.status is std.sys.Exit.Code { code: 66 }
+    }
+}
+
+test "self-loop retains edge copies when the exit reads an old parameter" {
+    for direct in [false, true] {
+        let f = lmir_test_loop_func()
+        if direct {
+            f.blocks[2].term = SsaTerm.Return { val: .Some(SsaVal { id: 4 }) }
+        } else {
+            f.blocks[1].term = SsaTerm.Branch {
+                cond: SsaVal { id: 7 }, then_bb: SsaBlockId { id: 1 },
+                then_args: [SsaVal { id: 5 }, SsaVal { id: 6 }],
+                else_bb: SsaBlockId { id: 2 }, else_args: [SsaVal { id: 4 }], cold_else: false,
+            }
+        }
+        let m = ssa_lower_to_mir(f)?
+        assert m.blocks[1].term is .BrCond { then_bb: 2, .. }
+        assert m.blocks[2].term is .Br { target: 1 }
+    }
+}
+
+/// Bottom-tested multi-block loop: entry -> header (b1) -> latch (b2), where
+/// the latch branches back to the header (`then_idx < cur`) or out to b3.
+priv fn lmir_test_multiblock_loop_func() -> SsaFunc {
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            lmir_test_inst(0, SsaTy.I64, SsaOp.ConstInt { val: 0 }),
+            lmir_test_inst(1, SsaTy.I64, SsaOp.ConstInt { val: 1 }),
+            lmir_test_inst(2, SsaTy.I64, SsaOp.ConstInt { val: 10 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 0 }, SsaVal { id: 0 }] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [
+            SsaBlockParam { val: SsaVal { id: 3 }, ty: SsaTy.I64 },
+            SsaBlockParam { val: SsaVal { id: 4 }, ty: SsaTy.I64 }
+        ],
+        insts: [
+            lmir_test_inst(5, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 3 }, rhs: SsaVal { id: 1 } })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 2 }, args: [] }
+    }
+    let latch = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            lmir_test_inst(6, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 4 }, rhs: SsaVal { id: 5 } }),
+            lmir_test_inst(7, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LeU, lhs: SsaVal { id: 5 }, rhs: SsaVal { id: 2 } })
+        ],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 7 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [SsaVal { id: 5 }, SsaVal { id: 6 }],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [SsaVal { id: 6 }],
+            cold_else: false
+        }
+    }
+    let exit_block = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [SsaBlockParam { val: SsaVal { id: 8 }, ty: SsaTy.I64 }],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 8 }) }
+    }
+    SsaFunc {
+        name: "multiblock_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.I64,
+        slots: [],
+        blocks: [entry, header, latch, exit_block],
+        next_val: 9
+    }
+}
+
+test "multi-block loop inlines back-edge copies without a trampoline" {
+    let f = lmir_test_multiblock_loop_func()
+    let m = ssa_lower_to_mir(f)?
+    // 4 original blocks plus only the exit-edge trampoline: the back-edge
+    // copies run in the latch (b2) before its compare-and-branch.
+    assert m.blocks.len() == 5
+    assert m.blocks[2].term is .BrCond { cond: .Ne, then_bb: 1, else_bb: 3 }
+    let allocated = lmir_alloc_checked(f)?
+    assert allocated.blocks.len() == 5
+}
+
+test "multi-block loop keeps trampoline when exit path reads a header parameter" {
+    let f = lmir_test_multiblock_loop_func()
+    // Route the exit through b4, which reads the old header parameter
+    // `acc` (id 4) that inlined copies in the latch would overwrite.
+    f.blocks[3].term = SsaTerm.Jump { target: SsaBlockId { id: 4 }, args: [] }
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 4 },
+        params: [],
+        insts: [
+            lmir_test_inst(9, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 8 }, rhs: SsaVal { id: 4 } })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 9 }) }
+    })
+    f.next_val = 10
+    let m = ssa_lower_to_mir(f)?
+    // 5 original blocks plus both edge trampolines.
+    assert m.blocks.len() == 7
+    assert m.blocks[2].term is .BrCond { cond: .Ne, then_bb: 3, else_bb: 4 }
+}
+
+test "call plus float arithmetic lowers, allocates, and verifies" {
+    let m = lmir_alloc_checked(lmir_test_call_float_func())?
+    assert m.has_calls
+}
+
+test "switch and select lower, allocate, and verify" {
+    let m = lmir_alloc_checked(lmir_test_switch_func())?
+    assert m.blocks.len() >= 5
+}
+
+priv fn returning_i64(name: str, move params: Vec<SsaBlockParam>, move insts: Vec<SsaInst>, result: u32) -> SsaFunc {
+    SsaFunc {
+        name: name.clone(), abi: SsaAbi.Private, exported: false, is_pure: false,
+        params: params, ret_ty: SsaTy.I64, slots: [], next_val: result + 1,
+        blocks: [SsaBlock {
+            id: SsaBlockId { id: 0 }, params: [], insts: insts,
+            term: SsaTerm.Return { val: .Some(SsaVal { id: result }) },
+        }],
+    }
+}
+
+priv fn lower_test_memcpy(n: u64) -> MirFunc fails { SsaVerifyError } {
+    let dst = SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr }
+    let src = SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.Ptr }
+    let len = lmir_test_inst(2, SsaTy.I64, SsaOp.ConstInt { val: n })
+    let copy = SsaInst {
+        dst: Option.None, ty: SsaTy.Unit, facts: SsaFacts {},
+        op: SsaOp.Memcpy { dst: dst.val, src: src.val, len: SsaVal { id: 2 } }
+    }
+    let f = returning_i64("copy_bytes", [dst, src], [len, copy], 2)
+    ssa_lower_to_mir(f)?
+}
+
+priv fn matches_inline_memcpy(m: MirFunc, vectors: u64, expected: Vec<(MWidth, i64)>) -> bool {
+    if m.has_calls { return false }
+    let pairs: u64 = 0
+    let vector: Option<MFReg> = .None
+    let i: u64 = 0
+    let pending: Option<MReg> = Option.None
+    for inst in m.blocks[0].insts {
+        match inst {
+            MInst.CallDirect { .. } => return false
+            MInst.VLoad { dst, base, offset } => {
+                if vector is .Some || pairs >= vectors || offset != (pairs * 16).to_i64() { return false }
+                if base != (MReg.Virt { id: 1 }) || dst is .Phys { .. } { return false }
+                vector = .Some(dst)
+            }
+            MInst.VStore { src, base, offset } => {
+                let .Some(tmp) = vector else { return false }
+                if src != tmp || base != (MReg.Virt { id: 0 }) || offset != (pairs * 16).to_i64() { return false }
+                vector = .None
+                pairs += 1
+            }
+            MInst.Load { width, dst, base, offset } => {
+                if pairs != vectors { return false }
+                if pending is Option.Some(_) { return false }
+                if i >= expected.len() || base != (MReg.Virt { id: 1 }) { return false }
+                if width != expected[i].0 || offset != expected[i].1 { return false }
+                pending = Option.Some(dst)
+            }
+            MInst.Store { width, src, base, offset } => {
+                if pending is Option.Some(tmp) {
+                    if src != tmp || base != (MReg.Virt { id: 0 }) { return false }
+                    if width != expected[i].0 || offset != expected[i].1 { return false }
+                    pending = Option.None
+                    i += 1
+                } else { return false }
+            }
+            _ => ()
+        }
+    }
+    if pending is Option.Some(_) { return false }
+    pairs == vectors && i == expected.len()
+}
+
+test "24-byte memcpy uses a vector pair and a word tail" {
+    let m = lower_test_memcpy(24)?
+    assert matches_inline_memcpy(m, 1, [(MWidth.B8, 16)])
+}
+
+test "96-byte memcpy uses six vector pairs" {
+    let m = lower_test_memcpy(96)?
+    assert matches_inline_memcpy(m, 6, [])
+}
+
+test "128-byte memcpy still fits inline" {
+    let m = lower_test_memcpy(128)?
+    assert matches_inline_memcpy(m, 8, [])
+}
+
+test "13-byte memcpy copies the exact tail without a call" {
+    let m = lower_test_memcpy(13)?
+    assert matches_inline_memcpy(m, 0, [(MWidth.B8, 0), (MWidth.B4, 8), (MWidth.B1, 12)])
+}
+
+test "zero-byte memcpy emits no memory accesses or calls" {
+    let m = lower_test_memcpy(0)?
+    assert matches_inline_memcpy(m, 0, [])
+}
+
+test "129-byte memcpy keeps the library call" {
+    let m = lower_test_memcpy(129)?
+    assert m.has_calls
+    let calls: u64 = 0
+    for inst in m.blocks[0].insts {
+        if inst is MInst.CallDirect { sym, .. } {
+            assert sym == "memcpy"
+            calls += 1
+        }
+    }
+    assert calls == 1
+}
+
+test "float and vector returns move directly to V0 without integer transfers" {
+    for ty in [SsaTy.F32, SsaTy.F64, SsaTy.Vec128 { lane: .F64 }] {
+        let param = SsaBlockParam { val: SsaVal { id: 0 }, ty }
+        let f = returning_i64("identity", [param], [], 0)
+        f.ret_ty = ty
+        let m = ssa_lower_to_mir(f)?
+        assert m.blocks[0].insts.len() == 2
+        for inst in m.blocks[0].insts {
+            assert !(inst is .FMovToGpr)
+            assert !(inst is .FMovFromGpr)
+        }
+        if ssa_ty_is_vec(ty) {
+            assert m.blocks[0].insts[1] is .VMov { dst: .Phys { id: 0 }, src: .Virt { id: 0 } }
+        } else if m.blocks[0].insts[1] is .FUnary { op: .FMov, dst, src, is_f32 } {
+            assert dst == (MFReg.Phys { id: 0 })
+            assert src == (MFReg.Virt { id: 0 })
+            assert is_f32 == (ty == SsaTy.F32)
+        } else { assert false }
+    }
+}
+
+test "float call results move directly from V0 at the declared precision" {
+    for ty in [SsaTy.F32, SsaTy.F64] {
+        let insts: Vec<MInst> = []
+        lmir_take_call_result(mut insts, .Some(SsaVal { id: 7 }), ty)
+        assert insts.len() == 1
+        if insts[0] is MInst.FUnary { op: .FMov, dst, src, is_f32 } {
+            assert dst == (MFReg.Virt { id: 7 })
+            assert src == (MFReg.Phys { id: 0 })
+            assert is_f32 == (ty == SsaTy.F32)
+        } else { assert false }
+    }
+}
+
+priv fn ten_argument_call() -> (SsaFunc, SsaFunc) {
+    let params: Vec<SsaBlockParam> = []
+    let args: Vec<SsaVal> = []
+    let caller: Vec<SsaInst> = []
+    let callee: Vec<SsaInst> = []
+    let sum = SsaVal { id: 0 }
+    let i: u32 = 0
+    while i < 10 {
+        let arg = SsaVal { id: i }
+        args.push(arg)
+        params.push(SsaBlockParam { val: arg, ty: SsaTy.I64 })
+        caller.push(lmir_test_inst(i, SsaTy.I64, SsaOp.ConstInt { val: i.to_u64() }))
+        if i > 0 {
+            callee.push(lmir_test_inst(9 + i, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sum, rhs: arg }))
+            sum = SsaVal { id: 9 + i }
+        }
+        i += 1
+    }
+    caller.push(lmir_test_inst(10, SsaTy.I64, SsaOp.Call { sym: "sum_ten", args: args, is_c_abi: false }))
+    (returning_i64("user_entry", [], move caller, 10), returning_i64("sum_ten", move params, move callee, sum.id))
+}
+
+test "ten integer arguments use two slots above the caller SP and callee frame record" {
+    let (caller, callee) = ten_argument_call()
+    let entry = ssa_lower_to_mir(caller)?
+    let sum = ssa_lower_to_mir(callee)?
+    assert entry.outgoing_arg_bytes == 16
+    assert sum.has_stack_params
+    let stores: Vec<i64> = []
+    let loads: Vec<i64> = []
+    for inst in entry.blocks[0].insts {
+        if inst is MInst.Store { width, base, offset, .. } {
+            assert width == MWidth.B8 && base == MReg.Phys { id: 31 }
+            stores.push(offset)
+        }
+    }
+    for inst in sum.blocks[0].insts {
+        if inst is MInst.Load { width, base, offset, .. } {
+            assert width == MWidth.B8 && base == MReg.Phys { id: 29 }
+            loads.push(offset)
+        }
+    }
+    assert stores.len() == 2 && stores[0] == 0 && stores[1] == 8
+    assert loads.len() == 2 && loads[0] == 16 && loads[1] == 24
+}
+
+test "integer and float overflow arguments share slots in parameter order" {
+    let params: Vec<SsaBlockParam> = []
+    let args: Vec<SsaVal> = []
+    let i: u32 = 0
+    while i < 19 {
+        let val = SsaVal { id: i }
+        let ty = if i % 2 == 0 { SsaTy.F32 } else { SsaTy.I64 }
+        params.push(SsaBlockParam { val: val, ty: ty })
+        args.push(val)
+        i += 1
+    }
+    let call = lmir_test_inst(19, SsaTy.I64, SsaOp.Call { sym: "mixed", args: args, is_c_abi: false })
+    let f = returning_i64("forward", move params, [call], 19)
+    let m = ssa_lower_to_mir(f)?
+    assert m.outgoing_arg_bytes == 32
+    let offsets: Vec<i64> = []
+    for inst in m.blocks[0].insts {
+        match inst {
+            .FLoad { offset, is_f32: true, .. } | .FStore { offset, is_f32: true, .. } => offsets.push(offset)
+            .Load { offset, .. } | .Store { offset, .. } => offsets.push(offset)
+            _ => ()
+        }
+    }
+    assert offsets.len() == 6
+    assert offsets[0] == 16 && offsets[1] == 24 && offsets[2] == 32
+    assert offsets[3] == 0 && offsets[4] == 8 && offsets[5] == 16
+}
+
+/// Stack stores emitted by a call with ten `U32` arguments, plus the outgoing area size.
+priv fn ten_u32_stack_stores(is_c_abi: bool, variadic_from: u32) -> (Vec<(MWidth, i64)>, u64) fails { SsaVerifyError } {
+    let args: Vec<SsaVal> = []
+    let insts: Vec<SsaInst> = []
+    let next: u32 = 0
+    while next < 10 {
+        args.push(ssa_const_int(mut insts, mut next, .U32, 7))
+    }
+    let call = lmir_test_inst(10, .I64, SsaOp.Call { sym: "c_ten", args: args, is_c_abi: is_c_abi })
+    call.facts.variadic_from = variadic_from
+    insts.push(move call)
+    let m = ssa_lower_to_mir(returning_i64("caller", [], move insts, 10))?
+    let stores: Vec<(MWidth, i64)> = []
+    for inst in m.blocks[0].insts {
+        if inst is MInst.Store { width, base: .Phys { id: 31 }, offset, .. } { stores.push((width, offset)) }
+    }
+    (stores, m.outgoing_arg_bytes)
+}
+
+test "fixed C stack arguments pack while variadic and private arguments use 8-byte slots" {
+    // (is_c_abi, variadic_from, first width, second width, second offset)
+    let cases: Vec<(bool, u32, MWidth, MWidth, i64)> = [
+        (true, 0, .B4, .B4, 4),
+        (true, 10, .B4, .B8, 8),
+        (true, 9, .B8, .B8, 8),
+        (false, 0, .B8, .B8, 8),
+    ]
+    for item in cases {
+        let (is_c_abi, variadic_from, first, second, second_offset) = item
+        let (stores, bytes) = ten_u32_stack_stores(is_c_abi, variadic_from)?
+        assert bytes == 16
+        assert stores.len() == 2
+        let (w0, off0) = stores[0]
+        let (w1, off1) = stores[1]
+        assert w0 == first && off0 == 0
+        assert w1 == second && off1 == second_offset
+    }
+}
+
+test "C ABI entry loads packed stack parameters" {
+    let params: Vec<SsaBlockParam> = []
+    let i: u32 = 0
+    while i < 11 {
+        params.push(SsaBlockParam { val: SsaVal { id: i }, ty: if i == 8 { SsaTy.Bool } else { SsaTy.U32 } })
+        i += 1
+    }
+    let f = returning_i64("exported_eleven", move params, [], 10)
+    f.ret_ty = .U32
+    f.abi = SsaAbi.CAbi
+    let m = ssa_lower_to_mir(f)?
+    assert m.has_stack_params
+    let ops = m.blocks[0].insts.clone()
+    assert ops[8] is .Load { width: .B1, base: .Phys { id: 29 }, offset: 16, .. }
+    assert ops[9] is .Load { width: .B4, base: .Phys { id: 29 }, offset: 20, .. }
+    assert ops[10] is .Load { width: .B4, base: .Phys { id: 29 }, offset: 24, .. }
+}
+
+test "saturating float casts clamp to the narrow integer range" {
+    // (type, cast, f64 bits, low byte of the result)
+    let cases: Vec<(SsaTy, SsaCastOp, u64, u8)> = [
+        (.U8, .FptouiSat, 0x4072_C000_0000_0000, 255), // 300.0
+        (.U8, .FptouiSat, 0xC069_0000_0000_0000, 0),   // -200.0
+        (.I8, .FptosiSat, 0xC069_0000_0000_0000, 128), // -200.0 -> -128
+        (.I8, .FptosiSat, 0x4069_0000_0000_0000, 127), // 200.0
+        (.I8, .FptosiSat, 0x7FF8_0000_0000_0000, 0),   // NaN
+    ]
+    for item in cases {
+        let (ty, op, bits, expected) = item
+        let f = returning_i64("user_entry", [], [
+            lmir_test_inst(0, .F64, SsaOp.ConstFloat { bits: bits }),
+            lmir_test_inst(1, ty, SsaOp.Cast { op: op, src: SsaVal { id: 0 } }),
+        ], 1)
+        f.ret_ty = ty
+        let m = ssa_lower_to_mir(f)?
+        let ops = m.blocks[0].insts.clone()
+        assert ops[2] is .FCvtToInt { .. }
+        assert ops[4] is .CmpRR { .. }
+        if op is .FptosiSat {
+            assert ops[3] is .MovImm { imm: 127, .. }
+            assert ops[5] is .CSel { cond: .Gt, .. }
+            assert ops[6] is .MovImm { imm: 0xFFFF_FFFF_FFFF_FF80, .. }
+            assert ops[8] is .CSel { cond: .Lt, .. }
+            assert ops[9] is .Unary { op: .Sxtb, dst: .Virt { id: 1 }, .. }
+        } else {
+            assert ops[3] is .MovImm { imm: 255, .. }
+            assert ops[5] is .CSel { cond: .Hi, .. }
+            assert ops[6] is .Unary { op: .Uxtb, dst: .Virt { id: 1 }, .. }
+        }
+        if apple_silicon() {
+            let entry = lmir_alloc_checked(f)?
+            let out = run_native_funcs([entry])?
+            assert out.status is .Code { code } && code == expected
+        }
+    }
+}
+
+test "signed narrow VecReduceAdd sign-extends its result" {
+    let insts: Vec<SsaInst> = [
+        lmir_test_inst(0, .I8, SsaOp.ConstInt { val: 0xFF }),
+        lmir_test_inst(1, .Vec128 { lane: .I8 }, SsaOp.VecSplat { src: SsaVal { id: 0 } }),
+        lmir_test_inst(2, .I8, SsaOp.VecReduceAdd { src: SsaVal { id: 1 } }), // -16
+        lmir_test_inst(3, .I64, SsaOp.Cast { op: .Sext, src: SsaVal { id: 2 } }),
+        lmir_test_inst(4, .I64, SsaOp.ConstInt { val: 0 }),
+        lmir_test_inst(5, .Bool, SsaOp.Bin { op: .LtS, lhs: SsaVal { id: 3 }, rhs: SsaVal { id: 4 } }),
+    ]
+    let f = returning_i64("user_entry", [], move insts, 5)
+    f.ret_ty = .Bool
+    let m = ssa_lower_to_mir(f)?
+    let ops = m.blocks[0].insts.clone()
+    assert ops[2] is .VReduceAdd { lane: .I8, .. }
+    assert ops[3] is .Unary { op: .Sxtb, dst: .Virt { id: 2 }, .. }
+    if apple_silicon() {
+        let entry = lmir_alloc_checked(f)?
+        let out = run_native_funcs([entry])?
+        assert out.status is std.sys.Exit.Code { code: 1 }
+    }
+}
+
+test "integer casts preserve single precision through allocation" {
+    let f = returning_i64("casts", [], [
+        lmir_test_inst(0, SsaTy.I64, SsaOp.ConstInt { val: 42 }),
+        lmir_test_inst(1, SsaTy.F32, SsaOp.Cast { op: SsaCastOp.Sitofp, src: SsaVal { id: 0 } }),
+        lmir_test_inst(2, SsaTy.I64, SsaOp.Cast { op: SsaCastOp.FptosiSat, src: SsaVal { id: 1 } }),
+    ], 2)
+    let m = lmir_alloc_checked(f)?
+    assert m.blocks[0].insts[1] is MInst.SCvtF { is_f32: true, .. }
+    assert m.blocks[0].insts[2] is MInst.FCvtToInt { is_f32: true, .. }
+}
+
+test "unit-typed SlotStore uses stored value width instead of clobbering 8 bytes" {
+    let f = SsaFunc {
+        name: "b1_store",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [],
+        ret_ty: SsaTy.U8,
+        slots: [SsaSlot { id: SsaSlotId { id: 0 }, ty: SsaTy.U8, size: 1, align: 1, no_alias: true }],
+        blocks: [SsaBlock {
+            id: SsaBlockId { id: 0 },
+            params: [],
+            insts: [
+                lmir_test_inst(0, SsaTy.U8, SsaOp.ConstInt { val: 7 }),
+                SsaInst {
+                    dst: Option.None,
+                    ty: SsaTy.Unit,
+                    op: SsaOp.SlotStore { slot: SsaSlotId { id: 0 }, offset: 0, val: SsaVal { id: 0 } },
+                    facts: SsaFacts {}
+                },
+                lmir_test_inst(1, SsaTy.U8, SsaOp.SlotLoad { slot: SsaSlotId { id: 0 }, offset: 0 })
+            ],
+            term: SsaTerm.Return { val: Option.Some(SsaVal { id: 1 }) }
+        }],
+        next_val: 2
+    }
+    let m = ssa_lower_to_mir(f)?
+    let found_b1 = false
+    for b in m.blocks {
+        for inst in b.insts {
+            if inst is MInst.StoreSlot { width, .. } {
+                assert width == MWidth.B1
+                found_b1 = true
+            }
+        }
+    }
+    assert found_b1
+}
+
+test "deflate position wraps at u16 width before the unsigned window comparison" {
+    let insts: Vec<SsaInst> = []
+    let next: u32 = 0
+    let zero = ssa_const_int(mut insts, mut next, .U16, 0)
+    let sentinel = ssa_const_int(mut insts, mut next, .U16, 0xffff)
+    let advance = ssa_const_int(mut insts, mut next, .U16, 100)
+    let base = ssa_const_int(mut insts, mut next, .U16, 90)
+    let limit = ssa_const_int(mut insts, mut next, .U16, 32768)
+    let start = ssa_bin(mut insts, mut next, .U16, .Add, zero, sentinel)
+    let end = ssa_bin(mut insts, mut next, .U16, .Add, start, advance)
+    let distance = ssa_bin(mut insts, mut next, .U16, .Sub, end, base)
+    let ok = ssa_bin(mut insts, mut next, .Bool, .LtU, distance, limit)
+    let f = returning_i64("user_entry", [], move insts, ok.id)
+    f.ret_ty = .Bool
+    let m = ssa_lower_to_mir(f)?
+    let ops = m.blocks[0].insts.clone()
+    assert ops[6] is .Unary { op: .Uxth, dst: .Virt { id: 5 }, .. }
+    assert ops[8] is .Unary { op: .Uxth, dst: .Virt { id: 6 }, .. }
+    assert ops[9] is .AluRR { op: .Sub, lhs: .Virt { id: 6 }, .. }
+    assert ops[10] is .Unary { op: .Uxth, dst: .Virt { id: 7 }, .. }
+    assert ops[11] is .CmpRR { lhs: .Virt { id: 7 }, rhs: .Virt { id: 4 } }
+    assert ops[12] is .CSet { cond: .Lo, .. }
+    if apple_silicon() {
+        let entry = lmir_alloc_checked(f)?
+        let out = run_native_funcs([entry])?
+        assert out.status is std.sys.Exit.Code { code: 1 }
+    }
+}
+
+test "narrow arithmetic and shifts preserve the declared sign and mask the shift count" {
+    let cases: Vec<(SsaTy, MUnaryOp, SsaBinOp, MAluOp)> = [
+        (.I8, .Sxtb, .ShrS, .Asr), (.U8, .Uxtb, .ShrU, .Lsr),
+        (.I16, .Sxth, .ShrS, .Asr), (.U16, .Uxth, .ShrU, .Lsr),
+        (.I32, .Sxtw, .ShrS, .Asr), (.U32, .Uxtw, .ShrU, .Lsr),
+    ]
+    for item in cases {
+        let (ty, extension, right, shift) = item
+        let insts: Vec<SsaInst> = []
+        let next: u32 = 0
+        let a = ssa_const_int(mut insts, mut next, ty, std.u64.MAX)
+        let count = ssa_const_int(mut insts, mut next, ty, ssa_ty_size(ty) * 8 + 1)
+        let product = ssa_bin(mut insts, mut next, ty, .Mul, a, count)
+        let neg = ssa_un(mut insts, mut next, ty, .Neg, product)
+        let inverted = ssa_un(mut insts, mut next, ty, .BitNot, neg)
+        let left = ssa_bin(mut insts, mut next, ty, .Shl, inverted, count)
+        let result = ssa_bin(mut insts, mut next, ty, right, left, count)
+        let f = returning_i64("shifts", [], move insts, result.id)
+        f.ret_ty = ty
+        let m = ssa_lower_to_mir(f)?
+        let ops = m.blocks[0].insts.clone()
+        for i in 0..4 {
+            let .Unary { op, dst, .. } = ops[3 + i * 2] else {
+                assert false
+                return
+            }
+            assert op == extension
+            assert dst == (MReg.Virt { id: (2 + i).to_u32() })
+        }
+        assert ops[8] is .AluRI { op: .Lsl, imm: 1, .. }
+        let .AluRI { op, lhs, imm, .. } = ops[10] else {
+                assert false
+                return
+            }
+        assert op == shift
+        assert lhs == (MReg.Virt { id: 5 })
+        assert imm == 1
+    }
+}
+
+test "VecSplat of float FPR moves through FMovToGpr and VecReduceAdd of float writes FPR" {
+    let insts: Vec<SsaInst> = []
+    let next: u32 = 0
+    let a = SsaVal { id: next }; next += 1
+    insts.push(SsaInst { dst: .Some(a), ty: .F64, op: .ConstFloat { bits: 0x4008_0000_0000_0000 }, facts: SsaFacts {} }) // 3.0
+    let va = SsaVal { id: next }; next += 1
+    insts.push(SsaInst { dst: .Some(va), ty: .Vec128 { lane: .F64 }, op: .VecSplat { src: a }, facts: SsaFacts {} })
+    let sum = SsaVal { id: next }; next += 1
+    insts.push(SsaInst { dst: .Some(sum), ty: .F64, op: .VecReduceAdd { src: va }, facts: SsaFacts {} }) // 6.0
+    let out = SsaVal { id: next }; next += 1
+    insts.push(SsaInst { dst: .Some(out), ty: .I64, op: .Cast { op: .FptosiSat, src: sum }, facts: SsaFacts {} })
+    let f = returning_i64("user_entry", [], move insts, out.id)
+    let m = ssa_lower_to_mir(f)?
+    let saw_fmov_to = false
+    let saw_fmov_from = false
+    for inst in m.blocks[0].insts {
+        if inst is .FMovToGpr { .. } { saw_fmov_to = true }
+        if inst is .FMovFromGpr { .. } { saw_fmov_from = true }
+    }
+    assert saw_fmov_to
+    assert saw_fmov_from
+    if apple_silicon() {
+        let entry = lmir_alloc_checked(f)?
+        let res = run_native_funcs([entry])?
+        assert res.status is std.sys.Exit.Code { code: 6 }
+    }
+}
+
+test "direct runtime atomics lower without a call frame" {
+    let addr = SsaVal { id: 0 }
+    let val = SsaVal { id: 1 }
+    let f = returning_i64("atomic_leaf", [SsaBlockParam { val: addr, ty: .Ptr }], [
+        lmir_test_inst(1, .I64, SsaOp.Call { sym: "__blood_ms_atomic_load_8", args: [addr], is_c_abi: false }),
+        SsaInst { dst: .None, ty: .Unit, facts: SsaFacts {}, op: SsaOp.Call {
+            sym: "__blood_ms_atomic_store_8", args: [addr, val], is_c_abi: false,
+        } },
+        lmir_test_inst(2, .I64, SsaOp.Call { sym: "__blood_ms_atomic_rmw_add_8", args: [addr, val], is_c_abi: false }),
+        SsaInst { dst: .None, ty: .Unit, facts: SsaFacts {}, op: SsaOp.Call {
+            sym: "__blood_ms_atomic_fence", args: [], is_c_abi: false,
+        } },
+    ], 2)
+    let m = ssa_lower_to_mir(f)?
+    assert !m.has_calls
+    assert m.blocks[0].insts[1] is .AtomicLoad { width: .B8, dst: .Virt { id: 1 }, addr: .Virt { id: 0 } }
+    assert m.blocks[0].insts[2] is .AtomicStore { width: .B8, addr: .Virt { id: 0 }, val: .Virt { id: 1 } }
+    assert m.blocks[0].insts[3] is .AtomicAdd { width: .B8, dst: .Virt { id: 2 }, addr: .Virt { id: 0 }, delta: .Virt { id: 1 } }
+    assert m.blocks[0].insts[4] is .AtomicFence
+    let allocated = lmir_alloc_checked(f)?
+    let (_, base, _) = frame_info(allocated)?
+    assert !allocated.has_calls && base == Gpr.Sp
+}
+
+test "signed atomic results extend once and C ABI names stay calls" {
+    let addr = SsaVal { id: 0 }
+    let f = returning_i64("signed_load", [SsaBlockParam { val: addr, ty: .Ptr }], [
+        lmir_test_inst(1, .I16, SsaOp.Call { sym: "__blood_ms_atomic_load_2", args: [addr], is_c_abi: false }),
+        lmir_test_inst(2, .I64, SsaOp.Call { sym: "__blood_ms_atomic_load_8", args: [addr], is_c_abi: true }),
+    ], 2)
+    let m = ssa_lower_to_mir(f)?
+    assert m.has_calls
+    assert m.blocks[0].insts[1] is .AtomicLoad { width: .B2, .. }
+    assert m.blocks[0].insts[2] is .Unary { op: .Sxth, dst: .Virt { id: 1 }, .. }
+}
+
+test "zero-sized Agg loads and stores emit no memory accesses" {
+    let zty = SsaTy.Agg { size: 0, align: 1 }
+    let ptr = SsaVal { id: 0 }
+    let slot = SsaSlotId { id: 0 }
+    let f = returning_i64("zst_mem", [SsaBlockParam { val: ptr, ty: .Ptr }], [
+        lmir_test_inst(1, zty, SsaOp.SlotLoad { slot, offset: 0 }),
+        SsaInst { dst: .None, ty: .Unit, facts: SsaFacts {}, op: SsaOp.SlotStore { slot, offset: 0, val: SsaVal { id: 1 } } },
+        lmir_test_inst(2, zty, SsaOp.Load { ptr, offset: 0 }),
+        SsaInst { dst: .None, ty: .Unit, facts: SsaFacts {}, op: SsaOp.Store { ptr, offset: 0, val: SsaVal { id: 2 } } },
+        lmir_test_inst(3, .U64, SsaOp.ConstInt { val: 0 }),
+    ], 3)
+    f.slots.push(SsaSlot { id: slot, ty: zty, size: 0, align: 1, no_alias: true })
+    let m = ssa_lower_to_mir(f)?
+    verify_mir(m, false)?
+    for inst in m.blocks[0].insts {
+        assert !(inst is .LoadSlot { .. } | .StoreSlot { .. } | .Load { .. } | .Store { .. })
+    }
+}

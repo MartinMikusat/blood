@@ -1,0 +1,971 @@
+namespace blood.mseries;
+
+/// Why a test fixture could not be built.
+@derive(Eq, Show, Copy)
+pub enum MachoTestFail { Bad }
+
+/// Packs instruction words little-endian into a code byte string.
+priv fn words_bytes(words: Vec<u32>) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for w in words { b.push_u32_le(w) }
+    b.into_vec()
+}
+
+/// Reads the little-endian instruction word at a file offset.
+priv fn word_at(bytes: Vec<u8>, at: u64) -> u32 {
+    std.bytes.load_u32_le(bytes.view_of(), at)
+}
+
+/// One named section, when the image carries it.
+priv fn section_offset(file: binfmt.Mach64File, seg: str, sect: str) -> Option<binfmt.Section64> {
+    let i: u64 = 0
+    while i < file.sections.len() {
+        let s: binfmt.Section64 = file.sections[i]
+        if binfmt.Section64.name(s) == sect && binfmt.Section64.segment_name(s) == seg { return .Some(s) }
+        i += 1
+    }
+    .None
+}
+
+/// The 26-bit signed branch immediate a `BL`/`B` word carries.
+priv fn branch_imm26(word: u32) -> i64 {
+    let imm: u64 = (word & 0x03FF_FFFFu32).to_u64()
+    if imm >= 0x200_0000 { (imm.to_i64() - 0x400_0000) } else { imm.to_i64() }
+}
+
+/// Reads one ULEB128 at `at`, returning `(value, next_offset)`.
+priv fn read_uleb128_at(bytes: Vec<u8>, at_in: u64) -> (u64, u64) {
+    let at: u64 = at_in
+    let value: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let byte: u64 = bytes[at].to_u64()
+        at += 1
+        value = value | ((byte & 127) << shift)
+        if (byte & 128) == 0 { return (value, at) }
+        shift += 7
+    }
+}
+
+/// Finds `want` in the export trie at `trie_off`, returning the terminal's
+/// address when the accumulated prefix matches. Node child counts are the
+/// single `u8` Mach-O encodes; edge labels are NUL-terminated strings and
+/// child offsets are ULEB128 from the trie start.
+priv fn trie_find_export(bytes: Vec<u8>, trie_off: u64, node_off: u64, prefix: str, want: str) -> Option<u64> {
+    let term: (u64, u64) = read_uleb128_at(bytes, trie_off + node_off)
+    let term_size: u64 = term.0
+    let after_term: u64 = term.1
+    if term_size > 0 && prefix == want {
+        let flags: (u64, u64) = read_uleb128_at(bytes, after_term)
+        let _ = flags.0
+        let addr: (u64, u64) = read_uleb128_at(bytes, flags.1)
+        return .Some(addr.0)
+    }
+    let count_at: u64 = after_term + term_size
+    let child_count: u64 = bytes[count_at].to_u64()
+    let pos: u64 = count_at + 1
+    let ci: u64 = 0
+    while ci < child_count {
+        let edge_end: u64 = pos
+        while bytes[edge_end] != 0u8 { edge_end += 1 }
+        let edge: [u8] = bytes.view_of()[pos..edge_end]
+        let child: (u64, u64) = read_uleb128_at(bytes, edge_end + 1)
+        let found: Option<u64> = trie_find_export(bytes, trie_off, child.0, "${prefix}${std.text.from_utf8_lossy(edge)}", want)
+        if found is .Some(_) { return found }
+        pos = child.1
+        ci += 1
+    }
+    .None
+}
+
+/// The 21-bit signed page immediate an `ADRP` word carries.
+priv fn adrp_imm21(word: u32) -> i64 {
+    let immlo: u64 = ((word >> 29) & 3).to_u64()
+    let immhi: u64 = ((word >> 5) & 0x7_FFFFu32).to_u64()
+    let imm: u64 = (immhi << 2) | immlo
+    if imm >= 0x10_0000 { (imm.to_i64() - 0x20_0000) } else { imm.to_i64() }
+}
+
+/// A tiny `_main` (`movz x0, #42; ret`) links, parses, and verifies ad-hoc.
+test "macho tiny main parses signs and keeps its text" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0xD280_0540u32, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        }]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    assert linked.entry_vm >= 0x100000000u64
+    assert linked.text_bytes == 8
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert file.header.filetype == binfmt.MH_EXECUTE
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    assert text.size == linked.text_bytes
+    assert text.addr == linked.entry_vm
+    assert file.entryoff == .Some(linked.entry_vm - 0x100000000u64)
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+    assert linked.bytes.len() == verified.dataoff + verified.datasize
+    assert word_at(linked.bytes, text.offset.to_u64()) == 0xD280_0540u32
+    assert word_at(linked.bytes, text.offset.to_u64() + 4) == 0xD65F_03C0u32
+}
+
+/// A stub branch, a helper branch, and an `ADRP`+`ADD` rodata reference
+/// all patch to the addresses the parsed sections name.
+test "macho import stub helper branch and rodata adrp patch cleanly" {
+    let rodata: Vec<u8> = words_bytes([0x6F68_6568u32, 0x2D6F_6361u32, 0x006F_6863u32])
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_exit" }]
+        funcs: [
+            MachoFunc {
+                name: "_helper"
+                code: words_bytes([0xD280_00E0u32, 0xD65F_03C0u32])
+                relocs: []
+                exported: false
+            },
+            MachoFunc {
+                name: "_main"
+                code: words_bytes([0x9400_0000u32, 0x9000_0001u32, 0x9100_0021u32, 0x9400_0000u32, 0xD65F_03C0u32])
+                relocs: [
+                    MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_helper", addend: 0i64 },
+                    MachoReloc { offset: 4u64, kind: .AdrpPage21, symbol: "_rodata", addend: 0i64 },
+                    MachoReloc { offset: 8u64, kind: .AddPageOff12, symbol: "_rodata", addend: 0i64 },
+                    MachoReloc { offset: 12u64, kind: .Branch26, symbol: "_exit", addend: 0i64 },
+                ]
+                exported: true
+            },
+        ]
+        data: [MachoData { name: "_rodata", bytes: rodata, align: 8u64, writable: false }]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+    assert file.chained_fixups is .Some(_)
+    assert file.export_trie is .Some(_)
+    let stubs: binfmt.Section64 = section_offset(file, "__TEXT", "__stubs") ?? (fail MachoTestFail.Bad)
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    let ro: binfmt.Section64 = section_offset(file, "__TEXT", "__const") ?? (fail MachoTestFail.Bad)
+    let got: binfmt.Section64 = section_offset(file, "__DATA_CONST", "__got") ?? (fail MachoTestFail.Bad)
+    assert stubs.size == 12
+    assert got.size == 8
+    assert linked.text_bytes == text.size
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    assert main_vm == text.addr
+    let helper_vm: u64 = text.addr + 32
+    let bl_helper: u32 = word_at(linked.bytes, main_off)
+    assert branch_imm26(bl_helper) == ((helper_vm.to_i64() - main_vm.to_i64()) / 4)
+    let adrp_pc: u64 = main_vm + 4
+    let adrp_word: u32 = word_at(linked.bytes, main_off + 4)
+    assert adrp_imm21(adrp_word) == ((ro.addr >> 12).to_i64() - (adrp_pc >> 12).to_i64())
+    let add_word: u32 = word_at(linked.bytes, main_off + 8)
+    assert ((add_word >> 10) & 0xFFFu32).to_u64() == (ro.addr & 0xFFF)
+    let bl_exit_pc: u64 = main_vm + 12
+    let bl_exit: u32 = word_at(linked.bytes, main_off + 12)
+    assert branch_imm26(bl_exit) == (((0x100000000u64 + stubs.offset.to_u64()).to_i64() - bl_exit_pc.to_i64()) / 4)
+    let stub_adrp: u32 = word_at(linked.bytes, stubs.offset.to_u64())
+    assert adrp_imm21(stub_adrp) == ((got.addr >> 12).to_i64() - ((0x100000000u64 + stubs.offset.to_u64()) >> 12).to_i64())
+    let got_word: u64 = std.bytes.load_u64_le(linked.bytes.view_of(), got.offset.to_u64())
+    assert got_word == 0x8000_0000_0000_0000u64
+}
+
+/// The chained-fixups header carries `fixups_version == 0` and
+/// `symbols_format == 0`, a TLV image sets `MH_HAS_TLV_DESCRIPTORS`, and
+/// every export-trie leaf ends with a `0u8` child count.
+test "macho chained fixups header tlv flag and export trie leaf child count" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [
+            MachoFunc {
+                name: "_helper"
+                code: words_bytes([0xD280_00E0u32, 0xD65F_03C0u32])
+                relocs: []
+                exported: true
+            },
+            MachoFunc {
+                name: "_main"
+                code: words_bytes([0xD280_0540u32, 0xD65F_03C0u32])
+                relocs: []
+                exported: true
+            },
+        ]
+        data: []
+        bss: []
+        tlvs: [MachoTlv { name: "_tls_var", size: 8u64, align: 8u64 }]
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert (file.header.flags & 0x0080_0000u32) != 0u32
+    let chained: binfmt.LinkeditData = file.chained_fixups ?? (fail MachoTestFail.Bad)
+    let chained_off: u64 = chained.dataoff.to_u64()
+    assert word_at(linked.bytes, chained_off) == 0u32
+    assert word_at(linked.bytes, chained_off + 20) == 1u32
+    assert word_at(linked.bytes, chained_off + 24) == 0u32
+    let trie_range: (u32, u32) = file.export_trie ?? (fail MachoTestFail.Bad)
+    let trie_off: u64 = trie_range.0.to_u64()
+    let trie_size: u64 = trie_range.1.to_u64()
+    assert trie_size > 0
+    let bytes: Vec<u8> = linked.bytes.clone()
+    let root_term: (u64, u64) = read_uleb128_at(bytes, trie_off)
+    assert root_term.0 == 0
+    let after_root_term: u64 = root_term.1
+    assert bytes[after_root_term] == 1u8
+    let label_at: u64 = after_root_term + 1
+    assert bytes[label_at] == 95u8
+    assert bytes[label_at + 1] == 0u8
+    let root_child: (u64, u64) = read_uleb128_at(bytes, label_at + 2)
+    let second_off: u64 = trie_off + root_child.0
+    let second_term: (u64, u64) = read_uleb128_at(bytes, second_off)
+    assert second_term.0 == 0
+    // The node under the shared `_` edge has the three distinct first label
+    // bytes (`_` of _mh_execute_header, `h` of helper, `m` of main), as one `u8`.
+    assert bytes[second_term.1] == 3u8
+    let syms: Vec<str> = binfmt.dyld_exported_symbols(linked.bytes.view_of(), file) ?? (fail MachoTestFail.Bad)
+    assert syms.len() == 3
+    assert syms.contains("_helper")
+    assert syms.contains("_main")
+    assert syms.contains("__mh_execute_header")
+    assert trie_find_export(bytes.clone(), trie_off, 0, "", "__mh_execute_header") == .Some(0u64)
+    let helper_addr: u64 = trie_find_export(bytes.clone(), trie_off, 0, "", "_helper") ?? (fail MachoTestFail.Bad)
+    assert helper_addr > 0
+}
+
+/// A `_main` that branches to `_helper` through one relocation spelled `symbol`.
+priv fn reloc_fixture(symbol: str) -> MachoLinkInput {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [
+            MachoFunc {
+                name: "_helper"
+                code: words_bytes([0xD280_00E0u32, 0xD65F_03C0u32])
+                relocs: []
+                exported: false
+            },
+            MachoFunc {
+                name: "_main"
+                code: words_bytes([0x9400_0000u32, 0xD65F_03C0u32])
+                relocs: [
+                    MachoReloc { offset: 0u64, kind: .Branch26, symbol: symbol.clone(), addend: 0i64 },
+                ]
+                exported: true
+            },
+        ]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    inp
+}
+
+/// The symbol table is keyed by the `_`-insensitive spelling, so a relocation written
+/// `helper` patches exactly like `_helper` and both links stay bit-identical.
+test "macho relocation symbol resolves with or without its leading underscore" {
+    let plain_inp: MachoLinkInput = reloc_fixture("helper")
+    let plain: MachoLinked = link_macho64_exe(move plain_inp) ?? (fail MachoTestFail.Bad)
+    let underscored_inp: MachoLinkInput = reloc_fixture("_helper")
+    let underscored: MachoLinked = link_macho64_exe(move underscored_inp) ?? (fail MachoTestFail.Bad)
+    assert plain.entry_vm == underscored.entry_vm
+    assert plain.text_bytes == underscored.text_bytes
+    let n: u64 = plain.bytes.len()
+    assert n == underscored.bytes.len()
+    let k: u64 = 0
+    while k < n {
+        assert plain.bytes[k] == underscored.bytes[k]
+        k += 1
+    }
+}
+
+/// Whether `bytes` holds `needle` as one substring.
+priv fn bytes_contain(bytes: Vec<u8>, needle: str) -> bool {
+    let nb: [u8] = needle
+    if nb.len == 0 || nb.len > bytes.len() { return false }
+    let start: u64 = 0
+    while start + nb.len <= bytes.len() {
+        let eq: bool = true
+        let k: u64 = 0
+        while k < nb.len {
+            if bytes[start + k] != nb[k] { eq = false; break }
+            k += 1
+        }
+        if eq { return true }
+        start += 1
+    }
+    false
+}
+
+/// File offset of the first `marker` word in `__TEXT,__text`, when present.
+priv fn find_text_word(bytes: Vec<u8>, file: binfmt.Mach64File, marker: u32) -> Option<u64> {
+    let sec: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? return .None
+    let base: u64 = sec.offset.to_u64()
+    let size: u64 = sec.size
+    let at: u64 = 0
+    while at + 4 <= size {
+        if word_at(bytes, base + at) == marker { return .Some(base + at) }
+        at += 4
+    }
+    .None
+}
+
+/// Input with entry, hot helper, ordinary, trap and drop functions.
+priv fn order_fixture() -> MachoLinkInput {
+    MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [
+            MachoFunc { name: "__blood_ms_drop_foo", code: words_bytes([0xD28ACF00u32]), relocs: [], exported: false },
+            MachoFunc { name: "__blood_rt_trap", code: words_bytes([0xD288ACE0u32]), relocs: [], exported: false },
+            MachoFunc { name: "_helper", code: words_bytes([0xD28468A0u32]), relocs: [], exported: false },
+            MachoFunc { name: "_main", code: words_bytes([0xD2824680u32]), relocs: [], exported: true },
+            MachoFunc { name: "__blood_ms_buf_push", code: words_bytes([0xD2868AC0u32]), relocs: [], exported: false },
+        ]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+}
+
+/// Hot-first ordering puts startup, hot helpers and ordinary code before cold
+/// trap/drop paths, and two links of the same input are bit-identical.
+test "macho hot first ordering puts cold functions last and stays deterministic" {
+    let a_inp: MachoLinkInput = order_fixture()
+    let a: MachoLinked = link_macho64_exe(move a_inp) ?? (fail MachoTestFail.Bad)
+    let b_inp: MachoLinkInput = order_fixture()
+    let b: MachoLinked = link_macho64_exe(move b_inp) ?? (fail MachoTestFail.Bad)
+    assert a.bytes.len() == b.bytes.len()
+    let n: u64 = a.bytes.len()
+    let k: u64 = 0
+    while k < n {
+        assert a.bytes[k] == b.bytes[k]
+        k += 1
+    }
+    let file: binfmt.Mach64File = binfmt.parse_macho64(a.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let main_off: u64 = find_text_word(a.bytes.clone(), file, 0xD2824680u32) ?? (fail MachoTestFail.Bad)
+    let helper_off: u64 = find_text_word(a.bytes.clone(), file, 0xD28468A0u32) ?? (fail MachoTestFail.Bad)
+    let hot_off: u64 = find_text_word(a.bytes.clone(), file, 0xD2868AC0u32) ?? (fail MachoTestFail.Bad)
+    let trap_off: u64 = find_text_word(a.bytes.clone(), file, 0xD288ACE0u32) ?? (fail MachoTestFail.Bad)
+    let drop_off: u64 = find_text_word(a.bytes.clone(), file, 0xD28ACF00u32) ?? (fail MachoTestFail.Bad)
+    assert a.entry_vm == 0x100000000u64 + main_off
+    assert hot_off < helper_off
+    assert helper_off < trap_off
+    assert helper_off < drop_off
+}
+
+/// Imported C names bind under their Mach-O spelling: an unmangled Darwin `_`
+/// or `__` name gains the Mach-O `_` (`_NSGetExecutablePath` ->
+/// `__NSGetExecutablePath`, `__getdirentries64` -> `___getdirentries64`),
+/// an already-mangled `___error` is kept, and a bare `malloc` gains one `_`.
+test "macho imports bind with the macho leading underscore" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [
+            MachoImport { dylib_index: 1u32, name: "_NSGetExecutablePath" },
+            MachoImport { dylib_index: 1u32, name: "_NSGetEnviron" },
+            MachoImport { dylib_index: 1u32, name: "__getdirentries64" },
+            MachoImport { dylib_index: 1u32, name: "___error" },
+            MachoImport { dylib_index: 1u32, name: "malloc" },
+        ]
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0x9400_0000u32, 0x9400_0000u32, 0x9400_0000u32, 0x9400_0000u32, 0x9400_0000u32, 0xD65F_03C0u32])
+            relocs: [
+                MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_NSGetExecutablePath", addend: 0i64 },
+                MachoReloc { offset: 4u64, kind: .Branch26, symbol: "_NSGetEnviron", addend: 0i64 },
+                MachoReloc { offset: 8u64, kind: .Branch26, symbol: "__getdirentries64", addend: 0i64 },
+                MachoReloc { offset: 12u64, kind: .Branch26, symbol: "___error", addend: 0i64 },
+                MachoReloc { offset: 16u64, kind: .Branch26, symbol: "malloc", addend: 0i64 },
+            ]
+            exported: true
+        }]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let bytes: Vec<u8> = linked.bytes.clone()
+    assert bytes_contain(bytes.clone(), "__NSGetExecutablePath")
+    assert bytes_contain(bytes.clone(), "__NSGetEnviron")
+    assert bytes_contain(bytes.clone(), "___getdirentries64")
+    assert bytes_contain(bytes.clone(), "___error")
+    assert bytes_contain(bytes.clone(), "_malloc")
+}
+
+/// `exit` and `_exit` are distinct C symbols (`_exit` and `__exit` in
+/// Mach-O) with different termination semantics: they must produce two
+/// import binds, and each relocation must target its own stub.
+test "macho exit and _exit imports bind to distinct stubs" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [
+            MachoImport { dylib_index: 1u32, name: "exit" },
+            MachoImport { dylib_index: 1u32, name: "_exit" },
+        ]
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0x9400_0000u32, 0x9400_0000u32, 0xD65F_03C0u32])
+            relocs: [
+                MachoReloc { offset: 0u64, kind: .Branch26, symbol: "exit", addend: 0i64 },
+                MachoReloc { offset: 4u64, kind: .Branch26, symbol: "_exit", addend: 0i64 },
+            ]
+            exported: true
+        }]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let stubs: binfmt.Section64 = section_offset(file, "__TEXT", "__stubs") ?? (fail MachoTestFail.Bad)
+    let got: binfmt.Section64 = section_offset(file, "__DATA_CONST", "__got") ?? (fail MachoTestFail.Bad)
+    assert stubs.size == 24
+    assert got.size == 16
+    assert bytes_contain(linked.bytes.clone(), "__exit")
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    let stubs_base: u64 = 0x100000000u64 + stubs.offset.to_u64()
+    // Imports sort by Mach-O spelling, so `__exit` (the `_exit` import) owns
+    // stub 0 and `_exit` (the `exit` import) owns stub 1.
+    let bl_exit: u32 = word_at(linked.bytes, main_off)
+    assert branch_imm26(bl_exit) == (((stubs_base + 12).to_i64() - main_vm.to_i64()) / 4)
+    let bl__exit: u32 = word_at(linked.bytes, main_off + 4)
+    assert branch_imm26(bl__exit) == (((stubs_base).to_i64() - (main_vm + 4).to_i64()) / 4)
+}
+
+/// 280 exported functions across several prefixes: every export must
+/// round-trip through the trie with its exact address. A flat root child
+/// count would need two ULEB128 bytes past 127 children and corrupt the
+/// trie; the prefix trie keeps every child count a single `u8`.
+test "macho export trie round trips past 255 exports" {
+    let prefixes: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta"]
+    let main_marker: u32 = 0xD280_0000u32 | (5000u64 * 32).to_u32()
+    let funcs: Vec<MachoFunc> = [MachoFunc {
+        name: "_main"
+        code: words_bytes([main_marker, 0xD65F_03C0u32])
+        relocs: []
+        exported: false
+    }]
+    let i: u64 = 0
+    while i < 280 {
+        let pi: u64 = i % 6
+        let marker: u32 = 0xD280_0000u32 | ((i + 1000) * 32).to_u32()
+        funcs.push(MachoFunc {
+            name: "_exp${prefixes[pi]}${i}"
+            code: words_bytes([marker, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        })
+        i += 1
+    }
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: funcs
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let syms: Vec<str> = binfmt.dyld_exported_symbols(linked.bytes.view_of(), file) ?? (fail MachoTestFail.Bad)
+    assert syms.len() == 282
+    let trie_range: (u32, u32) = file.export_trie ?? (fail MachoTestFail.Bad)
+    let trie_off: u64 = trie_range.0.to_u64()
+    let bytes: Vec<u8> = linked.bytes.clone()
+    assert trie_find_export(bytes.clone(), trie_off, 0, "", "__mh_execute_header") == .Some(0u64)
+    let main_addr: u64 = trie_find_export(bytes.clone(), trie_off, 0, "", "_main") ?? (fail MachoTestFail.Bad)
+    let main_want: u64 = find_text_word(bytes.clone(), file, main_marker) ?? (fail MachoTestFail.Bad)
+    assert main_addr == main_want
+    let k: u64 = 0
+    while k < 280 {
+        let pi: u64 = k % 6
+        let want: str = "_exp${prefixes[pi]}${k}"
+        assert syms.contains(want.clone())
+        let marker: u32 = 0xD280_0000u32 | ((k + 1000) * 32).to_u32()
+        let want_off: u64 = find_text_word(bytes.clone(), file, marker) ?? (fail MachoTestFail.Bad)
+        let got_addr: u64 = trie_find_export(bytes.clone(), trie_off, 0, "", want) ?? (fail MachoTestFail.Bad)
+        assert got_addr == want_off
+        k += 1
+    }
+}
+
+priv fn island_fixture() -> MachoLinkInput {
+    let funcs: Vec<MachoFunc> = [
+        MachoFunc { name: "_helper", code: words_bytes([0xD65F_03C0u32]), relocs: [], exported: true },
+        MachoFunc {
+            name: "_zcaller"
+            code: words_bytes([0x9400_0000u32, 0x9400_0000u32, 0x1400_0000u32])
+            relocs: [
+                MachoReloc { offset: 0, kind: .Branch26, symbol: "_helper", addend: 0 },
+                MachoReloc { offset: 4, kind: .Branch26, symbol: "_exit", addend: 0 },
+                MachoReloc { offset: 8, kind: .Branch26, symbol: "helper", addend: 0 },
+            ]
+            exported: false
+        },
+    ]
+    // Cross a real ADRP page as well as the simulated branch limit.
+    let i: u64 = 0
+    while i < 32 {
+        funcs.push(MachoFunc { name: "_pad${i}", code: Vec.filled<u8>(128, 0u8), relocs: [], exported: false })
+        i += 1
+    }
+    MachoLinkInput {
+        entry_sym: "_helper"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_exit" }]
+        funcs: funcs
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+}
+
+test "macho far calls and tail branches share deterministic page veneers" {
+    let first = island_fixture()
+    let second = island_fixture()
+    let a = link_macho64_exe_with_branch_limit(move first, 256) ?? (fail MachoTestFail.Bad)
+    let b = link_macho64_exe_with_branch_limit(move second, 256) ?? (fail MachoTestFail.Bad)
+    assert a.bytes.len() == b.bytes.len()
+    for i in 0..a.bytes.len() { assert a.bytes[i] == b.bytes[i] }
+    let file = binfmt.parse_macho64(a.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let text = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    let stubs = section_offset(file, "__TEXT", "__stubs") ?? (fail MachoTestFail.Bad)
+    assert a.entry_vm == text.addr
+    let caller: u64 = text.offset.to_u64() + 16 + 4096
+    let block: u64 = caller + 16
+    assert text.offset.to_u64() + text.size == block + 24
+    for i in 0..3u64 {
+        let site: u64 = caller + 4 * i
+        let word: u32 = word_at(a.bytes, site)
+        let opcode: u32 = if i == 2 { 0x1400_0000u32 } else { 0x9400_0000u32 }
+        assert (word & 0xFC00_0000u32) == opcode
+        let off: u64 = if i == 1 { block } else { block + 12 }
+        assert branch_imm26(word) * 4 == off.to_i64() - site.to_i64()
+        let target: u64 = if i == 1 { stubs.addr } else { text.addr }
+        let vm: u64 = text.addr + off - text.offset.to_u64()
+        let adrp: u32 = word_at(a.bytes, off)
+        let add: u32 = word_at(a.bytes, off + 4)
+        assert (adrp & 0x9F00_001Fu32) == 0x9000_0010u32
+        assert adrp_imm21(adrp) == (target >> 12).to_i64() - (vm >> 12).to_i64()
+        assert (add & 0xFFC0_03FFu32) == 0x9100_0210u32
+        assert ((add >> 10) & 0xFFFu32).to_u64() == (target & 0xFFF)
+        assert word_at(a.bytes, off + 8) == 0xD61F_0200u32
+    }
+}
+
+test "macho ordinary links keep direct branches without island padding" {
+    let inp = island_fixture()
+    let linked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    assert linked.text_bytes == 16 + 4096 + 12
+    let caller: u64 = linked.entry_vm - 0x100000000u64 + 16 + 4096
+    assert branch_imm26(word_at(linked.bytes, caller)) * 4 == -4112
+}
+
+/// One bare function carrying only `name`, for bucket probes.
+priv fn named_func(name: str) -> MachoFunc {
+    MachoFunc { name: name.clone(), code: words_bytes([0xD65F_03C0u32]), relocs: [], exported: false }
+}
+
+/// `func_order_bucket` is deterministic and hot-first: entry and hot runtime
+/// helpers are bucket 0, ordinary code 1, and trap/drop/panic paths 2, on every
+/// repeated call (the sort precomputes it once per function).
+test "macho func order bucket is deterministic hot first" {
+    let cases: Vec<(str, u8)> = [
+        ("_main", 0u8),
+        ("main", 0u8),
+        ("__blood_ms_buf_push", 0u8),
+        ("__blood_ms_str_concat", 0u8),
+        ("__blood_ms_arena_alloc", 0u8),
+        ("_helper", 1u8),
+        ("ordinary_code", 1u8),
+        ("__blood_rt_trap", 2u8),
+        ("__blood_ms_drop_foo", 2u8),
+        ("something_panic", 2u8),
+        ("cold_path", 2u8),
+    ]
+    for entry in ["_main", "_other_entry"] {
+        let ci: u64 = 0
+        while ci < cases.len() {
+            let f: MachoFunc = named_func(cases[ci].0)
+            let rep: u64 = 0
+            while rep < 3 {
+                assert func_order_bucket(f, entry) == cases[ci].1
+                rep += 1
+            }
+            ci += 1
+        }
+    }
+    assert func_order_bucket(named_func("_other_entry"), "_other_entry") == 0u8
+}
+
+/// The parallel signer is byte-identical to `binfmt.sign_adhoc` on an image
+/// past the 512 KiB threshold (which also exercises it through a full link),
+/// and re-signing the linked output changes nothing.
+test "macho parallel adhoc signing matches binfmt byte for byte" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0xD280_0540u32, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        }]
+        data: [MachoData { name: "_big", bytes: Vec.filled<u8>(600 * 1024, 7u8), align: 8u64, writable: false }]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    assert linked.bytes.len() >= 512 * 1024
+    let fast: Vec<u8> = sign_adhoc_fast(linked.bytes.clone(), "blood.mseries") ?? (fail MachoTestFail.Bad)
+    let serial: binfmt.SignedImage = binfmt.sign_adhoc(linked.bytes.clone(), "blood.mseries") ?? (fail MachoTestFail.Bad)
+    assert fast.len() == serial.image.len()
+    assert fast.len() == linked.bytes.len()
+    let n: u64 = fast.len()
+    let k: u64 = 0
+    while k < n {
+        assert fast[k] == serial.image[k]
+        assert fast[k] == linked.bytes[k]
+        k += 1
+    }
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(fast.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+}
+
+/// The input for the parallel-relocation test: 300 functions (past the
+/// 256-function threshold), each carrying `Branch26` to `_main` (a defined
+/// function), `AdrpPage21`+`AddPageOff12` to the `_rodata` object, and
+/// `LdrPageOff12` to the `_exit` import's GOT slot.
+priv fn parallel_reloc_input() -> MachoLinkInput {
+    let funcs: Vec<MachoFunc> = Vec.with_capacity(300)
+    let fi: u64 = 0
+    while fi < 300 {
+        let name: str = if fi == 0 { "_main".clone() } else { "_f${fi}" }
+        funcs.push(MachoFunc {
+            name: name
+            code: words_bytes([0x9400_0000u32, 0x9000_0001u32, 0x9100_0021u32, 0xF940_0000u32, 0xD65F_03C0u32])
+            relocs: [
+                MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_main", addend: 0i64 },
+                MachoReloc { offset: 4u64, kind: .AdrpPage21, symbol: "_rodata", addend: 0i64 },
+                MachoReloc { offset: 8u64, kind: .AddPageOff12, symbol: "_rodata", addend: 0i64 },
+                MachoReloc { offset: 12u64, kind: .LdrPageOff12, symbol: "_exit", addend: 0i64 },
+            ]
+            exported: fi == 0
+        })
+        fi += 1
+    }
+    MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_exit" }]
+        funcs: funcs
+        data: [MachoData { name: "_rodata", bytes: words_bytes([0x6F68_6568u32, 0x2D6F_6361u32, 0x006F_6863u32]), align: 8u64, writable: false }]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+}
+
+/// With 300 functions the parallel relocation path patches every function
+/// in place: the link verifies ad-hoc, two links of the same input are
+/// byte-identical, and `_main`'s patched words carry exactly the encodings
+/// the parsed sections name — a zero-offset branch to itself, the `ADRP`
+/// page delta to `__const`, its in-page offset, and the GOT page offset
+/// shifted for the 8-byte-scaled `LDR`.
+test "macho parallel relocation patching is byte identical with exact encodings" {
+    let linked: MachoLinked = link_macho64_exe(parallel_reloc_input()) ?? (fail MachoTestFail.Bad)
+    let again: MachoLinked = link_macho64_exe(parallel_reloc_input()) ?? (fail MachoTestFail.Bad)
+    assert linked.bytes.len() == again.bytes.len()
+    let bi: u64 = 0
+    while bi < linked.bytes.len() {
+        assert linked.bytes[bi] == again.bytes[bi]
+        bi += 1
+    }
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    let ro: binfmt.Section64 = section_offset(file, "__TEXT", "__const") ?? (fail MachoTestFail.Bad)
+    let got: binfmt.Section64 = section_offset(file, "__DATA_CONST", "__got") ?? (fail MachoTestFail.Bad)
+    assert linked.text_bytes == text.size
+    assert text.size >= 300 * 20
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    assert main_vm == text.addr
+    assert branch_imm26(word_at(linked.bytes, main_off)) == 0
+    assert word_at(linked.bytes, main_off) == 0x9400_0000u32
+    let adrp_pc: u64 = main_vm + 4
+    assert adrp_imm21(word_at(linked.bytes, main_off + 4)) == ((ro.addr >> 12).to_i64() - (adrp_pc >> 12).to_i64())
+    assert ((word_at(linked.bytes, main_off + 8) >> 10) & 0xFFFu32).to_u64() == (ro.addr & 0xFFF)
+    assert ((word_at(linked.bytes, main_off + 12) >> 10) & 0xFFFu32).to_u64() == ((got.addr & 0xFFF) >> 3)
+}
+
+/// `_foo` and `foo` share the normalized key `foo` even with `bar` sorted
+/// between them: the link must fail cleanly, not trap in the export trie.
+test "macho duplicate normalized function names are rejected before layout" {
+    let ret: Vec<u8> = words_bytes([0xD65F_03C0u32])
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [
+            MachoFunc { name: "_foo", code: ret.clone(), relocs: [], exported: true },
+            MachoFunc { name: "bar", code: ret.clone(), relocs: [], exported: true },
+            MachoFunc { name: "foo", code: ret.clone(), relocs: [], exported: true },
+            MachoFunc { name: "_main", code: ret.clone(), relocs: [], exported: true },
+        ]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let rejected: bool = try {
+        let _ = link_macho64_exe(move inp)?
+        false
+    } catch {
+        MachoError { .. } => true
+    }
+    assert rejected
+}
+
+/// Local `exit` plus imported `_exit`: `exit` targets the local function,
+/// `_exit` targets the imported `__exit` stub.
+test "macho exact local spelling wins over normalized alias before exact import" {
+    let exit_marker: u32 = 0xD284_68A0u32
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_exit" }]
+        funcs: [
+            MachoFunc {
+                name: "exit"
+                code: words_bytes([exit_marker, 0xD65F_03C0u32])
+                relocs: []
+                exported: false
+            },
+            MachoFunc {
+                name: "_main"
+                code: words_bytes([0x9400_0000u32, 0x9400_0000u32, 0xD65F_03C0u32])
+                relocs: [
+                    MachoReloc { offset: 0u64, kind: .Branch26, symbol: "exit", addend: 0i64 },
+                    MachoReloc { offset: 4u64, kind: .Branch26, symbol: "_exit", addend: 0i64 },
+                ]
+                exported: true
+            },
+        ]
+        data: []
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    let stubs: binfmt.Section64 = section_offset(file, "__TEXT", "__stubs") ?? (fail MachoTestFail.Bad)
+    let exit_off: u64 = find_text_word(linked.bytes.clone(), file, exit_marker) ?? (fail MachoTestFail.Bad)
+    let exit_vm: u64 = text.addr + (exit_off - text.offset.to_u64())
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    let stub_vm: u64 = 0x100000000u64 + stubs.offset.to_u64()
+    assert branch_imm26(word_at(linked.bytes, main_off)) == ((exit_vm.to_i64() - main_vm.to_i64()) / 4)
+    assert branch_imm26(word_at(linked.bytes, main_off + 4)) == (((stub_vm).to_i64() - (main_vm + 4).to_i64()) / 4)
+    assert bytes_contain(linked.bytes.clone(), "__exit")
+}
+
+/// An imported `"_tlv_bootstrap"` binds as `__tlv_bootstrap`, so it must
+/// satisfy the final TLV bootstrap lookup without auto-insertion.
+test "macho imported _tlv_bootstrap satisfies tlv bootstrap lookup" {
+    let inp: MachoLinkInput = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_tlv_bootstrap" }]
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0xD280_0540u32, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        }]
+        data: []
+        bss: []
+        tlvs: [MachoTlv { name: "_tls_var", size: 8u64, align: 8u64 }]
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let linked: MachoLinked = link_macho64_exe(move inp) ?? (fail MachoTestFail.Bad)
+    assert linked.entry_vm >= 0x100000000u64
+    assert bytes_contain(linked.bytes.clone(), "__tlv_bootstrap")
+}
+
+/// Non-adjacent duplicate normalized data/bss/tlv names (`_foo`, `a`, `foo`)
+/// must be rejected before layout rather than collapsing in `other_addr`.
+test "macho duplicate normalized data bss and tlv names are rejected" {
+    let main_fn = MachoFunc {
+        name: "_main"
+        code: words_bytes([0xD280_0000u32, 0xD65F_03C0u32])
+        relocs: []
+        exported: true
+    }
+    let inp_data = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [main_fn.clone()]
+        data: [
+            MachoData { name: "_foo", bytes: [1u8], align: 1u64, writable: false },
+            MachoData { name: "a", bytes: [2u8], align: 1u64, writable: false },
+            MachoData { name: "foo", bytes: [3u8], align: 1u64, writable: false },
+        ]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let data_rejected: bool = try { let _ = link_macho64_exe(move inp_data)?; false } catch { MachoError { .. } => true }
+    assert data_rejected
+    let inp_bss = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [main_fn.clone()]
+        data: []
+        bss: [
+            MachoBss { name: "_foo", size: 8u64, align: 8u64 },
+            MachoBss { name: "a", size: 8u64, align: 8u64 },
+            MachoBss { name: "foo", size: 8u64, align: 8u64 },
+        ]
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let bss_rejected: bool = try { let _ = link_macho64_exe(move inp_bss)?; false } catch { MachoError { .. } => true }
+    assert bss_rejected
+    let inp_tlv = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [main_fn]
+        data: []
+        bss: []
+        tlvs: [
+            MachoTlv { name: "_foo", size: 8u64, align: 8u64 },
+            MachoTlv { name: "a", size: 8u64, align: 8u64 },
+            MachoTlv { name: "foo", size: 8u64, align: 8u64 },
+        ]
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let tlv_rejected: bool = try { let _ = link_macho64_exe(move inp_tlv)?; false } catch { MachoError { .. } => true }
+    assert tlv_rejected
+    let inp_cross = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [MachoFunc {
+            name: "_main"
+            code: words_bytes([0xD280_0000u32, 0xD65F_03C0u32])
+            relocs: []
+            exported: true
+        }]
+        data: [MachoData { name: "_foo", bytes: [1u8], align: 1u64, writable: false }]
+        bss: [MachoBss { name: "foo", size: 8u64, align: 8u64 }]
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let cross_rejected: bool = try { let _ = link_macho64_exe(move inp_cross)?; false } catch { MachoError { .. } => true }
+    assert cross_rejected
+    let inp_fn_data = MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: []
+        funcs: [
+            MachoFunc { name: "_main", code: words_bytes([0xD280_0000u32, 0xD65F_03C0u32]), relocs: [], exported: true },
+            MachoFunc { name: "_foo", code: words_bytes([0xD65F_03C0u32]), relocs: [], exported: false },
+        ]
+        data: [MachoData { name: "foo", bytes: [1u8], align: 1u64, writable: false }]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+    let fn_data_rejected: bool = try { let _ = link_macho64_exe(move inp_fn_data)?; false } catch { MachoError { .. } => true }
+    assert fn_data_rejected
+}
+
+test "macho hot chain layout puts DFS callees beside callers and cold paths last" {
+    assert macho_func_is_cold("arena_slow_path")
+    assert macho_func_is_cold("__blood_ms_trap")
+    assert macho_func_is_cold("__blood_ms_drop_foo")
+    assert macho_func_is_cold("something_panic")
+    assert !macho_func_is_cold("_fast_helper")
+    let ret: Vec<u8> = words_bytes([0xD65F_03C0u32])
+    let funcs: Vec<MachoFunc> = [
+        MachoFunc { name: "_slow_path", code: ret.clone(), relocs: [], exported: false },
+        MachoFunc { name: "_helper_a", code: ret.clone(), relocs: [], exported: false },
+        MachoFunc {
+            name: "_main", code: ret.clone(), exported: true,
+            relocs: [
+                MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_helper_b", addend: 0i64 },
+                MachoReloc { offset: 4u64, kind: .Branch26, symbol: "_slow_path", addend: 0i64 },
+                MachoReloc { offset: 8u64, kind: .AdrpPage21, symbol: "_unreach", addend: 0i64 },
+            ],
+        },
+        MachoFunc {
+            name: "_helper_b", code: ret.clone(), exported: false,
+            relocs: [MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_helper_a", addend: 0i64 }],
+        },
+        MachoFunc { name: "_unreach", code: ret.clone(), relocs: [], exported: false },
+        MachoFunc { name: "something_panic", code: ret.clone(), relocs: [], exported: false },
+    ]
+    let ordered: Vec<MachoFunc> = order_funcs_hot_chain(move funcs, "_main")
+    assert ordered.len() == 6
+    assert ordered[0].name == "_main"
+    assert ordered[1].name == "_helper_b"
+    assert ordered[2].name == "_helper_a"
+    assert ordered[3].name == "_unreach"
+    assert ordered[4].name == "_slow_path"
+    assert ordered[5].name == "something_panic"
+}

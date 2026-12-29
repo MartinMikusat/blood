@@ -1,7 +1,7 @@
 # pkg/terminal — Terminal host (`host.blood`), Kitty/DEC input decoder, cell rasteriser, diff encoder.
 
 ## The first check
-Branch in Git (`git checkout -b <topic>`, using a separate `--db` per worktree) and run the tests that reach the change:
+Work directly on `main` and run the tests that reach the change:
 ```sh
 blood test pkg/terminal/tty_tests.blood pkg/terminal/encode_tests.blood
 ```

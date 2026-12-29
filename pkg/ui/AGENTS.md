@@ -1,7 +1,7 @@
 # pkg/ui — the one frame engine (`ui` / `ui.engine`): layout, motion, accessibility, theming.
 
 ## The first check
-Branch in Git (`git checkout -b <topic>`, using a separate `--db` per worktree) and run the tests that reach the change:
+Work directly on `main` and run the tests that reach the change:
 ```sh
 blood test pkg/ui/slab_tests.blood pkg/ui/slab_layout_tests.blood pkg/ui/slab_motion_tests.blood pkg/ui/a11y_tests.blood
 ```

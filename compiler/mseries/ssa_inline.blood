@@ -1,0 +1,2052 @@
+/// Whole-program SSA inlining and natural-loop invariant code motion (LICM)
+/// for the mseries native backend. Operates on verified `SsaFunc` values in
+/// the shapes produced by `bir_to_ssa`: function params are separate from the
+/// entry block (whose params are empty), and every block reached by a
+/// `Jump`/`Branch` passes exactly `target.params.len()` arguments.
+namespace blood.mseries
+
+// ---------- shared small helpers ----------
+
+priv fn inl_block_index(blocks: Vec<SsaBlock>, id: SsaBlockId) -> u64 {
+    let i: u64 = 0
+    while i < blocks.len() {
+        if blocks[i].id == id { return i }
+        i += 1
+    }
+    blocks.len()
+}
+
+priv fn inl_next_block_id(blocks: Vec<SsaBlock>) -> u32 {
+    let next: u32 = 0
+    let any = false
+    for b in blocks {
+        if !any || b.id.id >= next {
+            next = b.id.id + 1
+            any = true
+        }
+    }
+    next
+}
+
+priv fn inl_next_val_of(f: SsaFunc) -> u32 {
+    let next: u32 = f.next_val
+    for p in f.params {
+        if p.val.id >= next { next = p.val.id + 1 }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val.id >= next { next = p.val.id + 1 }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(v) {
+                if v.id >= next { next = v.id + 1 }
+            }
+        }
+    }
+    next
+}
+
+priv fn inl_refresh_next_val(mut f: SsaFunc) {
+    f.next_val = inl_next_val_of(f)
+}
+
+/// Placeholder used to move values out of `Vec` slots without cloning.
+priv fn inl_placeholder_inst() -> SsaInst {
+    SsaInst {
+        dst: Option.None,
+        ty: SsaTy.Unit,
+        op: SsaOp.ArenaSave,
+        facts: SsaFacts {}
+    }
+}
+
+/// `O(1)` block-id to block-index lookup: `map[blocks[i].id.id] == i`, with
+/// `blocks.len()` as the not-found sentinel. Faster than linear scans in loops.
+priv fn inl_id_map(blocks: Vec<SsaBlock>) -> Vec<u64> {
+    let n = blocks.len()
+    let max_id: u64 = 0
+    let bi: u64 = 0
+    while bi < n {
+        let bid = blocks[bi].id.id.to_u64()
+        if bid >= max_id { max_id = bid + 1 }
+        bi += 1
+    }
+    let map: Vec<u64> = Vec.filled(max_id, n)
+    let bi2: u64 = 0
+    while bi2 < n {
+        map[blocks[bi2].id.id.to_u64()] = bi2
+        bi2 += 1
+    }
+    map
+}
+
+priv fn inl_succs(f: SsaFunc) -> Vec<Vec<u64>> {
+    let n = f.blocks.len()
+    let id_map = inl_id_map(f.blocks)
+    let succs: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < n {
+        succs.push([])
+        i += 1
+    }
+    let bi: u64 = 0
+    while bi < n {
+        match f.blocks[bi].term {
+            SsaTerm.Jump { target, .. } => {
+                let tid = target.id.to_u64()
+                let ti = if tid < id_map.len() { id_map[tid] } else { n }
+                if ti < n { succs[bi].push(ti) }
+            }
+            SsaTerm.Branch { then_bb, else_bb, .. } => {
+                let tid = then_bb.id.to_u64()
+                let ti = if tid < id_map.len() { id_map[tid] } else { n }
+                if ti < n { succs[bi].push(ti) }
+                let eid = else_bb.id.to_u64()
+                let ei = if eid < id_map.len() { id_map[eid] } else { n }
+                if ei < n { succs[bi].push(ei) }
+            }
+            SsaTerm.Switch { cases, default_bb, .. } => {
+                let did = default_bb.id.to_u64()
+                let di = if did < id_map.len() { id_map[did] } else { n }
+                if di < n { succs[bi].push(di) }
+                for c in cases {
+                    let cid = c.1.id.to_u64()
+                    let ci = if cid < id_map.len() { id_map[cid] } else { n }
+                    if ci < n { succs[bi].push(ci) }
+                }
+            }
+            _ => ()
+        }
+        bi += 1
+    }
+    succs
+}
+
+priv fn inl_preds_from(n: u64, succs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
+    let preds: Vec<Vec<u64>> = []
+    let i: u64 = 0
+    while i < n {
+        preds.push([])
+        i += 1
+    }
+    let b: u64 = 0
+    while b < n {
+        for s in succs[b] { preds[s].push(b) }
+        b += 1
+    }
+    preds
+}
+
+/// Reverse postorder (entry first) of the blocks reachable from block 0,
+/// via iterative DFS with explicit exit markers (never deep recursion).
+priv fn inl_rpo(n: u64, succs: Vec<Vec<u64>>) -> Vec<u64> {
+    let post: Vec<u64> = []
+    if n == 0 { return post }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let stack: Vec<u64> = Vec.filled(2 * n + 1, 0)
+    let exiting: Vec<bool> = Vec.filled(2 * n + 1, false)
+    let sp: u64 = 0
+    stack[sp] = 0
+    exiting[sp] = false
+    sp += 1
+    visited[0] = true
+    while sp > 0 {
+        sp -= 1
+        let b = stack[sp]
+        let is_exit = exiting[sp]
+        if is_exit {
+            post.push(b)
+        } else {
+            stack[sp] = b
+            exiting[sp] = true
+            sp += 1
+            for s in succs[b] {
+                if !visited[s] {
+                    visited[s] = true
+                    stack[sp] = s
+                    exiting[sp] = false
+                    sp += 1
+                }
+            }
+        }
+    }
+    let rpo: Vec<u64> = Vec.filled(post.len(), 0)
+    let i: u64 = 0
+    while i < post.len() {
+        rpo[post.len() - 1 - i] = post[i]
+        i += 1
+    }
+    rpo
+}
+
+/// Position of each block in `rpo`; `n` for unreachable blocks.
+priv fn inl_rpo_num(n: u64, rpo: Vec<u64>) -> Vec<u64> {
+    let rpo_num: Vec<u64> = Vec.filled(n, n)
+    let i: u64 = 0
+    while i < rpo.len() {
+        rpo_num[rpo[i]] = i
+        i += 1
+    }
+    rpo_num
+}
+
+/// True iff some reachable edge `u -> v` goes backward in RPO
+/// (`rpo_num[v] <= rpo_num[u]`, covering 1-block self-loops). A cheap
+/// `O(E)` loop-existence test that lets `ssa_licm` skip dominators entirely
+/// for the (majority) loop-free functions.
+priv fn inl_has_back_edge(n: u64, succs: Vec<Vec<u64>>, rpo_num: Vec<u64>) -> bool {
+    let u: u64 = 0
+    while u < n {
+        if rpo_num[u] < n {
+            for v in succs[u] {
+                if rpo_num[v] < n && rpo_num[v] <= rpo_num[u] { return true }
+            }
+        }
+        u += 1
+    }
+    false
+}
+
+/// Cooper-Harvey-Kennedy immediate-dominator tree plus Euler DFS timestamps
+/// over that tree, so `d` dominates `b` is an `O(1)` interval test.
+priv struct InlDomTree {
+    priv n: u64
+    priv idom: Vec<u64>
+    priv tin: Vec<u64>
+    priv tout: Vec<u64>
+    priv reachable: Vec<bool>
+}
+
+priv fn inl_ch_intersect(
+    a0: u64,
+    b0: u64,
+    idom: Vec<u64>,
+    rpo_num: Vec<u64>,
+) -> u64 {
+    let a: u64 = a0
+    let b: u64 = b0
+    while a != b && a < idom.len() && b < idom.len() {
+        while rpo_num[a] > rpo_num[b] {
+            a = idom[a]
+            if a >= idom.len() { return a }
+        }
+        while rpo_num[b] > rpo_num[a] {
+            b = idom[b]
+            if b >= idom.len() { return b }
+        }
+    }
+    a
+}
+
+/// Builds the `InlDomTree` for `rpo`/`preds` in `O(B + E)` expected time.
+/// `idom[b] == n` means "not yet assigned" during the fixpoint.
+priv fn inl_dom_tree(
+    n: u64,
+    preds: Vec<Vec<u64>>,
+    rpo: Vec<u64>,
+    rpo_num: Vec<u64>,
+) -> InlDomTree {
+    let idom: Vec<u64> = Vec.filled(n, n)
+    let reachable: Vec<bool> = Vec.filled(n, false)
+    let ri: u64 = 0
+    while ri < n {
+        reachable[ri] = rpo_num[ri] < n
+        ri += 1
+    }
+    if rpo.len() > 0 { idom[0] = 0 }
+    let changed = true
+    while changed {
+        changed = false
+        let i: u64 = 1
+        while i < rpo.len() {
+            let b = rpo[i]
+            let new_idom: u64 = n
+            for p in preds[b] {
+                if reachable[p] && idom[p] < n {
+                    if new_idom == n {
+                        new_idom = p
+                    } else {
+                        new_idom = inl_ch_intersect(new_idom, p, idom, rpo_num)
+                    }
+                }
+            }
+            if new_idom < n && idom[b] != new_idom {
+                idom[b] = new_idom
+                changed = true
+            }
+            i += 1
+        }
+    }
+    if rpo.len() > 0 { idom[0] = 0 }
+    // Children of the idom tree (reachable blocks only).
+    let children: Vec<Vec<u64>> = []
+    let ci: u64 = 0
+    while ci < n {
+        children.push([])
+        ci += 1
+    }
+    let i2: u64 = 0
+    while i2 < rpo.len() {
+        let b = rpo[i2]
+        if b != 0 && idom[b] < n { children[idom[b]].push(b) }
+        i2 += 1
+    }
+    // Iterative Euler tour: `tin` on entry, `tout` on exit, one counter so
+    // ancestors enclose descendants (`tin[d] <= tin[b]`, `tout[b] <= tout[d]`).
+    let tin: Vec<u64> = Vec.filled(n, 0)
+    let tout: Vec<u64> = Vec.filled(n, 0)
+    if rpo.len() > 0 {
+        let stack: Vec<u64> = Vec.filled(2 * n + 1, 0)
+        let exiting: Vec<bool> = Vec.filled(2 * n + 1, false)
+        let sp: u64 = 0
+        let timer: u64 = 0
+        stack[sp] = 0
+        exiting[sp] = false
+        sp += 1
+        while sp > 0 {
+            sp -= 1
+            let b = stack[sp]
+            let is_exit = exiting[sp]
+            if is_exit {
+                tout[b] = timer
+                timer += 1
+            } else {
+                tin[b] = timer
+                timer += 1
+                stack[sp] = b
+                exiting[sp] = true
+                sp += 1
+                for c in children[b] {
+                    stack[sp] = c
+                    exiting[sp] = false
+                    sp += 1
+                }
+            }
+        }
+    }
+    InlDomTree {
+        n: n,
+        idom: idom,
+        tin: tin,
+        tout: tout,
+        reachable: reachable
+    }
+}
+
+/// True iff block index `d` dominates block index `b` (both reachable).
+priv fn inl_dominates(t: InlDomTree, d: u64, b: u64) -> bool {
+    d < t.n && b < t.n && t.reachable[d] && t.reachable[b] && t.tin[d] <= t.tin[b]
+        && t.tout[b] <= t.tout[d]
+}
+
+// ---------- inlining ----------
+
+priv fn inl_count_insts(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for b in f.blocks { n += b.insts.len() }
+    n
+}
+
+priv fn inl_find_func(funcs: Vec<SsaFunc>, name: str) -> u64 {
+    let i: u64 = 0
+    while i < funcs.len() {
+        if funcs[i].name == name { return i }
+        i += 1
+    }
+    funcs.len()
+}
+
+priv fn inl_map_val(table: Vec<SsaVal>, valid: Vec<bool>, v: SsaVal) -> SsaVal {
+    if v.id.to_u64() < table.len() && valid[v.id.to_u64()] {
+        table[v.id.to_u64()]
+    } else {
+        v
+    }
+}
+
+priv fn inl_remap_op(
+    op: SsaOp,
+    table: Vec<SsaVal>,
+    valid: Vec<bool>,
+    base_slot: u32,
+) -> SsaOp {
+    match op {
+        SsaOp.ConstInt { val } => SsaOp.ConstInt { val: val }
+        SsaOp.ConstFloat { bits } => SsaOp.ConstFloat { bits: bits }
+        SsaOp.ConstSymAddr { sym } => SsaOp.ConstSymAddr { sym: sym.clone() }
+        SsaOp.Copy { src } => SsaOp.Copy { src: inl_map_val(table, valid, src) }
+        SsaOp.Bin { op: bop, lhs, rhs } => SsaOp.Bin {
+            op: bop,
+            lhs: inl_map_val(table, valid, lhs),
+            rhs: inl_map_val(table, valid, rhs)
+        }
+        SsaOp.Un { op: uop, src } => SsaOp.Un { op: uop, src: inl_map_val(table, valid, src) }
+        SsaOp.Cast { op: cop, src } => SsaOp.Cast { op: cop, src: inl_map_val(table, valid, src) }
+        SsaOp.Select { cond, then_v, else_v } => SsaOp.Select {
+            cond: inl_map_val(table, valid, cond),
+            then_v: inl_map_val(table, valid, then_v),
+            else_v: inl_map_val(table, valid, else_v)
+        }
+        SsaOp.SlotAddr { slot } => SsaOp.SlotAddr { slot: SsaSlotId { id: base_slot + slot.id } }
+        SsaOp.SlotLoad { slot, offset } => SsaOp.SlotLoad {
+            slot: SsaSlotId { id: base_slot + slot.id },
+            offset: offset
+        }
+        SsaOp.SlotStore { slot, offset, val } => SsaOp.SlotStore {
+            slot: SsaSlotId { id: base_slot + slot.id },
+            offset: offset,
+            val: inl_map_val(table, valid, val)
+        }
+        SsaOp.Load { ptr, offset } => SsaOp.Load { ptr: inl_map_val(table, valid, ptr), offset: offset }
+        SsaOp.Store { ptr, offset, val } => SsaOp.Store {
+            ptr: inl_map_val(table, valid, ptr),
+            offset: offset,
+            val: inl_map_val(table, valid, val)
+        }
+        SsaOp.Call { sym, args, is_c_abi } => {
+            let new_args: Vec<SsaVal> = []
+            for a in args { new_args.push(inl_map_val(table, valid, a)) }
+            SsaOp.Call { sym: sym.clone(), args: new_args, is_c_abi: is_c_abi }
+        }
+        SsaOp.CallIndirect { callee, args, is_c_abi } => {
+            let new_args: Vec<SsaVal> = []
+            for a in args { new_args.push(inl_map_val(table, valid, a)) }
+            SsaOp.CallIndirect {
+                callee: inl_map_val(table, valid, callee),
+                args: new_args,
+                is_c_abi: is_c_abi
+            }
+        }
+        SsaOp.TlvAddr { sym } => SsaOp.TlvAddr { sym: sym.clone() }
+        SsaOp.Memcpy { dst, src, len } => SsaOp.Memcpy {
+            dst: inl_map_val(table, valid, dst),
+            src: inl_map_val(table, valid, src),
+            len: inl_map_val(table, valid, len)
+        }
+        SsaOp.BlackBox { src } => SsaOp.BlackBox { src: inl_map_val(table, valid, src) }
+        SsaOp.BoundsCheck { idx, len, site, trap_kind } => SsaOp.BoundsCheck {
+            idx: inl_map_val(table, valid, idx),
+            len: inl_map_val(table, valid, len),
+            site: site,
+            trap_kind: trap_kind
+        }
+        SsaOp.CheckedAdd { lhs, rhs, signed, site } => SsaOp.CheckedAdd {
+            lhs: inl_map_val(table, valid, lhs),
+            rhs: inl_map_val(table, valid, rhs),
+            signed: signed,
+            site: site
+        }
+        SsaOp.CheckedSub { lhs, rhs, signed, site } => SsaOp.CheckedSub {
+            lhs: inl_map_val(table, valid, lhs),
+            rhs: inl_map_val(table, valid, rhs),
+            signed: signed,
+            site: site
+        }
+        SsaOp.CheckedMul { lhs, rhs, signed, site } => SsaOp.CheckedMul {
+            lhs: inl_map_val(table, valid, lhs),
+            rhs: inl_map_val(table, valid, rhs),
+            signed: signed,
+            site: site
+        }
+        SsaOp.SliceLen { slice_ptr } => SsaOp.SliceLen { slice_ptr: inl_map_val(table, valid, slice_ptr) }
+        SsaOp.SliceData { slice_ptr } => SsaOp.SliceData { slice_ptr: inl_map_val(table, valid, slice_ptr) }
+        SsaOp.StrLen { str_ptr } => SsaOp.StrLen { str_ptr: inl_map_val(table, valid, str_ptr) }
+        SsaOp.ArenaSave => SsaOp.ArenaSave
+        SsaOp.ArenaRestore { mark } => SsaOp.ArenaRestore { mark: inl_map_val(table, valid, mark) }
+        SsaOp.VecLoad { ptr, offset } => SsaOp.VecLoad { ptr: inl_map_val(table, valid, ptr), offset }
+        SsaOp.VecStore { ptr, offset, val } => SsaOp.VecStore { ptr: inl_map_val(table, valid, ptr), offset, val: inl_map_val(table, valid, val) }
+        SsaOp.VecSplat { src } => SsaOp.VecSplat { src: inl_map_val(table, valid, src) }
+        SsaOp.VecBin { op: vop, lhs, rhs } => SsaOp.VecBin { op: vop, lhs: inl_map_val(table, valid, lhs), rhs: inl_map_val(table, valid, rhs) }
+        SsaOp.VecFma { mul_l, mul_r, add } => SsaOp.VecFma { mul_l: inl_map_val(table, valid, mul_l), mul_r: inl_map_val(table, valid, mul_r), add: inl_map_val(table, valid, add) }
+        SsaOp.VecSwizzle { src, table: vt } => SsaOp.VecSwizzle { src: inl_map_val(table, valid, src), table: inl_map_val(table, valid, vt) }
+        SsaOp.VecMovemask { src } => SsaOp.VecMovemask { src: inl_map_val(table, valid, src) }
+        SsaOp.VecShrImm { src, shift } => SsaOp.VecShrImm { src: inl_map_val(table, valid, src), shift }
+        SsaOp.VecShlImm { src, shift } => SsaOp.VecShlImm { src: inl_map_val(table, valid, src), shift }
+        SsaOp.VecRorImm { src, shift } => SsaOp.VecRorImm { src: inl_map_val(table, valid, src), shift }
+        SsaOp.VecReduceAdd { src } => SsaOp.VecReduceAdd { src: inl_map_val(table, valid, src) }
+    }
+}
+
+priv fn inl_remap_args(
+    args: Vec<SsaVal>,
+    table: Vec<SsaVal>,
+    valid: Vec<bool>,
+) -> Vec<SsaVal> {
+    let out: Vec<SsaVal> = []
+    for a in args { out.push(inl_map_val(table, valid, a)) }
+    out
+}
+
+priv fn inl_new_block_id(
+    callee_blocks: Vec<SsaBlock>,
+    new_ids: Vec<u32>,
+    id: SsaBlockId,
+) -> SsaBlockId {
+    let idx = inl_block_index(callee_blocks, id)
+    if idx < new_ids.len() {
+        SsaBlockId { id: new_ids[idx] }
+    } else {
+        id
+    }
+}
+
+priv fn inl_remap_term(
+    term: SsaTerm,
+    callee_blocks: Vec<SsaBlock>,
+    new_ids: Vec<u32>,
+    table: Vec<SsaVal>,
+    valid: Vec<bool>,
+    cont_bb: SsaBlockId,
+    has_dst: bool,
+) -> SsaTerm {
+    match term {
+        SsaTerm.Jump { target, args } => SsaTerm.Jump {
+            target: inl_new_block_id(callee_blocks, new_ids, target),
+            args: inl_remap_args(args, table, valid)
+        }
+        SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+            SsaTerm.Branch {
+                cond: inl_map_val(table, valid, cond),
+                then_bb: inl_new_block_id(callee_blocks, new_ids, then_bb),
+                then_args: inl_remap_args(then_args, table, valid),
+                else_bb: inl_new_block_id(callee_blocks, new_ids, else_bb),
+                else_args: inl_remap_args(else_args, table, valid),
+                cold_else: cold_else
+            }
+        }
+        SsaTerm.Switch { discr, cases, default_bb } => {
+            let new_cases: Vec<(u64, SsaBlockId)> = []
+            for c in cases {
+                new_cases.push((c.0, inl_new_block_id(callee_blocks, new_ids, c.1)))
+            }
+            SsaTerm.Switch {
+                discr: inl_map_val(table, valid, discr),
+                cases: new_cases,
+                default_bb: inl_new_block_id(callee_blocks, new_ids, default_bb)
+            }
+        }
+        SsaTerm.Return { val } => {
+            if has_dst {
+                match val {
+                    Option.Some(v) => SsaTerm.Jump {
+                        target: cont_bb,
+                        args: [inl_map_val(table, valid, v)]
+                    }
+                    Option.None => SsaTerm.Jump { target: cont_bb, args: [] }
+                }
+            } else {
+                SsaTerm.Jump { target: cont_bb, args: [] }
+            }
+        }
+        SsaTerm.Trap { kind, site } => SsaTerm.Trap { kind: kind, site: site }
+    }
+}
+
+/// Lightweight per-callee summary computed once per inlining round.
+priv struct InlCalleeSummary {
+    priv hot_insts: u64
+    priv total_insts: u64
+    priv block_count: u64
+    priv hot_block_count: u64
+    priv has_calls: bool
+    priv call_sites: Vec<str>
+    priv can_inline: bool
+    priv has_loop: bool
+    priv cold_blocks: Vec<bool>
+}
+
+priv fn inl_empty_summary() -> InlCalleeSummary {
+    InlCalleeSummary {
+        hot_insts: 0,
+        total_insts: 0,
+        block_count: 0,
+        hot_block_count: 0,
+        has_calls: false,
+        call_sites: [],
+        can_inline: false,
+        has_loop: false,
+        cold_blocks: []
+    }
+}
+
+/// Cold blocks end in a trap or unconditionally jump straight to a trap block.
+priv fn inl_cold_mask(blocks: Vec<SsaBlock>) -> Vec<bool> {
+    let n = blocks.len()
+    let mask: Vec<bool> = Vec.filled(n, false)
+    if n == 0 { return mask }
+    let id_map = inl_id_map(blocks)
+    let i: u64 = 0
+    while i < n {
+        match blocks[i].term {
+            SsaTerm.Trap { .. } => { mask[i] = true }
+            SsaTerm.Jump { target, .. } => {
+                let tid = target.id.to_u64()
+                let ti = if tid < id_map.len() { id_map[tid] } else { n }
+                if ti < n {
+                    if blocks[ti].term is SsaTerm.Trap { mask[i] = true }
+                }
+            }
+            _ => ()
+        }
+        i += 1
+    }
+    mask
+}
+
+/// Total bytes of stack slots `f` declares.
+priv fn inl_frame_bytes(f: SsaFunc) -> u64 {
+    let n: u64 = 0
+    for s in f.slots { n += s.size }
+    n
+}
+
+/// Whether `f` contains a CFG cycle (back-edge in RPO).
+priv fn inl_has_loop(f: SsaFunc) -> bool {
+    let n = f.blocks.len()
+    if n == 0 { return false }
+    let succs = inl_succs(f)
+    let rpo = inl_rpo(n, succs)
+    if rpo.len() == 0 { return false }
+    let rpo_num = inl_rpo_num(n, rpo)
+    inl_has_back_edge(n, succs, rpo_num)
+}
+
+/// Atomic helpers `ssa_to_mir` lowers to a single ARM64 instruction
+/// (`__blood_ms_atomic_{load,store,rmw_add}_*`, `__blood_ms_atomic_fence`),
+/// so calling one is not a real call for inlining purposes.
+priv fn inl_is_single_inst_atomic(sym: str) -> bool {
+    sym == "__blood_ms_atomic_fence"
+        || sym.starts_with("__blood_ms_atomic_load_")
+        || sym.starts_with("__blood_ms_atomic_store_")
+        || sym.starts_with("__blood_ms_atomic_rmw_add_")
+}
+
+/// Cold runtime helpers (drop/retain thunks, traps, allocator slow paths)
+/// must never be inlined into hot callers.
+priv fn inl_is_cold_thunk(name: str) -> bool {
+    name.starts_with("__blood_ms_drop_")
+        || name.starts_with("__blood_ms_ret_")
+        || name.starts_with("__blood_ms_rehome_")
+        || name.starts_with("__blood_rt_trap")
+        || name.starts_with("__blood_trap_")
+        || name.ends_with("_slow")
+        || name.contains("_slow$")
+}
+
+priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
+    let cold = inl_cold_mask(f.blocks)
+    let hot: u64 = 0
+    let hot_blocks: u64 = 0
+    let total: u64 = 0
+    let call_sites: Vec<str> = []
+    let has_calls = false
+    let self_rec = false
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ilen = f.blocks[bi].insts.len()
+        total += ilen
+        if bi < cold.len() && !cold[bi] {
+            hot += ilen
+            hot_blocks += 1
+        }
+        let ii: u64 = 0
+        while ii < ilen {
+            match f.blocks[bi].insts[ii].op {
+                // Only real calls count: `BoundsCheck` ops and `Trap`
+                // terminators fall through to `_` and never set this.
+                SsaOp.Call { sym, is_c_abi, .. } => {
+                    if is_c_abi || !inl_is_single_inst_atomic(sym) { has_calls = true }
+                    if !is_c_abi {
+                        if sym == f.name { self_rec = true }
+                        call_sites.push(sym.clone())
+                    }
+                }
+                SsaOp.CallIndirect { .. } => {
+                    has_calls = true
+                }
+                _ => ()
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    let entry_ok = f.blocks.len() == 0
+        || f.blocks[0].params.len() == 0
+        || f.blocks[0].params.len() == f.params.len()
+    let can_inline = f.abi == SsaAbi.Private && f.blocks.len() > 0
+        && hot <= 160 && total <= 360 && entry_ok && inl_frame_bytes(f) <= 4096 && !self_rec
+        && !inl_is_cold_thunk(f.name)
+    let has_loop = if can_inline { inl_has_loop(f) } else { false }
+    InlCalleeSummary {
+        hot_insts: hot,
+        total_insts: total,
+        block_count: f.blocks.len(),
+        hot_block_count: hot_blocks,
+        has_calls: has_calls,
+        call_sites: call_sites,
+        can_inline: can_inline,
+        has_loop: has_loop,
+        cold_blocks: cold
+    }
+}
+
+priv fn inl_summary_calls_name(summaries: Vec<InlCalleeSummary>, ki: u64, name: str) -> bool {
+    if ki >= summaries.len() { return false }
+    let i: u64 = 0
+    while i < summaries[ki].call_sites.len() {
+        if summaries[ki].call_sites[i] == name { return true }
+        i += 1
+    }
+    false
+}
+
+/// Blocks that belong to any natural loop of `f` (back-edge dominated by header).
+priv fn inl_loop_mask(f: SsaFunc) -> Vec<bool> {
+    let n = f.blocks.len()
+    let mask: Vec<bool> = Vec.filled(n, false)
+    if n == 0 { return mask }
+    let succs = inl_succs(f)
+    let rpo = inl_rpo(n, succs)
+    if rpo.len() == 0 { return mask }
+    let rpo_num = inl_rpo_num(n, rpo)
+    if !inl_has_back_edge(n, succs, rpo_num) { return mask }
+    let preds = inl_preds_from(n, succs)
+    let dom = inl_dom_tree(n, preds, rpo, rpo_num)
+    let h: u64 = 0
+    while h < n {
+        let is_header = false
+        for p in preds[h] {
+            if inl_dominates(dom, h, p) { is_header = true }
+        }
+        if is_header {
+            mask[h] = true
+            let work: Vec<u64> = []
+            for p in preds[h] {
+                if inl_dominates(dom, h, p) && !mask[p] {
+                    mask[p] = true
+                    work.push(p)
+                }
+            }
+            let at: u64 = 0
+            while at < work.len() {
+                let b = work[at]
+                at += 1
+                if b != h {
+                    for p in preds[b] {
+                        if !mask[p] {
+                            mask[p] = true
+                            work.push(p)
+                        }
+                    }
+                }
+            }
+        }
+        h += 1
+    }
+    mask
+}
+
+// ---------- closure / indirect-call devirtualization ----------
+
+priv fn inl_build_defs(f: SsaFunc) -> (Vec<u64>, Vec<u64>) {
+    let size = inl_next_val_of(f).to_u64()
+    let def_bi: Vec<u64> = Vec.filled(size, f.blocks.len())
+    let def_ii: Vec<u64> = Vec.filled(size, 0)
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].dst is Option.Some(d) {
+                let id = d.id.to_u64()
+                if id < size {
+                    def_bi[id] = bi
+                    def_ii[id] = ii
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    (def_bi, def_ii)
+}
+
+priv fn inl_trace_slot_addr(
+    f: SsaFunc,
+    def_bi: Vec<u64>,
+    def_ii: Vec<u64>,
+    v0: SsaVal,
+    depth0: u64,
+) -> Option<SsaSlotId> {
+    let v = v0
+    let depth = depth0
+    while depth > 0 {
+        let id = v.id.to_u64()
+        if id >= def_bi.len() { return Option.None }
+        let bi = def_bi[id]
+        if bi >= f.blocks.len() { return Option.None }
+        let ii = def_ii[id]
+        if ii >= f.blocks[bi].insts.len() { return Option.None }
+        if !inl_is_ptr_width(f.blocks[bi].insts[ii].ty) { return Option.None }
+        match f.blocks[bi].insts[ii].op {
+            SsaOp.SlotAddr { slot } => return Option.Some(slot)
+            SsaOp.Copy { src } => {
+                v = src
+                depth -= 1
+            }
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Values derived from the address of `slot` (the `SlotAddr` itself and any
+/// `Copy`/`Cast` of it), used to reject escaped or aliased slots.
+priv fn inl_slot_addr_derived(
+    f: SsaFunc,
+    slot: SsaSlotId,
+) -> Vec<bool> {
+    let size = inl_next_val_of(f).to_u64()
+    let derived: Vec<bool> = Vec.filled(size, false)
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].op is SsaOp.SlotAddr { slot: s } {
+                if s == slot {
+                    if f.blocks[bi].insts[ii].dst is Option.Some(d) {
+                        let did = d.id.to_u64()
+                        if did < size { derived[did] = true }
+                    }
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    let changed = true
+    while changed {
+        changed = false
+        bi = 0
+        while bi < f.blocks.len() {
+            let ii: u64 = 0
+            while ii < f.blocks[bi].insts.len() {
+                match f.blocks[bi].insts[ii].op {
+                    SsaOp.Copy { src } | SsaOp.Cast { src, .. } => {
+                        let sid = src.id.to_u64()
+                        if sid < size && derived[sid] {
+                            if f.blocks[bi].insts[ii].dst is Option.Some(d) {
+                                let did = d.id.to_u64()
+                                if did < size && !derived[did] {
+                                    derived[did] = true
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+                ii += 1
+            }
+            bi += 1
+        }
+    }
+    derived
+}
+
+priv fn inl_val_derived(v: SsaVal, derived: Vec<bool>) -> bool {
+    let id = v.id.to_u64()
+    id < derived.len() && derived[id]
+}
+
+priv fn inl_slot_escapes(f: SsaFunc, derived: Vec<bool>) -> bool {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op.clone()
+            match op.clone() {
+                // Reads through the slot address and plain copies do not escape.
+                SsaOp.Load { .. } | SsaOp.Copy { .. } | SsaOp.Cast { .. } => ()
+                _ => {
+                    for u in ssa_op_uses(op) {
+                        if inl_val_derived(u, derived) { return true }
+                    }
+                }
+            }
+            ii += 1
+        }
+        match f.blocks[bi].term {
+            SsaTerm.Jump { args, .. } => {
+                for a in args { if inl_val_derived(a, derived) { return true } }
+            }
+            SsaTerm.Branch { cond, then_args, else_args, .. } => {
+                if inl_val_derived(cond, derived) { return true }
+                for a in then_args { if inl_val_derived(a, derived) { return true } }
+                for a in else_args { if inl_val_derived(a, derived) { return true } }
+            }
+            SsaTerm.Switch { discr, .. } => {
+                if inl_val_derived(discr, derived) { return true }
+            }
+            SsaTerm.Return { val } => {
+                match val {
+                    Option.Some(v) => if inl_val_derived(v, derived) { return true }
+                    Option.None => ()
+                }
+            }
+            SsaTerm.Trap { .. } => ()
+        }
+        bi += 1
+    }
+    false
+}
+
+priv fn inl_is_ptr_width(ty: SsaTy) -> bool {
+    match ty {
+        SsaTy.Ptr | SsaTy.U64 | SsaTy.I64 => true
+        _ => false
+    }
+}
+
+priv fn inl_val_is_ptr_width(f: SsaFunc, def_bi: Vec<u64>, def_ii: Vec<u64>, v: SsaVal) -> bool {
+    let id = v.id.to_u64()
+    if id < def_bi.len() {
+        let bi = def_bi[id]
+        let ii = def_ii[id]
+        if bi < f.blocks.len() && ii < f.blocks[bi].insts.len() {
+            return inl_is_ptr_width(f.blocks[bi].insts[ii].ty)
+        }
+    }
+    for p in f.params {
+        if p.val == v { return inl_is_ptr_width(p.ty) }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val == v { return inl_is_ptr_width(p.ty) }
+        }
+    }
+    false
+}
+
+/// Resolves a load from `(slot, offset)` at `(load_bi, load_ii)` to its stored
+/// value: first a backward scan in the same block, then a unique dominating
+/// store to the same offset when the slot address never escapes.
+priv fn inl_resolve_slot_val(
+    f: SsaFunc,
+    def_bi: Vec<u64>,
+    def_ii: Vec<u64>,
+    slot0: SsaSlotId,
+    offset: u64,
+    load_bi: u64,
+    load_ii: u64,
+    dom: InlDomTree,
+    has_dom: bool,
+) -> Option<SsaVal> {
+    let slot = slot0
+    let i: u64 = load_ii
+    while i > 0 {
+        i -= 1
+        match f.blocks[load_bi].insts[i].op {
+            SsaOp.SlotStore { slot: s, offset: o, val } => {
+                if s == slot {
+                    if o == offset {
+                        if inl_val_is_ptr_width(f, def_bi, def_ii, val) { return Option.Some(val) }
+                        return Option.None
+                    }
+                    if o < offset + 8 && o + 16 > offset { return Option.None }
+                }
+            }
+            SsaOp.Store { ptr, offset: so, val } => {
+                if so >= 0 {
+                    if inl_trace_slot_addr(f, def_bi, def_ii, ptr, 16) is Option.Some(s) {
+                        if s == slot {
+                            let o = so.to_u64()
+                            if o == offset {
+                                if inl_val_is_ptr_width(f, def_bi, def_ii, val) { return Option.Some(val) }
+                                return Option.None
+                            }
+                            if o < offset + 8 && o + 16 > offset { return Option.None }
+                        }
+                        continue
+                    }
+                }
+                return Option.None
+            }
+            SsaOp.Memcpy { dst, src, len } => {
+                if inl_trace_slot_addr(f, def_bi, def_ii, dst, 16) is Option.Some(sd) {
+                    if sd != slot { continue }
+                    let lid = len.id.to_u64()
+                    if lid < def_bi.len() && def_bi[lid] < f.blocks.len() && def_ii[lid] < f.blocks[def_bi[lid]].insts.len() {
+                        if f.blocks[def_bi[lid]].insts[def_ii[lid]].op is SsaOp.ConstInt { val: copy_len } {
+                            if offset + 8 <= copy_len {
+                                if inl_trace_slot_addr(f, def_bi, def_ii, src, 16) is Option.Some(ss) {
+                                    if ss != slot {
+                                        slot = ss
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Option.None
+            }
+            SsaOp.Call { .. } | SsaOp.CallIndirect { .. }
+                | SsaOp.VecStore { .. } | SsaOp.BlackBox { .. } => return Option.None
+            _ => ()
+        }
+    }
+    let derived = inl_slot_addr_derived(f, slot)
+    if inl_slot_escapes(f, derived) { return Option.None }
+    let found = false
+    let store_bi: u64 = 0
+    let store_ii: u64 = 0
+    let store_val = SsaVal { id: 0 }
+    let writes: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                SsaOp.SlotStore { slot: s, offset: o, val } => {
+                    if s == slot {
+                        if o == offset {
+                            if !inl_val_is_ptr_width(f, def_bi, def_ii, val) { return Option.None }
+                            writes += 1
+                            if writes == 1 {
+                                store_bi = bi
+                                store_ii = ii
+                                store_val = val
+                                found = true
+                            }
+                        } else if o < offset + 8 && o + 16 > offset {
+                            return Option.None
+                        }
+                    }
+                }
+                _ => ()
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    if writes != 1 || !found || !has_dom { return Option.None }
+    if !inl_dominates(dom, store_bi, load_bi) { return Option.None }
+    if store_bi == load_bi && store_ii >= load_ii { return Option.None }
+    Option.Some(store_val)
+}
+
+priv fn inl_resolve_sym(
+    f: SsaFunc,
+    def_bi: Vec<u64>,
+    def_ii: Vec<u64>,
+    v0: SsaVal,
+    depth0: u64,
+    dom: InlDomTree,
+    has_dom: bool,
+) -> Option<str> {
+    let v = v0
+    let depth = depth0
+    while depth > 0 {
+        let id = v.id.to_u64()
+        if id >= def_bi.len() { return Option.None }
+        let bi = def_bi[id]
+        if bi >= f.blocks.len() { return Option.None }
+        let ii = def_ii[id]
+        if ii >= f.blocks[bi].insts.len() { return Option.None }
+        if !inl_is_ptr_width(f.blocks[bi].insts[ii].ty) { return Option.None }
+        match f.blocks[bi].insts[ii].op {
+            SsaOp.ConstSymAddr { sym } => return Option.Some(sym.clone())
+            SsaOp.Copy { src } => {
+                v = src
+                depth -= 1
+            }
+            SsaOp.Load { ptr, offset } => {
+                if offset != 0 { return Option.None }
+                match inl_trace_slot_addr(f, def_bi, def_ii, ptr, 16) {
+                    Option.Some(slot) => {
+                        match inl_resolve_slot_val(f, def_bi, def_ii, slot, offset.to_u64(), bi, ii, dom, has_dom) {
+                            Option.Some(val) => {
+                                v = val
+                                depth -= 1
+                            }
+                            Option.None => return Option.None
+                        }
+                    }
+                    Option.None => return Option.None
+                }
+            }
+            SsaOp.SlotLoad { slot, offset } => {
+                match inl_resolve_slot_val(f, def_bi, def_ii, slot, offset, bi, ii, dom, has_dom) {
+                    Option.Some(val) => {
+                        v = val
+                        depth -= 1
+                    }
+                    Option.None => return Option.None
+                }
+            }
+            SsaOp.Select { cond, then_v, else_v } => {
+                if then_v == else_v {
+                    v = then_v
+                    depth -= 1
+                } else {
+                    return Option.None
+                }
+            }
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Rewrites `CallIndirect { callee, is_c_abi: false }` whose callee traces to a
+/// constant symbol into a direct `Call`, preserving `dst`, `ty` and `facts`.
+priv fn inl_devirtualize_calls(mut f: SsaFunc) -> u64 {
+    let any = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.CallIndirect { is_c_abi, .. } {
+                if !is_c_abi { any = true }
+            }
+        }
+    }
+    if !any { return 0 }
+    let (def_bi, def_ii) = inl_build_defs(f)
+    let n = f.blocks.len()
+    let succs = inl_succs(f)
+    let rpo = inl_rpo(n, succs)
+    let rpo_num = inl_rpo_num(n, rpo)
+    let preds = inl_preds_from(n, succs)
+    let dom = inl_dom_tree(n, preds, rpo, rpo_num)
+    let has_dom = rpo.len() > 0
+    let count: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op.clone()
+            let resolved: Option<(str, Vec<SsaVal>)> = match op {
+                SsaOp.CallIndirect { callee, args, is_c_abi } => {
+                    if is_c_abi {
+                        Option.None
+                    } else {
+                        match inl_resolve_sym(f, def_bi, def_ii, callee, 24, dom, has_dom) {
+                            Option.Some(sym) => Option.Some((sym, args.clone())),
+                            Option.None => Option.None
+                        }
+                    }
+                }
+                _ => Option.None
+            }
+            if resolved is Option.Some(pair) {
+                f.blocks[bi].insts[ii].op = SsaOp.Call {
+                    sym: pair.0,
+                    args: pair.1,
+                    is_c_abi: false
+                }
+                count += 1
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    count
+}
+
+/// Inlines the first eligible call site at or after `start_bi`. Returns
+/// `(inlined, resume_bi, added_insts, site_bi, callee_idx)`. The scan resumes
+/// at the continuation block after a splice instead of block 0.
+priv fn inl_one_site(
+    mut caller: SsaFunc,
+    start_bi: u64,
+    name_to_idx: Map<str, u64>,
+    summaries: Vec<InlCalleeSummary>,
+    counts: Vec<u64>,
+    callee_slot: Vec<u64>,
+    callee_pool: Vec<SsaFunc>,
+    caller_insts: u64,
+    loop_mask: Vec<bool>,
+    cold_mask: Vec<bool>,
+) -> (bool, u64, u64, u64, u64) {
+    let bi = start_bi
+    while bi < caller.blocks.len() {
+        let cold = bi < cold_mask.len() && cold_mask[bi]
+        if !cold {
+            let ii: u64 = 0
+            while ii < caller.blocks[bi].insts.len() {
+                if caller.blocks[bi].insts[ii].op is SsaOp.Call {
+                    let (ok, added, ki) = inl_try_site(
+                        mut caller, bi, ii, name_to_idx, summaries, counts,
+                        callee_slot, callee_pool, caller_insts, loop_mask
+                    )
+                    if ok {
+                        let cont_idx = caller.blocks.len() - 1
+                        return (true, cont_idx, added, bi, ki)
+                    }
+                }
+                ii += 1
+            }
+        }
+        bi += 1
+    }
+    (false, start_bi, 0, start_bi, 0)
+}
+
+/// Inlines the call at `caller.blocks[bi].insts[ii]` when the callee fits
+/// the hotness-weighted size, frame and recursion limits.
+priv fn inl_try_site(
+    mut caller: SsaFunc,
+    bi: u64,
+    ii: u64,
+    name_to_idx: Map<str, u64>,
+    summaries: Vec<InlCalleeSummary>,
+    counts: Vec<u64>,
+    callee_slot: Vec<u64>,
+    callee_pool: Vec<SsaFunc>,
+    caller_insts: u64,
+    loop_mask: Vec<bool>,
+) -> (bool, u64, u64) {
+    let call_dst: Option<SsaVal> = caller.blocks[bi].insts[ii].dst
+    let call_ty = caller.blocks[bi].insts[ii].ty
+    let (ki, args_len) = match caller.blocks[bi].insts[ii].op {
+        SsaOp.Call { sym, args, is_c_abi } => {
+            if is_c_abi || sym == caller.name { return (false, 0, 0) }
+            let idx = match name_to_idx.lookup_str(sym) {
+                Option.Some(i) => i,
+                Option.None => return (false, 0, 0),
+            }
+            (idx, args.len())
+        }
+        _ => return (false, 0, 0)
+    }
+    let slot = callee_slot[ki]
+    if slot >= callee_pool.len() { return (false, 0, 0) }
+    if args_len != callee_pool[slot].params.len() { return (false, 0, 0) }
+    if inl_summary_calls_name(summaries, ki, caller.name) { return (false, 0, 0) }
+    let in_loop = bi < loop_mask.len() && loop_mask[bi]
+    let callee_hot = summaries[ki].hot_insts
+    let callee_total = summaries[ki].total_insts
+    let has_loop = summaries[ki].has_loop
+    let tiny = callee_hot <= 16 || callee_total <= 16
+    // A tiny call-free leaf must not keep a `bl`: inside a hot loop the call
+    // clobbers caller-saved registers and forces loop values onto the stack,
+    // and at a cold site of a large caller it leaves a stray call to a
+    // comparator-sized leaf. Exempt it from the normal caller-size cap,
+    // while never inlining loops. In a hot loop the budget is hot
+    // instructions and non-cold blocks, so cold `Trap` blocks (and their
+    // constants) do not disqualify a leaf like `insert_dual_17`; the total
+    // cap still bounds the copied code size.
+    let tiny_leaf = !has_loop && !summaries[ki].has_calls
+        && ((in_loop && callee_hot <= 64 && callee_total <= 88
+                && summaries[ki].hot_block_count <= 10 && summaries[ki].block_count <= 14)
+            || (!in_loop && callee_total <= 40 && summaries[ki].block_count <= 6))
+    // Straight-line call-free SIMD kernels (e.g. `std.hash.g8`, `g4_mix`)
+    // are 1-2 hot blocks plus a cold trap block and ~70-90 hot instructions.
+    // Inlining all copies into an unrolled round keeps state in NEON
+    // registers, while the 1600 cap stops large callers like `mix_block_x8`
+    // from multiplying the kernel across rounds.
+    let straight_leaf = !tiny_leaf && !has_loop && !summaries[ki].has_calls
+        && summaries[ki].hot_block_count <= 2 && summaries[ki].block_count <= 4
+        && callee_hot <= 96 && callee_total <= 120
+    if tiny_leaf {
+        if caller_insts > 8000 { return (false, 0, 0) }
+        if caller_insts + callee_total > 8000 { return (false, 0, 0) }
+    } else if straight_leaf {
+        if caller_insts > 1400 { return (false, 0, 0) }
+        if caller_insts + callee_total > 1600 { return (false, 0, 0) }
+    } else {
+        if !tiny {
+            if caller_insts > 700 { return (false, 0, 0) }
+            if caller_insts + callee_total > 700 { return (false, 0, 0) }
+        }
+        if has_loop {
+            // Inlining a loop-containing callee into another loop or a large
+            // caller multiplies live ranges and regresses register pressure.
+            if callee_hot > 20 || caller_insts > 120 { return (false, 0, 0) }
+        } else if !tiny {
+            // Hot loops get a modestly wider hot-body cap; a single-caller
+            // callee has zero net code-size growth so it can reach the full
+            // `can_inline` hot cap. The caller-growth cap above still guards
+            // giant functions.
+            let cap: u64 = if in_loop { 96 } else { 64 }
+            let small = callee_hot <= cap
+            let single = ki < counts.len() && counts[ki] == 1 && callee_hot <= 160
+            if !small && !single { return (false, 0, 0) }
+        }
+    }
+    let call_args: Vec<SsaVal> = match caller.blocks[bi].insts[ii].op {
+        SsaOp.Call { args, .. } => args.clone(),
+        _ => []
+    }
+    let added = if callee_total > 0 { callee_total - 1 } else { 0 }
+    inl_splice(mut caller, bi, ii, callee_pool[slot], call_args, call_dst, call_ty)
+    (true, added, ki)
+}
+
+priv fn inl_splice(
+    mut caller: SsaFunc,
+    bi: u64,
+    ii: u64,
+    callee: SsaFunc,
+    args: Vec<SsaVal>,
+    call_dst: Option<SsaVal>,
+    call_ty: SsaTy,
+) {
+    // Slot base: one past the largest caller slot id.
+    let base_slot: u32 = 0
+    let has_slot = false
+    let sli: u64 = 0
+    while sli < caller.slots.len() {
+        let sid = caller.slots[sli].id.id
+        if !has_slot || sid >= base_slot {
+            base_slot = sid + 1
+            has_slot = true
+        }
+        sli += 1
+    }
+    for s in callee.slots {
+        caller.slots.push(SsaSlot {
+            id: SsaSlotId { id: base_slot + s.id.id },
+            ty: s.ty,
+            size: s.size,
+            align: s.align,
+            no_alias: s.no_alias
+        })
+    }
+    // Value table sized over every callee val id.
+    let table_size: u64 = 0
+    for p in callee.params {
+        if p.val.id.to_u64() + 1 > table_size { table_size = p.val.id.to_u64() + 1 }
+    }
+    for b in callee.blocks {
+        for p in b.params {
+            if p.val.id.to_u64() + 1 > table_size { table_size = p.val.id.to_u64() + 1 }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(d) {
+                if d.id.to_u64() + 1 > table_size { table_size = d.id.to_u64() + 1 }
+            }
+        }
+    }
+    let table: Vec<SsaVal> = Vec.filled(table_size, SsaVal { id: 0 })
+    let valid: Vec<bool> = Vec.filled(table_size, false)
+    let k: u64 = 0
+    while k < callee.params.len() {
+        let old = callee.params[k].val
+        table[old.id.to_u64()] = args[k]
+        valid[old.id.to_u64()] = true
+        k += 1
+    }
+    let next_val: u32 = inl_next_val_of(caller)
+    // Allocate a fresh caller val for every remaining callee definition.
+    let cb: u64 = 0
+    while cb < callee.blocks.len() {
+        for p in callee.blocks[cb].params {
+            if !valid[p.val.id.to_u64()] {
+                let fresh = SsaVal { id: next_val }
+                next_val += 1
+                table[p.val.id.to_u64()] = fresh
+                valid[p.val.id.to_u64()] = true
+            }
+        }
+        for inst in callee.blocks[cb].insts {
+            if inst.dst is Option.Some(d) {
+                if !valid[d.id.to_u64()] {
+                    let fresh = SsaVal { id: next_val }
+                    next_val += 1
+                    table[d.id.to_u64()] = fresh
+                    valid[d.id.to_u64()] = true
+                }
+            }
+        }
+        cb += 1
+    }
+    // Fresh block ids for the cloned callee blocks, then the continuation.
+    let next_bb = inl_next_block_id(caller.blocks)
+    let new_ids: Vec<u32> = Vec.filled(callee.blocks.len(), 0)
+    let nid: u32 = next_bb
+    let bidx: u64 = 0
+    while bidx < callee.blocks.len() {
+        new_ids[bidx] = nid
+        nid += 1
+        bidx += 1
+    }
+    let cont_id = SsaBlockId { id: nid }
+    let has_dst = match call_dst {
+        Option.Some(_) => true
+        Option.None => false
+    }
+    // Split the caller block in place: keep the prefix, move the suffix into
+    // the continuation block (no whole-caller clone).
+    let entry_id = SsaBlockId { id: new_ids[0] }
+    let orig_term = std.mem.replace<SsaTerm>(
+        mut caller.blocks[bi].term,
+        SsaTerm.Jump { target: entry_id, args: [] }
+    )
+    let all_insts = std.mem.take(mut caller.blocks[bi].insts)
+    let suffix: Vec<SsaInst> = []
+    let si = ii + 1
+    while si < all_insts.len() {
+        suffix.push(std.mem.replace<SsaInst>(mut all_insts[si], inl_placeholder_inst()))
+        si += 1
+    }
+    all_insts.truncate(ii)
+    caller.blocks[bi].insts = all_insts
+    // Remap directly from the immutable round snapshot.
+    let cbi: u64 = 0
+    while cbi < callee.blocks.len() {
+        let new_params: Vec<SsaBlockParam> = []
+        if cbi != 0 {
+            for p in callee.blocks[cbi].params {
+                new_params.push(SsaBlockParam {
+                    val: inl_map_val(table, valid, p.val),
+                    ty: p.ty
+                })
+            }
+        }
+        let new_insts: Vec<SsaInst> = Vec.with_capacity(callee.blocks[cbi].insts.len())
+        for inst in callee.blocks[cbi].insts {
+            let new_dst: Option<SsaVal> = match inst.dst {
+                Option.Some(d) => Option.Some(inl_map_val(table, valid, d))
+                Option.None => Option.None
+            }
+            // A callee's `invariant_load` only holds for the callee's own lifetime;
+            // once spliced into a caller (e.g. a loop body passing a mutated local
+            // stack slot), LICM and dom-CSE must not treat it as caller-invariant.
+            let facts = inst.facts
+            facts.invariant_load = false
+            new_insts.push(SsaInst {
+                dst: new_dst,
+                ty: inst.ty,
+                op: inl_remap_op(inst.op, table, valid, base_slot),
+                facts
+            })
+        }
+        let new_term = inl_remap_term(
+            callee.blocks[cbi].term, callee.blocks, new_ids,
+            table, valid, cont_id, has_dst,
+        )
+        caller.blocks.push(SsaBlock {
+            id: SsaBlockId { id: new_ids[cbi] },
+            params: new_params,
+            insts: new_insts,
+            term: new_term
+        })
+        cbi += 1
+    }
+    // Continuation block carrying the call result, if any.
+    let cont_params: Vec<SsaBlockParam> = []
+    if has_dst {
+        match call_dst {
+            Option.Some(d) => cont_params.push(SsaBlockParam { val: d, ty: call_ty })
+            Option.None => ()
+        }
+    }
+    caller.blocks.push(SsaBlock {
+        id: cont_id,
+        params: cont_params,
+        insts: suffix,
+        term: orig_term
+    })
+    caller.next_val = next_val
+}
+
+priv const INL_SITE_LIMIT: u64 = 64
+
+priv struct InlJob {
+    priv func: SsaFunc
+    priv sites: u64 = 0
+    priv round_sites: u64 = 0
+    priv devirt: u64 = 0
+    priv round_devirt: u64 = 0
+    priv dirty: bool = false
+}
+
+priv fn inl_summarize_chunk(
+    base: u64, mut part: [InlCalleeSummary], jobs: Vec<InlJob>, counts: Vec<u64>, first: bool,
+) {
+    for j in 0..part.len() {
+        let ki = base + j
+        if counts[ki] > 0 && (first || jobs[ki].round_sites > 0) {
+            part[j] = inl_summarize(jobs[ki].func)
+        }
+    }
+}
+
+priv fn inl_has_candidate(
+    caller: SsaFunc, name_to_idx: Map<str, u64>, callee_slot: Vec<u64>,
+) -> bool {
+    for block in caller.blocks {
+        for inst in block.insts {
+            if inst.op is SsaOp.Call { sym, is_c_abi, .. } {
+                if !is_c_abi && sym != caller.name {
+                    if name_to_idx.lookup_str(sym) is Option.Some(ki) {
+                        if callee_slot[ki] < callee_slot.len() { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn inl_caller_chunk(
+    mut part: [InlJob], name_to_idx: Map<str, u64>, summaries: Vec<InlCalleeSummary>,
+    counts: Vec<u64>, callee_slot: Vec<u64>, callee_pool: Vec<SsaFunc>,
+) {
+    for j in 0..part.len() {
+        part[j].round_sites = 0
+        if !part[j].dirty || part[j].sites >= INL_SITE_LIMIT || inl_is_cold_thunk(part[j].func.name) { continue }
+        if !inl_has_candidate(part[j].func, name_to_idx, callee_slot) { continue }
+        let loop_mask = inl_loop_mask(part[j].func)
+        let cold_mask = inl_cold_mask(part[j].func.blocks)
+        let caller_insts = inl_count_insts(part[j].func)
+        let scan: u64 = 0
+        // The cumulative limit also bounds the work in any single round.
+        while part[j].sites < INL_SITE_LIMIT {
+            let (did, next_scan, added, site_bi, ki) = inl_one_site(
+                mut part[j].func, scan, name_to_idx, summaries, counts,
+                callee_slot, callee_pool, caller_insts, loop_mask, cold_mask,
+            )
+            if !did {
+                if scan == 0 { break }
+                scan = 0
+                continue
+            }
+            part[j].round_sites += 1
+            part[j].sites += 1
+            caller_insts += added
+            // Each splice appends exactly the frozen callee blocks and a continuation.
+            let site_loop = loop_mask[site_bi]
+            for cold in summaries[ki].cold_blocks {
+                cold_mask.push(cold)
+                loop_mask.push(site_loop && !cold)
+            }
+            cold_mask.push(false)
+            loop_mask.push(site_loop)
+            scan = next_scan
+        }
+    }
+}
+
+/// Keep each caller in its original slot throughout all rounds. Only the
+/// read-only callee pool is shared between workers during splicing.
+priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) -> (u64, Vec<bool>) {
+    let n = funcs.len()
+    let chunk: u64 = if n >= 64 { ms_chunk_size(n) } else { 0 }
+    let name_to_idx = Map.with_capacity<str, u64>(n)
+    let jobs: Vec<InlJob> = Vec.with_capacity(n)
+    let input = std.mem.take(mut funcs)
+    for f in move input {
+        name_to_idx.insert(f.name.clone(), jobs.len())
+        jobs.push(InlJob { func: move f })
+    }
+    let summaries: Vec<InlCalleeSummary> = Vec.filled(n, inl_empty_summary())
+    let total: u64 = 0
+    // Five rounds so depth-4+ chains (`vec_sort_hash` -> `Map.insert` ->
+    // `Map.put` -> `ctrl_load16`) fully collapse. Rounds after the first only
+    // touch callers whose callees changed or that still hold an un-inlined
+    // call, and the loop breaks as soon as a round inlines nothing.
+    for round in 0..5 {
+        let first = round == 0
+        // Devirtualize before counting so newly direct calls can inline in the
+        // same round; calls exposed by this round's splices are handled next.
+        for ci in 0..n {
+            let d = inl_devirtualize_calls(mut jobs[ci].func)
+            jobs[ci].round_devirt = d
+            if d > 0 { jobs[ci].devirt += d }
+        }
+        let counts: Vec<u64> = Vec.filled(n, 0)
+        for ci in 0..n {
+            let dirty = first || jobs[ci].round_sites > 0 || jobs[ci].round_devirt > 0
+            for block in jobs[ci].func.blocks {
+                for inst in block.insts {
+                    if inst.op is SsaOp.Call { sym, is_c_abi, .. } {
+                        if !is_c_abi {
+                            if name_to_idx.lookup_str(sym) is Option.Some(ki) {
+                                counts[ki] += 1
+                                if jobs[ki].round_sites > 0 { dirty = true }
+                            }
+                        }
+                    }
+                }
+            }
+            jobs[ci].dirty = dirty
+        }
+        let sums: [InlCalleeSummary] = summaries.view_of_mut()
+        if chunk > 0 {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<InlCalleeSummary>(mut sums, chunk, |c: u64, mut part: [InlCalleeSummary]| -> () {
+                    inl_summarize_chunk(c * chunk, mut part, jobs, counts, first)
+                })
+            }
+        } else {
+            inl_summarize_chunk(0, mut sums, jobs, counts, first)
+        }
+
+        // Slot n is absent. Freeze each called, eligible body once so a
+        // caller never observes another caller's edits from this round.
+        // `can_inline` caps hot at 160 and total at 360, above the
+        // `tiny_leaf` (88) and `straight_leaf` (120) total caps, so every
+        // eligible callee is here.
+        let callee_slot: Vec<u64> = Vec.filled(n, n)
+        let callee_pool: Vec<SsaFunc> = []
+        for ki in 0..n {
+            if counts[ki] > 0 && summaries[ki].can_inline {
+                callee_slot[ki] = callee_pool.len()
+                callee_pool.push(jobs[ki].func.clone())
+            }
+        }
+        if callee_pool.len() == 0 { break }
+        let all: [InlJob] = jobs.view_of_mut()
+        if chunk > 0 {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<InlJob>(mut all, chunk, |_c: u64, mut part: [InlJob]| -> () {
+                    inl_caller_chunk(mut part, name_to_idx, summaries, counts, callee_slot, callee_pool)
+                })
+            }
+        } else {
+            inl_caller_chunk(mut all, name_to_idx, summaries, counts, callee_slot, callee_pool)
+        }
+        let round_inlined: u64 = 0
+        for job in jobs { round_inlined += job.round_sites }
+        if round_inlined == 0 { break }
+        total += round_inlined
+    }
+    // Final cleanup for indirect calls exposed by the last round's splices.
+    for ci in 0..n {
+        let d = inl_devirtualize_calls(mut jobs[ci].func)
+        if d > 0 { jobs[ci].devirt += d }
+    }
+    let modified: Vec<bool> = Vec.with_capacity(n)
+    let output: Vec<SsaFunc> = Vec.with_capacity(n)
+    for job in move jobs {
+        modified.push(job.sites > 0 || job.devirt > 0)
+        output.push(move job.func)
+    }
+    funcs = move output
+    (total, modified)
+}
+
+/// Whole-program inliner that also reports which caller functions changed.
+pub fn ssa_inline_module_tracked(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) -> Vec<bool> {
+    let (_, modified) = ssa_inline_module_impl(mut funcs, mut stats)
+    modified
+}
+
+/// Whole-program inliner: up to three rounds, stopping early when a round
+/// inlines nothing. Returns the total number of inlined call sites.
+pub fn ssa_inline_module(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) -> u64 {
+    let (total, _) = ssa_inline_module_impl(mut funcs, mut stats)
+    total
+}
+
+// ---------- LICM ----------
+
+/// Pure, total ops that may be speculated into a preheader. Div/rem `Bin`
+/// ops are excluded: they trap on a zero divisor, and a hoisted divisor
+/// check would fire even when the loop body never executes.
+///
+/// Small `ConstInt`s are excluded too: one `mov #imm16` (or a folded immediate)
+/// is cheaper than keeping a register live across the whole loop.
+priv fn licm_hoistable(op: SsaOp) -> bool {
+    match op {
+        SsaOp.ConstInt { val } => val >= 65536
+        SsaOp.ConstFloat { .. } => true
+        SsaOp.ConstSymAddr { .. } => true
+        SsaOp.TlvAddr { .. } => true
+        SsaOp.SlotAddr { .. } => true
+        SsaOp.Copy { .. } => true
+        SsaOp.Un { .. } => true
+        SsaOp.Cast { .. } => true
+        SsaOp.Select { .. } => true
+        SsaOp.Bin { op: bop, .. } => {
+            bop != SsaBinOp.DivS && bop != SsaBinOp.DivU && bop != SsaBinOp.RemS && bop != SsaBinOp.RemU
+        }
+        _ => false
+    }
+}
+
+/// True for a constant that a single `mov #imm16` can materialize.
+priv fn licm_is_small_const(op: SsaOp) -> bool {
+    match op {
+        SsaOp.ConstInt { val } => val < 65536
+        _ => false
+    }
+}
+
+/// True for a plain copy of a small in-loop constant, which is as cheap to
+/// leave in the loop as the constant itself.
+priv fn licm_copies_cheap(op: SsaOp, cheap: Vec<bool>) -> bool {
+    match op {
+        SsaOp.Copy { src } => src.id.to_u64() < cheap.len() && cheap[src.id.to_u64()]
+        _ => false
+    }
+}
+
+/// Value operands of the ops accepted by `licm_hoistable`.
+priv fn licm_operands(op: SsaOp) -> Vec<SsaVal> {
+    match op {
+        SsaOp.Copy { src } => [src]
+        SsaOp.Un { src, .. } => [src]
+        SsaOp.Cast { src, .. } => [src]
+        SsaOp.Bin { lhs, rhs, .. } => [lhs, rhs]
+        SsaOp.Select { cond, then_v, else_v } => [cond, then_v, else_v]
+        _ => []
+    }
+}
+
+priv fn licm_operand_ok(
+    v: SsaVal,
+    def_block: Vec<u64>,
+    in_loop: Vec<bool>,
+    invariant: Vec<bool>,
+) -> bool {
+    let id = v.id.to_u64()
+    if id >= def_block.len() { return true }
+    if invariant[id] { return true }
+    let db = def_block[id]
+    if db >= in_loop.len() { return true }
+    !in_loop[db]
+}
+
+priv fn licm_operands_invariant(
+    op: SsaOp,
+    def_block: Vec<u64>,
+    in_loop: Vec<bool>,
+    invariant: Vec<bool>,
+) -> bool {
+    match op {
+        SsaOp.Copy { src } => licm_operand_ok(src, def_block, in_loop, invariant)
+        SsaOp.Un { src, .. } => licm_operand_ok(src, def_block, in_loop, invariant)
+        SsaOp.Cast { src, .. } => licm_operand_ok(src, def_block, in_loop, invariant)
+        SsaOp.Bin { lhs, rhs, .. } => {
+            licm_operand_ok(lhs, def_block, in_loop, invariant)
+                && licm_operand_ok(rhs, def_block, in_loop, invariant)
+        }
+        SsaOp.Select { cond, then_v, else_v } => {
+            licm_operand_ok(cond, def_block, in_loop, invariant)
+                && licm_operand_ok(then_v, def_block, in_loop, invariant)
+                && licm_operand_ok(else_v, def_block, in_loop, invariant)
+        }
+        _ => true
+    }
+}
+
+/// Redirects every edge from a block outside `in_loop` that targets
+/// `header_id` to `pre_id` (used when inserting a fresh preheader).
+priv fn licm_redirect_edges(mut f: SsaFunc, in_loop: Vec<bool>, header_id: SsaBlockId, pre_id: SsaBlockId) {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        if bi < in_loop.len() && !in_loop[bi] {
+            match f.blocks[bi].term.clone() {
+                SsaTerm.Jump { target, args } => {
+                    if target == header_id {
+                        f.blocks[bi].term = SsaTerm.Jump { target: pre_id, args: args.clone() }
+                    }
+                }
+                SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                    let new_then = if then_bb == header_id { pre_id } else { then_bb }
+                    let new_else = if else_bb == header_id { pre_id } else { else_bb }
+                    if new_then != then_bb || new_else != else_bb {
+                        f.blocks[bi].term = SsaTerm.Branch {
+                            cond: cond,
+                            then_bb: new_then,
+                            then_args: then_args.clone(),
+                            else_bb: new_else,
+                            else_args: else_args.clone(),
+                            cold_else: cold_else
+                        }
+                    }
+                }
+                SsaTerm.Switch { discr, cases, default_bb } => {
+                    let changed = default_bb == header_id
+                    let new_def = if default_bb == header_id { pre_id } else { default_bb }
+                    let new_cases: Vec<(u64, SsaBlockId)> = []
+                    for c in cases {
+                        if c.1 == header_id {
+                            changed = true
+                            new_cases.push((c.0, pre_id))
+                        } else {
+                            new_cases.push(c)
+                        }
+                    }
+                    if changed {
+                        f.blocks[bi].term = SsaTerm.Switch { discr: discr, cases: new_cases, default_bb: new_def }
+                    }
+                }
+                _ => ()
+            }
+        }
+        bi += 1
+    }
+}
+
+/// Hoists invariant instructions for one loop (identified by header block
+/// index) into its preheader. Returns `(hoisted, cfg_changed)` where
+/// `cfg_changed` is true only when a fresh preheader block was appended.
+priv fn licm_one_loop(
+    mut f: SsaFunc,
+    header_idx: u64,
+    preds: Vec<Vec<u64>>,
+    dom: InlDomTree,
+) -> (u64, bool) {
+    let cfg_changed = false
+    // Find a back-edge tail dominated by the header; collect the loop body.
+    let tail_found = false
+    let tail_idx: u64 = 0
+    for p in preds[header_idx] {
+        if inl_dominates(dom, header_idx, p) {
+            tail_found = true
+            tail_idx = p
+        }
+    }
+    if !tail_found { return (0, false) }
+    let in_loop: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u64> = []
+    work.push(tail_idx)
+    in_loop[tail_idx] = true
+    if tail_idx == header_idx {
+        in_loop[header_idx] = true
+    }
+    let at: u64 = 0
+    while at < work.len() {
+        let b = work[at]
+        at += 1
+        if b != header_idx {
+            for p in preds[b] {
+                if !in_loop[p] {
+                    in_loop[p] = true
+                    work.push(p)
+                }
+            }
+        }
+    }
+    in_loop[header_idx] = true
+    let header_id = f.blocks[header_idx].id
+    // Outside predecessors, in block order.
+    let outside: Vec<u64> = []
+    for p in preds[header_idx] {
+        if !in_loop[p] { outside.push(p) }
+    }
+    if outside.len() == 0 { return (0, false) }
+    // Pick the preheader. A lone outside predecessor that jumps straight to
+    // the header is reused as-is (zero edge rewriting, block params intact).
+    let pre_idx: u64 = f.blocks.len()
+    if outside.len() == 1 {
+        let cand = outside[0]
+        match f.blocks[cand].term {
+            SsaTerm.Jump { target, .. } => {
+                if target == header_id { pre_idx = cand }
+            }
+            _ => ()
+        }
+    }
+    if pre_idx >= f.blocks.len() {
+        // Otherwise insert a dedicated preheader on the entry edges. That is
+        // only arg-free when the header takes no block params.
+        if f.blocks[header_idx].params.len() != 0 { return (0, false) }
+        let pre_id = SsaBlockId { id: inl_next_block_id(f.blocks) }
+        licm_redirect_edges(mut f, in_loop, header_id, pre_id)
+        f.blocks.push(SsaBlock {
+            id: pre_id,
+            params: [],
+            insts: [],
+            term: SsaTerm.Jump { target: header_id, args: [] }
+        })
+        pre_idx = f.blocks.len() - 1
+        cfg_changed = true
+        // The new block is outside the loop; extend the body mask.
+        in_loop.push(false)
+    }
+    // Definition block per value (sentinel = blocks.len() means function
+    // param / undefined, i.e. outside every loop). Recompute after any
+    // preheader insertion shifted nothing but appended one block.
+    let n = f.blocks.len()
+    let table_size: u64 = 0
+    for p in f.params {
+        if p.val.id.to_u64() + 1 > table_size { table_size = p.val.id.to_u64() + 1 }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val.id.to_u64() + 1 > table_size { table_size = p.val.id.to_u64() + 1 }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(d) {
+                if d.id.to_u64() + 1 > table_size { table_size = d.id.to_u64() + 1 }
+            }
+        }
+    }
+    let def_block: Vec<u64> = Vec.filled(table_size, n)
+    let bi: u64 = 0
+    while bi < n {
+        for p in f.blocks[bi].params {
+            def_block[p.val.id.to_u64()] = bi
+        }
+        for inst in f.blocks[bi].insts {
+            if inst.dst is Option.Some(d) {
+                def_block[d.id.to_u64()] = bi
+            }
+        }
+        bi += 1
+    }
+    let invariant: Vec<bool> = Vec.filled(table_size, false)
+    // Small in-loop constants count as invariant operands but are not hoisted
+    // themselves. `cheap_at` records where each one is defined.
+    let cheap: Vec<bool> = Vec.filled(table_size, false)
+    let cheap_at: Vec<(u64, u64)> = Vec.filled(table_size, (0, 0))
+    let cb: u64 = 0
+    while cb < n {
+        if cb < in_loop.len() && in_loop[cb] && cb != pre_idx {
+            let ci: u64 = 0
+            while ci < f.blocks[cb].insts.len() {
+                if licm_is_small_const(f.blocks[cb].insts[ci].op) {
+                    if f.blocks[cb].insts[ci].dst is Option.Some(d) {
+                        cheap[d.id.to_u64()] = true
+                        cheap_at[d.id.to_u64()] = (cb, ci)
+                        invariant[d.id.to_u64()] = true
+                    }
+                }
+                ci += 1
+            }
+        }
+        cb += 1
+    }
+    // Fixed point: each round picks up instructions whose operands are all
+    // outside the loop or already picked in an earlier round, so the
+    // hoist list stays in dominance (definition-before-use) order.
+    // Flat picked mask: `picked[picked_off[b] + ii]`, `O(total insts)` total.
+    let picked_off: Vec<u64> = Vec.filled(n, 0)
+    let picked_total: u64 = 0
+    let bo: u64 = 0
+    while bo < n {
+        picked_off[bo] = picked_total
+        picked_total += f.blocks[bo].insts.len()
+        bo += 1
+    }
+    let picked: Vec<bool> = Vec.filled(picked_total, false)
+    let hoist_order: Vec<(u64, u64)> = []
+    let changed = true
+    while changed {
+        changed = false
+        let b: u64 = 0
+        while b < n {
+            if b < in_loop.len() && in_loop[b] && b != pre_idx {
+                let ii: u64 = 0
+                while ii < f.blocks[b].insts.len() {
+                    if !picked[picked_off[b] + ii] {
+                        let inst = f.blocks[b].insts[ii].clone()
+                        if licm_hoistable(inst.op)
+                            && !licm_copies_cheap(inst.op, cheap)
+                            && licm_operands_invariant(inst.op, def_block, in_loop, invariant) {
+                            picked[picked_off[b] + ii] = true
+                            hoist_order.push((b, ii))
+                            changed = true
+                            if inst.dst is Option.Some(d) {
+                                if d.id.to_u64() < invariant.len() {
+                                    invariant[d.id.to_u64()] = true
+                                }
+                            }
+                        }
+                    }
+                    ii += 1
+                }
+            }
+            b += 1
+        }
+    }
+    if hoist_order.len() == 0 { return (0, cfg_changed) }
+    // Append to the preheader in picked order, then strip from loop blocks.
+    // Small constants stay in the loop, so a hoisted user gets its own copy in
+    // the preheader; a loop copy left without users falls to later DCE.
+    inl_refresh_next_val(mut f)
+    let remat: Vec<SsaVal> = Vec.filled(table_size, SsaVal { id: 0 })
+    let remat_valid: Vec<bool> = Vec.filled(table_size, false)
+    for h in hoist_order {
+        let inst = f.blocks[h.0].insts[h.1].clone()
+        for v in licm_operands(inst.op) {
+            let id = v.id.to_u64()
+            if id < table_size && cheap[id] && !remat_valid[id] {
+                let fresh = SsaVal { id: f.next_val }
+                f.next_val += 1
+                remat[id] = fresh
+                remat_valid[id] = true
+                let at_def = cheap_at[id]
+                let small = f.blocks[at_def.0].insts[at_def.1].clone()
+                small.dst = Option.Some(fresh)
+                f.blocks[pre_idx].insts.push(small)
+            }
+        }
+        inst.op = inl_remap_op(inst.op, remat, remat_valid, 0)
+        f.blocks[pre_idx].insts.push(inst)
+    }
+    let b2: u64 = 0
+    while b2 < n {
+        if b2 < in_loop.len() && in_loop[b2] && b2 != pre_idx {
+            let kept: Vec<SsaInst> = []
+            let ii2: u64 = 0
+            while ii2 < f.blocks[b2].insts.len() {
+                if !picked[picked_off[b2] + ii2] {
+                    kept.push(f.blocks[b2].insts[ii2].clone())
+                }
+                ii2 += 1
+            }
+            f.blocks[b2].insts = kept
+        }
+        b2 += 1
+    }
+    (hoist_order.len(), cfg_changed)
+}
+
+/// Natural-loop invariant code motion. Returns the number of instructions
+/// hoisted into loop preheaders.
+pub fn ssa_licm(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let total: u64 = 0
+    if f.blocks.len() == 0 { return 0 }
+    let n = f.blocks.len()
+    // Fast early-out: one `O(E)` RPO pass. No backward edge (self-loops
+    // included) means no natural loop exists, so skip dominators entirely.
+    let succs = inl_succs(f)
+    let rpo = inl_rpo(n, succs)
+    if rpo.len() == 0 { return 0 }
+    let rpo_num = inl_rpo_num(n, rpo)
+    if !inl_has_back_edge(n, succs, rpo_num) { return 0 }
+    // Collect loop headers from the idom tree: a header is any block with a
+    // predecessor it dominates (a back-edge source).
+    let preds = inl_preds_from(n, succs)
+    let dom = inl_dom_tree(n, preds, rpo, rpo_num)
+    let headers: Vec<u64> = []
+    let h: u64 = 0
+    while h < n {
+        let is_header = false
+        for p in preds[h] {
+            if inl_dominates(dom, h, p) { is_header = true }
+        }
+        if is_header { headers.push(h) }
+        h += 1
+    }
+    // Process by block id so appended preheaders cannot skew indices. The
+    // id map stays valid because LICM only appends blocks (indices of the
+    // original blocks never move).
+    let id_map = inl_id_map(f.blocks)
+    let header_ids: Vec<SsaBlockId> = []
+    for hidx in headers {
+        header_ids.push(f.blocks[hidx].id)
+    }
+    for hid in header_ids {
+        let hid_u = hid.id.to_u64()
+        let hidx = if hid_u < id_map.len() { id_map[hid_u] } else { n }
+        if hidx < f.blocks.len() {
+            let (hoisted, cfg_changed) = licm_one_loop(mut f, hidx, preds, dom)
+            total += hoisted
+            if cfg_changed {
+                let n2 = f.blocks.len()
+                succs = inl_succs(f)
+                preds = inl_preds_from(n2, succs)
+                rpo = inl_rpo(n2, succs)
+                rpo_num = inl_rpo_num(n2, rpo)
+                dom = inl_dom_tree(n2, preds, rpo, rpo_num)
+            }
+        }
+    }
+    total
+}

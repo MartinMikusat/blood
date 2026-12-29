@@ -10,6 +10,8 @@ pub enum Mode {
     LlvmRel,
     X64,
     Guarded,
+    MSeries,
+    MSeriesDev,
 }
 
 pub fn mode_name(m: Mode) -> str {
@@ -19,6 +21,8 @@ pub fn mode_name(m: Mode) -> str {
         .LlvmRel => "llvm-rel"
         .X64 => "x64"
         .Guarded => "guarded"
+        .MSeries => "mseries"
+        .MSeriesDev => "mseries-dev"
     }
 }
 
@@ -31,6 +35,8 @@ pub fn mode_engine(m: Mode) -> str {
         .LlvmRel => "release"
         .X64 => "native"
         .Guarded => "guarded"
+        .MSeries => "mseries"
+        .MSeriesDev => "mseries-dev"
     }
 }
 
@@ -44,7 +50,9 @@ pub fn parse_modes(spec: str) -> Vec<Mode> fails { Problem } {
             else if name == "llvm-rel" { .LlvmRel }
             else if name == "x64" { .X64 }
             else if name == "guarded" { .Guarded }
-            else { fail Problem { message: "unknown mode '$name' (expected vm, llvm-dev, llvm-rel, x64, or guarded)" } }
+            else if name == "mseries" { .MSeries }
+            else if name == "mseries-dev" { .MSeriesDev }
+            else { fail Problem { message: "unknown mode '$name' (expected vm, llvm-dev, llvm-rel, x64, guarded, mseries, or mseries-dev)" } }
         if !out.contains(m) { out.push(m) }
     }
     if out.len() < 2u64 {
@@ -484,6 +492,7 @@ pub fn mode_test_cmd(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u
             extra.push(if cold_x64 { "BLOOD_DEV_FRESH=1" } else { "BLOOD_DEV_FRESH=0" })
         }
         .Guarded => { () }
+        .MSeries | .MSeriesDev => { () }
     }
     let wall = batch_wall_sec(r.timeout_sec, slot_count)
     let cmd = base_blood_cmd(r, workdir, db, extra.view_of(), wall)
@@ -507,13 +516,216 @@ pub fn mode_test_cmd(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u
             std.sys.arg(mut cmd, "native")
             std.sys.arg(mut cmd, "--guard")
         }
+        // `run_mode` builds a harness for these. `blood test` rejects the flag, so a direct
+        // caller gets a refusal instead of a silent run on the default engine.
+        .MSeries | .MSeriesDev => {
+            std.sys.arg(mut cmd, "--backend")
+            std.sys.arg(mut cmd, "mseries")
+        }
     }
     std.sys.arg(mut cmd, "--timeout")
     std.sys.arg(mut cmd, "${clamp_wall_sec(r.timeout_sec)}")
     cmd
 }
 
-pub fn run_mode(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u64, cold_x64: bool) -> ModeRun needs { std.sys.Process } fails { std.sys.IoError } {
+/// Kind recorded when the mseries runtime traps: it prints a bare `blood trap` without naming one.
+priv const TRAP_UNSPECIFIED: str = "unspecified"
+
+/// Prefix of the line the mseries harness prints with a case's returned value.
+priv const MSERIES_VALUE_PREFIX: str = "fuzz-value:"
+
+/// Rewrites a generated test package into an executable that runs the slot named by its first argument.
+/// `assert case_N() == 0u64` becomes a printed value, matching the left-hand side `blood test` reports.
+/// Any `provide { std.tasks.Tasks = std.tasks.PoolTasks }` wrapper is hoisted into `main()` so
+/// non-entry slot helpers satisfy Blood's effect rules.
+priv fn mseries_harness_source(source: str, slot_count: u64) -> str {
+    let out: Vec<str> = Vec.new()
+    let has_tasks = source.contains("std.tasks.PoolTasks")
+    let slot_needs = if has_tasks { "std.sys.Stdio, std.tasks.Tasks" } else { "std.sys.Stdio" }
+    let in_test = false
+    let in_provide_tasks = false
+    for line in std.text.lines(source) {
+        if split_pair(line, "test \"t_") is .Some((before, rest)) {
+            if before.len() == 0u64 {
+                if split_pair(rest, "\"") is .Some((slot, _)) {
+                    out.push("fn t_${slot}() needs { ${slot_needs} } {")
+                    in_test = true
+                    in_provide_tasks = false
+                    continue
+                }
+            }
+        }
+        if in_test {
+            if line == "}" {
+                in_test = false
+                in_provide_tasks = false
+            }
+            let trimmed = line.trim()
+            if trimmed == "provide { std.tasks.Tasks = std.tasks.PoolTasks } {" {
+                in_provide_tasks = true
+                continue
+            }
+            if in_provide_tasks && trimmed == "}" && line != "}" {
+                in_provide_tasks = false
+                continue
+            }
+            if trimmed.starts_with("assert case_") {
+                if split_pair(trimmed, " == 0u64") is .Some((lhs, _)) {
+                    if split_pair(lhs, "assert ") is .Some((_, call)) {
+                        out.push("    fuzz_ms_report(${call})")
+                        continue
+                    }
+                }
+            }
+        }
+        out.push(line.clone())
+    }
+    out.push("")
+    out.push("fn fuzz_ms_report(value: u64) needs { std.sys.Stdio } {")
+    out.push("    let bytes = std.bytes.of_str(\"${MSERIES_VALUE_PREFIX}$${value}\\n\")")
+    out.push("    let _ = try std.sys.Stdio.write_out(bytes.view_of())")
+    out.push("}")
+    out.push("")
+    out.push("pub fn main() -> u8 {")
+    if has_tasks {
+        out.push("    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.tasks.PoolTasks } {")
+    } else {
+        out.push("    provide { std.sys.SystemEnv, std.sys.SystemStdio } {")
+    }
+    out.push("        let slot = std.sys.Env.arg(0u64) ?? \"\"")
+    out.push("        let code: u8 = 2u8")
+    for i in 0u64..slot_count {
+        out.push("        if slot == \"${i}\" { t_${i}(); code = 0u8 }")
+    }
+    out.push("        code")
+    out.push("    }")
+    out.push("}")
+    let text = std.text.join(out, "\n")
+    text.push("\n")
+    text
+}
+
+/// Classifies one harness process the way `normalize_observation` classifies a `blood test` slot.
+priv fn classify_mseries_slot(status: std.sys.Exit, stdout: str, stderr: str) -> Outcome {
+    if status is .Code { code: 0u8 } {
+        if split_pair(stdout, MSERIES_VALUE_PREFIX) is .Some((_, rest)) {
+            let value = first_line_trim(rest)
+            if is_digits(value) { return .Value { value } }
+        }
+        return .Failed { detail: "mseries harness exited 0 without a value" }
+    }
+    if status is .Code { .. } {
+        if extract_trap_kind(stderr) is .Some(kind) { return .Trap { kind } }
+        for line in std.text.lines(stderr) {
+            let trimmed = line.trim()
+            if trimmed.starts_with("blood trap") && !trimmed.starts_with("blood trap: assertion_failed") {
+                return .Trap { kind: TRAP_UNSPECIFIED.clone() }
+            }
+        }
+        return .Failed { detail: "${exit_label(status)}: ${first_line_trim(stderr)}" }
+    }
+    .Crash { detail: "${exit_label(status)}: ${first_line_trim(stderr)}" }
+}
+
+/// Runs `cmd`, returning `None` when it exceeds its wall-clock timeout.
+priv fn run_bounded(cmd: std.sys.Command) -> Option<std.sys.Output> needs { std.sys.Process } fails { std.sys.IoError } {
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .TimedOut { return .None }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if out.timed_out { return .None }
+    .Some(out)
+}
+
+/// Builds the `blood build` command for an mseries harness package.
+priv fn mseries_build_cmd(r: Runner, workdir: str, db: str, mode: Mode, bin_path: str, slot_count: u64) -> std.sys.Command {
+    let extra: Vec<str> = ["BLOOD_JOBS=4"]
+    let cmd = base_blood_cmd(r, workdir, db, extra.view_of(), batch_wall_sec(r.timeout_sec, slot_count))
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, "fuzz.main")
+    std.sys.arg(mut cmd, "--backend")
+    std.sys.arg(mut cmd, "mseries")
+    if mode is .MSeriesDev { std.sys.arg(mut cmd, "--dev") }
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin_path)
+    cmd
+}
+
+/// Compiles the package in `workdir` once as an mseries executable, then runs each slot in its own process.
+/// The harness package and its store are siblings of `workdir` and `db`, so other modes never see them.
+priv fn run_mseries_mode(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u64, cold: bool) -> ModeRun needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let ms_dir = "${workdir}_${mode_name(mode)}"
+    let ms_db = "${db}_${mode_name(mode)}"
+    let src_path = std.path.join(std.path.join(workdir, "src"), "main.blood")
+    let source = std.sys.Fs.read_text(src_path) ?? fail std.sys.IoError { kind: std.sys.IoKind.Invalid, path: src_path }
+    if cold { std.sys.Fs.remove_tree(ms_db)? }
+    write_package(ms_dir, mseries_harness_source(source, slot_count))?
+    let bin_path = std.path.join(ms_dir, "fuzz_harness")
+    let run = ModeRun {
+        mode,
+        exit_status: "code(0)",
+        timed_out: false,
+        parse_error: "",
+        stdout: "",
+        stderr: "",
+        outcomes: fill_outcomes(slot_count, .Missing),
+        raw_details: fill_empty_details(slot_count),
+    }
+    let .Some(built) = run_bounded(mseries_build_cmd(r, ms_dir, ms_db, mode, bin_path, slot_count))? else {
+        run.exit_status = "timeout"
+        run.timed_out = true
+        run.stderr = "mseries build timed out"
+        run.outcomes = fill_outcomes(slot_count, .Timeout)
+        return run
+    }
+    if !(built.status is .Code { code: 0u8 }) {
+        let label = exit_label(built.status)
+        let reason = parse_check_json(false, label, built.stdout, built.stderr).message
+        run.exit_status = label.clone()
+        run.stdout = built.stdout.clone()
+        run.stderr = built.stderr.clone()
+        if built.status is .Code { .. } {
+            // Isolate the offending seed by bisecting instead of skipping the batch.
+            run.parse_error = "mseries build failed (${label}): ${reason}"
+            run.outcomes = fill_outcomes(slot_count, .Refused { reason: reason.clone() })
+        } else {
+            // A compiler crash is an infrastructure failure, so the batch gets bisected.
+            run.parse_error = "mseries build crashed (${label}): ${reason}"
+            run.outcomes = fill_outcomes(slot_count, .Crash { detail: run.parse_error.clone() })
+        }
+        for i in 0u64..slot_count { run.raw_details[i] = reason.clone() }
+        return run
+    }
+    for i in 0u64..slot_count {
+        let cmd = std.sys.command(r.env_bin)
+        std.sys.in_dir(mut cmd, ms_dir)
+        std.sys.arg(mut cmd, "BLOOD_BACKTRACE=0")
+        std.sys.arg(mut cmd, bin_path)
+        std.sys.arg(mut cmd, "${i}")
+        std.sys.timeout(mut cmd, clamp_wall_sec(r.timeout_sec) * 1_000_000_000u64)
+        let .Some(out) = run_bounded(cmd)? else {
+            run.outcomes[i] = .Timeout
+            run.raw_details[i] = "slot timed out"
+            continue
+        }
+        run.outcomes[i] = classify_mseries_slot(out.status, out.stdout, out.stderr)
+        let label = exit_label(out.status)
+        run.raw_details[i] = "${label}: ${out.stderr}"
+        if !(out.status is .Code { code: 0u8 }) { run.exit_status = label }
+        run.stdout.push("[slot ${i}] ${out.stdout}\n")
+        run.stderr.push("[slot ${i}] ${out.stderr}\n")
+    }
+    run
+}
+
+pub fn run_mode(r: Runner, workdir: str, db: str, mode: Mode, slot_count: u64, cold_x64: bool) -> ModeRun needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if mode is .MSeries | .MSeriesDev {
+        return run_mseries_mode(r, workdir, db, mode, slot_count, cold_x64)?
+    }
     let wall = batch_wall_sec(r.timeout_sec, slot_count)
     let cmd = mode_test_cmd(r, workdir, db, mode, slot_count, cold_x64)
     let out = try {
@@ -615,7 +827,7 @@ pub fn parse_test_json(mode: Mode, st_str: str, stdout: str, stderr: str, slot_c
     }
 }
 
-pub fn run_all_modes(r: Runner, workdir: str, db: str, modes: [Mode], slot_count: u64, cold_x64: bool) -> Vec<ModeRun> needs { std.sys.Process } fails { std.sys.IoError } {
+pub fn run_all_modes(r: Runner, workdir: str, db: str, modes: [Mode], slot_count: u64, cold_x64: bool) -> Vec<ModeRun> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     let runs: Vec<ModeRun> = Vec.with_capacity(modes.len())
     for m in modes {
         runs.push(run_mode(r, workdir, db, m, slot_count, cold_x64)?)
@@ -623,15 +835,34 @@ pub fn run_all_modes(r: Runner, workdir: str, db: str, modes: [Mode], slot_count
     runs
 }
 
+/// Whether two outcomes agree. An unspecified trap agrees with a trap of any kind,
+/// and crash/failure detail strings are backend-specific so only the variant matters.
+pub fn outcomes_agree(a: Outcome, b: Outcome) -> bool {
+    match a {
+        .Crash { .. } => return b is .Crash { .. }
+        .Failed { .. } => return b is .Failed { .. }
+        .Trap { kind: ka } => {
+            if b is .Trap { kind: kb } {
+                return ka == kb || ka == TRAP_UNSPECIFIED || kb == TRAP_UNSPECIFIED
+            }
+            return false
+        }
+        _ => {}
+    }
+    a == b
+}
+
 /// Returns a deterministic mismatch kind tag (e.g. "value_vs_value", "value_vs_trap"),
 /// or `""` when every backend agrees for `slot`.
 pub fn slot_mismatch_kind(runs: [ModeRun], slot: u64) -> str {
-    if runs.len() < 2u64 { return "" }
-    let first = runs[0u64].outcomes[slot]
-    for i in 1u64..runs.len() {
-        let cur = runs[i].outcomes[slot]
-        if cur != first {
-            return "${outcome_tag(first)}_vs_${outcome_tag(cur)}"
+    // Compare every pair: an unspecified trap must not hide two backends naming different kinds.
+    for i in 0u64..runs.len() {
+        let first = runs[i].outcomes[slot]
+        for j in (i + 1u64)..runs.len() {
+            let cur = runs[j].outcomes[slot]
+            if !outcomes_agree(first, cur) {
+                return "${outcome_tag(first)}_vs_${outcome_tag(cur)}"
+            }
         }
     }
     ""

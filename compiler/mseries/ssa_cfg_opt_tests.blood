@@ -1,0 +1,378 @@
+/// Tests for `ssa_prune_block_params`, `ssa_simplify_cfg` and `ssa_order_blocks_for_loops`.
+namespace blood.mseries
+
+priv fn cfgt_inst(dst: u32, ty: SsaTy, op: SsaOp) -> SsaInst {
+    SsaInst { dst: Option.Some(SsaVal { id: dst }), ty: ty, op: op.clone(), facts: SsaFacts {} }
+}
+
+priv fn cfgt_param(id: u32, ty: SsaTy) -> SsaBlockParam {
+    SsaBlockParam { val: SsaVal { id: id }, ty: ty }
+}
+
+/// Loop header (block 1) with one live induction param (10) and three dead
+/// loop-carried params: 11 passes itself around the back edge, and 12/13 pass
+/// each other. Their only uses are the back-edge jump args.
+priv fn cfgt_dead_loop() -> SsaFunc {
+    let zero = SsaVal { id: 0 }
+    let one = SsaVal { id: 1 }
+    let limit = SsaVal { id: 2 }
+    let p_i = SsaVal { id: 10 }
+    let p_self = SsaVal { id: 11 }
+    let p_a = SsaVal { id: 12 }
+    let p_b = SsaVal { id: 13 }
+    let next_i = SsaVal { id: 14 }
+    let cond = SsaVal { id: 16 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            cfgt_inst(0, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            cfgt_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 1 }),
+            cfgt_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 10 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero, zero, zero, zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [
+            cfgt_param(10, SsaTy.U64),
+            cfgt_param(11, SsaTy.U64),
+            cfgt_param(12, SsaTy.U64),
+            cfgt_param(13, SsaTy.U64)
+        ],
+        insts: [
+            cfgt_inst(16, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: p_i, rhs: limit })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            cfgt_inst(14, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: p_i, rhs: one })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [next_i, p_self, p_b, p_a] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(p_i) }
+    }
+    SsaFunc {
+        name: "dead_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, header, body, exit],
+        next_val: 17
+    }
+}
+
+/// Loop header param (3) is invariant: entry passes `zero` (0), the back edge
+/// passes the param itself.
+priv fn cfgt_trivial_loop() -> SsaFunc {
+    let zero = SsaVal { id: 0 }
+    let limit = SsaVal { id: 2 }
+    let p = SsaVal { id: 3 }
+    let cond = SsaVal { id: 4 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            cfgt_inst(0, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            cfgt_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 1 }),
+            cfgt_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 10 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [cfgt_param(3, SsaTy.U64)],
+        insts: [
+            cfgt_inst(4, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: p, rhs: limit })
+        ],
+        term: SsaTerm.Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [p] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(p) }
+    }
+    SsaFunc {
+        name: "trivial_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, header, body, exit],
+        next_val: 5
+    }
+}
+
+/// Linear chain 0 -> 1 -> 2 -> 5(empty jump) -> 6 -> return, plus unreachable 7.
+priv fn cfgt_chain() -> SsaFunc {
+    let zero = SsaVal { id: 0 }
+    let p1 = SsaVal { id: 1 }
+    let doubled = SsaVal { id: 2 }
+    let p2 = SsaVal { id: 3 }
+    let copied = SsaVal { id: 4 }
+    let result = SsaVal { id: 5 }
+    let dead = SsaVal { id: 6 }
+    let dead_out = SsaVal { id: 7 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [cfgt_inst(0, SsaTy.U64, SsaOp.ConstInt { val: 5 })],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let first = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [cfgt_param(1, SsaTy.U64)],
+        insts: [
+            cfgt_inst(2, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: p1, rhs: p1 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 2 }, args: [doubled] }
+    }
+    let second = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [cfgt_param(3, SsaTy.U64)],
+        insts: [
+            cfgt_inst(4, SsaTy.U64, SsaOp.Copy { src: p2 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 5 }, args: [] }
+    }
+    let empty_jump = SsaBlock {
+        id: SsaBlockId { id: 5 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 6 }, args: [] }
+    }
+    let tail = SsaBlock {
+        id: SsaBlockId { id: 6 },
+        params: [],
+        insts: [
+            cfgt_inst(5, SsaTy.U64, SsaOp.Copy { src: copied })
+        ],
+        term: SsaTerm.Return { val: Option.Some(result) }
+    }
+    let unreachable = SsaBlock {
+        id: SsaBlockId { id: 7 },
+        params: [cfgt_param(6, SsaTy.U64)],
+        insts: [
+            cfgt_inst(7, SsaTy.U64, SsaOp.Copy { src: dead })
+        ],
+        term: SsaTerm.Return { val: Option.Some(dead_out) }
+    }
+    SsaFunc {
+        name: "chain",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, first, second, empty_jump, tail, unreachable],
+        next_val: 8
+    }
+}
+
+priv fn cfgt_find_bin_lhs(f: SsaFunc, id: u32) -> Option<u32> {
+    let want = SsaVal { id: id }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == want {
+                    if inst.op is SsaOp.Bin { lhs, .. } { return Option.Some(lhs.id) }
+                    return Option.None
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn cfgt_block(id: u32, term: SsaTerm) -> SsaBlock {
+    SsaBlock { id: SsaBlockId { id: id }, params: [], insts: [], term: term.clone() }
+}
+
+priv fn cfgt_branch(then_id: u32, else_id: u32) -> SsaTerm {
+    SsaTerm.Branch {
+        cond: SsaVal { id: 0 },
+        then_bb: SsaBlockId { id: then_id },
+        then_args: [],
+        else_bb: SsaBlockId { id: else_id },
+        else_args: [],
+        cold_else: false
+    }
+}
+
+/// Loop {1 header, 2 `if` arm, 3 join and latch} that leaves through drop block 4 to
+/// return 5 or trap 6. `join_first` makes the join the header's `then` successor.
+priv fn cfgt_loop_with_arm(join_first: bool) -> SsaFunc {
+    let header_term = if join_first { cfgt_branch(3, 2) } else { cfgt_branch(2, 3) }
+    let entry = cfgt_block(0, SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [] })
+    entry.insts.push(cfgt_inst(0, SsaTy.Bool, SsaOp.ConstInt { val: 1 }))
+    SsaFunc {
+        name: "loop_with_arm",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [],
+        ret_ty: SsaTy.Bool,
+        slots: [],
+        blocks: [
+            entry,
+            cfgt_block(6, SsaTerm.Trap { kind: 0, site: 0 }),
+            cfgt_block(5, SsaTerm.Return { val: Option.Some(SsaVal { id: 0 }) }),
+            cfgt_block(4, cfgt_branch(6, 5)),
+            cfgt_block(1, header_term),
+            cfgt_block(2, SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }),
+            cfgt_block(3, cfgt_branch(1, 4))
+        ],
+        next_val: 1
+    }
+}
+
+priv fn cfgt_assert_order(f: SsaFunc, want: Vec<u32>) {
+    assert f.blocks.len() == want.len()
+    for i in 0..want.len() { assert f.blocks[i].id.id == want[i] }
+}
+
+test "mseries cfg block order keeps every loop block before the loop exit" {
+    let arm_first = cfgt_loop_with_arm(false)
+    verify_ssa_func(arm_first.clone(), true)?
+    ssa_order_blocks_for_loops(mut arm_first)
+    cfgt_assert_order(arm_first, [0, 1, 2, 3, 4, 5, 6])
+    verify_ssa_func(arm_first, true)?
+
+    // The latch exposes exit 4 while arm 2 is still pending; RPO keeps arm 2
+    // before join 3 so 2 -> 3 stays a forward edge and all loop blocks precede exit 4.
+    let join_first = cfgt_loop_with_arm(true)
+    verify_ssa_func(join_first.clone(), true)?
+    ssa_order_blocks_for_loops(mut join_first)
+    cfgt_assert_order(join_first, [0, 1, 2, 3, 4, 5, 6])
+    verify_ssa_func(join_first, true)?
+}
+
+test "mseries cfg block order keeps pre-loop diamond arms before loop join" {
+    // entry (0) -> fast (1) or slow (2) -> loop_hdr (3) -> loop_hdr (3) / exit (4).
+    // Even if fast (1) is visited first, slow (2) must precede loop_hdr (3) so
+    // slow -> loop_hdr never becomes a fake back-edge spanning the loop.
+    let f = SsaFunc {
+        name: "preloop_diamond",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Bool }],
+        ret_ty: SsaTy.Bool,
+        slots: [],
+        blocks: [
+            cfgt_block(0, cfgt_branch(1, 2)),
+            cfgt_block(4, SsaTerm.Return { val: Option.Some(SsaVal { id: 0 }) }),
+            cfgt_block(2, SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }),
+            cfgt_block(1, SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }),
+            cfgt_block(3, cfgt_branch(3, 4))
+        ],
+        next_val: 1
+    }
+    verify_ssa_func(f.clone(), true)?
+    ssa_order_blocks_for_loops(mut f)
+    cfgt_assert_order(f, [0, 1, 2, 3, 4])
+    verify_ssa_func(f, true)?
+}
+
+test "mseries cfg prune removes dead loop-carried block params" {
+    let f = cfgt_dead_loop()
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    let pruned = ssa_prune_block_params(mut f, mut stats)
+    assert pruned == 3
+    assert f.blocks[1].params.len() == 1
+    assert f.blocks[1].params[0].val.id == 10
+    verify_ssa_func(f, true)?
+}
+
+test "mseries cfg prune eliminates trivial invariant block param" {
+    let f = cfgt_trivial_loop()
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    let pruned = ssa_prune_block_params(mut f, mut stats)
+    assert pruned == 1
+    assert f.blocks[1].params.len() == 0
+    match cfgt_find_bin_lhs(f.clone(), 4) {
+        Option.Some(lhs) => assert lhs == 0
+        Option.None => assert false
+    }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries cfg simplify threads jumps merges chains and drops unreachable" {
+    let f = cfgt_chain()
+    verify_ssa_func(f.clone(), true)?
+    let stats = SsaOptStats {}
+    let simplifications = ssa_simplify_cfg(mut f, mut stats)
+    assert simplifications >= 3
+    assert f.blocks.len() == 1
+    match cfgt_find_bin_lhs(f.clone(), 2) {
+        Option.Some(lhs) => assert lhs == 0
+        Option.None => assert false
+    }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries cfg prune filters both branch arms to one successor exactly once" {
+    let f = cfgt_trivial_loop()
+    let zero = SsaVal { id: 0 }
+    let one = SsaVal { id: 1 }
+    let carried = SsaVal { id: 5 }
+    let header = f.blocks[1].id
+    f.next_val = 7
+    f.blocks[0].insts.push(cfgt_inst(6, .Bool, .Bin { op: .LtU, lhs: zero, rhs: one }))
+    f.blocks[0].term = .Branch {
+        cond: SsaVal { id: 6 },
+        then_bb: header, then_args: [zero, zero],
+        else_bb: header, else_args: [zero, one],
+        cold_else: false
+    }
+    f.blocks[1].params.push(cfgt_param(5, .U64))
+    f.blocks[2].term = .Jump { target: header, args: [SsaVal { id: 3 }, carried] }
+    f.blocks[3].term = .Return { val: .Some(carried) }
+    let stats = SsaOptStats {}
+    let pruned = ssa_prune_block_params(mut f, mut stats)
+    assert pruned == 1
+    match f.blocks[0].term {
+        .Branch { then_args, else_args, .. } => {
+            assert then_args.len() == 1 && then_args[0] == zero
+            assert else_args.len() == 1 && else_args[0] == one
+        }
+        _ => assert false
+    }
+    verify_ssa_func(f, true)?
+}

@@ -1,0 +1,362 @@
+// Role: Extra native ARM64 runtime helpers for atomics, guarded free, CRC32, parking and hooks.
+// Wiring: The native linker combines these with mseries_rt_helper_funcs and emitted MIR functions.
+namespace blood.mseries
+
+/// `__blood_rt_free_guarded(addr: X0)`: free only a non-null pointer.
+priv fn ms_free_guarded() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let done = a64_label(mut b)
+    a64_cbz_x(mut b, .X0, done)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_bl_sym(mut b, "free", 0)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_bind(mut b, done)?
+    a64_ret(mut b)
+    finish_func(move b, "__blood_rt_free_guarded", true)?
+}
+
+/// `__blood_ms_crc32_ieee(crc: W0, data_ptr: X1, len: X2) -> W0`: IEEE 802.3 CRC-32 update
+/// using the hardware `crc32x`/`crc32b` instructions. Feed `~crc_in`, return `~acc`.
+/// Leaf function, no stack frame: clobbers only caller-saved `X0`–`X6` and `X16`.
+/// The 32-byte main loop is rotated and bottom-tested (`cmp`/`b.hs`), so it
+/// contains no unconditional branch; the 8-byte and 1-byte tails follow it.
+priv fn ms_crc32_ieee() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let loop32 = a64_label(mut b)
+    let loop8 = a64_label(mut b)
+    let loop8_body = a64_label(mut b)
+    let tail = a64_label(mut b)
+    let loop1 = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_mov_u64(mut b, .X16, 0xFFFF_FFFF)
+    a64_eor_x(mut b, .X0, .X0, .X16)
+    a64_cmp_imm_x(mut b, .X2, 32)
+    a64_b_cond(mut b, .Lo, loop8)
+    a64_bind(mut b, loop32)?
+    a64_ldp_x(mut b, .X3, .X4, .X1, 0)
+    a64_ldp_x(mut b, .X5, .X6, .X1, 16)
+    a64_add_imm_x(mut b, .X1, .X1, 32)
+    a64_sub_imm_x(mut b, .X2, .X2, 32)
+    a64_crc32x(mut b, .X0, .X0, .X3)
+    a64_crc32x(mut b, .X0, .X0, .X4)
+    a64_crc32x(mut b, .X0, .X0, .X5)
+    a64_crc32x(mut b, .X0, .X0, .X6)
+    a64_cmp_imm_x(mut b, .X2, 32)
+    a64_b_cond(mut b, .Hs, loop32)
+    a64_bind(mut b, loop8)?
+    a64_cmp_imm_x(mut b, .X2, 8)
+    a64_b_cond(mut b, .Lo, tail)
+    a64_bind(mut b, loop8_body)?
+    a64_ldr_x_imm(mut b, .X3, .X1, 0)
+    a64_add_imm_x(mut b, .X1, .X1, 8)
+    a64_sub_imm_x(mut b, .X2, .X2, 8)
+    a64_crc32x(mut b, .X0, .X0, .X3)
+    a64_cmp_imm_x(mut b, .X2, 8)
+    a64_b_cond(mut b, .Hs, loop8_body)
+    a64_bind(mut b, tail)?
+    a64_cbz_x(mut b, .X2, done)
+    a64_bind(mut b, loop1)?
+    a64_ldrb_imm(mut b, .X3, .X1, 0)
+    a64_add_imm_x(mut b, .X1, .X1, 1)
+    a64_crc32b(mut b, .X0, .X0, .X3)
+    a64_sub_imm_x(mut b, .X2, .X2, 1)
+    a64_cbnz_x(mut b, .X2, loop1)
+    a64_bind(mut b, done)?
+    a64_mov_u64(mut b, .X16, 0xFFFF_FFFF)
+    a64_eor_x(mut b, .X0, .X0, .X16)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_crc32_ieee", true)?
+}
+
+/// Wait while the 32-bit word at X0 equals W1.
+priv fn ms_park_wait() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_uxtw_x(mut b, .X1, .X1)
+    a64_mov_u64(mut b, .X2, 4)
+    a64_mov_u64(mut b, .X3, 0)
+    a64_b_sym(mut b, "os_sync_wait_on_address", 0)
+    finish_func(move b, "__blood_ms_park_wait", true)?
+}
+
+/// Wake one waiter for counts up to one, otherwise wake all waiters.
+priv fn ms_park_wake() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let wake_one = a64_label(mut b)
+    a64_uxtw_x(mut b, .X1, .X1)
+    a64_cmp_imm_x(mut b, .X1, 1)
+    a64_mov_u64(mut b, .X1, 4)
+    a64_mov_u64(mut b, .X2, 0)
+    a64_b_cond(mut b, .Ls, wake_one)
+    a64_b_sym(mut b, "os_sync_wake_by_address_all", 0)
+    a64_bind(mut b, wake_one)?
+    a64_b_sym(mut b, "os_sync_wake_by_address_any", 0)
+    finish_func(move b, "__blood_ms_park_wake", true)?
+}
+
+/// `__blood_ms_f32_to_f16(s0: f32) -> w0: u16`: IEEE 754 binary32 -> binary16 via `fcvt h0, s0`.
+priv fn ms_f32_to_f16() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_emit_u32(mut b, 0x1e23c000u32) // fcvt h0, s0
+    a64_emit_u32(mut b, 0x1e260000u32) // fmov w0, s0
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_f32_to_f16", true)?
+}
+
+/// `__blood_ms_f16_to_f32(w0: u16) -> s0: f32`: IEEE 754 binary16 -> binary32 via `fcvt s0, h0`.
+priv fn ms_f16_to_f32() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_emit_u32(mut b, 0x1e270000u32) // fmov s0, w0
+    a64_emit_u32(mut b, 0x1ee24000u32) // fcvt s0, h0
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_f16_to_f32", true)?
+}
+
+/// `__blood_ms_sha256_blocks(state: X0, data: X1, len: X2)`: FIPS 180-4 SHA-256 block
+/// compression using Apple Silicon ARMv8-A Crypto instructions (`sha256h`, `sha256h2`,
+/// `sha256su0`, `sha256su1`). Trailing bytes `< 64` are ignored.
+priv fn ms_sha256_round4(mut b: A64Buf, g: u32, w0: u32, w1: u32, w2: u32, w3: u32) {
+    // ldr q16, [x9, #(g * 16)]
+    a64_emit_u32(mut b, 0x3dc00000u32 | (g << 10) | (9u32 << 5) | 16u32)
+    // add v16.4s, v16.4s, vW0.4s
+    a64_emit_u32(mut b, 0x4ea08400u32 | (w0 << 16) | (16u32 << 5) | 16u32)
+    // mov v17.16b, v0.16b (orr v17.16b, v0.16b, v0.16b)
+    a64_emit_u32(mut b, 0x4ea01c11u32)
+    // sha256h q0, q1, v16.4s
+    a64_emit_u32(mut b, 0x5e004000u32 | (16u32 << 16) | (1u32 << 5) | 0u32)
+    // sha256h2 q1, q17, v16.4s
+    a64_emit_u32(mut b, 0x5e005000u32 | (16u32 << 16) | (17u32 << 5) | 1u32)
+    if g < 12u32 {
+        // sha256su0 vW0.4s, vW1.4s
+        a64_emit_u32(mut b, 0x5e282800u32 | (w1 << 5) | w0)
+        // sha256su1 vW0.4s, vW2.4s, vW3.4s
+        a64_emit_u32(mut b, 0x5e006000u32 | (w3 << 16) | (w2 << 5) | w0)
+    }
+}
+
+priv fn ms_sha256_blocks() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let loop_lbl = a64_label(mut b)
+    let done = a64_label(mut b)
+    let k_tbl = a64_label(mut b)
+    a64_cmp_imm_x(mut b, .X2, 64)
+    a64_b_cond(mut b, .Lo, done)
+    // ldp q0, q1, [x0]
+    a64_emit_u32(mut b, 0xad400400u32)
+    a64_adr(mut b, .X9, k_tbl)
+    a64_bind(mut b, loop_lbl)?
+    // ldp q4, q5, [x1, #0] ; ldp q6, q7, [x1, #32]
+    a64_emit_u32(mut b, 0xad401424u32)
+    a64_emit_u32(mut b, 0xad411c26u32)
+    // rev32 v4..v7.16b
+    a64_emit_u32(mut b, 0x6e200884u32)
+    a64_emit_u32(mut b, 0x6e2008a5u32)
+    a64_emit_u32(mut b, 0x6e2008c6u32)
+    a64_emit_u32(mut b, 0x6e2008e7u32)
+    // Save abcd -> v2, efgh -> v3
+    a64_emit_u32(mut b, 0x4ea01c02u32)
+    a64_emit_u32(mut b, 0x4ea11c23u32)
+    for g in 0u32..16u32 {
+        let r = g % 4u32
+        let w0 = 4u32 + r
+        let w1 = 4u32 + ((r + 1u32) % 4u32)
+        let w2 = 4u32 + ((r + 2u32) % 4u32)
+        let w3 = 4u32 + ((r + 3u32) % 4u32)
+        ms_sha256_round4(mut b, g, w0, w1, w2, w3)
+    }
+    // add v0.4s, v0.4s, v2.4s ; add v1.4s, v1.4s, v3.4s
+    a64_emit_u32(mut b, 0x4ea28400u32)
+    a64_emit_u32(mut b, 0x4ea38421u32)
+    a64_add_imm_x(mut b, .X1, .X1, 64)
+    a64_sub_imm_x(mut b, .X2, .X2, 64)
+    a64_cmp_imm_x(mut b, .X2, 64)
+    a64_b_cond(mut b, .Hs, loop_lbl)
+    // stp q0, q1, [x0]
+    a64_emit_u32(mut b, 0xad000400u32)
+    a64_bind(mut b, done)?
+    a64_ret(mut b)
+    a64_bind(mut b, k_tbl)?
+    for i in 0..compiler.SHA256_K.len() {
+        a64_emit_u32(mut b, compiler.SHA256_K[i])
+    }
+    finish_func(move b, "__blood_ms_sha256_blocks", true)?
+}
+
+/// `__blood_clmul_u64_pmull(a: X0, b: X1) -> (lo: X0, hi: X1)`: carry-less 64x64->128
+/// polynomial multiply via ARMv8-A `pmull v0.1q, v0.1d, v1.1d`.
+priv fn ms_clmul_u64_pmull() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_emit_u32(mut b, 0x9E670000u32) // fmov d0, x0
+    a64_emit_u32(mut b, 0x9E670021u32) // fmov d1, x1
+    a64_emit_u32(mut b, 0x0EE1E000u32) // pmull v0.1q, v0.1d, v1.1d
+    a64_emit_u32(mut b, 0x4E083C00u32) // umov x0, v0.d[0]
+    a64_emit_u32(mut b, 0x4E183C01u32) // umov x1, v0.d[1]
+    a64_ret(mut b)
+    finish_func(move b, "__blood_clmul_u64_pmull", true)?
+}
+
+/// `__blood_ms_aes128_block(state_ptr: X0, round_keys_ptr: X1)`: AES-128 single block
+/// encryption using fused adjacent `aese`+`aesmc` pairs for rounds 1..9 and
+/// `aese`+`eor` for the final round. Round keys are 11 consecutive 16-byte blocks.
+priv fn ms_aes128_block() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    // Keep all 11 round keys in caller-saved V1..V7, V16..V19 (never clobber V8..V15).
+    a64_ldr_q_imm(mut b, .V0, .X0, 0)
+    for k in 0u32..11u32 {
+        let reg: u32 = if k < 7u32 { k + 1u32 } else { k + 9u32 }
+        // ldr q(reg), [x1, #(k * 16)]
+        a64_emit_u32(mut b, 0x3DC00000u32 | (k << 10) | (1u32 << 5) | reg)
+    }
+    for k in 0u32..9u32 {
+        let rk: u32 = if k < 7u32 { k + 1u32 } else { k + 9u32 }
+        // aese v0.16b, v(rk).16b
+        a64_emit_u32(mut b, 0x4E284800u32 | (rk << 5) | 0u32)
+        // aesmc v0.16b, v0.16b
+        a64_emit_u32(mut b, 0x4E286800u32)
+    }
+    // aese v0.16b, v18.16b
+    a64_emit_u32(mut b, 0x4E284800u32 | (18u32 << 5) | 0u32)
+    // eor v0.16b, v0.16b, v19.16b
+    a64_emit_u32(mut b, 0x6E201C00u32 | (19u32 << 16))
+    a64_str_q_imm(mut b, .V0, .X0, 0)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_aes128_block", true)?
+}
+
+/// `blood_rt_run_job(code: X0, env: X1)`: invokes `code(env)`.
+priv fn ms_run_job() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_mov_x(mut b, .X16, .X0)
+    a64_mov_x(mut b, .X0, .X1)
+    a64_blr(mut b, .X16)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "blood_rt_run_job", true)?
+}
+
+/// Fallback for optional runtime hooks without a native implementation.
+priv fn ms_noop_hook(name: str) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+/// Weak-style fallback returning null for optional pointer probes (`__b2_stage_ids_ptr`).
+priv fn ms_null_hook(name: str) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_mov_u64(mut b, .X0, 0)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+priv fn ms_atomic_load(name: str, load: (mut A64Buf, Gpr, Gpr) -> ()) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    load(mut b, .X0, .X0)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+priv fn ms_atomic_store(name: str, store: (mut A64Buf, Gpr, Gpr) -> ()) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    store(mut b, .X1, .X0)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+priv fn ms_atomic_rmw(name: str, emit: (mut A64Buf, Gpr, Gpr, Gpr) -> (), subtract: bool) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    if subtract { a64_neg_x(mut b, .X1, .X1) }
+    emit(mut b, .X1, .X0, .X0)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+priv fn ms_atomic_bits(
+    name: str,
+    op: (mut A64Buf, Gpr, Gpr, Gpr) -> (),
+    load: (mut A64Buf, Gpr, Gpr) -> (),
+    cas: (mut A64Buf, Gpr, Gpr, Gpr) -> (),
+) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let retry = a64_label(mut b)
+    load(mut b, .X2, .X0)
+    a64_bind(mut b, retry)?
+    // CASAL replaces X2 with the observed value. Reuse it on failure.
+    a64_mov_x(mut b, .X3, .X2)
+    op(mut b, .X4, .X2, .X1)
+    cas(mut b, .X2, .X4, .X0)
+    a64_cmp_x(mut b, .X2, .X3)
+    a64_b_cond(mut b, .Ne, retry)
+    a64_mov_x(mut b, .X0, .X2)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+/// Return the observed value on both success and failure.
+priv fn ms_atomic_cas(name: str, cas: (mut A64Buf, Gpr, Gpr, Gpr) -> ()) -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_mov_x(mut b, .X3, .X1)
+    cas(mut b, .X3, .X2, .X0)
+    a64_mov_x(mut b, .X0, .X3)
+    a64_ret(mut b)
+    finish_func(move b, name, true)?
+}
+
+priv fn ms_atomic_fence() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    a64_dmb_ish(mut b)
+    a64_ret(mut b)
+    finish_func(move b, "__blood_ms_atomic_fence", true)?
+}
+
+priv fn ms_atomic_width(
+    mut funcs: Vec<MachoFunc>,
+    size: u64,
+    load: (mut A64Buf, Gpr, Gpr) -> (),
+    store: (mut A64Buf, Gpr, Gpr) -> (),
+    add: (mut A64Buf, Gpr, Gpr, Gpr) -> (),
+    swap: (mut A64Buf, Gpr, Gpr, Gpr) -> (),
+    cas: (mut A64Buf, Gpr, Gpr, Gpr) -> (),
+) fails { A64Error } {
+    funcs.push(ms_atomic_load("__blood_ms_atomic_load_$size", load)?)
+    funcs.push(ms_atomic_store("__blood_ms_atomic_store_$size", store)?)
+    funcs.push(ms_atomic_rmw("__blood_ms_atomic_rmw_add_$size", add, false)?)
+    funcs.push(ms_atomic_rmw("__blood_ms_atomic_rmw_sub_$size", add, true)?)
+    funcs.push(ms_atomic_rmw("__blood_ms_atomic_rmw_xchg_$size", swap, false)?)
+    funcs.push(ms_atomic_bits("__blood_ms_atomic_rmw_and_$size", a64_and_x, load, cas)?)
+    funcs.push(ms_atomic_bits("__blood_ms_atomic_rmw_or_$size", a64_orr_x, load, cas)?)
+    funcs.push(ms_atomic_bits("__blood_ms_atomic_rmw_xor_$size", a64_eor_x, load, cas)?)
+    funcs.push(ms_atomic_cas("__blood_ms_atomic_cas_$size", cas)?)
+}
+
+/// Atomic loads acquire, stores release, and read-modify-write operations do both.
+pub fn mseries_rt_extra_funcs() -> (Vec<MachoFunc>, Vec<MachoImport>) fails { A64Error } {
+    let funcs: Vec<MachoFunc> = [
+        ms_free_guarded()?,
+        ms_crc32_ieee()?,
+        ms_park_wait()?,
+        ms_park_wake()?,
+        ms_sha256_blocks()?,
+        ms_clmul_u64_pmull()?,
+        ms_aes128_block()?,
+        ms_f32_to_f16()?,
+        ms_f16_to_f32()?,
+        ms_run_job()?,
+        ms_noop_hook("__blood_rt_thread_init")?,
+        ms_null_hook("__b2_stage_ids_ptr")?,
+        ms_noop_hook("blood_rt_lockdep_atfork_child")?,
+        ms_noop_hook("blood_rt_profile_exit")?,
+        ms_atomic_fence()?,
+    ]
+    ms_atomic_width(mut funcs, 1, a64_ldarb, a64_stlrb, a64_ldaddalb, a64_swpalb, a64_casalb)?
+    ms_atomic_width(mut funcs, 2, a64_ldarh, a64_stlrh, a64_ldaddalh, a64_swpalh, a64_casalh)?
+    ms_atomic_width(mut funcs, 4, a64_ldar_w, a64_stlr_w, a64_ldaddal_w, a64_swpal_w, a64_casal_w)?
+    ms_atomic_width(mut funcs, 8, a64_ldar_x, a64_stlr_x, a64_ldaddal_x, a64_swpal_x, a64_casal_x)?
+    let imports: Vec<MachoImport> = []
+    for name in ["free", "os_sync_wait_on_address", "os_sync_wake_by_address_any", "os_sync_wake_by_address_all"] {
+        imports.push(MachoImport { dylib_index: 1, name: name.clone() })
+    }
+    (funcs, imports)
+}

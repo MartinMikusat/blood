@@ -1,0 +1,1339 @@
+// Role: Lower allocated MIR to ARM64 code and Mach-O relocations.
+// Wiring: Both MIR and runtime stubs use finish_func to resolve local branches.
+namespace blood.mseries
+
+priv fn reloc_kind(kind: A64RelocKind) -> MachoRelocKind {
+    match kind {
+        .Branch26 => .Branch26
+        .AdrpPage21 => .AdrpPage21
+        .AddPageOff12 => .AddPageOff12
+        .LdrPageOff12 => .LdrPageOff12
+        .TlvPage21 => .TlvPage21
+        .TlvPageOff12 => .TlvPageOff12
+    }
+}
+
+priv fn finish_func(move b: A64Buf, name: str, exported: bool) -> MachoFunc fails { A64Error } {
+    a64_finish(mut b)?
+    let relocs: Vec<MachoReloc> = Vec.with_capacity(b.relocs.len())
+    for r in b.relocs {
+        relocs.push(MachoReloc {
+            offset: r.offset, kind: reloc_kind(r.kind), symbol: r.symbol.clone(), addend: r.addend,
+        })
+    }
+    MachoFunc { name: name.clone(), code: std.mem.take(mut b.code), relocs: relocs, exported: exported }
+}
+
+priv fn emit_address(mut b: A64Buf, dst: Gpr, sym: str) {
+    a64_adrp_sym(mut b, dst, sym, 0)
+    a64_add_pageoff_sym(mut b, dst, dst, sym, 0)
+}
+
+priv fn physical(r: MReg) -> Gpr fails { A64Error } {
+    let MReg.Phys { id } = r else { fail A64Error { msg: "Virtual GPR in allocated MIR" } }
+    if id == 31 { return .Sp }
+    if id == 32 { return .Xzr }
+    if id > 30 || id == 18 { fail A64Error { msg: "Invalid Apple GPR $id" } }
+    gpr_from_u32(id)
+}
+
+priv fn float_reg(r: MFReg) -> Fpr fails { A64Error } {
+    let MFReg.Phys { id } = r else { fail A64Error { msg: "Virtual FPR in allocated MIR" } }
+    if id >= 32 { fail A64Error { msg: "Invalid FPR $id" } }
+    fpr_from_u32(id)
+}
+
+priv fn condition(c: MCond) -> Cond {
+    match c {
+        .Eq => .Eq
+        .Ne => .Ne
+        .Hs => .Hs
+        .Lo => .Lo
+        .Ge => .Ge
+        .Lt => .Lt
+        .Gt => .Gt
+        .Le => .Le
+        .Hi => .Hi
+        .Ls => .Ls
+    }
+}
+
+priv fn emit_alu(mut b: A64Buf, op: MAluOp, d: Gpr, l: Gpr, r: Gpr) {
+    match op {
+        .Add => a64_add_x(mut b, d, l, r)
+        .Sub => a64_sub_x(mut b, d, l, r)
+        .Mul => a64_mul_x(mut b, d, l, r)
+        .UMulH => a64_umulh_x(mut b, d, l, r)
+        .UDiv => a64_udiv_x(mut b, d, l, r)
+        .SDiv => a64_sdiv_x(mut b, d, l, r)
+        .And => a64_and_x(mut b, d, l, r)
+        .Or => a64_orr_x(mut b, d, l, r)
+        .Xor => a64_eor_x(mut b, d, l, r)
+        .Lsl => a64_lslv_x(mut b, d, l, r)
+        .Lsr => a64_lsrv_x(mut b, d, l, r)
+        .Asr => a64_asrv_x(mut b, d, l, r)
+        .Ror => a64_rorv_x(mut b, d, l, r)
+    }
+}
+
+priv fn immediate_reg(mut b: A64Buf, lhs: Gpr, imm: u64) -> Gpr {
+    let tmp: Gpr = if lhs is .X16 { .X17 } else { .X16 }
+    a64_mov_u64(mut b, tmp, imm)
+    tmp
+}
+
+priv fn emit_immediate(mut b: A64Buf, op: MAluOp, d: Gpr, l: Gpr, imm: u64) {
+    match op {
+        .Add if imm < 4096 && l != Gpr.Xzr && d != Gpr.Xzr => a64_add_imm_x(mut b, d, l, imm.to_u32())
+        .Sub if imm < 4096 && l != Gpr.Xzr && d != Gpr.Xzr => a64_sub_imm_x(mut b, d, l, imm.to_u32())
+        .Add if imm > 4095 && (imm & 0xFFF) == 0 && (imm >> 12) <= 4095 && l != Gpr.Xzr && d != Gpr.Xzr => a64_add_imm_x_lsl12(mut b, d, l, (imm >> 12).to_u32())
+        .Sub if imm > 4095 && (imm & 0xFFF) == 0 && (imm >> 12) <= 4095 && l != Gpr.Xzr && d != Gpr.Xzr => a64_sub_imm_x_lsl12(mut b, d, l, (imm >> 12).to_u32())
+        .Lsl => a64_lsl_imm_x(mut b, d, l, (imm & 63).to_u32())
+        .Lsr => a64_lsr_imm_x(mut b, d, l, (imm & 63).to_u32())
+        .Asr => a64_asr_imm_x(mut b, d, l, (imm & 63).to_u32())
+        .Ror => a64_ror_imm_x(mut b, d, l, (imm & 63).to_u32())
+        _ => {
+            // Logical immediates encode Rd=31 as SP and Rn=31 as XZR.
+            if (op is .And || op is .Or || op is .Xor) && d != Gpr.Xzr && l != Gpr.Sp {
+                if a64_encode_logical_imm64(imm) is .Some((n_bit, immr, imms)) {
+                    match op {
+                        .And => a64_and_imm_x_encoded(mut b, d, l, n_bit, immr, imms)
+                        .Or => a64_orr_imm_x_encoded(mut b, d, l, n_bit, immr, imms)
+                        _ => a64_eor_imm_x_encoded(mut b, d, l, n_bit, immr, imms)
+                    }
+                    return
+                }
+            }
+            let r = immediate_reg(mut b, l, imm)
+            emit_alu(mut b, op, d, l, r)
+        }
+    }
+}
+
+priv fn emit_unary(mut b: A64Buf, op: MUnaryOp, d: Gpr, s: Gpr) {
+    match op {
+        .Neg => a64_neg_x(mut b, d, s)
+        .Not => a64_mvn_x(mut b, d, s)
+        .Clz => a64_clz_x(mut b, d, s)
+        .Ctz => {
+            a64_rbit_x(mut b, d, s)
+            a64_clz_x(mut b, d, d)
+        }
+        .Popcnt => {
+            a64_fmov_d_x(mut b, .V29, s)
+            a64_cnt_8b(mut b, .V29, .V29)
+            a64_addv_8b(mut b, .V29, .V29)
+            a64_umov_w_b_i(mut b, d, .V29, 0)
+        }
+        .Bswap => a64_rev_x(mut b, d, s)
+        .Sxtb => a64_sxtb_x(mut b, d, s)
+        .Sxth => a64_sxth_x(mut b, d, s)
+        .Sxtw => a64_sxtw_x(mut b, d, s)
+        .Uxtb => a64_uxtb_x(mut b, d, s)
+        .Uxth => a64_uxth_x(mut b, d, s)
+        .Uxtw => a64_uxtw_x(mut b, d, s)
+    }
+}
+
+// X16 and X17 may both be live for a spilled store. LR is already in the frame record.
+priv fn offset_address(mut b: A64Buf, dst: Gpr, base: Gpr, offset: i64) {
+    if offset >= 0 && offset < 4096 {
+        a64_add_imm_x(mut b, dst, base, offset.to_u32())
+    } else if offset < 0 && offset > -4096 {
+        a64_sub_imm_x(mut b, dst, base, (-offset).to_u32())
+    } else {
+        let tmp: Gpr = if dst == base { .X30 } else { dst }
+        a64_mov_u64(mut b, tmp, offset.to_u64())
+        a64_add_x(mut b, dst, base, tmp)
+    }
+}
+
+priv fn fits_scaled_offset(offset: i64, scale: i64) -> bool {
+    offset >= 0 && offset < 4096 * scale && offset % scale == 0
+}
+
+priv fn fits_unscaled_offset(offset: i64) -> bool {
+    offset >= -256 && offset <= 255
+}
+
+/// Whether a load or store encodes `offset` directly, without an address scratch register.
+/// The optimizer's scratch tracking relies on this matching the emitters below.
+priv fn mem_offset_direct(offset: i64, scale: i64, allow_unscaled: bool) -> bool {
+    fits_scaled_offset(offset, scale) || (allow_unscaled && fits_unscaled_offset(offset))
+}
+
+/// `mem_offset_direct` for scalar floats. Only double precision has an unscaled emitter.
+priv fn float_offset_direct(offset: i64, is_f32: bool) -> bool {
+    mem_offset_direct(offset, if is_f32 { 4 } else { 8 }, !is_f32)
+}
+
+// SP stays at X29 - below_fp throughout the body. Red-zone offsets already use SP.
+priv fn slot_addr_base(slot_base: Gpr, below_fp: i64, fp_off: i64, scale: i64) -> (Gpr, i64) {
+    if slot_base is .X29 {
+        let sp_off = below_fp + fp_off
+        if fits_scaled_offset(sp_off, scale) { return (Gpr.Sp, sp_off) }
+    }
+    (slot_base, fp_off)
+}
+
+priv fn memory_base(mut b: A64Buf, base: Gpr, offset: i64, scale: i64, keep: Gpr) -> (Gpr, u32) {
+    if fits_scaled_offset(offset, scale) {
+        return (base, offset.to_u32())
+    }
+    let tmp: Gpr = if keep is .X16 || (base is .X16 && keep != Gpr.X17) { .X17 } else { .X16 }
+    offset_address(mut b, tmp, base, offset)
+    (tmp, 0)
+}
+
+priv fn emit_memory(mut b: A64Buf, w: MWidth, r: Gpr, base: Gpr, offset: i64, store: bool) {
+    let scale = width_bytes(w).to_i64()
+    if !fits_scaled_offset(offset, scale) && mem_offset_direct(offset, scale, true) {
+        let n = offset.to_i32()
+        match w {
+            .B1 => if store { a64_sturb(mut b, r, base, n) } else { a64_ldurb(mut b, r, base, n) }
+            .B2 => if store { a64_sturh(mut b, r, base, n) } else { a64_ldurh(mut b, r, base, n) }
+            .B4 => if store { a64_stur_w(mut b, r, base, n) } else { a64_ldur_w(mut b, r, base, n) }
+            .B8 => if store { a64_stur_x(mut b, r, base, n) } else { a64_ldur_x(mut b, r, base, n) }
+        }
+        return
+    }
+    // A reload into X17 can follow a reload into X16 for the same instruction.
+    let keep: Gpr = if store { r } else if r is .X17 { .X16 } else { .Xzr }
+    let (addr, n) = memory_base(mut b, base, offset, scale, keep)
+    match w {
+        .B1 => if store { a64_strb_imm(mut b, r, addr, n) } else { a64_ldrb_imm(mut b, r, addr, n) }
+        .B2 => if store { a64_strh_imm(mut b, r, addr, n) } else { a64_ldrh_imm(mut b, r, addr, n) }
+        .B4 => if store { a64_str_w_imm(mut b, r, addr, n) } else { a64_ldr_w_imm(mut b, r, addr, n) }
+        .B8 => if store { a64_str_x_imm(mut b, r, addr, n) } else { a64_ldr_x_imm(mut b, r, addr, n) }
+    }
+}
+
+priv fn emit_float_memory(mut b: A64Buf, r: Fpr, base: Gpr, offset: i64, single: bool, store: bool) {
+    let scale: i64 = if single { 4 } else { 8 }
+    // Doubles prefer the unscaled form even where the scaled one fits.
+    if !single && fits_unscaled_offset(offset) {
+        if store { a64_stur_d(mut b, r, base, offset.to_i32()) }
+        else { a64_ldur_d(mut b, r, base, offset.to_i32()) }
+        return
+    }
+    let (addr, n) = memory_base(mut b, base, offset, scale, .Xzr)
+    if single {
+        if store { a64_str_s_imm(mut b, r, addr, n) } else { a64_ldr_s_imm(mut b, r, addr, n) }
+    } else {
+        if store { a64_str_d_imm(mut b, r, addr, n) } else { a64_ldr_d_imm(mut b, r, addr, n) }
+    }
+}
+
+priv fn emit_float_alu(mut b: A64Buf, op: MFAluOp, d: Fpr, l: Fpr, r: Fpr, single: bool) {
+    match op {
+        .FAdd => if single { a64_fadd_s(mut b, d, l, r) } else { a64_fadd_d(mut b, d, l, r) }
+        .FSub => if single { a64_fsub_s(mut b, d, l, r) } else { a64_fsub_d(mut b, d, l, r) }
+        .FMul => if single { a64_fmul_s(mut b, d, l, r) } else { a64_fmul_d(mut b, d, l, r) }
+        .FDiv => if single { a64_fdiv_s(mut b, d, l, r) } else { a64_fdiv_d(mut b, d, l, r) }
+    }
+}
+
+priv fn emit_float_unary(mut b: A64Buf, op: MFUnaryOp, d: Fpr, s: Fpr, single: bool) {
+    match op {
+        .FMov => {
+            if d == s { return }
+            a64_fmov_d(mut b, d, s)
+        }
+        .FNeg => a64_fneg_d(mut b, d, s)
+        .FAbs => a64_fabs_d(mut b, d, s)
+        .FSqrt => a64_fsqrt_d(mut b, d, s)
+        .FFloor => a64_frintm_d(mut b, d, s)
+        .FCeil => a64_frintp_d(mut b, d, s)
+        .FTrunc => a64_frintz_d(mut b, d, s)
+        .FRound => a64_frinta_d(mut b, d, s)
+        .FCvtDFromS => {
+            a64_fcvt_d_s(mut b, d, s)
+            return
+        }
+        .FCvtSFromD => {
+            a64_fcvt_s_d(mut b, d, s)
+            return
+        }
+    }
+    select_float_width(mut b, single)
+}
+
+// Scalar unary and integer conversion instructions encode D versus S in bit 22.
+priv fn select_float_width(mut b: A64Buf, single: bool) {
+    if single {
+        let i = a64_pos(b) - 2
+        b.code[i] = b.code[i] & 0xBF
+    }
+}
+
+/// 128-bit SIMD memory: scaled `ldr/str q` imm12 when the offset is a
+/// multiple of 16 in range, unscaled `ldur/stur q` for `-256..255`, and
+/// otherwise the address is materialized into the X16 scratch first.
+priv fn emit_vec_memory(mut b: A64Buf, r: Fpr, base: Gpr, offset: i64, store: bool) {
+    if fits_scaled_offset(offset, 16) {
+        if store { a64_str_q_imm(mut b, r, base, offset.to_u32()) }
+        else { a64_ldr_q_imm(mut b, r, base, offset.to_u32()) }
+        return
+    }
+    if mem_offset_direct(offset, 16, true) {
+        if store { a64_stur_q(mut b, r, base, offset.to_i32()) }
+        else { a64_ldur_q(mut b, r, base, offset.to_i32()) }
+        return
+    }
+    let tmp: Gpr = if base is .X16 { .X17 } else { .X16 }
+    offset_address(mut b, tmp, base, offset)
+    if store { a64_str_q_imm(mut b, r, tmp, 0) }
+    else { a64_ldr_q_imm(mut b, r, tmp, 0) }
+}
+
+priv fn emit_vec_bin(mut b: A64Buf, op: MVecBinOp, lane: MLane, d: Fpr, l: Fpr, r: Fpr) fails { A64Error } {
+    match op {
+        .Zip1 => match lane {
+            .U32 | .I32 | .F32 => a64_zip1_4s(mut b, d, l, r)
+            .U64 | .I64 | .F64 => a64_zip1_2d(mut b, d, l, r)
+            _ => fail A64Error { msg: "unsupported vec zip lane" }
+        }
+        .Zip2 => match lane {
+            .U32 | .I32 | .F32 => a64_zip2_4s(mut b, d, l, r)
+            .U64 | .I64 | .F64 => a64_zip2_2d(mut b, d, l, r)
+            _ => fail A64Error { msg: "unsupported vec zip lane" }
+        }
+        .And => a64_and_16b(mut b, d, l, r)
+        .Or => a64_orr_16b(mut b, d, l, r)
+        .Xor => a64_eor_16b(mut b, d, l, r)
+        .FAdd => if lane == MLane.F64 { a64_fadd_2d(mut b, d, l, r) } else { a64_fadd_4s(mut b, d, l, r) }
+        .FSub => if lane == MLane.F64 { a64_fsub_2d(mut b, d, l, r) } else { a64_fsub_4s(mut b, d, l, r) }
+        .FMul => if lane == MLane.F64 { a64_fmul_2d(mut b, d, l, r) } else { a64_fmul_4s(mut b, d, l, r) }
+        .FDiv => if lane == MLane.F64 { a64_fdiv_2d(mut b, d, l, r) } else { a64_fdiv_4s(mut b, d, l, r) }
+        .Add => match lane {
+            .U16 | .I16 => a64_add_8h(mut b, d, l, r)
+            .U32 | .I32 | .F32 => a64_add_4s(mut b, d, l, r)
+            .U64 | .I64 | .F64 => a64_add_2d(mut b, d, l, r)
+            _ => a64_add_16b(mut b, d, l, r)
+        }
+        .Sub => match lane {
+            .U16 | .I16 => a64_sub_8h(mut b, d, l, r)
+            .U32 | .I32 => a64_sub_4s(mut b, d, l, r)
+            .U64 | .I64 => a64_sub_2d(mut b, d, l, r)
+            _ => a64_sub_16b(mut b, d, l, r)
+        }
+        .Mul => match lane {
+            .U16 | .I16 => a64_mul_8h(mut b, d, l, r)
+            .U32 | .I32 => a64_mul_4s(mut b, d, l, r)
+            .U64 | .I64 => {
+                // INS preserves the unread lane even when d aliases either input.
+                for i in 0..2 {
+                    a64_umov_x_d_i(mut b, .X16, l, i.to_u32())
+                    a64_umov_x_d_i(mut b, .X17, r, i.to_u32())
+                    a64_mul_x(mut b, .X16, .X16, .X17)
+                    a64_ins_d_x(mut b, d, i.to_u32(), .X16)
+                }
+            }
+            _ => a64_mul_16b(mut b, d, l, r)
+        }
+        .CMeq => match lane {
+            .U16 | .I16 => a64_cmeq_8h(mut b, d, l, r)
+            .U32 | .I32 => a64_cmeq_4s(mut b, d, l, r)
+            .U64 | .I64 => a64_cmeq_2d(mut b, d, l, r)
+            _ => a64_cmeq_16b(mut b, d, l, r)
+        }
+        .Cmgt => match lane {
+            .U16 | .I16 => a64_cmgt_8h(mut b, d, l, r)
+            .U32 | .I32 => a64_cmgt_4s(mut b, d, l, r)
+            .U64 | .I64 => a64_cmgt_2d(mut b, d, l, r)
+            _ => a64_cmgt_16b(mut b, d, l, r)
+        }
+        .Cmge => match lane {
+            .U16 | .I16 => a64_cmge_8h(mut b, d, l, r)
+            .U32 | .I32 => a64_cmge_4s(mut b, d, l, r)
+            .U64 | .I64 => a64_cmge_2d(mut b, d, l, r)
+            _ => a64_cmge_16b(mut b, d, l, r)
+        }
+        .Cmhi => match lane {
+            .U16 | .I16 => a64_cmhi_8h(mut b, d, l, r)
+            .U32 | .I32 => a64_cmhi_4s(mut b, d, l, r)
+            .U64 | .I64 => a64_cmhi_2d(mut b, d, l, r)
+            _ => a64_cmhi_16b(mut b, d, l, r)
+        }
+    }
+}
+
+priv fn emit_vec_dup(mut b: A64Buf, d: Fpr, s: Gpr, lane: MLane) {
+    match lane {
+        .U16 | .I16 => a64_dup_8h_h_w(mut b, d, s)
+        .U32 | .I32 | .F32 => a64_dup_4s_w(mut b, d, s)
+        .U64 | .I64 | .F64 => a64_dup_2d_x(mut b, d, s)
+        _ => a64_dup_16b_b_w(mut b, d, s)
+    }
+}
+
+priv fn emit_vec_shr_imm(mut b: A64Buf, d: Fpr, s: Fpr, lane: MLane, shift: u32) {
+    match lane {
+        .U16 | .I16 => a64_ushr_8h_imm(mut b, d, s, shift)
+        .U32 | .I32 | .F32 => a64_ushr_4s_imm(mut b, d, s, shift)
+        .U64 | .I64 | .F64 => a64_ushr_2d_imm(mut b, d, s, shift)
+        _ => a64_ushr_16b_imm(mut b, d, s, shift)
+    }
+}
+
+priv fn emit_vec_shl_imm(mut b: A64Buf, d: Fpr, s: Fpr, lane: MLane, shift: u32) {
+    match lane {
+        .U16 | .I16 => a64_shl_8h_imm(mut b, d, s, shift)
+        .U32 | .I32 | .F32 => a64_shl_4s_imm(mut b, d, s, shift)
+        .U64 | .I64 | .F64 => a64_shl_2d_imm(mut b, d, s, shift)
+        _ => a64_shl_16b_imm(mut b, d, s, shift)
+    }
+}
+
+priv fn emit_vec_ror_imm(mut b: A64Buf, d: Fpr, s: Fpr, lane: MLane, shift: u32) {
+    if shift == 16 && (lane is .U32 || lane is .I32) {
+        a64_rev32_8h(mut b, d, s)
+        return
+    }
+    // SLI reads the original source again. Keep it live even for a shared spill register.
+    let tmp = if d != s { d } else if s == Fpr.V31 { Fpr.V30 } else { Fpr.V31 }
+    emit_vec_shr_imm(mut b, tmp, s, lane, shift)
+    let left = (mlane_size(lane) * 8).to_u32() - shift
+    match lane {
+        .U16 | .I16 => a64_sli_8h_imm(mut b, tmp, s, left)
+        .U32 | .I32 | .F32 => a64_sli_4s_imm(mut b, tmp, s, left)
+        .U64 | .I64 | .F64 => a64_sli_2d_imm(mut b, tmp, s, left)
+        _ => a64_sli_16b_imm(mut b, tmp, s, left)
+    }
+    if d == s { a64_orr_16b(mut b, d, tmp, tmp) }
+}
+
+/// Boolean bytes use bit zero for both 01 and FF. Wider lanes use their sign bit.
+priv fn emit_vec_movemask(mut b: A64Buf, dst: Gpr, src: Fpr, lane: MLane) {
+    let bytes = mlane_size(lane)
+    if bytes == 1 {
+        // Consume src before reusing V30, which may hold a reloaded vector.
+        a64_shl_16b_imm(mut b, .V31, src, 7)
+        a64_ushr_16b_imm(mut b, .V31, .V31, 7)
+        a64_mov_u64(mut b, dst, 0x8040_2010_0804_0201)
+        a64_dup_2d_x(mut b, .V30, dst)
+        a64_mul_16b(mut b, .V31, .V31, .V30)
+        // Each group of eight has disjoint weights. Reduce pairs, then
+        // quartets, then octets into bytes 0 and 1 of the low halfword.
+        a64_addp_16b(mut b, .V31, .V31, .V31)
+        a64_addp_16b(mut b, .V31, .V31, .V31)
+        a64_addp_16b(mut b, .V31, .V31, .V31)
+        a64_umov_w_h0(mut b, dst, .V31)
+        return
+    }
+    emit_vec_shr_imm(mut b, .V31, src, lane, (bytes * 8 - 1).to_u32())
+    let tmp: Gpr = if dst is .X16 { .X17 } else { .X16 }
+    for i in 0..(16 / bytes) {
+        let reg = if i == 0 { dst } else { tmp }
+        match lane {
+            .U16 | .I16 => a64_umov_w_h_i(mut b, reg, .V31, i.to_u32())
+            .U32 | .I32 | .F32 => a64_umov_w_s_i(mut b, reg, .V31, i.to_u32())
+            _ => a64_umov_x_d_i(mut b, reg, .V31, i.to_u32())
+        }
+        if i != 0 {
+            a64_lsl_imm_x(mut b, tmp, tmp, i.to_u32())
+            a64_orr_x(mut b, dst, dst, tmp)
+        }
+    }
+}
+
+/// Sum all lanes and transfer the scalar result bits to a GPR.
+priv fn emit_vec_reduce_add(mut b: A64Buf, dst: Gpr, src: Fpr, lane: MLane) {
+    match lane {
+        .U16 | .I16 => a64_addv_8h(mut b, .V30, src)
+        .U32 | .I32 => a64_addv_4s(mut b, .V30, src)
+        .F32 => {
+            a64_faddp_4s(mut b, .V30, src, src)
+            a64_faddp_4s(mut b, .V30, .V30, .V30)
+            a64_fmov_w_s(mut b, dst, .V30)
+            return
+        }
+        .U64 | .I64 => a64_addp_2d(mut b, .V30, src, src)
+        .F64 => a64_faddp_d(mut b, .V30, src)
+        _ => a64_addv_16b(mut b, .V30, src)
+    }
+    a64_fmov_x_d(mut b, dst, .V30)
+}
+
+priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr, below_fp: i64) fails { A64Error } {
+    match inst {
+        .MovImm { dst, imm } => a64_mov_u64(mut b, physical(dst)?, imm)
+        .Mov { dst, src } => a64_mov_x(mut b, physical(dst)?, physical(src)?)
+        .AluRR { op, dst, lhs, rhs } => emit_alu(mut b, op, physical(dst)?, physical(lhs)?, physical(rhs)?)
+        .AluShift { op, shift, amount, dst, lhs, rhs } => {
+            if amount >= 64 || !shifted_gpr(dst) || !shifted_gpr(lhs) || !shifted_gpr(rhs) {
+                fail A64Error { msg: "Invalid shifted ALU operand" }
+            }
+            let d = physical(dst)?
+            let l = physical(lhs)?
+            let r = physical(rhs)?
+            let kind: u32 = match shift { .Lsl => 0, .Lsr => 1, .Asr => 2 }
+            match op {
+                .Add => a64_add_shifted_x(mut b, d, l, r, kind, amount)
+                .Sub => a64_sub_shifted_x(mut b, d, l, r, kind, amount)
+                .And => a64_and_shifted_x(mut b, d, l, r, kind, amount)
+                .Or => a64_orr_shifted_x(mut b, d, l, r, kind, amount)
+                .Xor => a64_eor_shifted_x(mut b, d, l, r, kind, amount)
+                .Mul | .UMulH | .UDiv | .SDiv | .Lsl | .Lsr | .Asr | .Ror => fail A64Error { msg: "Invalid shifted ALU operation" }
+            }
+        }
+        .MSub { dst, mul_l, mul_r, sub_from } => {
+            a64_msub_x(mut b, physical(dst)?, physical(mul_l)?, physical(mul_r)?, physical(sub_from)?)
+        }
+        .AluRI { op, dst, lhs, imm } => emit_immediate(mut b, op, physical(dst)?, physical(lhs)?, imm)
+        .Ubfx { dst, src, lsb, width } => a64_ubfx_x(mut b, physical(dst)?, physical(src)?, lsb, width)
+        .Unary { op, dst, src } => emit_unary(mut b, op, physical(dst)?, physical(src)?)
+        .CmpRR { lhs, rhs } => a64_cmp_x(mut b, physical(lhs)?, physical(rhs)?)
+        .TstRR { lhs, rhs } => a64_tst_x(mut b, physical(lhs)?, physical(rhs)?)
+        .CmpRI { lhs, imm } => {
+            let l = physical(lhs)?
+            if imm < 4096 && l != Gpr.Xzr {
+                a64_cmp_imm_x(mut b, l, imm.to_u32())
+            } else if imm > 4095 && (imm & 0xFFF) == 0 && (imm >> 12) <= 4095 && l != Gpr.Xzr {
+                a64_cmp_imm_x_lsl12(mut b, l, (imm >> 12).to_u32())
+            } else {
+                let r = immediate_reg(mut b, l, imm)
+                a64_cmp_x(mut b, l, r)
+            }
+        }
+        .CSet { dst, cond } => a64_cset_x(mut b, physical(dst)?, condition(cond))
+        .CSel { dst, cond, lhs, rhs } => {
+            if lhs == rhs {
+                if dst != lhs { a64_mov_x(mut b, physical(dst)?, physical(lhs)?) }
+            } else {
+                a64_csel_x(mut b, physical(dst)?, physical(lhs)?, physical(rhs)?, condition(cond))
+            }
+        }
+        .LoadIdx { width, dst, base, idx, scaled } => {
+            let rt = physical(dst)?
+            let rn = physical(base)?
+            let rm = physical(idx)?
+            match width {
+                .B1 => a64_ldrb_reg(mut b, rt, rn, rm)
+                .B2 => a64_ldrh_reg(mut b, rt, rn, rm, scaled)
+                .B4 => a64_ldr_w_reg(mut b, rt, rn, rm, scaled)
+                .B8 => a64_ldr_x_reg_scaled(mut b, rt, rn, rm, scaled)
+            }
+        }
+        .StoreIdx { width, src, base, idx, scaled } => {
+            let rt = physical(src)?
+            let rn = physical(base)?
+            let rm = physical(idx)?
+            match width {
+                .B1 => a64_strb_reg(mut b, rt, rn, rm)
+                .B2 => a64_strh_reg(mut b, rt, rn, rm, scaled)
+                .B4 => a64_str_w_reg(mut b, rt, rn, rm, scaled)
+                .B8 => a64_str_x_reg_scaled(mut b, rt, rn, rm, scaled)
+            }
+        }
+        .FLoadIdx { dst, base, idx, scaled, is_f32 } => {
+            let rt = float_reg(dst)?
+            let rn = physical(base)?
+            let rm = physical(idx)?
+            if is_f32 { a64_ldr_s_reg(mut b, rt, rn, rm, scaled) }
+            else { a64_ldr_d_reg(mut b, rt, rn, rm, scaled) }
+        }
+        .FStoreIdx { src, base, idx, scaled, is_f32 } => {
+            let rt = float_reg(src)?
+            let rn = physical(base)?
+            let rm = physical(idx)?
+            if is_f32 { a64_str_s_reg(mut b, rt, rn, rm, scaled) }
+            else { a64_str_d_reg(mut b, rt, rn, rm, scaled) }
+        }
+        .VLoadIdx { dst, base, idx, scaled } => {
+            let rt = float_reg(dst)?
+            let rn = physical(base)?
+            let rm = physical(idx)?
+            a64_ldr_q_reg(mut b, rt, rn, rm, scaled)
+        }
+        .VStoreIdx { src, base, idx, scaled } => {
+            let rt = float_reg(src)?
+            let rn = physical(base)?
+            let rm = physical(idx)?
+            a64_str_q_reg(mut b, rt, rn, rm, scaled)
+        }
+        .AtomicLoad { width, dst, addr } => {
+            let rt = physical(dst)?
+            let rn = physical(addr)?
+            match width {
+                .B1 => a64_ldar_b(mut b, rt, rn)
+                .B2 => a64_ldar_h(mut b, rt, rn)
+                .B4 => a64_ldar_w(mut b, rt, rn)
+                .B8 => a64_ldar_x(mut b, rt, rn)
+            }
+        }
+        .AtomicStore { width, addr, val } => {
+            let rt = physical(val)?
+            let rn = physical(addr)?
+            match width {
+                .B1 => a64_stlr_b(mut b, rt, rn)
+                .B2 => a64_stlr_h(mut b, rt, rn)
+                .B4 => a64_stlr_w(mut b, rt, rn)
+                .B8 => a64_stlr_x(mut b, rt, rn)
+            }
+        }
+        .AtomicAdd { width, dst, addr, delta } => {
+            let rt = physical(dst)?
+            let rn = physical(addr)?
+            let rs = physical(delta)?
+            match width {
+                .B1 => a64_ldaddal_b(mut b, rs, rt, rn)
+                .B2 => a64_ldaddal_h(mut b, rs, rt, rn)
+                .B4 => a64_ldaddal_w(mut b, rs, rt, rn)
+                .B8 => a64_ldaddal_x(mut b, rs, rt, rn)
+            }
+        }
+        .AtomicFence => a64_dmb_ish(mut b)
+        .Load { width, dst, base, offset } => emit_memory(mut b, width, physical(dst)?, physical(base)?, offset, false)
+        .Store { width, src, base, offset } => emit_memory(mut b, width, physical(src)?, physical(base)?, offset, true)
+        .LoadSlot { width, dst, slot, offset } => {
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, width_bytes(width).to_i64())
+            emit_memory(mut b, width, physical(dst)?, base, off, false)
+        }
+        .StoreSlot { width, src, slot, offset } => {
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, width_bytes(width).to_i64())
+            emit_memory(mut b, width, physical(src)?, base, off, true)
+        }
+        .AddrSlot { dst, slot, offset } => {
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, 1)
+            offset_address(mut b, physical(dst)?, base, off)
+        }
+        .AddrSym { dst, sym } => emit_address(mut b, physical(dst)?, sym)
+        .TlvAddr { dst, sym } => {
+            a64_tlv_adrp_sym(mut b, .X0, sym, 0)
+            a64_add_pageoff_sym(mut b, .X0, .X0, sym, 0)
+            a64_ldr_x_imm(mut b, .X16, .X0, 0)
+            a64_blr(mut b, .X16)
+            a64_mov_x(mut b, physical(dst)?, .X0)
+        }
+        .CallDirect { sym, .. } => a64_bl_sym(mut b, sym, 0)
+        .CallIndirect { target, .. } => a64_blr(mut b, physical(target)?)
+        .FMovFromGpr { dst, src, is_f32 } => {
+            if is_f32 { a64_fmov_s_w(mut b, float_reg(dst)?, physical(src)?) }
+            else { a64_fmov_d_x(mut b, float_reg(dst)?, physical(src)?) }
+        }
+        .FMovToGpr { dst, src, is_f32 } => {
+            if is_f32 { a64_fmov_w_s(mut b, physical(dst)?, float_reg(src)?) }
+            else { a64_fmov_x_d(mut b, physical(dst)?, float_reg(src)?) }
+        }
+        .FAlu { op, dst, lhs, rhs, is_f32 } => {
+            emit_float_alu(mut b, op, float_reg(dst)?, float_reg(lhs)?, float_reg(rhs)?, is_f32)
+        }
+        .FMAdd { dst, mul_l, mul_r, add, is_f32 } => {
+            let d = float_reg(dst)?
+            let l = float_reg(mul_l)?
+            let r = float_reg(mul_r)?
+            let a = float_reg(add)?
+            if is_f32 { a64_fmadd_s(mut b, d, l, r, a) }
+            else { a64_fmadd_d(mut b, d, l, r, a) }
+        }
+        .FUnary { op, dst, src, is_f32 } => emit_float_unary(mut b, op, float_reg(dst)?, float_reg(src)?, is_f32)
+        .FCmp { lhs, rhs, is_f32 } => {
+            if is_f32 { a64_fcmp_s(mut b, float_reg(lhs)?, float_reg(rhs)?) }
+            else { a64_fcmp_d(mut b, float_reg(lhs)?, float_reg(rhs)?) }
+        }
+        .SCvtF { dst, src, is_signed, is_f32 } => {
+            if is_signed { a64_scvtf_d_x(mut b, float_reg(dst)?, physical(src)?) }
+            else { a64_ucvtf_d_x(mut b, float_reg(dst)?, physical(src)?) }
+            select_float_width(mut b, is_f32)
+        }
+        .FCvtToInt { dst, src, is_signed, round_away, is_f32 } => {
+            let d = physical(dst)?
+            let s = float_reg(src)?
+            if round_away { a64_fcvtas_x_d(mut b, d, s) }
+            else if is_signed { a64_fcvtzs_x_d(mut b, d, s) }
+            else { a64_fcvtzu_x_d(mut b, d, s) }
+            select_float_width(mut b, is_f32)
+        }
+        .FLoad { dst, base, offset, is_f32 } => emit_float_memory(mut b, float_reg(dst)?, physical(base)?, offset, is_f32, false)
+        .FStore { src, base, offset, is_f32 } => emit_float_memory(mut b, float_reg(src)?, physical(base)?, offset, is_f32, true)
+        .VLoad { dst, base, offset } => emit_vec_memory(mut b, float_reg(dst)?, physical(base)?, offset, false)
+        .VStore { src, base, offset } => emit_vec_memory(mut b, float_reg(src)?, physical(base)?, offset, true)
+        .VLoadSlot { dst, slot, offset } => {
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, 16)
+            emit_vec_memory(mut b, float_reg(dst)?, base, off, false)
+        }
+        .VStoreSlot { src, slot, offset } => {
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, 16)
+            emit_vec_memory(mut b, float_reg(src)?, base, off, true)
+        }
+        .VMov { dst, src } => {
+            let d = float_reg(dst)?
+            let s = float_reg(src)?
+            if d != s { a64_orr_16b(mut b, d, s, s) }
+        }
+        .VDup { dst, src, lane } => emit_vec_dup(mut b, float_reg(dst)?, physical(src)?, lane)
+        .VBin { op, lane, dst, lhs, rhs } => emit_vec_bin(mut b, op, lane, float_reg(dst)?, float_reg(lhs)?, float_reg(rhs)?)?
+        .VFma { lane, dst, mul_l, mul_r, add } => {
+            // FMLA accumulates into its destination, so seed dst with `add` first.
+            let d = float_reg(dst)?
+            let a = float_reg(add)?
+            if d != a { a64_orr_16b(mut b, d, a, a) }
+            if lane == MLane.F64 {
+                a64_fmla_2d(mut b, d, float_reg(mul_l)?, float_reg(mul_r)?)
+            } else {
+                a64_fmla_4s(mut b, d, float_reg(mul_l)?, float_reg(mul_r)?)
+            }
+        }
+        // `tbl vd.16b, {vTable.16b}, vIdx.16b`: vn is table, vm is index (`src`).
+        .VSwizzle { dst, src, table } => a64_tbl_16b(mut b, float_reg(dst)?, float_reg(table)?, float_reg(src)?)
+        .VMovemask { dst, src, lane } => emit_vec_movemask(mut b, physical(dst)?, float_reg(src)?, lane)
+        .VShrImm { dst, src, lane, shift } => emit_vec_shr_imm(mut b, float_reg(dst)?, float_reg(src)?, lane, shift)
+        .VShlImm { dst, src, lane, shift } => emit_vec_shl_imm(mut b, float_reg(dst)?, float_reg(src)?, lane, shift)
+        .VRorImm { dst, src, lane, shift } => emit_vec_ror_imm(mut b, float_reg(dst)?, float_reg(src)?, lane, shift)
+        .VReduceAdd { dst, src, lane } => emit_vec_reduce_add(mut b, physical(dst)?, float_reg(src)?, lane)
+        // Dead instructions coalesced into `Nop` must not reach `__text` at all.
+        .Nop => ()
+    }
+}
+
+priv fn ends_in_direct_call(block: MBlock) -> bool {
+    let n = block.insts.len()
+    block.term is MTerm.Ret && n > 0 && block.insts[n - 1] is MInst.CallDirect { .. }
+}
+
+// MIR records only the saved GPRs. Preserve the low halves of written V8..V15
+// below all MIR slots, without changing any FP-relative address.
+priv fn frame_info(f: MirFunc) -> (Vec<Fpr>, Gpr, bool) fails { A64Error } {
+    let saved: Vec<Fpr> = []
+    let allow_tail = f.outgoing_arg_bytes == 0
+    let direct_calls: u64 = 0
+    let tail_sites: u64 = 0
+    // Darwin reserves 128 bytes below SP. Keep the negative slot offsets
+    // unchanged and use the incoming SP for every slot access in a leaf.
+    let leaf = !f.has_stack_params && f.outgoing_arg_bytes == 0 &&
+        f.saved_gprs.is_empty() && f.frame_size <= 128
+    for block in f.blocks {
+        if block.term is MTerm.Trap { .. } { leaf = false }
+        if ends_in_direct_call(block) { tail_sites += 1 }
+        for inst in block.insts {
+            match inst {
+                // A pointer into this frame can reach a call in another block.
+                .AddrSlot { .. } => allow_tail = false
+                .CallDirect { .. } => direct_calls += 1
+                .CallIndirect { .. } | .TlvAddr { .. } => leaf = false
+                .LoadIdx { base, idx, .. } | .StoreIdx { base, idx, .. }
+                | .FLoadIdx { base, idx, .. } | .FStoreIdx { base, idx, .. }
+                | .VLoadIdx { base, idx, .. } | .VStoreIdx { base, idx, .. } => {
+                    if base is .Phys { id: 29 } || base is .Phys { id: 31 } || idx is .Phys { id: 29 } {
+                        leaf = false
+                    }
+                }
+                .AtomicLoad { addr, .. } | .AtomicStore { addr, .. } | .AtomicAdd { addr, .. } => {
+                    if addr is .Phys { id: 29 } || addr is .Phys { id: 31 } { leaf = false }
+                }
+                .Load { base, offset, .. } | .Store { base, offset, .. }
+                | .FLoad { base, offset, .. } | .FStore { base, offset, .. }
+                | .VLoad { base, offset, .. } | .VStore { base, offset, .. } => {
+                    // Large displacements can require LR in offset_address.
+                    if base is MReg.Phys { id: 29 } || base is MReg.Phys { id: 31 } ||
+                        offset <= -4096 || offset >= 4096 { leaf = false }
+                }
+                _ => ()
+            }
+            let reg = match inst {
+                .FMovFromGpr { dst, .. } | .FAlu { dst, .. } | .FMAdd { dst, .. } | .FUnary { dst, .. }
+                | .FLoadIdx { dst, .. } | .VLoadIdx { dst, .. }
+                | .SCvtF { dst, .. } | .FLoad { dst, .. } | .VLoad { dst, .. } | .VLoadSlot { dst, .. }
+                | .VMov { dst, .. } | .VDup { dst, .. } | .VBin { dst, .. } | .VFma { dst, .. }
+                | .VSwizzle { dst, .. } | .VShrImm { dst, .. } | .VShlImm { dst, .. } | .VRorImm { dst, .. } => float_reg(dst)?
+                _ => continue
+            }
+            let n = fpr_num(reg)
+            if n >= 8 && n <= 15 && !saved.contains(reg) { saved.push(reg) }
+        }
+    }
+    if f.has_calls || direct_calls > 0 {
+        leaf = leaf && allow_tail && tail_sites > 0 && direct_calls == tail_sites && f.slots.is_empty()
+    }
+    let base: Gpr = if leaf && saved.is_empty() { .Sp } else { .X29 }
+    (saved, base, allow_tail && tail_sites > 0)
+}
+
+priv fn invert_cond(c: Cond) -> Cond { cond_invert(c) }
+
+priv fn emit_saves(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, restore: bool) {
+    let n = f.saved_gprs.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        let lo = gpr_from_u32(f.saved_gprs[i])
+        let hi = gpr_from_u32(f.saved_gprs[i + 1])
+        let offset = -(((i + 2) * 8).to_i32())
+        if restore { a64_ldp_x(mut b, hi, lo, .X29, offset) }
+        else { a64_stp_x(mut b, hi, lo, .X29, offset) }
+        i += 2
+    }
+    if i < n {
+        let reg = gpr_from_u32(f.saved_gprs[i])
+        let offset = -(((i + 1) * 8).to_i32())
+        if restore { a64_ldur_x(mut b, reg, .X29, offset) }
+        else { a64_stur_x(mut b, reg, .X29, offset) }
+    }
+    let j: u64 = 0
+    while j < doubles.len() {
+        let offset = f.outgoing_arg_bytes + j * 8
+        if j + 1 < doubles.len() && offset <= 504 && offset % 8 == 0 {
+            if restore { a64_ldp_d(mut b, doubles[j], doubles[j + 1], .Sp, offset.to_i32()) }
+            else { a64_stp_d(mut b, doubles[j], doubles[j + 1], .Sp, offset.to_i32()) }
+            j += 2
+        } else {
+            emit_float_memory(mut b, doubles[j], .Sp, offset.to_i64(), false, !restore)
+            j += 1
+        }
+    }
+}
+
+// FP must stay 16 bytes below the caller's SP for incoming stack arguments.
+// Slots include the record in their negative FP distances. Only a record-only
+// frame can fold the entire allocation into the pre/post-indexed pair.
+priv fn frame_bytes_below_fp(f: MirFunc, doubles: Vec<Fpr>) -> u64 {
+    let depth = if f.slots.is_empty() { f.frame_size - 16 } else { f.frame_size }
+    align_up(depth + doubles.len() * 8 + f.outgoing_arg_bytes, 16)
+}
+
+priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) -> i64 {
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    let bytes = frame_bytes_below_fp(f, doubles)
+    if f.frame_size > 16384 || bytes > 16384 {
+        // Apple's ___chkstk_darwin expects the allocation size in X9 and preserves X9.
+        a64_mov_u64(mut b, .X9, bytes)
+        a64_bl_sym(mut b, "___chkstk_darwin", 0)
+        a64_sub_x(mut b, .Sp, .Sp, .X9)
+    } else {
+        let left = bytes
+        while left > 0 {
+            let step = std.num.min(left, 4080)
+            a64_sub_imm_x(mut b, .Sp, .Sp, step.to_u32())
+            left -= step
+        }
+    }
+    emit_saves(mut b, f, doubles, false)
+    bytes.to_i64()
+}
+
+priv fn emit_frame_restore(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr) {
+    if slot_base is .X29 {
+        emit_saves(mut b, f, doubles, true)
+        if frame_bytes_below_fp(f, doubles) != 0 { a64_mov_sp(mut b, .Sp, .X29) }
+        a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    }
+}
+
+priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>, trap_stub: Option<A64Label>, epilogue_stub: Option<A64Label>, short_bits: bool) fails { A64Error } {
+    match term {
+        .Br { target } => {
+            if next_block is Option.Some(nb) && target == nb { return }
+            a64_b(mut b, labels[target.to_u64()])
+        }
+        .BrCond { cond, then_bb, else_bb } => {
+            if next_block is Option.Some(nb) && else_bb == nb {
+                a64_b_cond(mut b, condition(cond), labels[then_bb.to_u64()])
+            } else if next_block is Option.Some(nb) && then_bb == nb {
+                a64_b_cond(mut b, invert_cond(condition(cond)), labels[else_bb.to_u64()])
+            } else {
+                a64_b_cond(mut b, condition(cond), labels[then_bb.to_u64()])
+                a64_b(mut b, labels[else_bb.to_u64()])
+            }
+        }
+        .Cbz { reg, then_bb, else_bb } => {
+            if next_block is Option.Some(nb) && else_bb == nb {
+                a64_cbz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+            } else if next_block is Option.Some(nb) && then_bb == nb {
+                a64_cbnz_x(mut b, physical(reg)?, labels[else_bb.to_u64()])
+            } else {
+                a64_cbz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+                a64_b(mut b, labels[else_bb.to_u64()])
+            }
+        }
+        .Cbnz { reg, then_bb, else_bb } => {
+            if next_block is Option.Some(nb) && else_bb == nb {
+                a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+            } else if next_block is Option.Some(nb) && then_bb == nb {
+                a64_cbz_x(mut b, physical(reg)?, labels[else_bb.to_u64()])
+            } else {
+                a64_cbnz_x(mut b, physical(reg)?, labels[then_bb.to_u64()])
+                a64_b(mut b, labels[else_bb.to_u64()])
+            }
+        }
+        .Tbz { reg, bit, then_bb, else_bb } | .Tbnz { reg, bit, then_bb, else_bb } => {
+            if bit >= 64 { fail A64Error { msg: "invalid bit branch index" } }
+            let r = physical(reg)?
+            let invert = next_block is .Some(nb) && then_bb == nb
+            let target = if invert { else_bb } else { then_bb }
+            let label = labels[target.to_u64()]
+            let nonzero = (term is .Tbnz { .. }) != invert
+            if short_bits {
+                if nonzero { a64_tbnz(mut b, r, bit, label) } else { a64_tbz(mut b, r, bit, label) }
+            } else {
+                let skip = a64_label(mut b)
+                if nonzero { a64_tbz(mut b, r, bit, skip) } else { a64_tbnz(mut b, r, bit, skip) }
+                a64_b(mut b, label)
+                a64_bind(mut b, skip)?
+            }
+            if invert { return }
+            if next_block is .Some(nb) && else_bb == nb { return }
+            a64_b(mut b, labels[else_bb.to_u64()])
+        }
+        .Ret => {
+            if epilogue_stub is Option.Some(ep) {
+                // The shared epilogue is bound immediately after the last block,
+                // so only the final `.Ret` falls through into it.
+                if next_block is Option.None { return }
+                a64_b(mut b, ep)
+            } else {
+                emit_frame_restore(mut b, f, doubles, slot_base)
+                a64_ret(mut b)
+            }
+        }
+        .Trap { kind, site } => {
+            a64_mov_u64(mut b, .X0, kind.to_u64())
+            a64_mov_u64(mut b, .X1, site)
+            if trap_stub is Option.Some(stub) {
+                // Fall through only when the stub is bound immediately after this
+                // block; a shared epilogue is bound first, so branch past it.
+                if next_block is Option.None && epilogue_stub is Option.None { return }
+                a64_b(mut b, stub)
+            } else {
+                a64_bl_sym(mut b, "__blood_rt_trap", 0)
+                a64_brk(mut b, 1)
+            }
+        }
+    }
+}
+
+/// Dual 128-bit SIMD pair with a signed 7-bit offset scaled by 16:
+/// `stp q, q, [Xn, #imm7*16]` (`0xAD00_0000`) or the `L=1` load form
+/// (`0xAD40_0000`). `Rn=31` is SP in both, exactly like `a64_stp_d`.
+priv fn emit_q_pair(mut b: A64Buf, r1: Fpr, r2: Fpr, base: Gpr, offset: i64, load: bool) {
+    let imm7 = (offset / 16).to_u32() & 0x7Fu32
+    let opc: u32 = if load { 0xAD40_0000 } else { 0xAD00_0000 }
+    a64_emit_u32(mut b, opc | (imm7 << 15) | (fpr_num(r2) << 10) | (gpr_num(base) << 5) | fpr_num(r1))
+}
+
+/// Dual 32-bit GPR pair with a signed 7-bit offset scaled by 4:
+/// `stp w, w, [Xn, #imm7*4]` (`0x2900_0000`) or the `L=1` load form
+/// (`0x2940_0000`). `Rn=31` is SP in both, exactly like `a64_stp_x`.
+priv fn emit_w_pair(mut b: A64Buf, r1: Gpr, r2: Gpr, base: Gpr, offset: i64, load: bool) {
+    let imm7 = (offset / 4).to_u32() & 0x7Fu32
+    let opc: u32 = if load { 0x2940_0000 } else { 0x2900_0000 }
+    a64_emit_u32(mut b, opc | (imm7 << 15) | (gpr_num(r2) << 10) | (gpr_num(base) << 5) | gpr_num(r1))
+}
+
+priv fn emit_stp_ldp_pair(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64, slots: Vec<MSlot>, slot_base: Gpr, below_fp: i64) -> bool fails { A64Error } {
+    if i + 1 >= limit { return false }
+    if insts[i] is .StoreSlot { width: MWidth.B8, src: s1, slot: sl1, offset: o1 } && insts[i + 1] is .StoreSlot { width: MWidth.B8, src: s2, slot: sl2, offset: o2 } {
+        let (base1, off1) = slot_addr_base(slot_base, below_fp, slots[sl1.to_u64()].offset + o1, 8)
+        let (base2, off2) = slot_addr_base(slot_base, below_fp, slots[sl2.to_u64()].offset + o2, 8)
+        if base1 == base2 && off2 == off1 + 8 && off1 >= -512 && off1 <= 504 && off1 % 8 == 0 {
+            let r1 = physical(s1)?
+            let r2 = physical(s2)?
+            if r1 != .Sp && r2 != .Sp && base1 != .Xzr {
+                a64_stp_x(mut b, r1, r2, base1, off1.to_i32())
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .Store { width: MWidth.B8, src: s1, base: b1, offset: o1 } && insts[i + 1] is .Store { width: MWidth.B8, src: s2, base: b2, offset: o2 } {
+        if b1 == b2 && o2 == o1 + 8 && o1 >= -512 && o1 <= 504 && o1 % 8 == 0 {
+            let base1 = physical(b1)?
+            let r1 = physical(s1)?
+            let r2 = physical(s2)?
+            if r1 != .Sp && r2 != .Sp && base1 != .Xzr {
+                a64_stp_x(mut b, r1, r2, base1, o1.to_i32())
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .Store { width: MWidth.B4, src: s1, base: b1, offset: o1 } && insts[i + 1] is .Store { width: MWidth.B4, src: s2, base: b2, offset: o2 } {
+        if b1 == b2 && o1 % 4 == 0 {
+            let base1 = physical(b1)?
+            let r1 = physical(s1)?
+            let r2 = physical(s2)?
+            if r1 != .Sp && r2 != .Sp && base1 != .Xzr {
+                if o2 == o1 + 4 && o1 >= -256 && o1 <= 252 {
+                    emit_w_pair(mut b, r1, r2, base1, o1, false)
+                    return true
+                }
+                if o1 == o2 + 4 && o2 >= -256 && o2 <= 252 {
+                    emit_w_pair(mut b, r2, r1, base1, o2, false)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if insts[i] is .StoreSlot { width: MWidth.B4, src: s1, slot: sl1, offset: o1 } && insts[i + 1] is .StoreSlot { width: MWidth.B4, src: s2, slot: sl2, offset: o2 } {
+        let (base1, off1) = slot_addr_base(slot_base, below_fp, slots[sl1.to_u64()].offset + o1, 4)
+        let (base2, off2) = slot_addr_base(slot_base, below_fp, slots[sl2.to_u64()].offset + o2, 4)
+        if base1 == base2 && base1 != .Xzr && off1 % 4 == 0 {
+            let r1 = physical(s1)?
+            let r2 = physical(s2)?
+            if r1 != .Sp && r2 != .Sp {
+                if off2 == off1 + 4 && off1 >= -256 && off1 <= 252 {
+                    emit_w_pair(mut b, r1, r2, base1, off1, false)
+                    return true
+                }
+                if off1 == off2 + 4 && off2 >= -256 && off2 <= 252 {
+                    emit_w_pair(mut b, r2, r1, base1, off2, false)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if insts[i] is .LoadSlot { width: MWidth.B8, dst: d1, slot: sl1, offset: o1 } && insts[i + 1] is .LoadSlot { width: MWidth.B8, dst: d2, slot: sl2, offset: o2 } {
+        let (base1, off1) = slot_addr_base(slot_base, below_fp, slots[sl1.to_u64()].offset + o1, 8)
+        let (base2, off2) = slot_addr_base(slot_base, below_fp, slots[sl2.to_u64()].offset + o2, 8)
+        if base1 == base2 && off2 == off1 + 8 && off1 >= -512 && off1 <= 504 && off1 % 8 == 0 {
+            let r1 = physical(d1)?
+            let r2 = physical(d2)?
+            if r1 != r2 && r1 != .Xzr && r2 != .Xzr && r1 != .Sp && r2 != .Sp && r1 != base1 && r2 != base1 && base1 != .Xzr {
+                a64_ldp_x(mut b, r1, r2, base1, off1.to_i32())
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .LoadSlot { width: MWidth.B4, dst: d1, slot: sl1, offset: o1 } && insts[i + 1] is .LoadSlot { width: MWidth.B4, dst: d2, slot: sl2, offset: o2 } {
+        let (base1, off1) = slot_addr_base(slot_base, below_fp, slots[sl1.to_u64()].offset + o1, 4)
+        let (base2, off2) = slot_addr_base(slot_base, below_fp, slots[sl2.to_u64()].offset + o2, 4)
+        if base1 == base2 && base1 != .Xzr && off1 % 4 == 0 {
+            let r1 = physical(d1)?
+            let r2 = physical(d2)?
+            // `ldp` with `Rt == Rt2` is UNPREDICTABLE; the first load must not
+            // clobber the base that the second one already read.
+            if r1 != r2 && r1 != .Xzr && r2 != .Xzr && r1 != .Sp && r2 != .Sp && r1 != base1 {
+                if off2 == off1 + 4 && off1 >= -256 && off1 <= 252 {
+                    emit_w_pair(mut b, r1, r2, base1, off1, true)
+                    return true
+                }
+                if off1 == off2 + 4 && off2 >= -256 && off2 <= 252 {
+                    emit_w_pair(mut b, r2, r1, base1, off2, true)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if insts[i] is .Load { width: MWidth.B8, dst: d1, base: b1, offset: o1 } && insts[i + 1] is .Load { width: MWidth.B8, dst: d2, base: b2, offset: o2 } {
+        if b1 == b2 && o2 == o1 + 8 && o1 >= -512 && o1 <= 504 && o1 % 8 == 0 {
+            let base1 = physical(b1)?
+            let r1 = physical(d1)?
+            let r2 = physical(d2)?
+            if r1 != r2 && r1 != .Xzr && r2 != .Xzr && r1 != .Sp && r2 != .Sp && base1 != .Xzr && r1 != base1 && r2 != base1 {
+                a64_ldp_x(mut b, r1, r2, base1, o1.to_i32())
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .Load { width: MWidth.B4, dst: d1, base: b1, offset: o1 } && insts[i + 1] is .Load { width: MWidth.B4, dst: d2, base: b2, offset: o2 } {
+        if b1 == b2 && o1 % 4 == 0 {
+            let base1 = physical(b1)?
+            let r1 = physical(d1)?
+            let r2 = physical(d2)?
+            // `ldp` with `Rt == Rt2` is UNPREDICTABLE; the first load must not
+            // clobber the base that the second one already read.
+            if r1 != r2 && r1 != .Xzr && r2 != .Xzr && r1 != .Sp && r2 != .Sp && base1 != .Xzr && r1 != base1 {
+                if o2 == o1 + 4 && o1 >= -256 && o1 <= 252 {
+                    emit_w_pair(mut b, r1, r2, base1, o1, true)
+                    return true
+                }
+                if o1 == o2 + 4 && o2 >= -256 && o2 <= 252 {
+                    emit_w_pair(mut b, r2, r1, base1, o2, true)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if insts[i] is .FStore { src: s1, base: b1, offset: o1, is_f32: f32a } && insts[i + 1] is .FStore { src: s2, base: b2, offset: o2, is_f32: f32b } {
+        if !f32a && !f32b && b1 == b2 && o2 == o1 + 8 && o1 >= -512 && o1 <= 504 && o1 % 8 == 0 {
+            let base1 = physical(b1)?
+            if base1 != .Xzr {
+                a64_stp_d(mut b, float_reg(s1)?, float_reg(s2)?, base1, o1.to_i32())
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .FLoad { dst: d1, base: b1, offset: o1, is_f32: f32a } && insts[i + 1] is .FLoad { dst: d2, base: b2, offset: o2, is_f32: f32b } {
+        if !f32a && !f32b && b1 == b2 && o2 == o1 + 8 && o1 >= -512 && o1 <= 504 && o1 % 8 == 0 {
+            let base1 = physical(b1)?
+            let r1 = float_reg(d1)?
+            let r2 = float_reg(d2)?
+            if r1 != r2 && base1 != .Xzr {
+                a64_ldp_d(mut b, r1, r2, base1, o1.to_i32())
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .VStore { src: s1, base: b1, offset: o1 } && insts[i + 1] is .VStore { src: s2, base: b2, offset: o2 } {
+        if b1 == b2 {
+            let base1 = physical(b1)?
+            if base1 != .Xzr {
+                if o2 == o1 + 16 && o1 >= -1024 && o1 <= 1008 && o1 % 16 == 0 {
+                    emit_q_pair(mut b, float_reg(s1)?, float_reg(s2)?, base1, o1, false)
+                    return true
+                }
+                // Descending pair: the later store supplies the low slot.
+                if o1 == o2 + 16 && o2 >= -1024 && o2 <= 1008 && o2 % 16 == 0 {
+                    emit_q_pair(mut b, float_reg(s2)?, float_reg(s1)?, base1, o2, false)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if insts[i] is .VLoad { dst: d1, base: b1, offset: o1 } && insts[i + 1] is .VLoad { dst: d2, base: b2, offset: o2 } {
+        if b1 == b2 {
+            let base1 = physical(b1)?
+            let r1 = float_reg(d1)?
+            let r2 = float_reg(d2)?
+            // `ldp` with `Rt == Rt2` is UNPREDICTABLE on ARM64.
+            if r1 != r2 && base1 != .Xzr {
+                if o2 == o1 + 16 && o1 >= -1024 && o1 <= 1008 && o1 % 16 == 0 {
+                    emit_q_pair(mut b, r1, r2, base1, o1, true)
+                    return true
+                }
+                // Descending pair: the later load takes the low slot.
+                if o1 == o2 + 16 && o2 >= -1024 && o2 <= 1008 && o2 % 16 == 0 {
+                    emit_q_pair(mut b, r2, r1, base1, o2, true)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    if insts[i] is .VStoreSlot { src: s1, slot: sl1, offset: o1 } && insts[i + 1] is .VStoreSlot { src: s2, slot: sl2, offset: o2 } {
+        let (base1, off1) = slot_addr_base(slot_base, below_fp, slots[sl1.to_u64()].offset + o1, 16)
+        let (base2, off2) = slot_addr_base(slot_base, below_fp, slots[sl2.to_u64()].offset + o2, 16)
+        if base1 == base2 && base1 != .Xzr && off1 % 16 == 0 {
+            if off2 == off1 + 16 && off1 >= -1024 && off1 <= 1008 {
+                emit_q_pair(mut b, float_reg(s1)?, float_reg(s2)?, base1, off1, false)
+                return true
+            }
+            // Descending pair: the later store supplies the low slot.
+            if off1 == off2 + 16 && off2 >= -1024 && off2 <= 1008 && off2 % 16 == 0 {
+                emit_q_pair(mut b, float_reg(s2)?, float_reg(s1)?, base1, off2, false)
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .VLoadSlot { dst: d1, slot: sl1, offset: o1 } && insts[i + 1] is .VLoadSlot { dst: d2, slot: sl2, offset: o2 } {
+        let (base1, off1) = slot_addr_base(slot_base, below_fp, slots[sl1.to_u64()].offset + o1, 16)
+        let (base2, off2) = slot_addr_base(slot_base, below_fp, slots[sl2.to_u64()].offset + o2, 16)
+        if base1 == base2 && base1 != .Xzr && off1 % 16 == 0 {
+            let r1 = float_reg(d1)?
+            let r2 = float_reg(d2)?
+            // `ldp` with `Rt == Rt2` is UNPREDICTABLE on ARM64.
+            if r1 != r2 {
+                if off2 == off1 + 16 && off1 >= -1024 && off1 <= 1008 {
+                    emit_q_pair(mut b, r1, r2, base1, off1, true)
+                    return true
+                }
+                // Descending pair: the later load takes the low slot.
+                if off1 == off2 + 16 && off2 >= -1024 && off2 <= 1008 && off2 % 16 == 0 {
+                    emit_q_pair(mut b, r2, r1, base1, off2, true)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn emit_csx_raw(mut b: A64Buf, base: u32, rd: Gpr, rn: Gpr, rm: Gpr, c: Cond) {
+    a64_emit_u32(mut b, base | (cond_code(c) << 12) | (gpr_num(rm) << 16) | (gpr_num(rn) << 5) | gpr_num(rd))
+}
+
+priv fn csx_usable(r: Gpr) -> bool {
+    r != Gpr.Sp
+}
+
+// Fuse `tmp = x + 1` / `tmp = -x` / `tmp = ~x` immediately followed by
+// `dst = cond ? tmp : y` or `dst = cond ? y : tmp` (with dst == tmp) into one
+// ARM64 `csinc` / `csneg` / `csinv` (`rd = c ? rn : op(rm)`).
+priv fn emit_cs_fusion(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64) -> bool fails { A64Error } {
+    if i + 1 >= limit { return false }
+    let .CSel { dst, cond, lhs, rhs } = insts[i + 1] else { return false }
+    let (base, tmp, x): (u32, MReg, MReg) = match insts[i] {
+        .AluRI { op: .Add, dst: t, lhs: src, imm: 1 } => (0x9A80_0400u32, t, src),
+        .Unary { op: .Neg, dst: t, src } => (0xDA80_0400u32, t, src),
+        .AluRR { op: .Sub, dst: t, lhs: .Phys { id: 32 }, rhs: src } => (0xDA80_0400u32, t, src),
+        .Unary { op: .Not, dst: t, src } => (0xDA80_0000u32, t, src),
+        _ => return false,
+    }
+    if dst != tmp || tmp == x { return false }
+    let (other, emit_c): (MReg, Cond) = if lhs == tmp && rhs != tmp {
+        (rhs, invert_cond(condition(cond)))
+    } else if rhs == tmp && lhs != tmp {
+        (lhs, condition(cond))
+    } else {
+        return false
+    }
+    let rd = physical(dst)?
+    let rn = physical(other)?
+    let rm = physical(x)?
+    if !csx_usable(rd) || !csx_usable(rn) || !csx_usable(rm) { return false }
+    emit_csx_raw(mut b, base, rd, rn, rm, emit_c)
+    true
+}
+
+// Fuse `t = a * b` immediately followed by `d = t + x` (either addend order,
+// with t == d so the product is dead after the add) into one `madd`:
+// `0x9B00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd` via [[a64_madd_x]].
+priv fn emit_madd_fusion(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64) -> bool fails { A64Error } {
+    if i + 1 >= limit { return false }
+    let .AluRR { op: .Mul, dst: .Phys { id: t }, lhs: .Phys { id: a }, rhs: .Phys { id: mul_r } } = insts[i] else { return false }
+    let .AluRR { op: .Add, dst: .Phys { id: d }, lhs: .Phys { id: l }, rhs: .Phys { id: r } } = insts[i + 1] else { return false }
+    if t != d || t == 31 || a == 31 || mul_r == 31 { return false }
+    if !((l == t && r != t && r != 31) || (r == t && l != t && l != 31)) { return false }
+    let ra: u32 = if l == t { r } else { l }
+    a64_madd_x(mut b, physical(MReg.Phys { id: d })?, physical(MReg.Phys { id: a })?, physical(MReg.Phys { id: mul_r })?, physical(MReg.Phys { id: ra })?)
+    true
+}
+
+priv fn emit_block_insts(mut b: A64Buf, insts: Vec<MInst>, limit: u64, slots: Vec<MSlot>, slot_base: Gpr, below_fp: i64) fails { A64Error } {
+    let i = 0u64
+    while i < limit {
+        if emit_cs_fusion(mut b, insts, i, limit)? || emit_madd_fusion(mut b, insts, i, limit)? || emit_stp_ldp_pair(mut b, insts, i, limit, slots, slot_base, below_fp)? {
+            i += 2
+        } else {
+            emit_inst(mut b, insts[i], slots, slot_base, below_fp)?
+            i += 1
+        }
+    }
+}
+
+/// Encode one allocated function in block order, resolving local branches before linking.
+pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
+    let total_insts = 0u64
+    let has_bits = false
+    for block in f.blocks {
+        total_insts += block.insts.len()
+        if block.term is .Tbz || block.term is .Tbnz { has_bits = true }
+    }
+    emit_mir_body(f, has_bits && total_insts <= 3000)?
+}
+
+priv fn loop_header_flags(f: MirFunc) -> Vec<bool> {
+    let n = f.blocks.len()
+    let pos: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for bi in 0..n {
+        let bid = f.blocks[bi].id.to_u64()
+        if bid < n { pos[bid] = bi }
+    }
+    let headers: Vec<bool> = Vec.filled(n, false)
+    for bi in 0..n {
+        let targets: Vec<u64> = []
+        match f.blocks[bi].term {
+            MTerm.Br { target } => targets.push(target.to_u64()),
+            MTerm.BrCond { then_bb, else_bb, .. } => {
+                targets.push(then_bb.to_u64())
+                targets.push(else_bb.to_u64())
+            }
+            MTerm.Cbz { then_bb, else_bb, .. } | MTerm.Cbnz { then_bb, else_bb, .. } |
+            MTerm.Tbz { then_bb, else_bb, .. } | MTerm.Tbnz { then_bb, else_bb, .. } => {
+                targets.push(then_bb.to_u64())
+                targets.push(else_bb.to_u64())
+            }
+            _ => (),
+        }
+        for t in targets {
+            if t < n {
+                let tp = pos[t]
+                if tp != std.u64.MAX && tp <= bi { headers[tp] = true }
+            }
+        }
+    }
+    headers
+}
+
+priv fn emit_mir_body(f: MirFunc, short_bits: bool) -> MachoFunc fails { A64Error } {
+    if f.frame_size < 16 || f.frame_size % 16 != 0 {
+        fail A64Error { msg: "Invalid MIR frame size" }
+    }
+    let b = a64_new()
+    let (doubles, slot_base, allow_tail) = frame_info(f)?
+    let below_fp: i64 = if slot_base is .X29 { emit_prologue(mut b, f, doubles) } else { 0 }
+    let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
+    for _block in f.blocks { labels.push(a64_label(mut b)) }
+    let trap_count = 0u64
+    let ret_count = 0u64
+    for block in f.blocks {
+        match block.term {
+            .Trap { .. } => trap_count += 1
+            .Ret => ret_count += 1
+            _ => ()
+        }
+    }
+    let trap_stub: Option<A64Label> = if trap_count >= 2 {
+        Option.Some(a64_label(mut b))
+    } else {
+        Option.None
+    }
+    // Multi-return functions with a real frame share one restore + `ret` tail
+    // instead of duplicating it at every early return.
+    let epilogue_stub: Option<A64Label> = if slot_base is .X29 && ret_count >= 2 &&
+        f.saved_gprs.len() + doubles.len() >= 2 {
+        Option.Some(a64_label(mut b))
+    } else {
+        Option.None
+    }
+    let loop_headers = loop_header_flags(f)
+    for bi in 0..f.blocks.len() {
+        let bid = f.blocks[bi].id
+        if bid.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
+        // Pad (at most 8 bytes) so a backward-branch target starts on a
+        // 16-byte fetch boundary. Padding precedes the bind, so every
+        // branch fixup resolves to the aligned first instruction exactly.
+        if loop_headers[bi] {
+            let rem = a64_pos(b) % 16
+            if rem != 0 && 16 - rem <= 8 {
+                let pad = 0u64
+                while pad < 16 - rem {
+                    a64_nop(mut b)
+                    pad += 4
+                }
+            }
+        }
+        a64_bind(mut b, labels[bid.to_u64()])?
+        if allow_tail && ends_in_direct_call(f.blocks[bi]) {
+            let last = f.blocks[bi].insts.len() - 1
+            if f.blocks[bi].insts[last] is MInst.CallDirect { sym, .. } {
+                emit_block_insts(mut b, f.blocks[bi].insts, last, f.slots, slot_base, below_fp)?
+                emit_frame_restore(mut b, f, doubles, slot_base)
+                a64_b_sym(mut b, sym, 0)
+                continue
+            }
+        }
+        let limit = f.blocks[bi].insts.len()
+        emit_block_insts(mut b, f.blocks[bi].insts, limit, f.slots, slot_base, below_fp)?
+        let next_block: Option<u32> = if bi + 1 < f.blocks.len() {
+            Option.Some(f.blocks[bi + 1].id)
+        } else {
+            Option.None
+        }
+        emit_term(mut b, f.blocks[bi].term, f, doubles, slot_base, labels, next_block, trap_stub, epilogue_stub, short_bits)?
+    }
+    if epilogue_stub is Option.Some(ep) {
+        a64_bind(mut b, ep)?
+        emit_frame_restore(mut b, f, doubles, slot_base)
+        a64_ret(mut b)
+    }
+    if trap_stub is Option.Some(stub) {
+        a64_bind(mut b, stub)?
+        a64_bl_sym(mut b, "__blood_rt_trap", 0)
+        a64_brk(mut b, 1)
+    }
+    // Multi-instruction expansions can exceed imm14 even in a small MIR function.
+    if short_bits && a64_pos(b) > 32768 { return emit_mir_body(f, false)? }
+    finish_func(move b, f.name, f.exported)?
+}

@@ -1,0 +1,274 @@
+namespace blood.mseries
+
+@derive(Copy, Eq)
+priv enum ReductionCase { BoundsSum, ArenaScratch, Sum, TwoLoads, Xor, Mixed }
+
+priv fn reduction_cases() -> Vec<ReductionCase> {
+    [.BoundsSum, .ArenaScratch, .Sum, .TwoLoads, .Xor, .Mixed]
+}
+
+priv fn reduction_kernel(kind: ReductionCase) -> SsaFunc {
+    let base = SsaVal { id: 0 }
+    let start = SsaVal { id: 1 }
+    let limit = SsaVal { id: 2 }
+    let iter = SsaVal { id: 3 }
+    let seed = SsaVal { id: 4 }
+    let other = SsaVal { id: 5 }
+    let j = SsaVal { id: 6 }
+    let acc = SsaVal { id: 7 }
+    let result = SsaVal { id: 8 }
+    let next: u32 = 9
+    let entry: Vec<SsaInst> = []
+    let one = ssa_const_int(mut entry, mut next, .U64, 1)
+    let three = ssa_const_int(mut entry, mut next, .U64, 3)
+    let eight = ssa_const_int(mut entry, mut next, .U64, 8)
+    let any = ssa_bin(mut entry, mut next, .Bool, .LtU, start, limit)
+    let body: Vec<SsaInst> = []
+    let bytes = if kind == .ArenaScratch {
+        ssa_bin(mut body, mut next, .U64, .Mul, eight, j)
+    } else {
+        ssa_bin(mut body, mut next, .U64, .Shl, j, three)
+    }
+    let addr = ssa_bin(mut body, mut next, .Ptr, .Add, base, bytes)
+    let x = ssa_emit(mut body, mut next, .U64, .Load { ptr: addr, offset: 0 }, SsaFacts {})
+    let term = x
+    match kind {
+        .BoundsSum | .ArenaScratch => {
+            let index = j
+            if kind == .ArenaScratch { index = ssa_bin(mut body, mut next, .U64, .Mul, j, three) }
+            let mask = ssa_bin(mut body, mut next, .U64, .Add, index, iter)
+            term = ssa_bin(mut body, mut next, .U64, .Xor, x, mask)
+        }
+        .TwoLoads => {
+            let ptr = ssa_bin(mut body, mut next, .Ptr, .Add, bytes, other)
+            let y = ssa_emit(mut body, mut next, .I64, .Load { ptr, offset: 8 }, SsaFacts {})
+            term = ssa_bin(mut body, mut next, .U64, .Add, x, y)
+        }
+        .Mixed => {
+            let product = ssa_bin(mut body, mut next, .U64, .Mul, x, iter)
+            let left = ssa_bin(mut body, mut next, .U64, .Shl, product, three)
+            let right = ssa_bin(mut body, mut next, .U64, .ShrU, product, eight)
+            let bits = ssa_bin(mut body, mut next, .U64, .Or, left, right)
+            let masked = ssa_bin(mut body, mut next, .U64, .And, bits, x)
+            term = ssa_bin(mut body, mut next, .U64, .Sub, masked, j)
+        }
+        .Sum | .Xor => ()
+    }
+    let op = if kind == .Xor { SsaBinOp.Xor } else { SsaBinOp.Add }
+    let sum = ssa_bin(mut body, mut next, .U64, op, term, acc)
+    let end = ssa_bin(mut body, mut next, .U64, .Add, j, one)
+    let again = ssa_bin(mut body, mut next, .Bool, .LtU, end, limit)
+    let header = SsaBlockId { id: 7 }
+    let exit = SsaBlockId { id: 11 }
+    SsaFunc {
+        name: "scalar_kernel", abi: .Private, exported: false, is_pure: false,
+        params: [
+            SsaBlockParam { val: base, ty: .Ptr }, SsaBlockParam { val: start, ty: .U64 },
+            SsaBlockParam { val: limit, ty: .U64 }, SsaBlockParam { val: iter, ty: .U64 },
+            SsaBlockParam { val: seed, ty: .U64 }, SsaBlockParam { val: other, ty: .Ptr }
+        ],
+        ret_ty: .U64, slots: [], next_val: next,
+        blocks: [
+            SsaBlock {
+                id: SsaBlockId { id: 0 }, params: [], insts: entry,
+                term: .Branch {
+                    cond: any, then_bb: header, then_args: [start, seed],
+                    else_bb: exit, else_args: [seed], cold_else: false
+                }
+            },
+            SsaBlock {
+                id: header, params: [
+                    SsaBlockParam { val: j, ty: .U64 }, SsaBlockParam { val: acc, ty: .U64 }
+                ], insts: body,
+                term: .Branch {
+                    cond: again, then_bb: header, then_args: [end, sum],
+                    else_bb: exit, else_args: [sum], cold_else: false
+                }
+            },
+            SsaBlock {
+                id: exit, params: [SsaBlockParam { val: result, ty: .U64 }], insts: [],
+                term: .Return { val: .Some(result) }
+            }
+        ]
+    }
+}
+
+test "counted reductions use paired loads, independent accumulators and one horizontal sum" {
+    for kind in reduction_cases() {
+        let f = reduction_kernel(kind)
+        verify_ssa_func(f, true)?
+        let stats = SsaOptStats {}
+        assert ssa_vectorize_counted_loops(mut f, mut stats) == 1
+        verify_ssa_func(f, true)?
+        assert f.slots.is_empty()
+        let loads: u64 = 0
+        let reductions: u64 = 0
+        let tails: u64 = 0
+        let shifts: u64 = 0
+        let vector_loops: u64 = 0
+        for block in f.blocks {
+            for i in 0..block.insts.len() {
+                match block.insts[i].op {
+                    .VecLoad { ptr, offset } => {
+                        if loads % 2 == 0 {
+                            assert i + 1 < block.insts.len()
+                            let .VecLoad { ptr: p, offset: off } = block.insts[i + 1].op else { assert false }
+                            assert p == ptr && off == offset + 16
+                        }
+                        loads += 1
+                    }
+                    .VecReduceAdd => reductions += 1
+                    .VecShlImm { shift: 1, .. } => shifts += 1
+                    .VecBin { op: .Mul, .. } => { assert kind == .Mixed }
+                    .Load => tails += 1
+                    _ => ()
+                }
+            }
+            if block.params.len() == 3 {
+                vector_loops += 1
+                let .Branch { then_bb, then_args, .. } = block.term else { assert false }
+                assert then_bb == block.id && then_args[1] != then_args[2]
+                for k in 1..3 {
+                    assert block.params[k].ty is .Vec128 { lane: .U64 }
+                    let .Some(.VecBin { lhs, .. }) = optp_t_find_op(f, then_args[k].id) else { assert false }
+                    assert lhs == block.params[k].val
+                }
+            }
+        }
+        assert vector_loops == 1 && reductions == 1
+        let expected: u64 = if kind == .TwoLoads { 2 } else { 1 }
+        assert loads == expected * 2 && tails == expected
+        if kind == .ArenaScratch { assert shifts == 2 }
+        let m = lmir_alloc_checked(f)?
+        let _ = mir_emit_func(m)?
+    }
+}
+
+test "counted reductions reject effects even when their results are unused" {
+    let j = SsaVal { id: 6 }
+    let limit = SsaVal { id: 2 }
+    let base = SsaVal { id: 0 }
+    let effects: Vec<SsaOp> = [
+        .Store { ptr: base, offset: 0, val: j },
+        .Call { sym: "effect", args: [], is_c_abi: false },
+        .BoundsCheck { idx: j, len: limit, site: 1 },
+        .Memcpy { dst: base, src: base, len: j },
+        .ArenaRestore { mark: j }
+    ]
+    for effect in effects {
+        let f = reduction_kernel(.Sum)
+        let inst = optp_t_void(.Unit, effect)
+        inst.facts.proved_bounds = true
+        f.blocks[1].insts.push(inst)
+        verify_ssa_func(f, true)?
+        let stats = SsaOptStats {}
+        assert ssa_vectorize_counted_loops(mut f, mut stats) == 0
+        assert f.blocks.len() == 3
+    }
+    let ops: Vec<SsaOp> = [
+        .CheckedAdd { lhs: j, rhs: j, signed: false, site: 0 },
+        .BlackBox { src: j }, .Load { ptr: base, offset: 0 },
+        .Bin { op: .DivU, lhs: limit, rhs: j }
+    ]
+    for op in ops {
+        let f = reduction_kernel(.Sum)
+        f.blocks[1].insts.push(optp_t_inst(100, .U64, op))
+        f.next_val = 101
+        verify_ssa_func(f, true)?
+        let stats = SsaOptStats {}
+        assert ssa_vectorize_counted_loops(mut f, mut stats) == 0
+    }
+}
+
+test "counted reductions reject invalid strides, recurrences, exits and escapes" {
+    for case in 0..8 {
+        let f = reduction_kernel(.BoundsSum)
+        let j = SsaVal { id: 6 }
+        let acc = SsaVal { id: 7 }
+        let iter = SsaVal { id: 3 }
+        let one = SsaVal { id: 9 }
+        let three = SsaVal { id: 10 }
+        match case {
+            0 => f.blocks[1].insts[0].op = .Bin { op: .Shl, lhs: j, rhs: one }
+            1 => f.blocks[1].insts[2].ty = .U32
+            2 => f.blocks[1].insts[3].op = .Bin { op: .Add, lhs: acc, rhs: iter }
+            3 => f.blocks[1].insts[6].op = .Bin { op: .Add, lhs: j, rhs: three }
+            4 => f.blocks[1].insts[3].op = .Bin { op: .ShrU, lhs: j, rhs: iter }
+            5 => {
+                let .Branch { cond, then_bb, then_args, else_bb, .. } = f.blocks[1].term.clone() else { assert false }
+                f.blocks[1].term = .Branch { cond, then_bb, then_args, else_bb, else_args: [acc], cold_else: false }
+            }
+            6 => f.blocks[1].insts[7].op = .Bin { op: .LtU, lhs: j, rhs: iter }
+            _ => {
+                f.blocks[0].term = .Jump { target: SsaBlockId { id: 7 }, args: [one, iter] }
+                f.blocks[2].term = .Return { val: .Some(acc) }
+            }
+        }
+        verify_ssa_func(f, true)?
+        let stats = SsaOptStats {}
+        assert ssa_vectorize_counted_loops(mut f, mut stats) == 0
+        verify_ssa_func(f, true)?
+    }
+}
+
+// Compare all result bits inside one native process per kernel. The input
+// starts off alignment, and the second view overlaps the first read-only.
+priv fn reduction_driver() -> SsaFunc {
+    let insts: Vec<SsaInst> = []
+    let next: u32 = 0
+    let slot = SsaSlotId { id: 0 }
+    let base = ssa_emit(mut insts, mut next, .Ptr, .SlotAddr { slot }, SsaFacts {})
+    for i in 0..264 {
+        let bits: u64 = 0x8000000000000001 ^ (i << 51) ^ (i * i * 7919)
+        let x = ssa_const_int(mut insts, mut next, .U64, bits)
+        insts.push(optp_t_void(.Unit, .SlotStore { slot, offset: i * 8, val: x }))
+    }
+    let delta = ssa_const_int(mut insts, mut next, .U64, 16)
+    let other = ssa_bin(mut insts, mut next, .Ptr, .Add, base, delta)
+    let start = ssa_const_int(mut insts, mut next, .U64, 3)
+    let iter = ssa_const_int(mut insts, mut next, .U64, 0x1234567887654321)
+    let seed = ssa_const_int(mut insts, mut next, .U64, 0xffffffffffffffd1)
+    let zero = ssa_const_int(mut insts, mut next, .U64, 0)
+    let differences = zero
+    let lengths: Vec<u64> = [0, 1, 2, 3, 4, 5, 7, 8, 15, 16, 17, 64, 256]
+    for length in lengths {
+        let limit = ssa_const_int(mut insts, mut next, .U64, length + 3)
+        let scalar = ssa_emit(mut insts, mut next, .U64, .Call {
+            sym: "scalar_kernel", args: [base, start, limit, iter, seed, other], is_c_abi: false
+        }, SsaFacts {})
+        let vector = ssa_emit(mut insts, mut next, .U64, .Call {
+            sym: "vector_kernel", args: [base, start, limit, iter, seed, other], is_c_abi: false
+        }, SsaFacts {})
+        let diff = ssa_bin(mut insts, mut next, .U64, .Xor, scalar, vector)
+        differences = ssa_bin(mut insts, mut next, .U64, .Or, differences, diff)
+    }
+    let ok = ssa_bin(mut insts, mut next, .Bool, .Eq, differences, zero)
+    let one = ssa_const_int(mut insts, mut next, .U64, 1)
+    let status = ssa_select(mut insts, mut next, .U64, ok, one, zero)
+    let f = returning_i64("user_entry", [], move insts, status.id)
+    f.ret_ty = .U64
+    f.slots.push(SsaSlot {
+        id: slot, ty: .Agg { size: 2112, align: 16 }, size: 2112, align: 16, no_alias: false
+    })
+    f
+}
+
+test "native counted reductions agree with scalar kernels across vector and tail boundaries" {
+    if apple_silicon() {
+        let driver = reduction_driver()
+        verify_ssa_func(driver, true)?
+        let entry = lmir_alloc_checked(driver)?
+        for kind in reduction_cases() {
+            let scalar = reduction_kernel(kind)
+            let vector = scalar.clone()
+            vector.name = "vector_kernel"
+            let stats = SsaOptStats {}
+            assert ssa_vectorize_counted_loops(mut vector, mut stats) == 1
+            verify_ssa_func(vector, true)?
+            let reference = lmir_alloc_checked(scalar)?
+            let candidate = lmir_alloc_checked(vector)?
+            let out = run_native_funcs([entry.clone(), reference, candidate])?
+            assert out.status is std.sys.Exit.Code { code: 1 }
+        }
+    }
+}

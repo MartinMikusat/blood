@@ -1,0 +1,1327 @@
+namespace blood.mseries
+
+priv fn run_native_funcs(move funcs: Vec<MirFunc>) -> std.sys.Output fails { A64Error, MachoError, std.sys.IoError, std.sys.Nonzero } {
+    let rt = mseries_runtime_stubs("user_entry", true)?
+    for f in funcs {
+        rt.funcs.push(mir_emit_func(f)?)
+    }
+    let input = MachoLinkInput {
+        entry_sym: "main", dylibs: [],
+        imports: std.mem.take(mut rt.imports),
+        funcs: std.mem.take(mut rt.funcs),
+        data: std.mem.take(mut rt.data),
+        bss: std.mem.take(mut rt.bss),
+        tlvs: std.mem.take(mut rt.tlvs),
+        min_macos_major: 12, min_macos_minor: 0,
+    }
+    let linked = link_macho64_exe(input)?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blood-mseries")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("entry")?
+        std.sys.Fs.write(path, linked.bytes)?
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "700")
+        std.sys.arg(mut chmod, path)
+        let mode = std.sys.Process.run_status(chmod)?
+        if !(mode.status is std.sys.Exit.Code { code: 0 }) {
+            fail std.sys.Nonzero { output: mode }
+        }
+        std.sys.Process.run_status(std.sys.command(path))?
+    }
+}
+
+priv fn run_native_entry(move insts: Vec<MInst>, term: MTerm, count: u32) -> std.sys.Output fails { A64Error, MachoError, std.sys.IoError, std.sys.Nonzero } {
+    let f = MirFunc {
+        name: "user_entry", exported: false,
+        blocks: [MBlock { id: 0, insts: insts, term: term.clone() }],
+        slots: [], next_vreg: count, next_vfreg: 0,
+        frame_size: 0, saved_gprs: [], has_calls: false,
+    }
+    mir_regalloc_linear(mut f)
+    run_native_funcs([f])?
+}
+
+priv fn apple_silicon() -> bool {
+    std.os.macos() && (std.os.host_cpu() is std.os.CpuArch.Aarch64)
+}
+
+test "native MIR sums ten arguments passed in registers and on the stack" {
+    if !apple_silicon() { return }
+    let (caller, callee) = ten_argument_call()
+    let entry = lmir_alloc_checked(caller)?
+    let sum = lmir_alloc_checked(callee)?
+    let out = run_native_funcs([entry, sum])?
+    assert out.status is std.sys.Exit.Code { code: 45 }
+}
+
+priv fn direct_return_func() -> MirFunc {
+    MirFunc {
+        name: "forward", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [MInst.CallDirect { sym: "callee", arg_count: 1, has_ret: true }],
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: true,
+    }
+}
+
+test "a direct tail call emits only a relocated branch" {
+    let emitted = mir_emit_func(direct_return_func())?
+    assert emitted.code.len() == 4
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0x1400_0000
+    assert emitted.relocs.len() == 1
+    assert emitted.relocs[0].kind == MachoRelocKind.Branch26
+    assert emitted.relocs[0].offset == 0
+    assert emitted.relocs[0].symbol == "callee"
+}
+
+test "a preceding call keeps the frame until the tail branch" {
+    let f = direct_return_func()
+    f.blocks[0].insts.push(MInst.CallDirect { sym: "next", arg_count: 1, has_ret: true })
+    let emitted = mir_emit_func(f)?
+    let code = emitted.code.view_of()
+    assert emitted.relocs.len() == 2
+    assert std.bytes.load_u32_le(code, 0) == 0xA9BF_7BFD
+    assert std.bytes.load_u32_le(code, emitted.relocs[0].offset) == 0x9400_0000
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 8) == 0xA8C1_7BFD
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 4) == 0x1400_0000
+}
+
+test "a slot address in a predecessor prevents a tail call" {
+    let f = direct_return_func()
+    f.frame_size = 32
+    f.slots.push(MSlot { id: 0, size: 8, align: 8, offset: -24 })
+    f.blocks[0].id = 1
+    f.blocks.push(MBlock {
+        id: 0, term: MTerm.Br { target: 1 },
+        insts: [MInst.AddrSlot { dst: MReg.Phys { id: 0 }, slot: 0, offset: 0 }],
+    })
+    f.blocks.swap(0, 1)
+    let emitted = mir_emit_func(f)?
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, emitted.relocs[0].offset) == 0x9400_0000
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 4) == 0xD65F_03C0
+}
+
+test "outgoing stack arguments keep the call and return" {
+    let f = direct_return_func()
+    f.outgoing_arg_bytes = 16
+    let emitted = mir_emit_func(f)?
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, emitted.relocs[0].offset) == 0x9400_0000
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 4) == 0xD65F_03C0
+}
+
+test "a leaf with stack parameters establishes X29 even without spills or saves" {
+    let f = MirFunc {
+        name: "ninth", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [MInst.Load { width: .B8, dst: MReg.Phys { id: 0 }, base: MReg.Phys { id: 29 }, offset: 16 }],
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: false, has_stack_params: true,
+    }
+    let emitted = mir_emit_func(f)?
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA9BF_7BFD
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0x9100_03FD
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 12) == 0xA8C1_7BFD
+}
+
+test "paired double saves keep outgoing arguments clear and restore an odd tail" {
+    let x = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "save_doubles", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.FMovFromGpr { dst: .Phys { id: 8 }, src: x, is_f32: false },
+                MInst.FMovFromGpr { dst: .Phys { id: 9 }, src: x, is_f32: false },
+                MInst.FMovFromGpr { dst: .Phys { id: 10 }, src: x, is_f32: false },
+            ],
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: true, outgoing_arg_bytes: 16,
+    }
+    let emitted = mir_emit_func(f)?
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, 12) == 0x6D01_27E8
+    assert std.bytes.load_u32_le(code, 16) == 0xFC02_03EA
+    assert std.bytes.load_u32_le(code, 32) == 0x6D41_27E8
+    assert std.bytes.load_u32_le(code, 36) == 0xFC42_03EA
+}
+
+test "ARM64 indexed memory encodes Xm and the access-size shift" {
+    let x = MReg.Phys { id: 3 }
+    let v = MFReg.Phys { id: 3 }
+    let base = MReg.Phys { id: 5 }
+    let idx = MReg.Phys { id: 7 }
+    let insts: Vec<MInst> = [
+        MInst.LoadIdx { width: .B1, dst: x, base, idx, scaled: false },
+        MInst.StoreIdx { width: .B1, src: x, base, idx, scaled: false },
+    ]
+    for scaled in [false, true] {
+        for width in [MWidth.B2, MWidth.B4, MWidth.B8] {
+            insts.push(MInst.LoadIdx { width, dst: x, base, idx, scaled })
+            insts.push(MInst.StoreIdx { width, src: x, base, idx, scaled })
+        }
+        for is_f32 in [true, false] {
+            insts.push(MInst.FLoadIdx { dst: v, base, idx, scaled, is_f32 })
+            insts.push(MInst.FStoreIdx { src: v, base, idx, scaled, is_f32 })
+        }
+        insts.push(MInst.VLoadIdx { dst: v, base, idx, scaled })
+        insts.push(MInst.VStoreIdx { src: v, base, idx, scaled })
+    }
+    let expected: Vec<u32> = [
+        0x3867_68A3, 0x3827_68A3,
+        0x7867_68A3, 0x7827_68A3, 0xB867_68A3, 0xB827_68A3, 0xF867_68A3, 0xF827_68A3,
+        0xBC67_68A3, 0xBC27_68A3, 0xFC67_68A3, 0xFC27_68A3, 0x3CE7_68A3, 0x3CA7_68A3,
+        0x7867_78A3, 0x7827_78A3, 0xB867_78A3, 0xB827_78A3, 0xF867_78A3, 0xF827_78A3,
+        0xBC67_78A3, 0xBC27_78A3, 0xFC67_78A3, 0xFC27_78A3, 0x3CE7_78A3, 0x3CA7_78A3,
+    ]
+    let b = a64_new()
+    for inst in insts { emit_inst(mut b, inst, [], .X29, 0)? }
+    assert b.code.len() == expected.len() * 4
+    for i in 0..expected.len() {
+        assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
+    }
+}
+
+test "ARM64 shifted XOR emits one instruction with identical input registers" {
+    let x = MReg.Phys { id: 11 }
+    let b = a64_new()
+    let inst = MInst.AluShift { op: .Xor, shift: .Lsr, amount: 30, dst: x, lhs: x, rhs: x }
+    emit_inst(mut b, inst, [], .X29, 0)?
+    assert b.code.len() == 4
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0xCA4B_796B
+}
+
+test "ARM64 logical immediates and shifted-12 add emit one instruction" {
+    let dst = MReg.Phys { id: 0 }
+    let lhs = MReg.Phys { id: 1 }
+    let b = a64_new()
+    emit_inst(mut b, MInst.AluRI { op: .And, dst, lhs, imm: 0xFFFF8 }, [], .X29, 0)?
+    assert b.code.len() == 4
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0x927D_4020
+    let b = a64_new()
+    emit_inst(mut b, MInst.AluRI { op: .Add, dst, lhs, imm: 0x1000 }, [], .X29, 0)?
+    assert b.code.len() == 4
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0x9140_0420
+    let b = a64_new()
+    emit_inst(mut b, MInst.CmpRI { lhs, imm: 0x1000 }, [], .X29, 0)?
+    assert b.code.len() == 4
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0xF140_043F
+}
+
+test "ARM64 unencodable logical immediate falls back to mov plus and" {
+    let dst = MReg.Phys { id: 0 }
+    let lhs = MReg.Phys { id: 1 }
+    let b = a64_new()
+    emit_inst(mut b, MInst.AluRI { op: .And, dst, lhs, imm: 0x1234 }, [], .X29, 0)?
+    assert b.code.len() == 8
+    assert std.bytes.load_u32_le(b.code.view_of(), 4) == 0x8A10_0020
+}
+
+test "ARM64 shifted subtraction reloads both spills before reusing the left scratch" {
+    let f = MirFunc {
+        name: "spill_shift", exported: false, next_vreg: 3, next_vfreg: 0,
+        frame_size: 32, saved_gprs: [], has_calls: false,
+        slots: [
+            MSlot { id: 0, size: 8, align: 8, offset: -8 },
+            MSlot { id: 1, size: 8, align: 8, offset: -16 },
+            MSlot { id: 2, size: 8, align: 8, offset: -24 },
+        ],
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [MInst.AluShift {
+                op: .Sub, shift: .Asr, amount: 63,
+                dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 },
+            }],
+        }],
+    }
+    verify_mir(f, false)?
+    let gm = RegMap { phys: [0, 0, 0], slot: [0, 1, 2] }
+    rewrite_block(mut f, 0, gm, RegMap {})
+    verify_mir(f, true)?
+    let b = a64_new()
+    for inst in f.blocks[0].insts { emit_inst(mut b, inst, f.slots, .X29, 32)? }
+    assert b.code.len() == 16
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0xF940_0FF0
+    assert std.bytes.load_u32_le(b.code.view_of(), 4) == 0xF940_0BF1
+    assert std.bytes.load_u32_le(b.code.view_of(), 8) == 0xCB91_FE10
+    assert std.bytes.load_u32_le(b.code.view_of(), 12) == 0xF900_07F0
+}
+
+test "ARM64 indexed store with three spills completes the address before loading the value" {
+    for scaled in [false, true] {
+        let f = MirFunc {
+            name: "spill_index", exported: false, next_vreg: 3, next_vfreg: 0,
+            frame_size: 32, saved_gprs: [], has_calls: false,
+            slots: [
+                MSlot { id: 0, size: 8, align: 8, offset: -8 },
+                MSlot { id: 1, size: 8, align: 8, offset: -16 },
+                MSlot { id: 2, size: 8, align: 8, offset: -24 },
+            ],
+            blocks: [MBlock {
+                id: 0, term: MTerm.Ret,
+                insts: [MInst.StoreIdx {
+                    width: .B8, src: MReg.Virt { id: 2 }, base: MReg.Virt { id: 0 },
+                    idx: MReg.Virt { id: 1 }, scaled,
+                }],
+            }],
+        }
+        let gm = RegMap { phys: [0, 0, 0], slot: [0, 1, 2] }
+        rewrite_block(mut f, 0, gm, RegMap {})
+        verify_mir(f, true)?
+        let expected: Vec<u32> = [0xF940_0FF0, 0xF940_0BF1]
+        if scaled { expected.push(0xD37D_F231) }
+        expected.push(0x8B11_0210)
+        expected.push(0xF940_07F1)
+        expected.push(0xF900_0211)
+        let b = a64_new()
+        for inst in f.blocks[0].insts { emit_inst(mut b, inst, f.slots, .X29, 32)? }
+        assert b.code.len() == expected.len() * 4
+        for i in 0..expected.len() {
+            assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
+        }
+    }
+}
+
+test "ARM64 integer conversions select S or D registers" {
+    let x = MReg.Phys { id: 0 }
+    let v = MFReg.Phys { id: 0 }
+    let insts: Vec<MInst> = [
+        MInst.SCvtF { dst: v, src: x, is_signed: true, is_f32: true },
+        MInst.SCvtF { dst: v, src: x, is_signed: false, is_f32: true },
+        MInst.FCvtToInt { dst: x, src: v, is_signed: true, round_away: false, is_f32: true },
+        MInst.FCvtToInt { dst: x, src: v, is_signed: false, round_away: false, is_f32: true },
+        MInst.FCvtToInt { dst: x, src: v, is_signed: true, round_away: true, is_f32: true },
+        MInst.SCvtF { dst: v, src: x, is_signed: true, is_f32: false },
+        MInst.FCvtToInt { dst: x, src: v, is_signed: true, round_away: false, is_f32: false },
+    ]
+    let expected: Vec<u32> = [
+        0x9E22_0000, 0x9E23_0000, 0x9E38_0000, 0x9E39_0000, 0x9E24_0000,
+        0x9E62_0000, 0x9E78_0000,
+    ]
+    let b = a64_new()
+    for i in 0..insts.len() {
+        emit_inst(mut b, insts[i], [], .X29, 0)?
+        assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
+    }
+}
+
+test "native MIR addition returns 42 through main" {
+    if !apple_silicon() { return }
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let sum = MReg.Virt { id: 2 }
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: a, imm: 19 },
+        MInst.MovImm { dst: b, imm: 23 },
+        MInst.AluRR { op: .Add, dst: sum, lhs: a, rhs: b },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: sum },
+    ]
+    let out = run_native_entry(move insts, .Ret, 3)?
+    assert out.status is std.sys.Exit.Code { code: 42 }
+}
+
+test "native MIR trap writes to stderr and exits 101" {
+    if !apple_silicon() { return }
+    let insts: Vec<MInst> = []
+    let out = run_native_entry(move insts, MTerm.Trap { kind: 3, site: 1 }, 0)?
+    assert out.status is std.sys.Exit.Code { code: 101 }
+    assert out.stderr == "blood trap: shift_out_of_bounds\n"
+}
+
+test "native MIR frameless leaf emits only add and ret" {
+    let f = MirFunc {
+        name: "leaf", exported: false,
+        blocks: [MBlock {
+            id: 0,
+            insts: [MInst.AluRR {
+                op: .Add,
+                dst: MReg.Phys { id: 0 },
+                lhs: MReg.Phys { id: 0 },
+                rhs: MReg.Phys { id: 1 },
+            }],
+            term: MTerm.Ret,
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 16, saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+}
+
+test "native trailing zero and population counts use 64-bit inputs" {
+    let b = a64_new()
+    emit_unary(mut b, .Ctz, .X2, .X1)
+    emit_unary(mut b, .Popcnt, .X2, .X1)
+    let expected: Vec<u32> = [
+        0xDAC0_0022, 0xDAC0_1042,
+        0x9E67_003D, 0x0E20_5BBD, 0x0E31_BBBD, 0x0E01_3FA2,
+    ]
+    assert b.code.len() == expected.len() * 4
+    for i in 0..expected.len() {
+        assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
+    }
+    if !apple_silicon() { return }
+    let x = MReg.Phys { id: 0 }
+    let y = MReg.Phys { id: 1 }
+    let insts: Vec<MInst> = [
+        MInst.MovImm { dst: x, imm: 0 },
+        MInst.Unary { op: .Ctz, dst: x, src: x },
+        MInst.MovImm { dst: y, imm: std.u64.MAX },
+        MInst.Unary { op: .Popcnt, dst: y, src: y },
+        MInst.AluRR { op: .Add, dst: x, lhs: x, rhs: y },
+    ]
+    let out = run_native_entry(move insts, .Ret, 0)?
+    assert out.status is std.sys.Exit.Code { code: 128 }
+}
+
+test "Darwin leaves address the last red zone slot through SP and frame larger slots" {
+    let x = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "red_zone", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.StoreSlot { width: .B8, src: x, slot: 0, offset: 0 },
+                MInst.AddrSlot { dst: x, slot: 0, offset: 0 },
+                MInst.LoadSlot { width: .B8, dst: x, slot: 0, offset: 0 },
+            ],
+        }],
+        slots: [MSlot { id: 0, size: 8, align: 8, offset: -128 }],
+        next_vreg: 0, next_vfreg: 0, frame_size: 128, saved_gprs: [], has_calls: false,
+    }
+    let leaf = mir_emit_func(f)?
+    assert leaf.code.len() == 16
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 0) == 0xF818_03E0
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 4) == 0xD102_03E0
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 8) == 0xF858_03E0
+    assert std.bytes.load_u32_le(leaf.code.view_of(), 12) == 0xD65F_03C0
+    f.frame_size = 144
+    f.slots[0].offset = -144
+    let framed = mir_emit_func(f)?
+    assert std.bytes.load_u32_le(framed.code.view_of(), 0) == 0xA9BF_7BFD
+}
+
+test "deep scalar and vector slots each use one SP-relative instruction" {
+    let x = MReg.Phys { id: 0 }
+    let v = MFReg.Phys { id: 0 }
+    let insts: Vec<MInst> = []
+    for width in [MWidth.B1, MWidth.B2, MWidth.B4, MWidth.B8] {
+        insts.push(MInst.StoreSlot { width, src: x, slot: 0, offset: 0 })
+        insts.push(MInst.LoadSlot { width, dst: x, slot: 0, offset: 0 })
+    }
+    insts.push(MInst.VStoreSlot { src: v, slot: 0, offset: 0 })
+    insts.push(MInst.VLoadSlot { dst: v, slot: 0, offset: 0 })
+    insts.push(MInst.AddrSlot { dst: x, slot: 0, offset: 0 })
+    let f = MirFunc {
+        name: "deep_slots", exported: false,
+        blocks: [MBlock { id: 0, insts, term: MTerm.Ret }],
+        slots: [MSlot { id: 0, size: 16, align: 16, offset: -768 }],
+        next_vreg: 0, next_vfreg: 0, frame_size: 1024, saved_gprs: [], has_calls: true,
+    }
+    let emitted = mir_emit_func(f)?
+    // X29 - 768 = SP + 256. The prologue and epilogue each take three words.
+    let expected: Vec<u32> = [
+        0x3904_03E0, 0x3944_03E0, 0x7902_03E0, 0x7942_03E0,
+        0xB901_03E0, 0xB941_03E0, 0xF900_83E0, 0xF940_83E0,
+        0x3D80_43E0, 0x3DC0_43E0, 0x9104_03E0,
+    ]
+    assert emitted.code.len() == 24 + expected.len() * 4
+    for i in 0..expected.len() {
+        assert std.bytes.load_u32_le(emitted.code.view_of(), 12 + i * 4) == expected[i]
+    }
+}
+
+test "native deep slots account for saved registers and outgoing arguments" {
+    if !apple_silicon() { return }
+    let a = MReg.Phys { id: 19 }
+    let b = MReg.Phys { id: 20 }
+    let result = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "user_entry", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: a, imm: 19 },
+                MInst.MovImm { dst: b, imm: 23 },
+                MInst.FMovFromGpr { dst: .Phys { id: 8 }, src: a, is_f32: false },
+                MInst.FMovFromGpr { dst: .Phys { id: 9 }, src: b, is_f32: false },
+                MInst.StoreSlot { width: .B8, src: a, slot: 0, offset: 0 },
+                MInst.StoreSlot { width: .B4, src: b, slot: 1, offset: 0 },
+                // Read through X29 too, so matching errors in both slot accesses cannot cancel.
+                MInst.Load { width: .B8, dst: result, base: .Phys { id: 29 }, offset: -600 },
+                MInst.LoadSlot { width: .B8, dst: b, slot: 0, offset: 0 },
+                MInst.LoadSlot { width: .B4, dst: a, slot: 1, offset: 0 },
+                MInst.AluRR { op: .Add, dst: result, lhs: result, rhs: b },
+                MInst.AluRR { op: .Add, dst: result, lhs: result, rhs: a },
+            ],
+        }],
+        slots: [
+            MSlot { id: 0, size: 8, align: 8, offset: -600 },
+            MSlot { id: 1, size: 4, align: 4, offset: -900 },
+        ],
+        next_vreg: 0, next_vfreg: 0, frame_size: 1536, saved_gprs: [19, 20],
+        has_calls: true, outgoing_arg_bytes: 32,
+    }
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 61 }
+}
+
+test "signed and unsigned doubleword products insert both lanes in place" {
+    let lanes: Vec<MLane> = [.U64, .I64]
+    for lane in lanes {
+        let b = a64_new()
+        emit_vec_bin(mut b, .Mul, lane, .V16, .V16, .V17)?
+        let words: Vec<u32> = [
+            0x4E08_3E10, 0x4E08_3E31, 0x9B11_7E10, 0x4E08_1E10,
+            0x4E18_3E10, 0x4E18_3E31, 0x9B11_7E10, 0x4E18_1E10,
+        ]
+        assert b.code.len() == words.len() * 4
+        for i in 0..words.len() {
+            assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == words[i]
+        }
+    }
+}
+
+test "four single-precision lanes reduce with two floating adds and a word transfer" {
+    let b = a64_new()
+    emit_vec_reduce_add(mut b, .X9, .V16, .F32)
+    assert b.code.len() == 12
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0x6E30_D61E
+    assert std.bytes.load_u32_le(b.code.view_of(), 4) == 0x6E3E_D7DE
+    assert std.bytes.load_u32_le(b.code.view_of(), 8) == 0x1E26_03C9
+}
+
+test "byte movemask maps every boolean lane to its own bit with spill registers" {
+    if !apple_silicon() { return }
+    let errors = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 1 }
+    let mask = MReg.Phys { id: 16 }
+    let v = MFReg.Phys { id: 30 }
+    let insts: Vec<MInst> = [MInst.MovImm { dst: errors, imm: 0 }]
+    let values: Vec<u64> = [1, 255]
+    for value in values {
+        for i in 0..16u64 {
+            let byte = value << ((i % 8) * 8)
+            insts.push(MInst.MovImm { dst: x, imm: if i < 8 { byte } else { 0 } })
+            insts.push(MInst.StoreSlot { width: .B8, src: x, slot: 0, offset: 0 })
+            insts.push(MInst.MovImm { dst: x, imm: if i >= 8 { byte } else { 0 } })
+            insts.push(MInst.StoreSlot { width: .B8, src: x, slot: 0, offset: 8 })
+            insts.push(MInst.VLoadSlot { dst: v, slot: 0, offset: 0 })
+            insts.push(MInst.VMovemask { dst: mask, src: v, lane: .U8 })
+            insts.push(MInst.MovImm { dst: x, imm: 1u64 << i })
+            insts.push(MInst.AluRR { op: .Xor, dst: x, lhs: x, rhs: mask })
+            insts.push(MInst.AluRR { op: .Or, dst: errors, lhs: errors, rhs: x })
+        }
+    }
+    insts.push(MInst.CmpRI { lhs: errors, imm: 0 })
+    insts.push(MInst.CSet { dst: errors, cond: .Ne })
+    let f = MirFunc {
+        name: "user_entry", exported: false,
+        blocks: [MBlock { id: 0, insts: insts, term: MTerm.Ret }],
+        slots: [MSlot { id: 0, size: 16, align: 16, offset: -32 }],
+        next_vreg: 0, next_vfreg: 0, frame_size: 32, saved_gprs: [], has_calls: false,
+    }
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "native MIR fallthrough branch is elided and loop-free entry returns 42" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false,
+        blocks: [
+            MBlock {
+                id: 0,
+                insts: [MInst.MovImm { dst: MReg.Phys { id: 0 }, imm: 19 }],
+                term: MTerm.Br { target: 1 },
+            },
+            MBlock {
+                id: 1,
+                insts: [
+                    MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 23 },
+                    MInst.AluRR {
+                        op: .Add,
+                        dst: MReg.Phys { id: 0 },
+                        lhs: MReg.Phys { id: 0 },
+                        rhs: MReg.Phys { id: 1 },
+                    },
+                ],
+                term: MTerm.Ret,
+            },
+        ],
+        slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 16, saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f.clone())?
+    // movz x0, movz x1, add, ret: the fallthrough Br and prologue/epilogue are gone.
+    assert emitted.code.len() == 16
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 42 }
+}
+
+test "VSwizzle encodes tbl vd.16b, {vTable.16b}, vIdx.16b with table in vn and src in vm" {
+    let f = MirFunc {
+        name: "swz", exported: false,
+        blocks: [MBlock {
+            id: 0,
+            insts: [MInst.VSwizzle { dst: MFReg.Phys { id: 0 }, src: MFReg.Phys { id: 2 }, table: MFReg.Phys { id: 1 } }],
+            term: MTerm.Ret,
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0,
+        frame_size: 16, saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    let w0 = std.bytes.load_u32_le(emitted.code.view_of(), 0)
+    // clang: `tbl v0.16b, {v1.16b}, v2.16b` == 0x4E02_0020
+    assert w0 == 0x4E02_0020u32
+}
+
+priv fn zr_stp_func(move insts: Vec<MInst>, move slots: Vec<MSlot>) -> MirFunc {
+    MirFunc {
+        name: "zr_stp", exported: false,
+        blocks: [MBlock { id: 0, insts: move insts, term: MTerm.Ret }],
+        slots: move slots, next_vreg: 0, next_vfreg: 0, frame_size: 128,
+        saved_gprs: [], has_calls: false,
+    }
+}
+
+test "adjacent XZR StoreSlots emit one stp xzr, xzr" {
+    let zr = MReg.Phys { id: 32 }
+    let f = zr_stp_func([
+        MInst.StoreSlot { width: .B8, src: zr, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: .B8, src: zr, slot: 0, offset: 8 },
+    ], [MSlot { id: 0, size: 16, align: 8, offset: -16 }])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA93F_7FFFu32
+}
+
+test "adjacent XZR Stores emit one stp xzr, xzr" {
+    let zr = MReg.Phys { id: 32 }
+    let x0 = MReg.Phys { id: 0 }
+    let f = zr_stp_func([
+        MInst.Store { width: .B8, src: zr, base: x0, offset: 16 },
+        MInst.Store { width: .B8, src: zr, base: x0, offset: 24 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA901_7C1Fu32
+}
+
+test "gapped or out-of-range XZR stores stay separate" {
+    let zr = MReg.Phys { id: 32 }
+    let x0 = MReg.Phys { id: 0 }
+    let gapped = zr_stp_func([
+        MInst.StoreSlot { width: .B8, src: zr, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: .B8, src: zr, slot: 0, offset: 16 },
+    ], [MSlot { id: 0, size: 24, align: 8, offset: -16 }])
+    let emitted = mir_emit_func(gapped)?
+    assert emitted.code.len() == 12
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xF81F_03FFu32
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0xF900_03FFu32
+    let far = zr_stp_func([
+        MInst.Store { width: .B8, src: zr, base: x0, offset: 512 },
+        MInst.Store { width: .B8, src: zr, base: x0, offset: 520 },
+    ], [])
+    let emitted = mir_emit_func(far)?
+    assert emitted.code.len() == 12
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xF901_001Fu32
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0xF901_041Fu32
+}
+
+test "adjacent GPR StoreSlots emit one stp" {
+    let x1 = MReg.Phys { id: 1 }
+    let x2 = MReg.Phys { id: 2 }
+    let f = zr_stp_func([
+        MInst.StoreSlot { width: .B8, src: x1, slot: 0, offset: 0 },
+        MInst.StoreSlot { width: .B8, src: x2, slot: 0, offset: 8 },
+    ], [MSlot { id: 0, size: 16, align: 8, offset: -16 }])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // stp x1, x2, [sp, #-16]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA93F_0BE1u32
+}
+
+test "adjacent GPR LoadSlots emit one ldp" {
+    let x3 = MReg.Phys { id: 3 }
+    let x4 = MReg.Phys { id: 4 }
+    let f = zr_stp_func([
+        MInst.LoadSlot { width: .B8, dst: x3, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: .B8, dst: x4, slot: 0, offset: 8 },
+    ], [MSlot { id: 0, size: 16, align: 8, offset: -16 }])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // ldp x3, x4, [sp, #-16]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA97F_13E3u32
+}
+
+test "two Trap blocks share one __blood_rt_trap tail stub" {
+    let f = MirFunc {
+        name: "two_traps", exported: false,
+        blocks: [
+            MBlock { id: 0, insts: [], term: MTerm.Trap { kind: 3, site: 1 } },
+            MBlock { id: 1, insts: [], term: MTerm.Trap { kind: 4, site: 2 } },
+        ],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    let trap_relocs = 0u64
+    for r in emitted.relocs {
+        if r.symbol == "__blood_rt_trap" { trap_relocs += 1 }
+    }
+    assert trap_relocs == 1
+    assert emitted.relocs[0].offset == emitted.code.len() - 8
+    assert std.bytes.load_u32_le(emitted.code.view_of(), emitted.code.len() - 4) == 0xD420_0020u32
+    let branches = 0u64
+    let i = 0u64
+    while i + 8 < emitted.code.len() {
+        let w = std.bytes.load_u32_le(emitted.code.view_of(), i)
+        if (w & 0xFC00_0000u32) == 0x1400_0000u32 { branches += 1 }
+        i += 4
+    }
+    assert branches == 1
+}
+
+test "a single Trap block emits __blood_rt_trap inline" {
+    let f = MirFunc {
+        name: "one_trap", exported: false,
+        blocks: [MBlock { id: 0, insts: [], term: MTerm.Trap { kind: 3, site: 1 } }],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    assert emitted.relocs.len() == 1
+    assert emitted.relocs[0].symbol == "__blood_rt_trap"
+    assert emitted.relocs[0].offset == emitted.code.len() - 8
+    assert std.bytes.load_u32_le(emitted.code.view_of(), emitted.code.len() - 4) == 0xD420_0020u32
+    let branches = 0u64
+    let i = 0u64
+    while i + 8 < emitted.code.len() {
+        let w = std.bytes.load_u32_le(emitted.code.view_of(), i)
+        if (w & 0xFC00_0000u32) == 0x1400_0000u32 { branches += 1 }
+        i += 4
+    }
+    assert branches == 0
+}
+
+test "adjacent FP FStores emit one stp d" {
+    let x0 = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "fp_stp", exported: false,
+        blocks: [MBlock {
+            id: 0,
+            insts: [
+                MInst.FStore { src: MFReg.Phys { id: 0 }, base: x0, offset: 16, is_f32: false },
+                MInst.FStore { src: MFReg.Phys { id: 1 }, base: x0, offset: 24, is_f32: false },
+            ],
+            term: MTerm.Ret,
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    let eb = a64_new()
+    a64_stp_d(mut eb, fpr_from_u32(0), fpr_from_u32(1), .X0, 16)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "adjacent FP FLoads emit one ldp d" {
+    let x0 = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "fp_ldp", exported: false,
+        blocks: [MBlock {
+            id: 0,
+            insts: [
+                MInst.FLoad { dst: MFReg.Phys { id: 0 }, base: x0, offset: 16, is_f32: false },
+                MInst.FLoad { dst: MFReg.Phys { id: 1 }, base: x0, offset: 24, is_f32: false },
+            ],
+            term: MTerm.Ret,
+        }],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 16,
+        saved_gprs: [], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    let eb = a64_new()
+    a64_ldp_d(mut eb, fpr_from_u32(0), fpr_from_u32(1), .X0, 16)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "adjacent GPR Stores emit one stp" {
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    let x2 = MReg.Phys { id: 2 }
+    let f = zr_stp_func([
+        MInst.Store { width: .B8, src: x1, base: x0, offset: 16 },
+        MInst.Store { width: .B8, src: x2, base: x0, offset: 24 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // stp x1, x2, [x0, #16]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA901_0801u32
+}
+
+test "adjacent GPR Loads emit one ldp" {
+    let x0 = MReg.Phys { id: 0 }
+    let x3 = MReg.Phys { id: 3 }
+    let x4 = MReg.Phys { id: 4 }
+    let f = zr_stp_func([
+        MInst.Load { width: .B8, dst: x3, base: x0, offset: 16 },
+        MInst.Load { width: .B8, dst: x4, base: x0, offset: 24 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // ldp x3, x4, [x0, #16]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xA941_1003u32
+}
+
+test "adjacent 32-bit Stores emit one stp w" {
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    let x2 = MReg.Phys { id: 2 }
+    let f = zr_stp_func([
+        MInst.Store { width: .B4, src: x1, base: x0, offset: 8 },
+        MInst.Store { width: .B4, src: x2, base: x0, offset: 12 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // stp w1, w2, [x0, #8]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0x2901_0801u32
+}
+
+test "adjacent 32-bit Loads emit one ldp w" {
+    let x0 = MReg.Phys { id: 0 }
+    let x3 = MReg.Phys { id: 3 }
+    let x4 = MReg.Phys { id: 4 }
+    let f = zr_stp_func([
+        MInst.Load { width: .B4, dst: x3, base: x0, offset: 8 },
+        MInst.Load { width: .B4, dst: x4, base: x0, offset: 12 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // ldp w3, w4, [x0, #8]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0x2941_1003u32
+}
+
+test "32-bit Loads with the same destination stay separate" {
+    let x0 = MReg.Phys { id: 0 }
+    let x3 = MReg.Phys { id: 3 }
+    let f = zr_stp_func([
+        MInst.Load { width: .B4, dst: x3, base: x0, offset: 8 },
+        MInst.Load { width: .B4, dst: x3, base: x0, offset: 12 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    // ldr w3, [x0, #8]; ldr w3, [x0, #12]
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xB940_0803u32
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0xB940_0C03u32
+}
+
+test "Loads with the same destination stay separate" {
+    let x0 = MReg.Phys { id: 0 }
+    let x3 = MReg.Phys { id: 3 }
+    let f = zr_stp_func([
+        MInst.Load { width: .B8, dst: x3, base: x0, offset: 16 },
+        MInst.Load { width: .B8, dst: x3, base: x0, offset: 24 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xF940_0803u32
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0xF940_0C03u32
+}
+
+test "Loads overwriting their base stay separate" {
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.Load { width: .B8, dst: x0, base: x0, offset: 16 },
+        MInst.Load { width: .B8, dst: x1, base: x0, offset: 24 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xF940_0800u32
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0xF940_0C01u32
+}
+
+test "LoadSlots with the same destination stay separate" {
+    let x3 = MReg.Phys { id: 3 }
+    let f = zr_stp_func([
+        MInst.LoadSlot { width: .B8, dst: x3, slot: 0, offset: 0 },
+        MInst.LoadSlot { width: .B8, dst: x3, slot: 0, offset: 8 },
+    ], [MSlot { id: 0, size: 16, align: 8, offset: -16 }])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xF85F_03E3u32
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == 0xF85F_83E3u32
+}
+
+test "allocated atomics and UMULH emit single instructions without relocations" {
+    let f = fixture("atomic_words")
+    f.frame_size = 16
+    let addr = MReg.Phys { id: 5 }
+    let dst = MReg.Phys { id: 3 }
+    let delta = MReg.Phys { id: 7 }
+    f.blocks.push(mk_block(0, [
+        MInst.AtomicLoad { width: .B1, dst, addr },
+        MInst.AtomicStore { width: .B2, addr, val: dst },
+        MInst.AtomicAdd { width: .B4, dst, addr, delta },
+        MInst.AtomicAdd { width: .B8, dst: MReg.Phys { id: 32 }, addr, delta },
+        MInst.AtomicFence,
+        MInst.AluRR { op: .UMulH, dst, lhs: addr, rhs: delta },
+    ], .Ret))
+    verify_mir(f, true)?
+    let emitted = mir_emit_func(f)?
+    assert emitted.relocs.is_empty() && emitted.code.len() == 28
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, 0) == 0x08DF_FCA3
+    assert std.bytes.load_u32_le(code, 4) == 0x489F_FCA3
+    assert std.bytes.load_u32_le(code, 8) == 0xB8E7_00A3
+    assert std.bytes.load_u32_le(code, 12) == 0xF8E7_00BF
+    assert std.bytes.load_u32_le(code, 16) == 0xD503_3BBF
+    assert std.bytes.load_u32_le(code, 20) == 0x9BC7_7CA3
+}
+
+priv fn count_words(code: Vec<u8>, mask: u32, value: u32) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i + 4 <= code.len() {
+        if (std.bytes.load_u32_le(code.view_of(), i) & mask) == value { n += 1 }
+        i += 4
+    }
+    n
+}
+
+priv fn three_return_func() -> MirFunc {
+    MirFunc {
+        name: "three_returns", exported: false,
+        blocks: [
+            MBlock { id: 0, insts: [], term: MTerm.Ret },
+            MBlock { id: 1, insts: [], term: MTerm.Ret },
+            MBlock { id: 2, insts: [], term: MTerm.Ret },
+        ],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 64,
+        saved_gprs: [19, 20, 21, 22], has_calls: false,
+    }
+}
+
+test "three returns share one frame restore and ret tail" {
+    let emitted = mir_emit_func(three_return_func())?
+    // Two early returns become single branches; only the epilogue restores.
+    assert emitted.code.len() == 48
+    assert count_words(emitted.code, 0xFFFF_FFFFu32, 0xD65F_03C0u32) == 1
+    assert count_words(emitted.code, 0xFC00_0000u32, 0x1400_0000u32) == 2
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 4) == 0xD65F_03C0u32
+}
+
+test "a shared epilogue keeps a trailing Trap branching to the trap stub" {
+    let f = MirFunc {
+        name: "epilogue_and_trap", exported: false,
+        blocks: [
+            MBlock { id: 0, insts: [], term: MTerm.Ret },
+            MBlock { id: 1, insts: [], term: MTerm.Trap { kind: 3, site: 1 } },
+            MBlock { id: 2, insts: [], term: MTerm.Ret },
+            MBlock { id: 3, insts: [], term: MTerm.Trap { kind: 4, site: 2 } },
+        ],
+        slots: [], next_vreg: 0, next_vfreg: 0, frame_size: 64,
+        saved_gprs: [19, 20], has_calls: false,
+    }
+    let emitted = mir_emit_func(f)?
+    // Two `b epilogue` plus two `b trap_stub`: the last block must not
+    // fall through the epilogue into the shared trap stub.
+    assert count_words(emitted.code, 0xFC00_0000u32, 0x1400_0000u32) == 4
+    assert count_words(emitted.code, 0xFFFF_FFFFu32, 0xD65F_03C0u32) == 1
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 12) == 0xD65F_03C0u32
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 8) == 0x9400_0000u32
+    assert std.bytes.load_u32_le(code, emitted.code.len() - 4) == 0xD420_0020u32
+}
+
+test "word rotates preserve the input through SLI when registers coincide" {
+    let v0 = MFReg.Phys { id: 0 }
+    let v1 = MFReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.VRorImm { dst: v1, src: v1, lane: .U32, shift: 16 },
+        MInst.VRorImm { dst: v0, src: v1, lane: .U32, shift: 12 },
+        MInst.VRorImm { dst: v1, src: v1, lane: .U32, shift: 12 },
+        MInst.VShlImm { dst: v0, src: v1, lane: .U32, shift: 20 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 32
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, 0) == 0x6E60_0821u32   // rev32 v1.8h, v1.8h
+    assert std.bytes.load_u32_le(code, 4) == 0x6F34_0420u32   // ushr v0.4s, v1.4s, #12
+    assert std.bytes.load_u32_le(code, 8) == 0x6F34_5420u32   // sli v0.4s, v1.4s, #20
+    assert std.bytes.load_u32_le(code, 12) == 0x6F34_043Fu32  // ushr v31.4s, v1.4s, #12
+    assert std.bytes.load_u32_le(code, 16) == 0x6F34_543Fu32  // sli v31.4s, v1.4s, #20
+    assert std.bytes.load_u32_le(code, 20) == 0x4EBF_1FE1u32  // mov v1.16b, v31.16b
+    assert std.bytes.load_u32_le(code, 24) == 0x4F34_5420u32  // shl v0.4s, v1.4s, #20
+}
+
+test "adjacent 128-bit VStores emit one stp q" {
+    let x0 = MReg.Phys { id: 0 }
+    let f = zr_stp_func([
+        MInst.VStore { src: MFReg.Phys { id: 0 }, base: x0, offset: 16 },
+        MInst.VStore { src: MFReg.Phys { id: 1 }, base: x0, offset: 32 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // stp q0, q1, [x0, #16] == 0xAD00_8400
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xAD00_8400u32
+}
+
+test "adjacent 128-bit VLoads emit one ldp q" {
+    let x0 = MReg.Phys { id: 0 }
+    let f = zr_stp_func([
+        MInst.VLoad { dst: MFReg.Phys { id: 0 }, base: x0, offset: 16 },
+        MInst.VLoad { dst: MFReg.Phys { id: 1 }, base: x0, offset: 32 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // ldp q0, q1, [x0, #16] == 0xAD40_8400
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xAD40_8400u32
+}
+
+test "descending 128-bit VStores emit one stp q" {
+    let x0 = MReg.Phys { id: 0 }
+    let f = zr_stp_func([
+        MInst.VStore { src: MFReg.Phys { id: 0 }, base: x0, offset: 32 },
+        MInst.VStore { src: MFReg.Phys { id: 1 }, base: x0, offset: 16 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // stp q1, q0, [x0, #16] == 0xAD00_8001
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xAD00_8001u32
+}
+
+test "descending 128-bit VLoads emit one ldp q" {
+    let x0 = MReg.Phys { id: 0 }
+    let f = zr_stp_func([
+        MInst.VLoad { dst: MFReg.Phys { id: 0 }, base: x0, offset: 32 },
+        MInst.VLoad { dst: MFReg.Phys { id: 1 }, base: x0, offset: 16 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // ldp q1, q0, [x0, #16] == 0xAD40_8001
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xAD40_8001u32
+}
+
+test "128-bit VLoads with the same destination stay separate" {
+    let x0 = MReg.Phys { id: 0 }
+    let v2 = MFReg.Phys { id: 2 }
+    let f = zr_stp_func([
+        MInst.VLoad { dst: v2, base: x0, offset: 16 },
+        MInst.VLoad { dst: v2, base: x0, offset: 32 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    let eb = a64_new()
+    a64_ldr_q_imm(mut eb, fpr_from_u32(2), .X0, 16)
+    a64_ldr_q_imm(mut eb, fpr_from_u32(2), .X0, 32)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == std.bytes.load_u32_le(eb.code.view_of(), 4)
+}
+
+test "MInst.Nop emits no instructions" {
+    let empty = mir_emit_func(zr_stp_func([], []))?
+    let padded = mir_emit_func(zr_stp_func([MInst.Nop, MInst.Nop], []))?
+    assert padded.code.len() == empty.code.len()
+    // A frameless leaf is only the trailing `ret`.
+    assert padded.code.len() == 4
+    assert std.bytes.load_u32_le(padded.code.view_of(), 0) == 0xD65F_03C0u32
+}
+
+test "a rotate into another register skips the scratch move" {
+    let f = zr_stp_func([
+        MInst.VRorImm { dst: MFReg.Phys { id: 0 }, src: MFReg.Phys { id: 1 }, lane: .U32, shift: 12 },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, 0) == 0x6F34_0420u32   // ushr v0.4s, v1.4s, #12
+    assert std.bytes.load_u32_le(code, 4) == 0x6F34_5420u32   // sli v0.4s, v1.4s, #20
+    assert std.bytes.load_u32_le(code, 8) == 0xD65F_03C0u32   // ret
+}
+
+test "a rotate in place still moves through the v31 scratch" {
+    let v1 = MFReg.Phys { id: 1 }
+    let f = zr_stp_func([MInst.VRorImm { dst: v1, src: v1, lane: .U32, shift: 12 }], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 16
+    let code = emitted.code.view_of()
+    assert std.bytes.load_u32_le(code, 0) == 0x6F34_043Fu32   // ushr v31.4s, v1.4s, #12
+    assert std.bytes.load_u32_le(code, 4) == 0x6F34_543Fu32   // sli v31.4s, v1.4s, #20
+    assert std.bytes.load_u32_le(code, 8) == 0x4EBF_1FE1u32   // mov v1.16b, v31.16b
+    assert std.bytes.load_u32_le(code, 12) == 0xD65F_03C0u32
+}
+
+test "adjacent 128-bit VStoreSlots emit one stp q" {
+    let f = zr_stp_func([
+        MInst.VStoreSlot { src: MFReg.Phys { id: 0 }, slot: 0, offset: 0 },
+        MInst.VStoreSlot { src: MFReg.Phys { id: 1 }, slot: 0, offset: 16 },
+    ], [MSlot { id: 0, size: 32, align: 16, offset: -32 }])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // stp q0, q1, [sp, #-32] == 0xAD3F_07E0
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xAD3F_07E0u32
+}
+
+test "adjacent 128-bit VLoadSlots emit one ldp q" {
+    let f = zr_stp_func([
+        MInst.VLoadSlot { dst: MFReg.Phys { id: 0 }, slot: 0, offset: 0 },
+        MInst.VLoadSlot { dst: MFReg.Phys { id: 1 }, slot: 0, offset: 16 },
+    ], [MSlot { id: 0, size: 32, align: 16, offset: -32 }])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // ldp q0, q1, [sp, #-32] == 0xAD7F_07E0
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xAD7F_07E0u32
+}
+
+test "128-bit VLoadSlots with the same destination stay separate" {
+    let v2 = MFReg.Phys { id: 2 }
+    let f = zr_stp_func([
+        MInst.VLoadSlot { dst: v2, slot: 0, offset: 0 },
+        MInst.VLoadSlot { dst: v2, slot: 0, offset: 16 },
+    ], [MSlot { id: 0, size: 32, align: 16, offset: -32 }])
+    let emitted = mir_emit_func(f)?
+    // ldr q2; ldr q2; ret: `ldp` with Rt == Rt2 is UNPREDICTABLE.
+    assert emitted.code.len() == 12
+}
+
+test "Add plus CSel fuses into one csinc at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRI { op: .Add, dst: tmp, lhs: .Phys { id: 2 }, imm: 1 },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `eq ? (x2 + 1) : x3` == `csinc x1, x3, x2, ne`
+    let eb = a64_new()
+    a64_csinc_x(mut eb, .X1, .X3, .X2, .Ne)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "Neg plus CSel fuses into one csneg at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.Unary { op: .Neg, dst: tmp, src: .Phys { id: 2 } },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `eq ? -x2 : x3` == `csneg x1, x3, x2, ne` == 0xDA82_1461
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xDA82_1461u32
+}
+
+test "Not plus CSel fuses into one csinv at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.Unary { op: .Not, dst: tmp, src: .Phys { id: 2 } },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `eq ? ~x2 : x3` == `csinv x1, x3, x2, ne` == 0xDA82_1061
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xDA82_1061u32
+}
+
+test "CSel fusion is refused when the temporary is also the increment input" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRI { op: .Add, dst: tmp, lhs: tmp, imm: 1 },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+}
+
+test "a CSel with equal arms emits a single mov or nothing" {
+    let f = zr_stp_func([
+        MInst.CSel { dst: .Phys { id: 1 }, cond: .Ne, lhs: .Phys { id: 2 }, rhs: .Phys { id: 2 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    let eb = a64_new()
+    a64_mov_x(mut eb, .X1, .X2)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+    let g = zr_stp_func([
+        MInst.CSel { dst: .Phys { id: 2 }, cond: .Ne, lhs: .Phys { id: 2 }, rhs: .Phys { id: 2 } },
+    ], [])
+    let emitted_g = mir_emit_func(g)?
+    assert emitted_g.code.len() == 4
+    assert std.bytes.load_u32_le(emitted_g.code.view_of(), 0) == 0xD65F_03C0u32
+}
+
+test "grouped slot loads emit one ldp" {
+    let f = zr_stp_func([
+        MInst.LoadSlot { width: .B8, dst: .Phys { id: 0 }, slot: 0, offset: 0 },
+        MInst.AluRI { op: .Add, dst: .Phys { id: 2 }, lhs: .Phys { id: 3 }, imm: 5 },
+        MInst.LoadSlot { width: .B8, dst: .Phys { id: 1 }, slot: 0, offset: 8 },
+    ], [MSlot { id: 0, size: 16, align: 8, offset: -16 }])
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.mem_pairs_grouped == 1
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    let eb = a64_new()
+    a64_ldp_x(mut eb, .X0, .X1, .Sp, -16)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "a loop header is 16-byte aligned with exact branch offsets" {
+    let f = MirFunc {
+        name: "loop_align", exported: false, frame_size: 16,
+        slots: [], next_vreg: 0, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [
+            MBlock {
+                id: 0, term: MTerm.BrCond { cond: .Ne, then_bb: 1, else_bb: 2 },
+                insts: [MInst.Mov { dst: .Phys { id: 0 }, src: .Phys { id: 1 } }],
+            },
+            MBlock {
+                id: 1, term: MTerm.Br { target: 2 },
+                insts: [MInst.Mov { dst: .Phys { id: 2 }, src: .Phys { id: 3 } }],
+            },
+            MBlock {
+                id: 2, term: MTerm.Br { target: 1 },
+                insts: [MInst.Mov { dst: .Phys { id: 4 }, src: .Phys { id: 5 } }],
+            },
+        ],
+    }
+    let emitted = mir_emit_func(f)?
+    let code = emitted.code.view_of()
+    assert emitted.code.len() == 28
+    assert std.bytes.load_u32_le(code, 8) == 0xD503_201Fu32
+    assert std.bytes.load_u32_le(code, 12) == 0xD503_201Fu32
+    let eb = a64_new()
+    a64_mov_x(mut eb, .X2, .X3)
+    assert std.bytes.load_u32_le(code, 16) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+    let back = std.bytes.load_u32_le(code, 24)
+    let raw = (back & 0x03FF_FFFFu32).to_i64()
+    let off = if raw >= 0x200_0000 { raw - 0x400_0000 } else { raw }
+    assert 24 + off * 4 == 16
+}
+
+test "native signed division by eight truncates toward zero" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false, frame_size: 16,
+        slots: [], next_vreg: 4, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: .Virt { id: 0 }, imm: 18446744073709551607 },
+                MInst.MovImm { dst: .Virt { id: 1 }, imm: 8 },
+                MInst.AluRR { op: .SDiv, dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+                MInst.Unary { op: .Neg, dst: .Virt { id: 3 }, src: .Virt { id: 2 } },
+                MInst.Mov { dst: .Phys { id: 0 }, src: .Virt { id: 3 } },
+            ],
+        }],
+    }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    mir_regalloc_linear(mut f)
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 1 }
+}
+
+test "native signed remainder by eight keeps the dividend sign" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false, frame_size: 16,
+        slots: [], next_vreg: 6, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: .Virt { id: 0 }, imm: 18446744073709551607 },
+                MInst.MovImm { dst: .Virt { id: 1 }, imm: 8 },
+                MInst.AluRR { op: .SDiv, dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Mul, dst: .Virt { id: 3 }, lhs: .Virt { id: 2 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Sub, dst: .Virt { id: 4 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 3 } },
+                MInst.Unary { op: .Neg, dst: .Virt { id: 5 }, src: .Virt { id: 4 } },
+                MInst.Mov { dst: .Phys { id: 0 }, src: .Virt { id: 5 } },
+            ],
+        }],
+    }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    mir_regalloc_linear(mut f)
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 1 }
+}
+
+test "native signed remainder of i64 minimum by eight is zero" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false, frame_size: 16,
+        slots: [], next_vreg: 5, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: .Virt { id: 0 }, imm: 9223372036854775808 },
+                MInst.MovImm { dst: .Virt { id: 1 }, imm: 8 },
+                MInst.AluRR { op: .SDiv, dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Mul, dst: .Virt { id: 3 }, lhs: .Virt { id: 2 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Sub, dst: .Virt { id: 4 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 3 } },
+                MInst.Mov { dst: .Phys { id: 0 }, src: .Virt { id: 4 } },
+            ],
+        }],
+    }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    mir_regalloc_linear(mut f)
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}
+
+test "Mul plus Add into the product fuses into one madd at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRR { op: .Mul, dst: tmp, lhs: .Phys { id: 2 }, rhs: .Phys { id: 3 } },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: tmp, rhs: .Phys { id: 4 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `x1 = x2 * x3 + x4` == `madd x1, x2, x3, x4` == 0x9B03_1041
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0x9B03_1041u32
+    let eb = a64_new()
+    a64_madd_x(mut eb, .X1, .X2, .X3, .X4)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "Mul plus swapped Add fuses into the same madd at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRR { op: .Mul, dst: tmp, lhs: .Phys { id: 2 }, rhs: .Phys { id: 3 } },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: .Phys { id: 4 }, rhs: tmp },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0x9B03_1041u32
+}
+
+test "Madd fusion is refused when the product survives or is not adjacent" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRR { op: .Mul, dst: tmp, lhs: .Phys { id: 2 }, rhs: .Phys { id: 3 } },
+        MInst.AluRR { op: .Add, dst: .Phys { id: 5 }, lhs: tmp, rhs: .Phys { id: 4 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    let g = zr_stp_func([
+        MInst.AluRR { op: .Mul, dst: tmp, lhs: .Phys { id: 2 }, rhs: .Phys { id: 3 } },
+        MInst.Mov { dst: .Phys { id: 6 }, src: .Phys { id: 7 } },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: tmp, rhs: .Phys { id: 4 } },
+    ], [])
+    let emitted_g = mir_emit_func(g)?
+    assert emitted_g.code.len() == 16
+}
