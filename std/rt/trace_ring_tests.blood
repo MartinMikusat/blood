@@ -494,6 +494,64 @@ test "BLOOD_TRACE_MIN_US accepts zero and falls back on invalid or overflowing d
     assert trace_min_ns(rt_slice_ptr(b"18446744073709552\0")) == 100_000
 }
 
+test "trace category filters match whole components and preserve watchdog sites" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_cat_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "cat.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        rt_trace_test_set_cat_filter("ui,tasks")
+        assert rt_trace_intern_site("frame", "ui") != 0
+        assert rt_trace_intern_site("draw", "ui.metal") != 0
+        assert rt_trace_intern_site("run", "tasks") != 0
+        assert rt_trace_intern_site("freeze", "watchdog") != 0
+        assert rt_trace_intern_site("lookup", "uid") == 0
+        assert rt_trace_intern_site("read", "io") == 0
+        rt_trace_test_set_cat_filter(" , ui\t,\ttasks ,")
+        assert rt_trace_intern_site("app", "ui.app") != 0
+        assert rt_trace_intern_site("spawn", "tasks") != 0
+        assert rt_trace_intern_site("read", "io") == 0
+        assert trace_load(g + TG_DROPPED) == 0
+        rt_trace_test_set_cat_filter("")
+        assert rt_trace_intern_site("read", "io") != 0
+    }
+}
+
+test "auto rate cap suppresses excess spans until the next second" {
+    if std.os.target_os() >= 2 { return }
+    assert trace_env_scaled(rt_slice_ptr(b"18446744073709551615\0"), 1, 0) == std.u64.MAX
+    assert trace_env_scaled(rt_slice_ptr(b"18446744073709551616\0"), 1, 0) == 0
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rate_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "rate.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        trace_store(g + TG_TICK_BASE_TICKS, 100)
+        trace_store(g + TG_TICK_BASE_NS, 1_000_000_000)
+        rt_trace_test_set_max_rate(1)
+        rt_trace_auto_enter(42, 100)
+        rt_trace_auto_exit(42, 101)
+        let t = rt_trace_thread_ptr()
+        assert t >= 4096 && trace_load(t + TT_AUTO_HW) == 1
+        rt_trace_auto_enter(42, 102)
+        rt_trace_auto_exit(42, 1_000_000_100)
+        assert trace_load(t + TT_AUTO_HW) == 1 && trace_load(t + TT_SUPPRESSED) == 1
+        rt_trace_auto_enter(42, 1_000_000_100)
+        rt_trace_auto_exit(42, 1_000_000_101)
+        assert trace_load(t + TT_AUTO_HW) == 2 && trace_load(t + TT_SUPPRESSED) == 1
+        rt_trace_test_set_max_rate(0)
+        rt_trace_auto_enter(42, 1_000_000_102)
+        rt_trace_auto_exit(42, 1_000_000_103)
+        assert trace_load(t + TT_AUTO_HW) == 3 && trace_load(t + TT_SUPPRESSED) == 1
+    }
+}
+
 test "normal trace test execution has no debugger" {
     assert !rt_trace_debugger_attached()
 }
@@ -1469,6 +1527,23 @@ test "crash flush marks a live capture while another flush holds the lock" {
     }
 }
 
+test "a delayed crash handler cannot lower a newer pending generation" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_pending_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "pending.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let newer = trace_load(g + TG_GEN) + 1
+        trace_store(g + TG_CRASH_PENDING, newer)
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        trace_store(g + TG_BUSY, 0)
+        assert trace_load(g + TG_CRASH_PENDING) == newer
+    }
+}
+
 test "a late crash from an older generation cannot mark a restarted capture" {
     if std.os.target_os() >= 2 { return }
     provide { std.sys.Host } {
@@ -2361,7 +2436,7 @@ priv fn trace_test_assert_layout(fields: [u64], total: u64) {
 }
 
 test "trace global and thread layouts have unique aligned fields" {
-    let global: [u64; 106] = [
+    let global: [u64; 112] = [
         TG_MONO, 8, TG_WALL, 8, TG_PID, 8, TG_BASE, 8, TG_MIN, 8, TG_FLOW, 8, TG_DROPPED, 8,
         TG_BUSY, 8, TG_KEY, 8, TG_COUNT, 8, TG_CLOCK, 8, TG_IMAGE, 16, TG_FREQ, 8, TG_OFF, 8,
         TG_THREADS, 2048, TG_RETIRED_OVERWRITTEN, 8, TG_RETIRED_SUPPRESSED, 8,
@@ -2374,10 +2449,12 @@ test "trace global and thread layouts have unique aligned fields" {
         TG_TICK_FREQ, 8, TG_TICK_BASE_NS, 8, TG_TICK_BASE_TICKS, 8, TG_HITCH_CRITICALS, 8,
         TG_HITCH_RATIO_PEAK_NS, 8, TG_HITCH_LOCK, 8, TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16,
         TG_WD_HEARTBEAT_NS, 8, TG_WD_AWAKE, 8, TG_WD_THREAD, 8, TG_WD_FREEZES, 8,
+        TG_MAX_RATE, 8, TG_CAT_FILTER_LEN, 8, TG_CAT_FILTER, 256,
     ]
-    trace_test_assert_layout(global[0..106], TG_BYTES)
+    trace_test_assert_layout(global[0..112], TG_BYTES)
     assert TG_TICK_FREQ == 2704 && TG_TICK_BASE_NS == 2712 && TG_TICK_BASE_TICKS == 2720
-    assert TG_TICK_BASE_TICKS + 8 <= TG_HITCH_CRITICALS
+    assert TG_MAX_RATE == 2728 && TG_MAX_RATE + 8 <= TG_HITCH_CRITICALS
+    assert TG_CAT_FILTER_LEN == 3328 && TG_CAT_FILTER == 3336 && TG_CAT_FILTER + CAT_FILTER_CAP <= TG_PATH
     assert TG_WD_HEARTBEAT_NS % 128 == 0 && TG_WD_HEARTBEAT_NS >= TG_HITCH_BUCKETS + HITCH_BUCKET_COUNT * 16
     assert TG_WD_FREEZES + 8 <= TG_WD_HEARTBEAT_NS + 128 && TG_WD_HEARTBEAT_NS + 128 <= TG_PATH
     // Recording reads the hot words, so no counter or lock may share or neighbor their line.
@@ -2394,7 +2471,7 @@ test "trace global and thread layouts have unique aligned fields" {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }
     }
-    let thread: [u64; 60] = [
+    let thread: [u64; 66] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
         TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
@@ -2402,8 +2479,9 @@ test "trace global and thread layouts have unique aligned fields" {
         TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
         TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8, TT_TICK_FREQ, 8,
         TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
+        TT_MAX_RATE, 8, TT_RATE_WIN_NS, 8, TT_RATE_COUNT, 8,
     ]
-    trace_test_assert_layout(thread[0..60], TT_BYTES)
+    trace_test_assert_layout(thread[0..66], TT_BYTES)
     assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
     assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_TICK_FREQ
     assert TT_TICK_FREQ == 312 && TT_TICK_FREQ + 8 <= TT_MANUAL_STACK

@@ -82,6 +82,7 @@ priv const TG_HITCH_RATIO_DUMP_NS: u64 = 2696
 priv const TG_TICK_FREQ: u64 = 2704
 priv const TG_TICK_BASE_NS: u64 = 2712
 priv const TG_TICK_BASE_TICKS: u64 = 2720
+priv const TG_MAX_RATE: u64 = 2728
 // Written only after a missed deadline, two lines or more past `TG_HOT`. `TG_HITCH_LOCK` is a
 // try-lock over the peak and the buckets, which are `{ epoch_100ms: u64, excess_ns: u64 }` pairs.
 priv const TG_HITCH_CRITICALS: u64 = 2816
@@ -92,6 +93,9 @@ priv const TG_WD_HEARTBEAT_NS: u64 = 3200
 priv const TG_WD_AWAKE: u64 = 3208
 priv const TG_WD_THREAD: u64 = 3216
 priv const TG_WD_FREEZES: u64 = 3224
+priv const TG_CAT_FILTER_LEN: u64 = 3328
+priv const TG_CAT_FILTER: u64 = 3336
+priv const CAT_FILTER_CAP: u64 = 256
 priv const HITCH_BUCKET_COUNT: u64 = 10
 priv const HITCH_BUCKET_NS: u64 = 100_000_000
 priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
@@ -125,6 +129,9 @@ priv const TT_AUTO_NEXT: u64 = 64
 priv const TT_OVERFLOW_ADDR: u64 = 72
 // Bits 63..1 identify the registration. Bit 0 pins its rings for a writer.
 priv const TT_REG_GEN: u64 = 80
+priv const TT_MAX_RATE: u64 = 88
+priv const TT_RATE_WIN_NS: u64 = 96
+priv const TT_RATE_COUNT: u64 = 104
 priv const TT_STATS: u64 = 128
 // Where this thread records: its private rings, or its shared slot in a `.btrm` capture.
 // `trace_route` sets every pointer before the slot goes live, so recording never branches on mode.
@@ -810,16 +817,25 @@ priv fn trace_retire(t: u64) {
 }
 
 /// After all writers leave, retire the stopped mapping and unmap the one before it.
-priv fn trace_live_detach(g: u64) {
+priv fn trace_live_detach(g: u64) -> bool {
     let live = trace_load(g + TG_LIVE_BASE)
-    trace_store(g + TG_LIVE_BASE, 0)
-    if live == 0 { return () }
+    if live == 0 { return true }
     let old = rt_load_u64(g, TG_LIVE_RETIRED)
+    if old != 0 {
+        // Keep both mappings reachable for a teardown retry if the handler stalls.
+        let tries = 0u64
+        while trace_load(g + TG_LIVE_PIN) != 0 {
+            if tries >= 1_000 { return false }
+            spin_loop_hint()
+            tries += 1
+        }
+    }
+    trace_store(g + TG_LIVE_BASE, 0)
     rt_store_u64(g, TG_LIVE_RETIRED, live)
-    // An interrupted handler cannot release its pin until we return. Leave its mapping intact.
-    if old != 0 && trace_load(g + TG_LIVE_PIN) == 0 {
+    if old != 0 {
         let _ = provide { RtSys } { RtSys.munmap(old, BTRM_FILE_BYTES) }
     }
+    true
 }
 
 /// Claim only our registration. The sequentially consistent CAS and root load pair with
@@ -896,21 +912,20 @@ priv fn trace_clock() -> u32 {
     else { TRACE_CLOCK_UNKNOWN }
 }
 
-// Both environment durations use a scale of at least 1000, so the next digit fits.
-priv fn trace_env_ns(p: u64, scale: u64, fallback: u64) -> u64 {
+priv fn trace_env_scaled(p: u64, scale: u64, fallback: u64) -> u64 {
     if p == 0 || rt_load_u8(p, 0) == 0 { return fallback }
     let limit = std.u64.MAX / scale
     loop (i: u64 = 0, value: u64 = 0) {
         let b = rt_load_u8(p, i)
         if b == 0 { break value * scale }
         if b < '0' || b > '9' { break fallback }
-        let next = value * 10 + (b - '0').to_u64()
-        if next > limit { break fallback }
-        continue(i + 1, next)
+        let digit = (b - '0').to_u64()
+        if value > limit / 10 || (value == limit / 10 && digit > limit % 10) { break fallback }
+        continue(i + 1, value * 10 + digit)
     }
 }
 
-priv fn trace_min_ns(p: u64) -> u64 { trace_env_ns(p, 1_000, 100_000) }
+priv fn trace_min_ns(p: u64) -> u64 { trace_env_scaled(p, 1_000, 100_000) }
 
 /// Give up on configuring `g`. A `reused` mapping stays allocated but off, because its `atexit`,
 /// `atfork` and TLS-key registrations outlive the failure and the next session needs them.
@@ -970,6 +985,8 @@ priv fn trace_configure_held(reused: u64, path: u64, n: u64, threshold: u64, hit
     rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())
     rt_store_u64(g, TG_FREQ, 1_000_000_000)
     rt_store_u64(g, TG_MIN, threshold)
+    rt_store_u64(g, TG_CAT_FILTER_LEN, 0)
+    rt_store_u64(g, TG_MAX_RATE, 0)
     trace_store(g + TG_TICK_BASE_NS, 0)
     trace_store(g + TG_TICK_BASE_TICKS, 0)
     trace_store(g + TG_HITCH_DUMP_NS, hitch_dump_ns)
@@ -1021,7 +1038,17 @@ priv fn trace_from_env() -> u64 {
     while n < 4096 && rt_load_u8(path, n) != 0 { n = n + 1 }
     let hitch = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_HITCH_MS\0")) }
     let minimum = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_MIN_US\0")) }
-    trace_configure(0, path, n, trace_min_ns(minimum), trace_env_ns(hitch, 1_000_000, DEFAULT_HITCH_DUMP_NS))
+    let g = trace_configure(0, path, n, trace_min_ns(minimum), trace_env_scaled(hitch, 1_000_000, DEFAULT_HITCH_DUMP_NS))
+    if !trace_ready(g) { return g }
+    let rate = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_MAX_RATE\0")) }
+    rt_store_u64(g, TG_MAX_RATE, trace_env_scaled(rate, 1, 0))
+    let cats = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_CAT\0")) }
+    if cats != 0 {
+        let len = 0u64
+        while len < CAT_FILTER_CAP && rt_load_u8(cats, len) != 0 { len += 1 }
+        trace_set_cat_filter(g, cats, len)
+    }
+    g
 }
 
 // `ROOT_TRACE_STATE` encodes "off" in bit 0, so an inline guard skips every off state with one test:
@@ -1142,6 +1169,8 @@ priv fn trace_clear_thread(t: u64) {
     std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, 0, .Release)
     rt_store_u64(t, TT_MANUAL_NEXT, 0)
     rt_store_u64(t, TT_AUTO_NEXT, 0)
+    rt_store_u64(t, TT_RATE_WIN_NS, 0)
+    rt_store_u64(t, TT_RATE_COUNT, 0)
     rt_store_u64(t, TT_OVERFLOW_ADDR, 0)
 }
 
@@ -1212,6 +1241,7 @@ priv fn trace_register(g: u64) -> u64 {
     trace_route(t, shared)
     // Keep the threshold in ns until the first sampled enter observes a published anchor.
     rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
+    rt_store_u64(t, TT_MAX_RATE, rt_load_u64(g, TG_MAX_RATE))
     rt_store_u64(t, TT_TICK_FREQ, 0)
     if live != 0 {
         // Zero high water hides the previous owner's records before the slot changes hands.
@@ -1385,6 +1415,7 @@ priv fn trace_teardown_held(g: u64) -> bool {
     if live != 0 {
         if trace_crash_pending(g) { trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH) }
         trace_live_sync(g, live)
+        if !trace_live_detach(g) { return false }
     }
     let i = 0u64
     while i < 256 {
@@ -1397,7 +1428,6 @@ priv fn trace_teardown_held(g: u64) -> bool {
         }
         i = i + 1
     }
-    trace_live_detach(g)
     trace_store(g + TG_CRASH_PENDING, 0)
     zero_bytes(g + TG_SITES, MAX_MANUAL_SITES * 128)
     zero_bytes(g + TG_INDEX, MAX_MANUAL_SITES * 8)
@@ -1433,6 +1463,35 @@ pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
         return false
     }
     trace_claim(at, tag, g) && trace_ready(g)
+}
+
+priv fn trace_set_cat_filter(g: u64, p: u64, n: u64) {
+    let len = if n > CAT_FILTER_CAP { CAT_FILTER_CAP } else { n }
+    if len != 0 { rt_memcpy(g, TG_CAT_FILTER, p, 0, len) }
+    rt_store_u64(g, TG_CAT_FILTER_LEN, len)
+}
+
+pub fn rt_trace_test_set_cat_filter(spec: str) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return () }
+    let (p, n, _) = rt_str_parts(spec)
+    trace_set_cat_filter(g, p, n)
+}
+
+pub fn rt_trace_test_set_max_rate(max_per_sec: u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return () }
+    rt_store_u64(g, TG_MAX_RATE, max_per_sec)
+    let t = rt_trace_thread_ptr()
+    if t >= 4096 && trace_owns_registration(g, t) {
+        rt_store_u64(t, TT_MAX_RATE, max_per_sec)
+        rt_store_u64(t, TT_RATE_WIN_NS, 0)
+        rt_store_u64(t, TT_RATE_COUNT, 0)
+    }
 }
 
 /// Change the active test capture's thresholds without resetting its counters.
@@ -1575,6 +1634,27 @@ priv fn trace_candidate(g: u64, hash: u64) -> u64 {
 priv const SITE_LOCK_TRIES: u64 = 10_000_000
 
 @overflow(wrap)
+priv fn trace_cat_allowed(g: u64, cp: u64, cn: u64) -> bool {
+    let len = rt_load_u64(g, TG_CAT_FILTER_LEN)
+    if len == 0 { return true }
+    if cn == 8 && rt_memcmp(cp, rt_slice_ptr(b"watchdog"), 8) == 0 { return true }
+    let p = g + TG_CAT_FILTER
+    let i = 0u64
+    while i < len {
+        let first = i
+        while i < len && rt_load_u8(p, i) != 44u8 { i += 1 }
+        let end = i
+        while first < end && (rt_load_u8(p, first) == 32u8 || rt_load_u8(p, first) == 9u8) { first += 1 }
+        while end > first && (rt_load_u8(p, end - 1) == 32u8 || rt_load_u8(p, end - 1) == 9u8) { end -= 1 }
+        let tn = end - first
+        if tn > 0 && (cn == tn || (cn > tn && rt_load_u8(cp, tn) == 46u8))
+            && rt_memcmp(cp, p + first, tn) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
 priv fn trace_intern(expected_gen: u64, np: u64, nn: u64, cp: u64, cn: u64) -> u32 {
     if !trace_guard() { return 0 }
     defer trace_leave()
@@ -1596,6 +1676,7 @@ priv fn trace_intern(expected_gen: u64, np: u64, nn: u64, cp: u64, cn: u64) -> u
         trace_drop(g, TG_DROPPED, BTRM_DROPPED_SITES)
         return 0
     }
+    if !trace_cat_allowed(g, cp, cn) { return 0u32 }
     let hash = trace_hash(trace_hash(14695981039346656037u64, np, nn), cp, cn)
     let lengths = nn | (cn << 16)
     let (idx, found) = trace_site_find(g, hash, lengths, np, nn, cp, cn)
@@ -2380,6 +2461,22 @@ priv fn trace_auto_exit_slow(g: u64, t: u64, fn_addr: u64, tick: u64, packed: u6
                     return ()
                 }
             }
+            let max_rate = rt_load_u64(t, TT_MAX_RATE)
+            if max_rate != 0 {
+                let win = rt_load_u64(t, TT_RATE_WIN_NS)
+                let end_ns = start + dur
+                if win == 0 || end_ns < win || end_ns - win >= 1_000_000_000 {
+                    rt_store_u64(t, TT_RATE_WIN_NS, end_ns)
+                    rt_store_u64(t, TT_RATE_COUNT, 1)
+                } else {
+                    let count = rt_load_u64(t, TT_RATE_COUNT)
+                    if count >= max_rate {
+                        trace_local_inc(t + TT_SUPPRESSED)
+                        return ()
+                    }
+                    rt_store_u64(t, TT_RATE_COUNT, count + 1)
+                }
+            }
             let flags = if depth + 1 == logical_depth { TRACE_FLAG_NONE } else { TRACE_FLAG_UNWOUND }
             let rel = trace_auto_rel(g, fn_addr)
             trace_publish(t, start, dur, rel.to_u32(), TRACE_REC_AUTO_SPAN, flags, depth, 0, 0, 0, 0)
@@ -2759,7 +2856,7 @@ pub fn rt_trace_flush_crash() {
         }
         let _ = std.rt.atomic_fetch_sub_at<u64>(g + TG_LIVE_PIN, 1, .Release)
         if trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
-            trace_store(g + TG_CRASH_PENDING, gen)
+            trace_live_raise(g + TG_CRASH_PENDING, gen)
         }
         return ()
     }
