@@ -729,18 +729,19 @@ test "drive build: BLOOD_TRACE_CAT filters manual spans and BLOOD_TRACE_MAX_RATE
     }
 }
 
-// Live `.btrm` writer: a 50 ms span against a 1 µs deadline is a genuine hitch, and the
-// trailing sleep keeps the writer alive long enough for `--watch` to attach mid-flight.
+// Live `.btrm` writer: forces `.btrm` creation, pauses on stdin until `--watch` has attached,
+// then records a 50 ms span against a 1 µs deadline (a genuine hitch) and exits cleanly.
 priv const TI_WATCH_APP_SRC: str = """
 namespace app;
 
 pub fn main() -> u8 {
-    provide { std.sys.Clock.Live } {
-        std.time.sleep(std.time.millis(100i64))
+    provide { std.sys.Clock.Live, std.sys.SystemStdio } {
+        std.perf.trace.counter("watch.ready", "ui", 1u64)
+        let buf = std.bytes.Bytes.new()
+        let _ = (try std.sys.Stdio.read_in(mut buf)).ok()
         let sp = std.perf.trace.Span.begin_deadline("watch.frame", "ui", 1_000u64)
         std.time.sleep(std.time.millis(50i64))
         std.perf.trace.Span.end(move sp)
-        std.time.sleep(std.time.millis(500i64))
     }
     0u8
 }
@@ -766,17 +767,47 @@ test "profile trace-file --watch --json streams live .btrm events on stderr and 
         let child = std.sys.spawn_io(child_cmd, std.sys.SpawnOptions.piped())?
         let child_pid = child.pid()
         let watch_cmd = std.sys.argv_command([blood_exe, "profile", "--trace-file", trace_path, "--watch", "--json"])
-        let watched_res = try {
+        let attached = std.bytes.Bytes.new()
+        let watcher_res = try {
             let watcher = std.sys.spawn_io(watch_cmd, std.sys.SpawnOptions.piped())?
-            watcher.close()?
+            // Wait until `--watch` has emitted its live `attach` event before releasing the writer.
+            let wait_res = try {
+                for _step in 0..40u64 {
+                    let text = (try attached.to_str()).ok() ?? ""
+                    if text.contains("\"event\":\"attach\"") { break }
+                    match (try watcher.read_stderr_within(mut attached, 250_000_000u64)) {
+                        .Ok(n) => { if n == 0u64 { break } }
+                        .Err(e) => { if !(e.kind is std.sys.IoKind.TimedOut) { fail e } }
+                    }
+                }
+            }
+            match wait_res {
+                .Ok(_) => move watcher
+                .Err(e) => {
+                    match (try watcher.close()) { .Ok(_) | .Err(_) => {} }
+                    fail e
+                }
+            }
         }
-        let child_out = child.close()?
+        // Release the writer to emit its hitch span, then reap it before closing the watcher
+        // so `--watch` never depends on zombie detection to observe process exit.
+        child.close_stdin()
+        let child_res = try child.close()
+        let watched_res: Result<std.sys.Output, std.sys.IoError> = match move watcher_res {
+            .Ok(w) => try w.close()
+            .Err(e) => .Err(e)
+        }
+        let child_out = child_res?
         let watched = watched_res?
-        if blood.drive_core.exit_code(watched.status) != 0 { std.os.eprint(watched.stderr)? }
+        let head = (try attached.to_str()).ok() ?? ""
+        let full_err = "${head}${watched.stderr}"
+        if blood.drive_core.exit_code(watched.status) != 0 { std.os.eprint(full_err)? }
         assert blood.drive_core.exit_code(watched.status) == 0
         assert child_out.status == std.sys.Exit.Code { code: 0u8 }
-        assert watched.stderr.contains("\"event\":\"attach\"")
-        assert watched.stderr.contains("\"pid\":${child_pid}")
+        assert full_err.contains("\"event\":\"attach\"")
+        assert full_err.contains("\"event\":\"update\"")
+        assert full_err.contains("\"watch.frame\"")
+        assert full_err.contains("\"pid\":${child_pid}")
         assert watched.stdout.starts_with("{\"schema_version\":1,")
         let out_bytes = std.bytes.of_str(watched.stdout)
         let newlines = 0u64
