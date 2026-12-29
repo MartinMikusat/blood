@@ -48,6 +48,15 @@ priv struct B2sCtx {
     priv reg_slot_map: Vec<u32>
     priv non_direct_reg_count: u32
     priv static_str_regs: Vec<bool>
+    priv static_str_lits: Map<u32, B2sStaticStr>
+    /// Per register: the index of the local slot a copy-free `str` load reads, or `u32.MAX`.
+    priv str_alias_slots: Vec<u32>
+}
+
+/// The read-only data symbol and byte length of a static `str` literal.
+priv struct B2sStaticStr {
+    priv sym: str
+    priv len: u64
 }
 
 priv fn b2s_fail(ctx: B2sCtx, msg: str) fails { BirLowerError } {
@@ -203,6 +212,128 @@ priv fn b2s_is_static_str_reg(ctx: B2sCtx, reg: u32) -> bool {
     let i = reg.to_u64()
     i < ctx.static_str_regs.len() && ctx.static_str_regs[i]
         && i < ctx.reg_types.len() && b2s_is_str_ty(ctx, ctx.reg_types[i].to_u64())
+}
+
+/// Data pointer of the `str` register `reg` whose cell is at `saddr`: the literal's symbol
+/// when `reg` is a static literal, otherwise the inline SSO select.
+priv fn b2s_str_reg_data(ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, reg: u32, saddr: SsaVal) -> SsaVal {
+    if ctx.static_str_lits.lookup(reg) is Option.Some(lit) {
+        return b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: lit.sym.clone() }, SsaFacts {})
+    }
+    b2s_str_data_inline(mut insts, mut next_val, saddr)
+}
+
+/// Byte length of the `str` register `reg`, constant for a static literal.
+priv fn b2s_str_reg_len(ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, reg: u32, saddr: SsaVal) -> SsaVal {
+    if ctx.static_str_lits.lookup(reg) is Option.Some(lit) {
+        return b2s_const_int(mut insts, mut next_val, SsaTy.U64, lit.len)
+    }
+    b2s_str_len_inline(mut insts, mut next_val, saddr)
+}
+
+/// Index of the local slot that `reg` aliases, or `u32.MAX` when `reg` has its own cell.
+priv fn b2s_str_alias_slot(ctx: B2sCtx, reg: u32) -> u32 {
+    let i = reg.to_u64()
+    if i < ctx.str_alias_slots.len() { ctx.str_alias_slots[i] } else { std.u32.MAX }
+}
+
+/// Finds whole-slot `str` loads that can read the source slot in place. The loaded register
+/// must have one definition, and every read must be a `StrByte`, `StrLen` or `StrPush` source
+/// later in the same block. Each instruction up to the last read must be on a short list of
+/// ops that cannot write, move or drop the source slot, so the slot still holds the loaded
+/// value and its reference at every read. That makes the copy's retain and drop a removable
+/// pair. A `Copy` out of a borrowed slot keeps its own reference and is not aliased.
+priv fn b2s_find_str_alias_slots(ctx: B2sCtx, f: compiler.BirFunction) -> Vec<u32> fails { BirLowerError } {
+    let n = ctx.reg_types.len()
+    let out: Vec<u32> = Vec.filled(n, std.u32.MAX)
+    let defs: Vec<u32> = Vec.filled(n, 0u32)
+    let read_counts: Vec<u32> = Vec.filled(n, 0u32)
+    let reads: Vec<u32> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            reads.clear()
+            compiler.op_push_reads(inst.op, mut reads)
+            for r in reads {
+                if r.to_u64() < n { read_counts[r.to_u64()] += 1 }
+            }
+            let (d0, d1) = compiler.op_defs(inst.op)
+            if d0 is .Some(r) {
+                if r.to_u64() < n { defs[r.to_u64()] += 1 }
+            }
+            if d1 is .Some(r) {
+                if r.to_u64() < n { defs[r.to_u64()] += 1 }
+            }
+        }
+        // A terminator read is never matched below, so it rules the register out.
+        if block.term is compiler.BirTerminator.Return { value, .. } {
+            if value.to_u64() < n { read_counts[value.to_u64()] += 1 }
+        }
+    }
+    for block in f.blocks {
+        for ii in 0..block.insts.len() {
+            let load = block.insts[ii]
+            if load.op is compiler.BirOp.LoadPlace { dst, place } {
+                let di = dst.to_u64()
+                if di >= n || place.projections.len() != 0 || defs[di] != 1 || read_counts[di] == 0 { continue }
+                let si = b2s_bir_slot_index(ctx, place.root)?
+                if b2s_is_ptr_slot(ctx, si) || ctx.const_slot_syms.contains(place.root) { continue }
+                if !b2s_is_str_ty(ctx, ctx.reg_types[di].to_u64()) || !b2s_is_str_ty(ctx, ctx.slots[si.to_u64()].ty.to_u64()) { continue }
+                let reg_borrowed = !ctx.counted || (di < ctx.borrowed.len() && ctx.borrowed[di])
+                let slot_owned = !ctx.counted || (si.to_u64() < ctx.slot_borrowed.len() && !ctx.slot_borrowed[si.to_u64()])
+                let sound = match load.ownership {
+                    Option.None => reg_borrowed,
+                    Option.Some(compiler.OwnershipOp.Read { .. }) => reg_borrowed,
+                    Option.Some(compiler.OwnershipOp.Copy { .. }) => slot_owned,
+                    _ => false,
+                }
+                if !sound { continue }
+                let seen: u32 = 0
+                let j = ii + 1
+                while j < block.insts.len() && seen < read_counts[di] {
+                    if !b2s_keeps_str_slot(block.insts[j], place.root) { break }
+                    reads.clear()
+                    compiler.op_push_reads(block.insts[j].op, mut reads)
+                    let hits: u32 = 0
+                    for r in reads {
+                        if r == dst { hits += 1 }
+                    }
+                    if hits > 0 {
+                        let string_read = match block.insts[j].op {
+                            compiler.BirOp.StrByte { src, .. } => src == dst,
+                            compiler.BirOp.StrLen { src, .. } => src == dst,
+                            compiler.BirOp.StrPush { src, .. } => src == dst,
+                            _ => false,
+                        }
+                        if !string_read { break }
+                    }
+                    seen += hits
+                    j += 1
+                }
+                if seen == read_counts[di] { out[di] = si }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `inst` surely leaves the local `str` slot `root` untouched. Unlisted ops do not.
+priv fn b2s_keeps_str_slot(inst: compiler.BirInst, root: u32) -> bool {
+    let row_ok = match inst.ownership {
+        Option.None => true,
+        Option.Some(compiler.OwnershipOp.Read { .. }) => true,
+        Option.Some(compiler.OwnershipOp.Copy { .. }) => true,
+        Option.Some(compiler.OwnershipOp.CopyReg { .. }) => true,
+        _ => false,
+    }
+    if !row_ok { return false }
+    match inst.op {
+        compiler.BirOp.Const { .. } | compiler.BirOp.Copy { .. } | compiler.BirOp.Unary { .. }
+        | compiler.BirOp.Binary { .. } | compiler.BirOp.Cast { .. } | compiler.BirOp.LoadPlace { .. }
+        | compiler.BirOp.CheckBounds { .. } | compiler.BirOp.BufLen { .. } | compiler.BirOp.SliceLen { .. }
+        | compiler.BirOp.StrConst { .. } | compiler.BirOp.StrLen { .. } | compiler.BirOp.StrByte { .. } => true,
+        compiler.BirOp.StrPush { place, .. } => place.projections.len() == 0 && place.root != root,
+        _ => false,
+    }
 }
 
 priv fn b2s_is_view_str_ty(ctx: B2sCtx, ty_idx: u64) -> bool {
@@ -749,7 +880,8 @@ priv fn b2s_slot_addr_reg(
     if aliased.len > 0 {
         return b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: aliased }, SsaFacts {})
     }
-    let slot = b2s_reg_slot(ctx, reg)?
+    let alias_slot = b2s_str_alias_slot(ctx, reg)
+    let slot = if alias_slot != std.u32.MAX { alias_slot } else { b2s_reg_slot(ctx, reg)? }
     b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.SlotAddr { slot: b2s_slot(slot) }, SsaFacts {})
 }
 
@@ -3314,6 +3446,7 @@ priv fn b2s_zero(mut insts: Vec<SsaInst>, mut next_val: u32, ptr: SsaVal, size: 
 priv fn b2s_own_reg(mut ctx: B2sCtx, reg: u32) -> bool {
     let i = reg.to_u64()
     ctx.counted && i < ctx.borrowed.len() && !ctx.borrowed[i] && !ctx.const_reg_syms.contains(reg)
+        && b2s_str_alias_slot(ctx, reg) == std.u32.MAX
         && compiler.owns_buf(ctx.m, ctx.reg_types[i], mut ctx.memo)
 }
 
@@ -3666,6 +3799,8 @@ priv fn b2s_lower_op(
             b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, val)?
         }
         compiler.BirOp.LoadPlace { dst, place } => {
+            // Reads go straight to the source slot, which keeps the only reference.
+            if b2s_str_alias_slot(ctx, dst) != std.u32.MAX { return }
             let pt = b2s_place_ty(ctx, place)?
             let ssa_ty = b2s_ty(ctx, pt)?
             let sz = ssa_ty_size(ssa_ty)
@@ -3984,6 +4119,9 @@ priv fn b2s_lower_op(
             bytes.push(0u8)
             data_out.push(SsaData { name: dname.clone(), bytes, align: 1, writable: false })
             let dst_ty = b2s_reg_ty(ctx, dst)?
+            if b2s_is_static_str_reg(ctx, dst) {
+                ctx.static_str_lits.insert(dst, B2sStaticStr { sym: dname.clone(), len: value.len() })
+            }
             let addr = b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.ConstSymAddr { sym: dname }, SsaFacts {})
             let dst_slot = b2s_reg_slot(ctx, dst)?
             if dst_ty is SsaTy.Agg { size, .. } && size >= 16 {
@@ -5263,16 +5401,16 @@ priv fn b2s_lower_op(
         }
         compiler.BirOp.StrLen { dst, src } => {
             let saddr = b2s_str_cell_addr(mut ctx, mut insts, mut next_val, src)?
-            let v = b2s_str_len_inline(mut insts, mut next_val, saddr)
+            let v = b2s_str_reg_len(ctx, mut insts, mut next_val, src, saddr)
             b2s_store_reg(ctx, mut insts, mut next_val, dst, v)?
         }
         compiler.BirOp.StrByte { dst, src, index, bounds } => {
             let dty = b2s_reg_ty(ctx, dst)?
             let saddr = b2s_str_cell_addr(mut ctx, mut insts, mut next_val, src)?
             let idx_v = b2s_load_reg(ctx, mut insts, mut next_val, index)?
-            let len_v = b2s_str_len_inline(mut insts, mut next_val, saddr)
+            let len_v = b2s_str_reg_len(ctx, mut insts, mut next_val, src, saddr)
             b2s_bounds_emit(mut insts, idx_v, len_v, site, b2s_proved(bounds))
-            let data = b2s_str_data_inline(mut insts, mut next_val, saddr)
+            let data = b2s_str_reg_data(ctx, mut insts, mut next_val, src, saddr)
             let byte_ptr = b2s_elem_addr(mut insts, mut next_val, data, idx_v, 1)
             let v = b2s_load_at(mut insts, mut next_val, dty, byte_ptr, 0)
             b2s_store_reg(ctx, mut insts, mut next_val, dst, v)?
@@ -5337,7 +5475,7 @@ priv fn b2s_lower_op(
                 let (data, len) = if ssa_ty_size(sty) <= 8 {
                     (source, b2s_const_int(mut insts, mut next_val, .U64, 1))
                 } else if b2s_is_str_ty(ctx, ctx.reg_types[src.to_u64()].to_u64()) {
-                    (b2s_str_data_inline(mut insts, mut next_val, source), b2s_str_len_inline(mut insts, mut next_val, source))
+                    (b2s_str_reg_data(ctx, mut insts, mut next_val, src, source), b2s_str_reg_len(ctx, mut insts, mut next_val, src, source))
                 } else {
                     (b2s_load_at(mut insts, mut next_val, .Ptr, source, 0), b2s_load_at(mut insts, mut next_val, .U64, source, 8))
                 }
@@ -6002,7 +6140,11 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         reg_slot_map: [],
         non_direct_reg_count: 0,
         static_str_regs,
+        static_str_lits: Map.new(),
+        str_alias_slots: [],
     }
+    let str_alias_slots = b2s_find_str_alias_slots(ctx, f_for_direct)?
+    ctx.str_alias_slots = str_alias_slots
     let analyzed_direct = b2s_analyze_direct_regs(mut ctx, f_for_direct)
     ctx.direct_regs = analyzed_direct
     ctx.direct_vals = Vec.filled(ctx.reg_types.len(), Option.None)
@@ -6024,7 +6166,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     }
     for r in 0..ctx.reg_types.len() {
         if ctx.direct_regs[r] { continue }
-        let reg_aliased = ctx.const_reg_syms.lookup(r.to_u32()) is Option.Some(_)
+        let reg_aliased = ctx.const_reg_syms.contains(r.to_u32()) || b2s_str_alias_slot(ctx, r.to_u32()) != std.u32.MAX
         let ty = if reg_aliased { SsaTy.Agg { size: 0, align: 1 } } else { b2s_ty(ctx, ctx.reg_types[r])? }
         let id = ctx.reg_slot_map[r]
         slots.push(SsaSlot { id: b2s_slot(id), ty, size: ssa_ty_size(ty), align: b2s_align(ty), no_alias: false })

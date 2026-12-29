@@ -35,38 +35,113 @@ priv fn opt_shr_s(a: u64, r: u64) -> u64 {
     }
 }
 
-/// Folds one binary op on two known constants, or `None` when the op is not foldable here.
-priv fn opt_fold_bin(op: SsaBinOp, a: u64, b: u64) -> Option<u64> {
-    match op {
-        SsaBinOp.Add => Option.Some(opt_wadd(a, b))
-        SsaBinOp.Sub => Option.Some(opt_wsub(a, b))
-        SsaBinOp.Mul => Option.Some(opt_wmul(a, b))
-        SsaBinOp.And => Option.Some(a & b)
-        SsaBinOp.Or => Option.Some(a | b)
-        SsaBinOp.Xor => Option.Some(a ^ b)
-        SsaBinOp.Shl => if b < 64 { Option.Some(opt_wshl(a, b)) } else { Option.None }
-        SsaBinOp.ShrU => if b < 64 { Option.Some(a >> b) } else { Option.None }
-        SsaBinOp.ShrS => if b < 64 { Option.Some(opt_shr_s(a, b)) } else { Option.None }
-        SsaBinOp.Eq => Option.Some(if a == b { 1 } else { 0 })
-        SsaBinOp.Ne => Option.Some(if a != b { 1 } else { 0 })
-        SsaBinOp.LtU => Option.Some(if a < b { 1 } else { 0 })
-        SsaBinOp.LeU => Option.Some(if a <= b { 1 } else { 0 })
-        SsaBinOp.GtU => Option.Some(if a > b { 1 } else { 0 })
-        SsaBinOp.GeU => Option.Some(if a >= b { 1 } else { 0 })
-        SsaBinOp.LtS => Option.Some(if opt_slt(a, b) { 1 } else { 0 })
-        SsaBinOp.LeS => Option.Some(if opt_slt(b, a) { 0 } else { 1 })
-        SsaBinOp.GtS => Option.Some(if opt_slt(b, a) { 1 } else { 0 })
-        SsaBinOp.GeS => Option.Some(if opt_slt(a, b) { 0 } else { 1 })
-        _ => Option.None
-    }
-}
-
 /// Canonical 64-bit register image of `v` in an integer type of `bits` bits.
 priv fn opt_int_canon(v: u64, bits: u64, signed: bool) -> u64 {
     if bits >= 64 { return v }
     let m = (1u64 << bits) - 1
     let low = v & m
     if signed && low > (m >> 1) { low | (std.u64.MAX ^ m) } else { low }
+}
+
+/// Whether `ty` is an integer-like scalar whose ops fold bit-accurately.
+priv fn opt_fold_is_int(ty: SsaTy) -> bool {
+    ssa_ty_is_int(ty) || ty == SsaTy.Bool || ty == SsaTy.Ptr
+}
+
+/// Bit width used to mask and sign-extend constants of an integer-like type.
+priv fn opt_fold_bits(ty: SsaTy) -> u64 {
+    match ty {
+        SsaTy.Bool => 1
+        SsaTy.Ptr => 64
+        _ => optp_bits(ty)
+    }
+}
+
+priv fn opt_fold_is_cmp(op: SsaBinOp) -> bool {
+    match op {
+        SsaBinOp.Eq | SsaBinOp.Ne
+        | SsaBinOp.LtU | SsaBinOp.LeU | SsaBinOp.GtU | SsaBinOp.GeU
+        | SsaBinOp.LtS | SsaBinOp.LeS | SsaBinOp.GtS | SsaBinOp.GeS => true
+        _ => false
+    }
+}
+
+/// Signed division on canonical 64-bit sign-extended images (caller excludes `0` and overflow).
+priv fn opt_sdiv(a: u64, b: u64) -> u64 {
+    let neg = ((a ^ b) >> 63) != 0
+    let ua = if (a >> 63) != 0 { opt_wneg(a) } else { a }
+    let ub = if (b >> 63) != 0 { opt_wneg(b) } else { b }
+    let q = ua / ub
+    if neg { opt_wneg(q) } else { q }
+}
+
+/// Signed remainder on canonical 64-bit sign-extended images (caller excludes `0`).
+priv fn opt_srem(a: u64, b: u64) -> u64 {
+    let neg = (a >> 63) != 0
+    let ua = if neg { opt_wneg(a) } else { a }
+    let ub = if (b >> 63) != 0 { opt_wneg(b) } else { b }
+    let r = ua % ub
+    if neg { opt_wneg(r) } else { r }
+}
+
+/// Folds one binary op on two known constants at `bits` width, or `None` when not
+/// foldable here (non-integer op, divide by zero, or signed division overflow).
+priv fn opt_fold_bin(op: SsaBinOp, a: u64, b: u64, bits: u64, signed: bool) -> Option<u64> {
+    let ua = opt_int_canon(a, bits, false)
+    let ub = opt_int_canon(b, bits, false)
+    let sa = opt_int_canon(a, bits, signed)
+    let sb = opt_int_canon(b, bits, signed)
+    match op {
+        SsaBinOp.Add => Option.Some(opt_int_canon(opt_wadd(sa, sb), bits, signed))
+        SsaBinOp.Sub => Option.Some(opt_int_canon(opt_wsub(sa, sb), bits, signed))
+        SsaBinOp.Mul => Option.Some(opt_int_canon(opt_wmul(sa, sb), bits, signed))
+        SsaBinOp.DivU => if ub != 0 { Option.Some(opt_int_canon(ua / ub, bits, signed)) } else { Option.None }
+        SsaBinOp.RemU => if ub != 0 { Option.Some(opt_int_canon(ua % ub, bits, signed)) } else { Option.None }
+        SsaBinOp.DivS => {
+            let min_a = opt_int_canon(1u64 << (bits - 1), bits, true)
+            if sb == 0 || (sb == std.u64.MAX && sa == min_a) {
+                Option.None
+            } else {
+                Option.Some(opt_int_canon(opt_sdiv(sa, sb), bits, signed))
+            }
+        }
+        SsaBinOp.RemS => {
+            let min_a = opt_int_canon(1u64 << (bits - 1), bits, true)
+            if sb == 0 {
+                Option.None
+            } else if sb == std.u64.MAX && sa == min_a {
+                Option.Some(opt_int_canon(0, bits, signed))
+            } else {
+                Option.Some(opt_int_canon(opt_srem(sa, sb), bits, signed))
+            }
+        }
+        SsaBinOp.And => Option.Some(opt_int_canon(sa & sb, bits, signed))
+        SsaBinOp.Or => Option.Some(opt_int_canon(sa | sb, bits, signed))
+        SsaBinOp.Xor => Option.Some(opt_int_canon(sa ^ sb, bits, signed))
+        SsaBinOp.Shl => {
+            let r = ub & (bits - 1)
+            Option.Some(opt_int_canon(opt_wshl(sa, r), bits, signed))
+        }
+        SsaBinOp.ShrU => {
+            let r = ub & (bits - 1)
+            Option.Some(opt_int_canon(ua >> r, bits, signed))
+        }
+        SsaBinOp.ShrS => {
+            let r = ub & (bits - 1)
+            Option.Some(opt_int_canon(opt_shr_s(sa, r), bits, signed))
+        }
+        SsaBinOp.Eq => Option.Some(if ua == ub { 1 } else { 0 })
+        SsaBinOp.Ne => Option.Some(if ua != ub { 1 } else { 0 })
+        SsaBinOp.LtU => Option.Some(if ua < ub { 1 } else { 0 })
+        SsaBinOp.LeU => Option.Some(if ua <= ub { 1 } else { 0 })
+        SsaBinOp.GtU => Option.Some(if ua > ub { 1 } else { 0 })
+        SsaBinOp.GeU => Option.Some(if ua >= ub { 1 } else { 0 })
+        SsaBinOp.LtS => Option.Some(if opt_slt(sa, sb) { 1 } else { 0 })
+        SsaBinOp.LeS => Option.Some(if opt_slt(sb, sa) { 0 } else { 1 })
+        SsaBinOp.GtS => Option.Some(if opt_slt(sb, sa) { 1 } else { 0 })
+        SsaBinOp.GeS => Option.Some(if opt_slt(sa, sb) { 0 } else { 1 })
+        _ => Option.None
+    }
 }
 
 /// Folds one unary op on a known constant, or `None` when the op is not foldable here.
@@ -139,11 +214,20 @@ priv fn opt_fold_bool_select(
     }
 }
 
+priv fn opt_not_src_of(not_of: Vec<Option<SsaVal>>, v: SsaVal) -> Option<SsaVal> {
+    if v.id.to_u64() < not_of.len() {
+        not_of[v.id.to_u64()]
+    } else {
+        Option.None
+    }
+}
+
 /// One constant-folding sweep over every block; reports whether anything folded.
 priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
     let size = opt_table_size(f)
     let consts: Vec<Option<u64>> = Vec.filled(size, Option.None)
     let val_tys: Vec<SsaTy> = Vec.filled(size, SsaTy.Unit)
+    let not_of: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
     let const_count: u64 = 0
     for p in f.params { val_tys[p.val.id.to_u64()] = p.ty }
     for b in f.blocks {
@@ -160,6 +244,19 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
             }
         }
     }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if inst.op is SsaOp.Un { op, src } {
+                    if op == SsaUnOp.Not && opt_is_bool(val_tys, dst) && opt_is_bool(val_tys, src) {
+                        if dst.id.to_u64() < not_of.len() {
+                            not_of[dst.id.to_u64()] = Option.Some(src)
+                        }
+                    }
+                }
+            }
+        }
+    }
     let folded = false
     let bi: u64 = 0
     while bi < f.blocks.len() {
@@ -170,23 +267,33 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
             match f.blocks[bi].insts[ii].op {
                 SsaOp.Bin { op, lhs, rhs } => {
                     if const_count > 0 {
-                        let lv = opt_const_of(consts, lhs)
-                        let rv = opt_const_of(consts, rhs)
-                        if lv is Option.Some(a) {
-                            if rv is Option.Some(b) {
-                                if opt_fold_bin(op, a, b) is Option.Some(v) {
-                                    replacement = Option.Some(SsaOp.ConstInt { val: v })
+                        if opt_const_of(consts, lhs) is Option.Some(a) {
+                            if opt_const_of(consts, rhs) is Option.Some(b) {
+                                // Comparisons yield Bool, so their operand width comes from lhs.
+                                let op_ty = if opt_fold_is_cmp(op) {
+                                    if lhs.id.to_u64() < val_tys.len() { val_tys[lhs.id.to_u64()] } else { SsaTy.Unit }
+                                } else {
+                                    dst_ty
+                                }
+                                if opt_fold_is_int(op_ty) {
+                                    let bits = opt_fold_bits(op_ty)
+                                    let signed = !optp_ty_is_unsigned(op_ty)
+                                    if opt_fold_bin(op, a, b, bits, signed) is Option.Some(v) {
+                                        replacement = Option.Some(SsaOp.ConstInt { val: v })
+                                    }
                                 }
                             }
                         }
                     }
                 }
                 SsaOp.Un { op, src } => {
-                    if const_count > 0 && opt_const_of(consts, src) is Option.Some(a) {
-                        if (op == SsaUnOp.Neg || op == SsaUnOp.BitNot) && ssa_ty_is_int(dst_ty) {
+                    if op == SsaUnOp.Not && dst_ty == SsaTy.Bool && opt_not_src_of(not_of, src) is Option.Some(orig) {
+                        replacement = Option.Some(SsaOp.Copy { src: orig })
+                    } else if const_count > 0 && opt_const_of(consts, src) is Option.Some(a) {
+                        if (op == SsaUnOp.Neg || op == SsaUnOp.BitNot) && opt_fold_is_int(dst_ty) {
                             if opt_fold_un(op, a) is Option.Some(v) {
                                 replacement = Option.Some(SsaOp.ConstInt {
-                                    val: opt_int_canon(v, optp_bits(dst_ty), !optp_ty_is_unsigned(dst_ty))
+                                    val: opt_int_canon(v, opt_fold_bits(dst_ty), !optp_ty_is_unsigned(dst_ty))
                                 })
                             }
                         } else if opt_fold_un(op, a) is Option.Some(v) {
@@ -229,6 +336,8 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
                 SsaOp.Select { cond, then_v, else_v } => {
                     if then_v.id == else_v.id {
                         replacement = Option.Some(SsaOp.Copy { src: then_v })
+                    } else if opt_not_src_of(not_of, cond) is Option.Some(orig) {
+                        replacement = Option.Some(SsaOp.Select { cond: orig, then_v: else_v, else_v: then_v })
                     } else if const_count > 0 && opt_const_of(consts, cond) is Option.Some(c) {
                         if c != 0 {
                             replacement = Option.Some(SsaOp.Copy { src: then_v })
@@ -252,9 +361,18 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
         }
         let new_term: Option<SsaTerm> = Option.None
         match f.blocks[bi].term {
-            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, .. } => {
+            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
                 if then_bb == else_bb && then_args == else_args {
                     new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })
+                } else if opt_not_src_of(not_of, cond) is Option.Some(orig) {
+                    new_term = Option.Some(SsaTerm.Branch {
+                        cond: orig,
+                        then_bb: else_bb,
+                        then_args: else_args.clone(),
+                        else_bb: then_bb,
+                        else_args: then_args.clone(),
+                        cold_else: false
+                    })
                 } else if const_count > 0 && opt_const_of(consts, cond) is Option.Some(c) {
                     if c != 0 {
                         new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })

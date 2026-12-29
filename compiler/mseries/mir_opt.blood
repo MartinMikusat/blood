@@ -231,6 +231,19 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
                     mir_opt_u(mut uses, base)
                     mir_opt_u(mut uses, idx)
                 }
+                .AtomicLoad { dst, addr, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, addr)
+                }
+                .AtomicStore { addr, val, .. } => {
+                    mir_opt_u(mut uses, addr)
+                    mir_opt_u(mut uses, val)
+                }
+                .AtomicAdd { dst, addr, delta, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, addr)
+                    mir_opt_u(mut uses, delta)
+                }
                 MInst.Load { dst, base, .. } => {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, base)
@@ -325,6 +338,13 @@ priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
         }),
         .VStoreIdx { src, base, idx, scaled } => .Some(MInst.VStoreIdx {
             src, base: copy_use(m, base), idx: copy_use(m, idx), scaled,
+        }),
+        .AtomicLoad { width, dst, addr } => .Some(MInst.AtomicLoad { width, dst, addr: copy_use(m, addr) }),
+        .AtomicStore { width, addr, val } => .Some(MInst.AtomicStore {
+            width, addr: copy_use(m, addr), val: copy_use(m, val),
+        }),
+        .AtomicAdd { width, dst, addr, delta } => .Some(MInst.AtomicAdd {
+            width, dst, addr: copy_use(m, addr), delta: copy_use(m, delta),
         }),
         MInst.Load { width, dst, base, offset } => .Some(MInst.Load {
             width: width, dst: dst, base: copy_use(m, base), offset: offset,
@@ -441,6 +461,7 @@ priv fn drop_use(mut uses: Vec<u64>, r: MReg) {
 // the definitions that fed it. Anything not listed here is kept.
 priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
     match inst {
+        .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicFence => false,
         MInst.MovImm { dst, .. } => is_dead_reg(dst, uses),
         MInst.CSet { dst, .. } => is_dead_reg(dst, uses),
         MInst.LoadSlot { dst, .. } => is_dead_reg(dst, uses),
@@ -930,6 +951,7 @@ priv fn fold_redundant_extends(mut f: MirFunc, mut stats: MirOptStats) {
                         mir_opt_set_bits(mut sext, dst, 0u8)
                     }
                 }
+                .AtomicLoad { width, dst, .. } | .AtomicAdd { width, dst, .. } |
                 .Load { width, dst, .. } | .LoadIdx { width, dst, .. } | .LoadSlot { width, dst, .. } => {
                     let z: u8 = match width {
                         MWidth.B1 => 8u8,
@@ -1007,6 +1029,94 @@ priv fn fold_constant_uses(mut block: MBlock, has_imm: Vec<bool>, immv: Vec<u64>
     }
 }
 
+// For non-powers of two, 2^k < d < 2^(k+1). Round 2^(64+k)/d up
+// when the error is below 2^k. Otherwise take one more bit of precision
+// and represent the leading bit of the 65-bit multiplier with the add flag.
+priv fn magic_u64(d: u64) -> (u64, u32, bool) {
+    let k = 63u64 - d.leading_zeros()
+    let scale = 1u64 << k
+    let (q, r) = std.u64.div_rem_wide(std.u64.Wide { hi: scale, lo: 0 }, d) catch {
+        std.DivByZero {} | std.Overflow {} => {
+            assert false
+            return (0u64, 0u32, false)
+        }
+    }
+    if d - r < scale { return (q + 1, k.to_u32(), false) }
+    // Remove the leading bit before doubling. Compare without forming 2*r.
+    let low = (q - (1u64 << 63)) << 1
+    let carry = if r >= d - r { 1u64 } else { 0u64 }
+    (low + carry + 1, k.to_u32() + 1, true)
+}
+
+priv fn division_temp(mut next: u32) -> MReg {
+    let id = next
+    next += 1
+    MReg.Virt { id }
+}
+
+priv fn expand_division(mut out: Vec<MInst>, mut next: u32, dst: MReg, lhs: MReg, d: u64) {
+    let (magic, shift, add) = magic_u64(d)
+    let multiplier = division_temp(mut next)
+    out.push(MInst.MovImm { dst: multiplier, imm: magic })
+    let high = if shift == 0 { dst } else { division_temp(mut next) }
+    out.push(MInst.AluRR { op: .UMulH, dst: high, lhs, rhs: multiplier })
+    let quotient = high
+    let remaining = shift.to_u64()
+    if add {
+        // Average without overflowing the 64-bit sum.
+        let diff = division_temp(mut next)
+        let half = division_temp(mut next)
+        out.push(MInst.AluRR { op: .Sub, dst: diff, lhs, rhs: high })
+        out.push(MInst.AluRI { op: .Lsr, dst: half, lhs: diff, imm: 1 })
+        remaining -= 1
+        quotient = if remaining == 0 { dst } else { division_temp(mut next) }
+        out.push(MInst.AluRR { op: .Add, dst: quotient, lhs: high, rhs: half })
+    }
+    if remaining != 0 {
+        out.push(MInst.AluRI { op: .Lsr, dst, lhs: quotient, imm: remaining })
+    }
+}
+
+priv fn lower_constant_divisions(mut f: MirFunc, has_imm: Vec<bool>, immv: Vec<u64>, mut uses: Vec<u64>) {
+    let next = f.next_vreg
+    for b in 0..f.blocks.len() {
+        let out: Vec<MInst> = []
+        let start = 0u64
+        let n = f.blocks[b].insts.len()
+        for i in 0..n {
+            let MInst.AluRR { op: .UDiv, dst, lhs, rhs: .Virt { id } } = f.blocks[b].insts[i] else { continue }
+            let k = id.to_u64()
+            if k >= has_imm.len() || !has_imm[k] { continue }
+            let d = immv[k]
+            if d < 3 || (d & (d - 1)) == 0 { continue }
+            for j in start..i { out.push(std.mem.replace(mut f.blocks[b].insts[j], MInst.Nop)) }
+            expand_division(mut out, mut next, dst, lhs, d)
+            uses[k] -= 1
+            start = i + 1
+        }
+        if start == 0 { continue }
+        for j in start..n { out.push(std.mem.replace(mut f.blocks[b].insts[j], MInst.Nop)) }
+        f.blocks[b].insts = move out
+    }
+    if next == f.next_vreg { return }
+    f.next_vreg = next
+    // A fused remainder still consumes the original divisor in MSUB.
+    for b in 0..f.blocks.len() {
+        let insts = std.mem.take(mut f.blocks[b].insts)
+        let kept = 0u64
+        for i in 0..insts.len() {
+            if insts[i] is .MovImm { dst: .Virt { id }, .. } {
+                let k = id.to_u64()
+                if k < has_imm.len() && has_imm[k] && uses[k] == 0 { continue }
+            }
+            if kept != i { insts.swap(kept, i) }
+            kept += 1
+        }
+        insts.truncate(kept)
+        f.blocks[b].insts = move insts
+    }
+}
+
 /// Fold single-definition constants across blocks, propagate single-definition
 /// copies, remove dead pure instructions, and branch directly on comparison
 /// flags when the boolean has no other use.
@@ -1019,9 +1129,11 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     let has_imm = Vec.filled(nv, false)
     let writes = Vec.filled(nv, 0u64)
     let uses = Vec.filled(nv, 0u64)
+    let has_division = false
     count_gprs(f, mut writes, mut uses)
     for b in 0..nb {
         for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i] is .AluRR { op: .UDiv, .. } { has_division = true }
             if f.blocks[b].insts[i] is MInst.MovImm { dst: MReg.Virt { id }, imm } {
                 let k = id.to_u64()
                 if k < nv && writes[k] == 1 {
@@ -1156,6 +1268,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
         fuse_adjacent(mut f.blocks[b].insts, live_writes, live_uses, branch, mut stats)
         fuse_cset(mut f.blocks[b], live_uses)
     }
+    if has_division { lower_constant_divisions(mut f, has_imm, immv, mut live_uses) }
 }
 
 // Resolve every destination against the same graph so the hop limit is
@@ -1236,6 +1349,7 @@ priv fn fold_redundant_extends_allocated(mut insts: Vec<MInst>, mut stats: MirOp
                     mir_opt_pset_bits(mut sext, dst, 0u8)
                 }
             }
+            .AtomicLoad { width, dst, .. } | .AtomicAdd { width, dst, .. } |
             .Load { width, dst, .. } | .LoadIdx { width, dst, .. } | .LoadSlot { width, dst, .. } => {
                 let z: u8 = match width {
                     MWidth.B1 => 8u8,
@@ -1322,6 +1436,7 @@ priv fn narrow_zext_op(width: MWidth) -> MUnaryOp {
 
 priv fn store_scan_stop(inst: MInst) -> bool {
     match inst {
+        .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicFence |
         MInst.LoadSlot { .. } | MInst.StoreSlot { .. } | MInst.AddrSlot { .. } |
         MInst.AddrSym { .. } | MInst.Load { .. } | MInst.Store { .. } |
         MInst.FLoad { .. } | MInst.FStore { .. } | MInst.VLoad { .. } |
@@ -1375,6 +1490,9 @@ priv fn mir_opt_reads_phys(inst: MInst, id: u32) -> bool {
         MInst.StoreIdx { src, base, idx, .. } => {
             mir_opt_reg_is(src, id) || mir_opt_reg_is(base, id) || mir_opt_reg_is(idx, id)
         }
+        .AtomicLoad { addr, .. } => mir_opt_reg_is(addr, id),
+        .AtomicStore { addr, val, .. } => mir_opt_reg_is(addr, id) || mir_opt_reg_is(val, id),
+        .AtomicAdd { addr, delta, .. } => mir_opt_reg_is(addr, id) || mir_opt_reg_is(delta, id),
         MInst.Load { base, .. } => mir_opt_reg_is(base, id),
         MInst.Store { src, base, .. } => mir_opt_reg_is(src, id) || mir_opt_reg_is(base, id),
         MInst.StoreSlot { src, .. } => mir_opt_reg_is(src, id),
@@ -1403,6 +1521,7 @@ priv fn mir_opt_writes_dst(inst: MInst, reg: MReg) -> bool {
         MInst.AluShift { dst, .. } |
         MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
         MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
+        .AtomicLoad { dst, .. } | .AtomicAdd { dst, .. } |
         MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } |
         MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } | MInst.FMovToGpr { dst, .. } |
         MInst.FCvtToInt { dst, .. } | MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => {
@@ -1525,6 +1644,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
                     }
                 }
             }
+            .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicFence |
             MInst.Store { .. } | MInst.FStore { .. } | MInst.VStore { .. } |
             MInst.StoreIdx { .. } | MInst.FStoreIdx { .. } | MInst.VStoreIdx { .. } |
             MInst.VStoreSlot { .. } | MInst.CallDirect { .. } | MInst.CallIndirect { .. } |

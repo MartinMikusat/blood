@@ -1372,3 +1372,124 @@ test "mseries local CSE forwards slot store to slot load" {
     assert f.blocks[0].insts[1].op is .Copy { src } && src.id == 0
     verify_ssa_func(f, true)?
 }
+
+/// One slot (id 0) loaded in header and body; optional heap store, in-loop
+/// slot store, and entry `SlotAddr` of that slot.
+priv fn optp_t_slot_licm(heap_store: bool, slot_store: bool, addr_taken: bool) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let ptr = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let limit = SsaVal { id: 3 }
+    let init = SsaVal { id: 4 }
+    let i_v = SsaVal { id: 5 }
+    let head_load = SsaVal { id: 6 }
+    let cond = SsaVal { id: 7 }
+    let body_load = SsaVal { id: 8 }
+    let next_i = SsaVal { id: 9 }
+    let entry_insts: Vec<SsaInst> = [
+        optp_t_inst(1, .U64, .ConstInt { val: 0 }),
+        optp_t_inst(2, .U64, .ConstInt { val: 1 }),
+        optp_t_inst(3, .U64, .ConstInt { val: 10 }),
+        optp_t_inst(4, .U64, .ConstInt { val: 42 }),
+        optp_t_void(.Unit, .SlotStore { slot: slot, offset: 0, val: init })
+    ]
+    if addr_taken { entry_insts.push(optp_t_inst(11, .Ptr, .SlotAddr { slot: slot })) }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: entry_insts,
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: i_v, ty: .U64 }],
+        insts: [
+            optp_t_inst(6, .U64, .SlotLoad { slot: slot, offset: 0 }),
+            optp_t_inst(7, .Bool, .Bin { op: .LtU, lhs: i_v, rhs: limit })
+        ],
+        term: .Branch {
+            cond: cond,
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let body_insts: Vec<SsaInst> = [
+        optp_t_inst(8, .U64, .SlotLoad { slot: slot, offset: 0 }),
+        optp_t_inst(9, .U64, .Bin { op: .Add, lhs: i_v, rhs: one })
+    ]
+    if slot_store { body_insts.push(optp_t_void(.Unit, .SlotStore { slot: slot, offset: 0, val: next_i })) }
+    if heap_store { body_insts.push(optp_t_void(.Unit, .Store { ptr: ptr, offset: 0, val: body_load })) }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: body_insts,
+        term: .Jump { target: SsaBlockId { id: 1 }, args: [next_i] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [],
+        term: .Return { val: .Some(head_load) }
+    }
+    SsaFunc {
+        name: "slot_licm",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [SsaBlockParam { val: ptr, ty: .Ptr }],
+        ret_ty: SsaTy.U64,
+        slots: [optp_t_slot(0, .U64)],
+        blocks: [entry, header, body, exit],
+        next_val: 12
+    }
+}
+
+priv fn optp_t_count_block_slot_loads(f: SsaFunc, bi: u64) -> u64 {
+    let n: u64 = 0
+    for inst in f.blocks[bi].insts {
+        if inst.op is .SlotLoad { .. } { n += 1 }
+    }
+    n
+}
+
+test "mseries private slot load hoists across a heap store in the loop" {
+    let f = optp_t_slot_licm(true, false, false)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t_count_block_slot_loads(f, 0) == 1
+    assert f.blocks[1].insts[0].op is .Copy { .. }
+    assert f.blocks[2].insts[0].op is .Copy { .. }
+    assert f.blocks[0].insts[f.blocks[0].insts.len() - 1].op is .SlotLoad { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries slot load stays in loop when the loop stores the slot" {
+    let f = optp_t_slot_licm(false, true, false)
+    let stats = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+    assert optp_t_count_block_slot_loads(f, 0) == 0
+    assert f.blocks[1].insts[0].op is .SlotLoad { .. }
+    assert f.blocks[2].insts[0].op is .SlotLoad { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries address-taken slot load hoists only in a barrier-free loop" {
+    let clean = optp_t_slot_licm(false, false, true)
+    let stats1 = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut clean, mut stats1)
+    assert optp_t_count_block_slot_loads(clean, 0) == 1
+    assert clean.blocks[1].insts[0].op is .Copy { .. }
+    assert clean.blocks[2].insts[0].op is .Copy { .. }
+    verify_ssa_func(clean, true)?
+    let dirty = optp_t_slot_licm(true, false, true)
+    let stats2 = SsaOptStats {}
+    let _ = ssa_prove_bounds_and_ranges(mut dirty, mut stats2)
+    assert optp_t_count_block_slot_loads(dirty, 0) == 0
+    assert dirty.blocks[1].insts[0].op is .SlotLoad { .. }
+    assert dirty.blocks[2].insts[0].op is .SlotLoad { .. }
+    verify_ssa_func(dirty, true)?
+}

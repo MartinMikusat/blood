@@ -44,6 +44,7 @@ pub enum MAluOp {
     Add
     Sub
     Mul
+    UMulH
     UDiv
     SDiv
     And
@@ -66,7 +67,7 @@ pub enum MShift {
 priv fn supports_shifted_rhs(op: MAluOp) -> bool {
     match op {
         .Add | .Sub | .And | .Or | .Xor => true
-        .Mul | .UDiv | .SDiv | .Lsl | .Lsr | .Asr | .Ror => false
+        .Mul | .UMulH | .UDiv | .SDiv | .Lsl | .Lsr | .Asr | .Ror => false
     }
 }
 
@@ -202,6 +203,10 @@ pub enum MInst {
     CSel { dst: MReg, cond: MCond, lhs: MReg, rhs: MReg }
     LoadIdx { width: MWidth, dst: MReg, base: MReg, idx: MReg, scaled: bool }
     StoreIdx { width: MWidth, src: MReg, base: MReg, idx: MReg, scaled: bool }
+    AtomicLoad { width: MWidth, dst: MReg, addr: MReg }
+    AtomicStore { width: MWidth, addr: MReg, val: MReg }
+    AtomicAdd { width: MWidth, dst: MReg, addr: MReg, delta: MReg }
+    AtomicFence
     Load { width: MWidth, dst: MReg, base: MReg, offset: i64 }
     Store { width: MWidth, src: MReg, base: MReg, offset: i64 }
     LoadSlot { width: MWidth, dst: MReg, slot: u32, offset: i64 }
@@ -646,6 +651,20 @@ priv fn find_livein_phys(f: MirFunc) -> Vec<bool> {
                     mark_phys_livein(base, written, mut livein)
                     mark_phys_livein(idx, written, mut livein)
                 }
+                .AtomicLoad { dst, addr, .. } => {
+                    mark_phys_livein(addr, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                .AtomicStore { addr, val, .. } => {
+                    mark_phys_livein(addr, written, mut livein)
+                    mark_phys_livein(val, written, mut livein)
+                }
+                .AtomicAdd { dst, addr, delta, .. } => {
+                    mark_phys_livein(addr, written, mut livein)
+                    mark_phys_livein(delta, written, mut livein)
+                    mark_phys_written(dst, mut written)
+                }
+                .AtomicFence => ()
                 MInst.Load { dst, base, .. } => {
                     mark_phys_livein(base, written, mut livein)
                     mark_phys_written(dst, mut written)
@@ -771,6 +790,13 @@ priv fn step_origin_inst(
             if write_reg_origin(dst, merged, mut vorig, mut porig, mut escaped) { changed = true }
             clear_phys_ret_flag(dst, mut p_from_mem)
         }
+        .AtomicAdd { dst, delta, .. } => {
+            origin_escape_all(read_reg_origin(delta, vorig, porig), mut escaped)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+        }
+        .AtomicStore { val, .. } => origin_escape_all(read_reg_origin(val, vorig, porig), mut escaped)
+        .AtomicLoad { dst, .. } |
         MInst.MovImm { dst, .. } | MInst.CSet { dst, .. } | MInst.Load { dst, .. } |
         MInst.LoadIdx { dst, .. } |
         MInst.LoadSlot { dst, .. } | MInst.AddrSym { dst, .. } | MInst.FMovToGpr { dst, .. } |
@@ -873,6 +899,7 @@ priv fn find_single_def_consts(f: MirFunc) -> (Vec<bool>, Vec<u64>) {
                 MInst.AluShift { dst, .. } |
                 MInst.MSub { dst, .. } | MInst.Unary { dst, .. } | MInst.CSet { dst, .. } |
                 MInst.LoadIdx { dst, .. } |
+                .AtomicLoad { dst, .. } | .AtomicAdd { dst, .. } |
                 MInst.CSel { dst, .. } | MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } |
                 MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } |
                 MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } => {
@@ -1064,6 +1091,22 @@ priv fn finalize_origin_inst(
                 }
             }
         }
+        .AtomicFence => ()
+        .AtomicAdd { dst, addr, delta, .. } => {
+            let ob = read_reg_origin(addr, vorig, porig)
+            let od = read_reg_origin(delta, vorig, porig)
+            origin_touch_all(ob, mut lives, pos)
+            origin_touch_all(od, mut lives, pos)
+            origin_escape_all(od, mut escaped)
+            origin_emit_events(ob, mut evs, mut has_event, pos, false)
+            note_spill_op_gpr(addr, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(delta, has_gm, gm, mut lives, pos)
+            note_spill_op_gpr(dst, has_gm, gm, mut lives, pos)
+            clear_phys_origin(dst, mut porig)
+            clear_phys_ret_flag(dst, mut p_from_mem)
+            clear_phys_const(dst, mut p_has_c)
+        }
+        .AtomicLoad { dst, addr: base, .. } |
         .Load { dst, base, .. } | .LoadIdx { dst, base, .. } => {
             let ob = read_reg_origin(base, vorig, porig)
             origin_touch_all(ob, mut lives, pos)
@@ -1074,6 +1117,7 @@ priv fn finalize_origin_inst(
             clear_phys_ret_flag(dst, mut p_from_mem)
             clear_phys_const(dst, mut p_has_c)
         }
+        .AtomicStore { val: src, addr: base, .. } |
         .StoreIdx { src, base, .. } => {
             let os = read_reg_origin(src, vorig, porig)
             let ob = read_reg_origin(base, vorig, porig)
@@ -2061,6 +2105,20 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     gpr_use(mut s, idx, at)
                     vec_use(mut s, src, at)
                 }
+                .AtomicLoad { dst, addr, .. } => {
+                    gpr_use(mut s, addr, at)
+                    gpr_def(mut s, dst, at)
+                }
+                .AtomicStore { addr, val, .. } => {
+                    gpr_use(mut s, addr, at)
+                    gpr_use(mut s, val, at)
+                }
+                .AtomicAdd { dst, addr, delta, .. } => {
+                    gpr_use(mut s, addr, at)
+                    gpr_use(mut s, delta, at)
+                    gpr_def(mut s, dst, at)
+                }
+                .AtomicFence => ()
                 MInst.Load { dst, base, .. } => {
                     gpr_def(mut s, dst, at)
                     gpr_use(mut s, base, at)
@@ -2927,6 +2985,23 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                     out.push(MInst.StoreIdx { width, src: gpr_of(gm, src, scratch), base: addr, idx: off, scaled })
                 }
             }
+            .AtomicLoad { width, dst, addr } => {
+                gpr_load(gm, addr, 0, mut out)
+                out.push(MInst.AtomicLoad { width, dst: gpr_of(gm, dst, 0), addr: gpr_of(gm, addr, 0) })
+                gpr_store(gm, dst, mut out)
+            }
+            .AtomicStore { width, addr, val } => {
+                gpr_load(gm, addr, 0, mut out)
+                gpr_load(gm, val, 1, mut out)
+                out.push(MInst.AtomicStore { width, addr: gpr_of(gm, addr, 0), val: gpr_of(gm, val, 1) })
+            }
+            .AtomicAdd { width, dst, addr, delta } => {
+                gpr_load(gm, addr, 0, mut out)
+                gpr_load(gm, delta, 1, mut out)
+                out.push(MInst.AtomicAdd { width, dst: gpr_of(gm, dst, 0), addr: gpr_of(gm, addr, 0), delta: gpr_of(gm, delta, 1) })
+                gpr_store(gm, dst, mut out)
+            }
+            .AtomicFence => out.push(MInst.AtomicFence)
             MInst.Load { width, dst, base, offset } => {
                 gpr_load(gm, base, 0, mut out)
                 out.push(MInst.Load { width: width, dst: gpr_of(gm, dst, 0), base: gpr_of(gm, base, 0), offset: offset })
@@ -3349,6 +3424,20 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_indexed_address(f, base, idx, post_ra)?
                     check_vec_fpr(f, reg, post_ra)?
                 }
+                .AtomicLoad { dst, addr, .. } => {
+                    check_gpr_destination_or_base(f, addr, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
+                }
+                .AtomicStore { addr, val, .. } => {
+                    check_gpr_destination_or_base(f, addr, post_ra)?
+                    check_gpr(f, val, post_ra)?
+                }
+                .AtomicAdd { dst, addr, delta, .. } => {
+                    check_gpr_destination_or_base(f, addr, post_ra)?
+                    check_gpr(f, delta, post_ra)?
+                    check_gpr(f, dst, post_ra)?
+                }
+                .AtomicFence => ()
                 MInst.Load { dst, base, .. } => {
                     check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr_destination_or_base(f, base, post_ra)?
