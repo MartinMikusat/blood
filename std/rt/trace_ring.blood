@@ -234,6 +234,7 @@ priv shareable extern service TraceSys {
     fn open_path(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
     fn rename_path(src: u64, dst: u64) -> i32 = "rename"
     fn link_path(src: u64, dst: u64) -> i32 = "link"
+    fn flock_fd(fd: i32, op: i32) -> i32 = "flock"
     fn unlink_path(path: u64) -> i32 = "unlink"
     fn close(fd: i32) -> i32 = "close"
     fn read_fd(fd: i32, ptr: u64, len: u64) -> i64 = "read"
@@ -502,9 +503,41 @@ priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
     provide { TraceSys } { TraceSys.kill(pid.to_i32(), 0) } == 0 || rt_posix_errno(0) == std.os.EPERM
 }
 
+// Serialize stale-file checks and replacement across captures in the same directory.
+// If the directory cannot be opened or locked, keep capture available without the lock.
+priv fn trace_lock_parent(dest: u64, n: u64) -> i32 {
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let parent = prof_out_buf_addr(buf)
+    let end = n
+    while end != 0 && rt_load_u8(dest, end - 1) != '/' { end -= 1 }
+    if end == 0 {
+        rt_store_u8(parent, 0, '.')
+    } else {
+        rt_memcpy(parent, 0, dest, 0, if end == 1 { 1 } else { end - 1 })
+    }
+    let fd = trace_open(parent, std.os.O_RDONLY | std.os.O_CLOEXEC)
+    if fd < 0 { return -1 }
+    loop {
+        let rc = provide { TraceSys } { TraceSys.flock_fd(fd, 2i32) }
+        if rc == 0 { return fd }
+        if rt_posix_errno(0) != std.os.EINTR { break }
+    }
+    let _ = provide { TraceSys } { TraceSys.close(fd) }
+    -1
+}
+
 // Publish a complete header before another process can inspect the winner's PID.
 priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
     let dest = g + TG_PATH
+    let dir_fd = trace_lock_parent(dest, n)
+    defer {
+        if dir_fd >= 0 {
+            let _ = provide { TraceSys } { TraceSys.flock_fd(dir_fd, 8i32) }
+            let _ = provide { TraceSys } { TraceSys.close(dir_fd) }
+        }
+    }
+    let enotsup = if std.os.target() is .MacOs { 45i32 } else { 95i32 }
+    let enosys = if std.os.target() is .MacOs { 78i32 } else { 38i32 }
     let redirected = false
     let retries = 0u64
     loop {
@@ -515,7 +548,7 @@ priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
         }
         let err = rt_posix_errno(0)
         if err == std.os.EINTR { continue }
-        if err == std.os.EPERM {
+        if err == std.os.EPERM || err == enotsup || err == enosys {
             if !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
                 return trace_rename(tmp_path, dest) == 0
             }
@@ -875,6 +908,21 @@ priv fn trace_live_detach(g: u64) -> bool {
     true
 }
 
+// The watchdog can briefly pin our registration. Never wait for a different generation.
+@cold
+@overflow(wrap)
+priv fn trace_pin_retry(t: u64, base: u64) -> bool {
+    let spins = 0u64
+    loop {
+        let cur = trace_load(t + TT_REG_GEN)
+        if cur == base && trace_claim(t + TT_REG_GEN, base, base | 1) { return true }
+        if cur != base && cur != (base | 1) { return false }
+        if spins == 4096 { return false }
+        spin_loop_hint()
+        spins += 1
+    }
+}
+
 /// Claim only our registration. The sequentially consistent CAS and root load pair with
 /// the stop's root CAS and quiescence scan. Either the writer sees the stop or the scan sees it.
 /// `ROOT_TRACE_STATE == g` invariantly implies `TG_OFF == 0` because `trace_configure_held`
@@ -886,7 +934,9 @@ priv fn trace_writer_enter(g: u64, t: u64) -> bool {
     let reg = tls_get(TLS_TRACE_GEN)
     if reg == 0 { return false }
     let base = reg << 1
-    if !trace_claim(t + TT_REG_GEN, base, base | 1) { return false }
+    if !trace_claim(t + TT_REG_GEN, base, base | 1) {
+        if !trace_pin_retry(t, base) { return false }
+    }
     if std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .SeqCst) == g
         && std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == g
         && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Relaxed) == 1
@@ -2992,7 +3042,7 @@ pub fn rt_trace_flush_now() -> bool { trace_flush(0, true) }
 @c_fn("blood_rt_trace_exit")
 pub fn blood_rt_trace_exit() { let _ = trace_flush(0, false) }
 
-/// Never initialize, consult runtime TLS or wait for an interrupted writer.
+/// Skip initialization and runtime TLS. Snapshot with a bounded spin on the registry.
 pub fn rt_trace_flush_crash() {
     let g = trace_load(root_at(ROOT_TRACE_STATE))
     if !trace_ready(g) { return () }

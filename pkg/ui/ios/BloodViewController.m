@@ -228,9 +228,16 @@ static uint64_t ios_display_link_target_ns(double target_s, uint64_t now_ns) {
     return target_ns;
 }
 
-// Link cadence for ProMotion parity: duration first, screen maximumFramesPerSecond next.
+// Link cadence for ProMotion parity: measured step first, then duration, then
+// screen maximumFramesPerSecond. `duration` and `maximumFramesPerSecond` report
+// the display's maximum rate (120 Hz) even when a ProMotion link actually ticks
+// at 60 Hz (Low Power Mode, or no CADisableMinimumFrameDurationOnPhone), so the
+// observed targetTimestamp step is the only honest per-tick cadence.
 static uint64_t ios_link_refresh_period_ns(CADisplayLink *link, UIScreen *screen) {
     if (link) {
+        double step = link.targetTimestamp - link.timestamp;
+        if (isfinite(step) && step > 0.001 && step < 0.1)
+            return ui_clamp_refresh_period_ns((uint64_t)llround(step * 1e9));
         double duration = link.duration;
         if (isfinite(duration) && duration > 0.0) {
             double period_d = duration * 1e9;
