@@ -520,3 +520,125 @@ test "trace-instrument: nested calls emit exclusive self_ns and flamegraph folde
         assert tty.contains("self_ns=${inner_self}")
     }
 }
+
+// A committed manual span plus a `before_trap` name that survives every crash format:
+// the span closes before the assert trap, so the record is already in the ring when the
+// crash hook rewrites the capture.
+priv const TI_MANUAL_CRASH_APP_SRC: str = """
+namespace app;
+
+@inline(never)
+priv fn outer(n: u64) -> u64 {
+    assert false
+    n
+}
+
+pub fn main() -> u8 {
+    let sp = std.perf.trace.Span.begin("before_trap", "app")
+    std.perf.trace.Span.end(move sp)
+    let _ = std.u64.black_box(outer(1u64))
+    0u8
+}
+"""
+
+// 120 Hz display: a zero-deadline span inherits `refresh_period_ns()`, so a 12 ms frame
+// misses 8.33 ms even though it beats the 60 Hz 16.67 ms default.
+priv const TI_PROMO_APP_SRC: str = """
+namespace app;
+
+pub fn main() -> u8 {
+    provide { std.sys.Clock.Live } {
+        std.perf.trace.set_refresh_period_ns(8_333_333u64)
+        let sp = std.perf.trace.Span.begin_deadline("frame_120hz", "ui", 0u64)
+        std.time.sleep(std.time.millis(12i64))
+        std.perf.trace.Span.end(move sp)
+    }
+    0u8
+}
+"""
+
+/// Whether any aggregated site or function name contains `needle`.
+priv fn ti_stats_have_name(stats: Vec<TraceSiteStat>, needle: str) -> bool {
+    for st in stats.view_of() {
+        if st.name.contains(needle) { return true }
+    }
+    false
+}
+
+/// `(flags, arg_meta)` of the first committed manual span at `name`/`cat`, or `None`.
+priv fn ti_manual_span_meta(decoded: TraceFileData, name: str, cat: str) -> Option<(u8, u64)> {
+    let site_id: u32 = 0u32
+    let found: bool = false
+    for site in decoded.manual_sites.view_of() {
+        if !found && site.name == name && site.cat == cat {
+            site_id = site.site_id
+            found = true
+        }
+    }
+    if !found { return .None }
+    for rec in decoded.manual_records.view_of() {
+        if rec.site_id == site_id && rec.kind == TRACE_REC_MANUAL_SPAN && rec.dur_ns > 0u64 {
+            return .Some((rec.flags, rec.arg_meta))
+        }
+    }
+    .None
+}
+
+@timeout(secs: 120)
+test "drive build: runtime assert trap flushes crash-flagged manual spans in .btr and .btrm" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        ti_stage_app(dir, mounted, TI_MANUAL_CRASH_APP_SRC)?
+        let exe = "$dir/manual-crash"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: false, trace_instrument: true }, mut lib, id)?
+        let saved = bp_save_env(["BLOOD_TRACE_OUT"])
+        defer { bp_restore_env(saved) }
+        // Snapshot format: the crash hook unlinks and rewrites `<name>.btr` under the trap.
+        let btr = "$dir/crash.btr"
+        blood.drive_core.host_setenv("BLOOD_TRACE_OUT", btr)
+        let out = std.sys.Process.run_status(std.sys.command(exe))?
+        if blood.drive_core.exit_code(out.status) == 0 { std.os.eprint(out.stderr)? }
+        assert blood.drive_core.exit_code(out.status) != 0
+        assert std.sys.Fs.exists(btr)?
+        let .Some(snapshot) = ti_decode(btr)? else { assert false; return }
+        assert (snapshot.header.flags & std.rt.TRACE_HEADER_FLAG_CRASH) != 0u32
+        assert ti_stats_have_name(trace_aggregate(snapshot, ""), "before_trap")
+        // Mapped format: a fresh path keeps `<name>.btrm` exact, so the trap rewrites the
+        // header flags of the shared capture in place instead of renaming it.
+        let btrm = "$dir/crash.btrm"
+        blood.drive_core.host_setenv("BLOOD_TRACE_OUT", btrm)
+        let out_map = std.sys.Process.run_status(std.sys.command(exe))?
+        if blood.drive_core.exit_code(out_map.status) == 0 { std.os.eprint(out_map.stderr)? }
+        assert blood.drive_core.exit_code(out_map.status) != 0
+        assert std.sys.Fs.exists(btrm)?
+        let .Some(mapped) = ti_decode(btrm)? else { assert false; return }
+        assert (mapped.header.flags & std.rt.TRACE_HEADER_FLAG_CRASH) != 0u32
+        assert ti_stats_have_name(trace_aggregate(mapped, ""), "before_trap")
+    }
+}
+
+@timeout(secs: 120)
+test "drive build: 120 Hz zero-deadline span flags a 12 ms frame as a WWDC hitch" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        ti_stage_app(dir, mounted, TI_PROMO_APP_SRC)?
+        // Plain build: no auto spans, so the single manual span is the only deadline record.
+        let exe = "$dir/promo-120hz"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: false }, mut lib, id)?
+        let trace_path = "$dir/promo.btr"
+        ti_run_traced(exe, trace_path)?
+        let .Some(decoded) = ti_decode(trace_path)? else { assert false; return }
+        let .Some((flags, arg_meta)) = ti_manual_span_meta(decoded, "frame_120hz", "ui") else { assert false; return }
+        assert (flags & TRACE_FLAG_HITCH) != 0u8
+        assert arg_meta == 8_333_333u64
+        let js = render_trace_json(decoded, "", 10u64)
+        assert js.contains("\"warnings\":1")
+        assert !js.contains("\"peak_ratio_ns_per_s\":0")
+    }
+}

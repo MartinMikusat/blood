@@ -6,6 +6,8 @@
 namespace blood.drive;
 
 pub const TRACE_HEADER_BYTES: u32 = 96u32
+pub const TRACE_HEADER_FLAG_CRASH: u32 = 1u32
+pub const TRACE_HEADER_FLAG_HITCH: u32 = 2u32
 pub const TRACE_HEADER_FLAG_CATALOG_TRUNCATED: u32 = 8u32
 pub const TRACE_SEC_MANUAL_SITES: u32 = 1u32
 pub const TRACE_SEC_AUTO_CATALOG: u32 = 2u32
@@ -90,6 +92,19 @@ pub struct TraceThreadInfo {
     flags: u64,
     manual_records: u64,
     auto_records: u64,
+    suppressed: u64,
+    overwritten: u64,
+    incomplete: u64,
+    shadow_overflows: u64,
+}
+
+/// Per-thread rollup: record counts, span time and loss seeded from `SEC_THREADS`.
+priv struct TraceThreadSummary {
+    tid: u64,
+    manual_records: u64,
+    auto_records: u64,
+    total_span_ns: u64,
+    hitch_count: u64,
     suppressed: u64,
     overwritten: u64,
     incomplete: u64,
@@ -1244,6 +1259,42 @@ priv fn trace_hex_id(data: TraceFileData) -> str {
     s
 }
 
+priv fn trace_thread_summary_idx(mut summaries: Vec<TraceThreadSummary>, tid: u64) -> u64 {
+    for i in 0..summaries.len() {
+        if summaries[i].tid == tid { return i }
+    }
+    summaries.push(TraceThreadSummary { tid, manual_records: 0u64, auto_records: 0u64, total_span_ns: 0u64, hitch_count: 0u64, suppressed: 0u64, overwritten: 0u64, incomplete: 0u64, shadow_overflows: 0u64 })
+    summaries.len() - 1u64
+}
+
+priv fn trace_thread_summary_rec(mut summaries: Vec<TraceThreadSummary>, rec: TraceRecord, manual: bool) {
+    let idx = trace_thread_summary_idx(mut summaries, rec.tid)
+    if manual { summaries[idx].manual_records += 1u64 } else { summaries[idx].auto_records += 1u64 }
+    if rec.kind == TRACE_REC_MANUAL_SPAN || rec.kind == TRACE_REC_AUTO_SPAN || rec.kind == TRACE_REC_ASYNC_INTERVAL {
+        summaries[idx].total_span_ns = trace_add_sat(summaries[idx].total_span_ns, rec.dur_ns)
+    }
+    if rec.flags & TRACE_FLAG_HITCH != 0u8 { summaries[idx].hitch_count += 1u64 }
+}
+
+/// Per-thread rollup seeded from `SEC_THREADS` plus any record-only tids, sorted by
+/// descending span time, then descending record count, then ascending tid.
+priv fn trace_thread_summaries(data: TraceFileData) -> Vec<TraceThreadSummary> {
+    let summaries: Vec<TraceThreadSummary> = []
+    for t in data.threads.view_of() {
+        summaries.push(TraceThreadSummary { tid: t.tid, manual_records: 0u64, auto_records: 0u64, total_span_ns: 0u64, hitch_count: 0u64, suppressed: t.suppressed, overwritten: t.overwritten, incomplete: t.incomplete, shadow_overflows: t.shadow_overflows })
+    }
+    for r in data.manual_records.view_of() { trace_thread_summary_rec(mut summaries, r, true) }
+    for r in data.auto_records.view_of() { trace_thread_summary_rec(mut summaries, r, false) }
+    summaries.sort_by(|a: TraceThreadSummary, b: TraceThreadSummary| -> std.Ordering {
+        if a.total_span_ns != b.total_span_ns { return b.total_span_ns.cmp(a.total_span_ns) }
+        let ac = a.manual_records + a.auto_records
+        let bc = b.manual_records + b.auto_records
+        if ac != bc { return bc.cmp(ac) }
+        a.tid.cmp(b.tid)
+    })
+    move summaries
+}
+
 /// Summarize capture loss, inclusive and exclusive spans, hitches and flow latency.
 pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     let stats = trace_aggregate(data, filter)
@@ -1251,10 +1302,13 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     let hitch_summary = trace_hitch_summary(data, filter)
     let loss_total: u64 = trace_loss_total(data.loss)
     let text = if data.header.section_count == 0u32 {
-        "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} format=btrm records=${data.manual_records.len() + data.auto_records.len()}\n"
+        "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} format=btrm records=${data.manual_records.len() + data.auto_records.len()}"
     } else {
-        "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} sections=${data.header.section_count} records=${data.manual_records.len() + data.auto_records.len()}\n"
+        "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} sections=${data.header.section_count} records=${data.manual_records.len() + data.auto_records.len()}"
     }
+    if data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { text.push(" crash=true") }
+    if data.header.flags & TRACE_HEADER_FLAG_HITCH != 0u32 { text.push(" hitch_dump=true") }
+    text.push("\n")
     if data.header.flags & TRACE_HEADER_FLAG_CATALOG_TRUNCATED != 0u32 {
         text.push("NOTE: auto catalog truncated at 512 KiB live cap; some auto spans may show raw fn_<id>\n")
     }
@@ -1263,6 +1317,17 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     }
     if loss_total > 0u64 {
         text.push("LOSS: suppressed=${data.loss.suppressed} overwritten=${data.loss.overwritten} incomplete=${data.loss.incomplete} shadow_overflows=${data.loss.shadow_overflows} dropped_sites=${data.loss.dropped_sites} total=$loss_total\n")
+    }
+    let thread_summaries = trace_thread_summaries(data)
+    if thread_summaries.len() > 1u64 {
+        text.push("threads:\n")
+        for i in 0..trace_cap(thread_summaries.len(), limit) {
+            let t = thread_summaries[i]
+            text.push("  tid=${t.tid} manual=${t.manual_records} auto=${t.auto_records} total_ns=${t.total_span_ns} hitches=${t.hitch_count}")
+            if t.suppressed != 0u64 { text.push(" suppressed=${t.suppressed}") }
+            if t.overwritten != 0u64 { text.push(" overwritten=${t.overwritten}") }
+            text.push("\n")
+        }
     }
     text.push("top spans (total_ns):\n")
     for i in 0..trace_cap(stats.len(), limit) {
@@ -1340,6 +1405,10 @@ pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
     if data.header.flags & TRACE_HEADER_FLAG_CATALOG_TRUNCATED != 0u32 {
         out.push_str(",\"catalog_truncated\":true")
     }
+    out.push_str(",\"crash\":")
+    out.push_str(if data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32 { "true" } else { "false" })
+    out.push_str(",\"hitch_dump\":")
+    out.push_str(if data.header.flags & TRACE_HEADER_FLAG_HITCH != 0u32 { "true" } else { "false" })
     out.push_str(",\"clock_domain\":")
     out.push_u64(data.header.clock_domain.to_u64())
     out.push_str(",\"clock_freq_hz\":")
@@ -1411,6 +1480,13 @@ pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
     for i in 0..trace_cap(overlaps.len(), limit) {
         if i > 0u64 { out.push_byte(',') }
         out.push_str("{\"a\":${trace_js(overlaps[i].a)},\"b\":${trace_js(overlaps[i].b)},\"tid\":${overlaps[i].tid},\"overlap_ns\":${overlaps[i].overlap_ns}}")
+    }
+    let thread_summaries = trace_thread_summaries(data)
+    out.push_str("],\"threads\":[")
+    for i in 0..trace_cap(thread_summaries.len(), limit) {
+        if i > 0u64 { out.push_byte(',') }
+        let t = thread_summaries[i]
+        out.push_str("{\"tid\":${t.tid},\"manual_records\":${t.manual_records},\"auto_records\":${t.auto_records},\"total_span_ns\":${t.total_span_ns},\"hitch_count\":${t.hitch_count},\"suppressed\":${t.suppressed},\"overwritten\":${t.overwritten},\"incomplete\":${t.incomplete},\"shadow_overflows\":${t.shadow_overflows}}")
     }
     out.push_str("]}")
     (try out.to_str()).ok() ?? "{}"
