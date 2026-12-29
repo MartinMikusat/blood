@@ -226,16 +226,20 @@ Measured on macOS ARM64 with exact LLVM output/CRC/hash parity, `codesign --veri
    - *Landed (`83049b738`):* Deterministic `order_funcs_hot_chain` Mach-O call-graph layout (keeping cold/slow/drop/trap helpers at the tail, skipping oversized functions).
    - *Remaining:* Pin the active `Arena` cursor/limit in registers across `Arena` scopes and audit `str_sso_scan` layout alignment.
 
-**Ranked 6-wave execution target:**
+**Updated Next-Wave Execution Plan (from `1.53×` → `< 0.90×` LLVM, ranked by ROI):**
 
-| Wave | Track | Effort | Expected Geomean Target |
-|---:|---|---|---|
-| 1 | Full register pool (`X0..X8`, `V0..V7`) + ABI coalescing + direct FP spills | Medium | `1.70× → ~1.40×` |
-| 2 | Defer semantic check lowering past inlining + post-inline range/bounds/SSO hoisting | Medium | `~1.40× → ~1.22×` |
-| 3 | Closure devirtualization + hot-only inliner + slow-path outlining + `Arena` fast-path | Medium | `~1.22× → ~1.08×` |
-| 4 | Counted-loop NEON vectorizer + basic-block SLP vectorizer | High | `~1.08× → ~0.98×` |
-| 5 | Whole-program IPRA + private multi-word ABI + live-range splitting | High | `~0.98× → ~0.90×` |
-| 6 | Ownership/MemorySSA RC & copy elision + ARM64 isel (`ccmp`/`csinc`/post-index/Lemire) + call-graph Mach-O layout | Medium | **`~0.83×–0.88×`** |
+| Next Wave | Track (Highest ROI First) | Primary Targets | Effort | Expected Geomean |
+|---:|---|---|---|---:|
+| **W3** | **Widen `ssa_vec` live-fire** (dump & fix the exact mismatch blocking `bounds_sum` and `arena_scratch`, plus 4× paired `ldp q` unroll) + **direct 1-insn `FLoadSlot`/`FStoreSlot`** + **fix `str_sso_scan` `+0.8 ms` W2 layout/IPRA delta** | `bounds_sum` (`2.32× → ~0.80×`), `arena_scratch`, `fp_simd_dot`, `str_sso_scan` | **Low** | **`1.53× → ~1.28×`** |
+| **W4** | **Mixed-width `Result`/`Option` SROA** (1B tag + 8B payload split across 16B copies) + **cold-call live-range splitting & shrink-wrapping** (split hot loop live ranges around slow-path calls like `buf_grow_val` / `Map.put_slow` and skip callee-saved spills on fast paths) | `enum_fails` (`1.30× → ~0.95×`), `vec_sort_hash` (`2.99× → ~2.10×`), `blood_slice`, `bsqlite` | **Medium** | **`~1.28× → ~1.12×`** |
+| **W5** | **Register-rich private multi-word ABI** (`X0..X7` / `Q0..Q7` for `str`, slices, `Option`, 16–64 B structs, and register `fails` status) + **targeted hot stdlib inlining** (`Map.lookup`/`insert` probe loop, `Vec.sort` partition) | `vec_sort_hash` (`~2.10× → ~1.25×`), Stage-2 compiler, `compress`, `bjq` | **High** | **`~1.12× → ~1.01×`** |
+| **W6** | **First-class `str` SSO loop-versioning** (split inline-SSO vs heap fast loops + hoist byte bounds) + **bit-exact vectorized FP multiply** (`ldp q` + `fmul v.2d`/`v.4s` + ordered scalar sum) + **`Arena` cursor pinning & NEON bulk zero** | `str_sso_scan` (`1.64× → ~0.95×`), `fp_simd_dot` (`1.66× → ~0.98×`), `arena_scratch` (`1.32× → ~0.85×`) | **Medium** | **`~1.01× → ~0.90×`** |
+| **W7** | **Basic-block SLP vectorizer** + **Ownership/MemorySSA RC & copy elision + `CAP_LIMIT < 2^48` wrap proofs** + **remaining ARM64 isel** (`ccmp`/`ccmn`, post-indexed `ldr`/`ldp`, `bfi`/`sbfx`) | `bhash`, `kl_eval32`, `blood_slice`, `struct_sroa`, Stage-2 `decode_ns` | **Medium–High** | **`~0.90× → ~0.83×`** |
+
+**Immediate next action (Wave 3 acceptance checks):**
+1. Add compact SSA block printing to `BLOOD_MSERIES_DUMP`, inspect why `ssa_vectorize_counted_loops` skipped `bounds_sum` and `arena_scratch`, and fix the matcher so both loops emit 4-wide paired `ldp q` NEON reductions (`bounds_sum <= 0.90×` LLVM, exact checksum parity).
+2. Bisect the `+0.8 ms` Wave 2 delta on `str_sso_scan` (hot-chain layout vs IPRA live-range extension across `push_u64`) and eliminate the regression (`str_sso_scan <= 1.55×` LLVM before SSO loop-versioning).
+3. Replace GPR-bounced scalar FP spills with direct 1-instruction `FLoadSlot`/`FStoreSlot` (`ldr`/`str d/s`) in `mir.blood` and `mir_emit.blood` (`fp_simd_dot` and float-heavy code drop spill instructions by 50%).
 
 **Guardrails:** Gate every wave on full-iteration `--measure` kernels plus macro holdouts (`blood_slice`, `bench/compress`, `bhash`), track `__text` size and spill counts alongside runtime, delete zero-fire passes, and keep `diff-fuzz` + `BLOOD_RT_SCRUB=1` parity green.
 
