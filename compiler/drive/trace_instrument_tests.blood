@@ -119,6 +119,51 @@ pub fn main() -> u8 {
 }
 """
 
+// Three `@inline(never)` functions with their own loops (so every one passes the
+// `trace=v2` selectivity heuristic) and a millisecond-scale leaf, so the default
+// auto-span minimum never suppresses an inner frame.
+priv const TI_NESTED_APP_SRC: str = """
+namespace app;
+
+@inline(never)
+priv fn inner(n: u64) -> u64 {
+    let acc = 0u64
+    for i in 0..n {
+        acc = acc.wrapping_add(i.wrapping_mul(2654435761u64))
+        if acc % 7u64 == 0u64 { acc = acc.wrapping_mul(3u64).wrapping_add(1u64) }
+        let _ = std.u64.black_box(acc)
+    }
+    acc
+}
+
+@inline(never)
+priv fn middle(n: u64) -> u64 {
+    let acc = std.u64.black_box(inner(n))
+    for i in 0..(n / 8u64) {
+        acc = acc.wrapping_add(i.wrapping_mul(97u64))
+        if acc % 11u64 == 0u64 { acc = acc.wrapping_mul(5u64).wrapping_add(2u64) }
+        let _ = std.u64.black_box(acc)
+    }
+    acc
+}
+
+@inline(never)
+priv fn outer(n: u64) -> u64 {
+    let acc = std.u64.black_box(middle(n))
+    for i in 0..(n / 16u64) {
+        acc = acc.wrapping_add(i.wrapping_mul(31u64))
+        if acc % 13u64 == 0u64 { acc = acc.wrapping_mul(7u64).wrapping_add(3u64) }
+        let _ = std.u64.black_box(acc)
+    }
+    acc
+}
+
+pub fn main() -> u8 {
+    let _ = std.u64.black_box(outer(1_000_000u64))
+    0u8
+}
+"""
+
 priv fn ti_stage_crash_app(dir: str, mounted: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     tgt_write("$dir/workspace.blood", if mounted { "Workspace { members: [\"app\"] }" } else { "Workspace { members: [\"std\", \"app\"] }" })?
     tgt_write("$dir/app/package.blood", "Package {\n    name: \"app\"\n    src: \"src\"\n}\n")?
@@ -415,5 +460,63 @@ test "blood run: --trace-instrument without std trace hooks fails closed before 
         assert out.code != 0u8
         assert out.text.contains("--trace-instrument requires std.rt trace runtime hooks")
         assert out.text.contains("mount std then rebuild")
+    }
+}
+
+@timeout(secs: 180)
+test "trace-instrument: nested calls emit exclusive self_ns and flamegraph folded stacks" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        ti_stage_app(dir, mounted, TI_NESTED_APP_SRC)?
+        let exe = "$dir/nested-traced"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: false, trace_instrument: true }, mut lib, id)?
+        let trace_path = "$dir/nested.btr"
+        ti_run_traced(exe, trace_path)?
+        let .Some(decoded) = ti_decode(trace_path)? else { assert false; return }
+        let stats = trace_aggregate(decoded, "")
+        let outer_name = ""
+        let middle_name = ""
+        let inner_name = ""
+        let outer_total: u64 = 0u64
+        let outer_self: u64 = 0u64
+        let middle_total: u64 = 0u64
+        let middle_self: u64 = 0u64
+        let inner_total: u64 = 0u64
+        let inner_self: u64 = 0u64
+        for st in stats.view_of() {
+            if st.name.contains("outer") {
+                outer_name = st.name.clone()
+                outer_total = st.total_ns
+                outer_self = st.self_ns
+            } else if st.name.contains("middle") {
+                middle_name = st.name.clone()
+                middle_total = st.total_ns
+                middle_self = st.self_ns
+            } else if st.name.contains("inner") {
+                inner_name = st.name.clone()
+                inner_total = st.total_ns
+                inner_self = st.self_ns
+            }
+        }
+        // Every auto-instrumented frame of the chain resolved from the emitted catalog.
+        assert outer_name != "" && middle_name != "" && inner_name != ""
+        assert outer_total > 0u64 && middle_total > 0u64 && inner_total > 0u64
+        // Inclusive time nests: outer contains middle contains inner.
+        assert outer_total > middle_total
+        assert middle_total > inner_total
+        // Exclusive time: direct-child subtraction ran on real auto records.
+        assert outer_self > 0u64 && outer_self < outer_total
+        assert middle_self > 0u64 && middle_self < middle_total
+        assert inner_self > 0u64
+        // Genuine 3-level flamegraph nesting: `<tid>;outer;middle;inner <us>` on one line.
+        let folded = render_trace_folded(decoded, "")
+        assert folded.contains(";${outer_name};${middle_name};${inner_name} ")
+        // TTY renderer reports the exclusive-time section for the same capture.
+        let tty = render_trace_text(decoded, "", 15u64)
+        assert tty.contains("top self-time (self_ns")
+        assert tty.contains("self_ns=${inner_self}")
     }
 }
