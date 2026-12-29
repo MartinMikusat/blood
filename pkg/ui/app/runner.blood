@@ -157,6 +157,64 @@ priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool
     lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
 }
 
+/// Closes a flow whose update will never reach a frame (window closed or turn aborted).
+priv fn trace_cancel_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>) {
+    let fid = lw.trace_input_flow
+    lw.trace_input_flow = 0u64
+    lw.trace_input_ns = 0u64
+    if fid != 0u64 && std.perf.trace.is_active() {
+        std.perf.trace.flow_end("ui.input.to_frame", "ui", fid)
+    }
+}
+
+/// Opens the update span, then marks the slot's flow inside it so viewers bind the flow to the span.
+/// Updates coalesced before one draw share the first update's flow ID and start time. Windowless
+/// updates have no frame to end at, so they carry no flow.
+priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> std.perf.trace.Span {
+    let fid = 0u64
+    let coalesced = false
+    if slot is .Some(ix) {
+        if std.perf.trace.is_active() {
+            fid = r.live[ix].trace_input_flow
+            coalesced = fid != 0u64
+            if !coalesced { fid = std.perf.trace.next_flow_id() }
+        } else {
+            // Drop a flow left over from a capture that stopped before its draw.
+            trace_cancel_slot_flow(mut r.live[ix])
+        }
+    }
+    let sp = std.perf.trace.Span.begin_flow("ui.input.update", "ui", fid)
+    if fid != 0u64 {
+        if coalesced {
+            std.perf.trace.flow_step("ui.input.to_frame", "ui", fid)
+        } else if slot is .Some(ix) {
+            r.live[ix].trace_input_flow = fid
+            r.live[ix].trace_input_ns = std.perf.now_ns()
+            std.perf.trace.flow_start("ui.input.to_frame", "ui", fid)
+        }
+    }
+    move sp
+}
+
+/// Opens the frame span, then ends the slot's pending flow inside it and records the
+/// update-to-frame lag as an interval.
+priv fn trace_begin_draw<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>) -> std.perf.trace.Span {
+    let sp = std.perf.trace.Span.begin_deadline("ui.frame.step", "ui", 16_666_667u64)
+    let fid = lw.trace_input_flow
+    if fid != 0u64 {
+        let input_ns = lw.trace_input_ns
+        lw.trace_input_flow = 0u64
+        lw.trace_input_ns = 0u64
+        if std.perf.trace.is_active() {
+            let now = std.perf.now_ns()
+            let lag_ns = if now >= input_ns { now - input_ns } else { 0u64 }
+            std.perf.trace.flow_end("ui.input.to_frame", "ui", fid)
+            std.perf.trace.interval("ui.update.lag", "ui", input_ns, lag_ns, fid, 0u64, 0u64, false)
+        }
+    }
+    move sp
+}
+
 priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
     let active = slot_wants_display_link(lw.session)
     if !(kind is ui.engine.FrameKind.Idle) || lw.sh.has_pending_submit() || lw.sh.needs_active_disarm(active) {
@@ -452,6 +510,7 @@ priv fn detach_fds_for_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, closed_
 
 priv fn finish_closed_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> bool needs { ui.WindowHost } {
     if r.live[ix].sh.is_open() { return false }
+    trace_cancel_slot_flow(mut r.live[ix])
     let sn = r.live[ix].session.now_ns()
     if sn > r.last_now_ns { r.last_now_ns = sn }
     let seq = r.live[ix].seq
@@ -505,6 +564,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     }
     let wi: u64 = 0u64
     while wi < r.live.len() {
+        trace_cancel_slot_flow(mut r.live[wi])
         r.live[wi].sh.close()
         wi += 1u64
     }
@@ -2205,6 +2265,11 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
 /// pruned at the start of `poll_and_begin_route`.
 pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     let _ = r.sh.finish_probe()
+    let ti: u64 = 0u64
+    while ti < r.live.len() {
+        trace_cancel_slot_flow(mut r.live[ti])
+        ti += 1u64
+    }
     if r.shell_commit is .Close { seq } {
         carry_close_seq(mut r, seq)
     }
@@ -2638,21 +2703,7 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                 let leased = r.take_slot(slot)
                 if move leased is .Some(lw) {
                     defer r.restore_slot(slot, move lw)
-                    let fid = lw.trace_input_flow
-                    if fid != 0u64 {
-                        let input_ns = lw.trace_input_ns
-                        lw.trace_input_flow = 0u64
-                        lw.trace_input_ns = 0u64
-                        if std.perf.trace.is_active() {
-                            let input_lag_ns = if input_ns != 0u64 {
-                                let now = std.perf.now_ns()
-                                if now >= input_ns { now - input_ns } else { 0u64 }
-                            } else { 0u64 }
-                            std.perf.trace.flow_end("ui.input.to_frame", "ui", fid)
-                            std.perf.trace.event_with(std.perf.trace.Site.intern("ui.input.lag", "ui"), fid, input_lag_ns, 0u64)
-                        }
-                    }
-                    let trace_sp = std.perf.trace.Span.begin_deadline("ui.frame.step", "ui", 16_666_667u64)
+                    let trace_sp = trace_begin_draw(mut lw)
                     defer std.perf.trace.Span.end(move trace_sp)
                     draw(wid, state, mut lw.session.scene.draft)
                 }
@@ -2660,18 +2711,7 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
             }
             .On { slot, msg } => {
                 let sink = r.begin_on_any(slot)
-                let fid = if std.perf.trace.is_active() {
-                    let id = std.perf.trace.next_flow_id()
-                    let t0 = std.perf.now_ns()
-                    if slot is .Some(ix) {
-                        // Coalesced updates share the first input's wait and the latest flow ID.
-                        if r.live[ix].trace_input_flow == 0u64 { r.live[ix].trace_input_ns = t0 }
-                        r.live[ix].trace_input_flow = id
-                    }
-                    std.perf.trace.flow_start("ui.input.to_frame", "ui", id)
-                    id
-                } else { 0u64 }
-                let trace_sp = std.perf.trace.Span.begin_flow("ui.input.update", "ui", fid)
+                let trace_sp = trace_begin_update(mut r, slot)
                 defer std.perf.trace.Span.end(move trace_sp)
                 update(mut state, move msg, mut sink)
                 pump = r.end_on_any(slot, move sink)
@@ -2735,12 +2775,16 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        let trace_sp = trace_begin_draw(mut lw)
+                        defer std.perf.trace.Span.end(move trace_sp)
                         draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
+                    let trace_sp = trace_begin_update(mut r, slot)
+                    defer std.perf.trace.Span.end(move trace_sp)
                     on(mut s, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
                 }

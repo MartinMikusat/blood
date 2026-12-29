@@ -159,6 +159,21 @@ priv fn trace_read_macho_uuid(base: u64, dst: u64) -> bool {
     false
 }
 
+// Require the entire note to lie in the file-backed part of one readable load.
+priv fn trace_elf_note_readable(headers: u64, stride: u64, count: u64, addr: u64, size: u64) -> bool {
+    if size > std.u64.MAX - addr { return false }
+    for i in 0..count {
+        let ph = headers + i * stride
+        if trace_read_u32_le(ph, 0) != 1u64 || (trace_read_u32_le(ph, 4) & 4u64) == 0u64 { continue }
+        let start = rt_load_u64(ph, 16)
+        let filesz = rt_load_u64(ph, 32)
+        if filesz <= std.u64.MAX - start && addr >= start && addr + size <= start + filesz {
+            return true
+        }
+    }
+    false
+}
+
 /// Extract the Linux ELF64 `NT_GNU_BUILD_ID` (`PT_NOTE`, type 3, name
 /// `"GNU\0"`) at `base` into `dst` (`lo` at `dst`, `hi` at `dst + 8`),
 /// returning `false` without touching `dst` when `base` is not a plausible
@@ -174,8 +189,7 @@ priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
     let e_phentsize = trace_read_u32_le(base, 54) & 0xffffu64
     let e_phnum = trace_read_u32_le(base, 56) & 0xffffu64
     if e_phentsize < 56 || e_phentsize > 128 || e_phnum < 1 || e_phnum > 128 { return false }
-    // Lowest `PT_LOAD` `p_vaddr` is the load bias: `0` for PIE (`ET_DYN`),
-    // the link-time base (e.g. `0x400000`) for non-PIE (`ET_EXEC`).
+    // The image base maps the start of the lowest aligned PT_LOAD page.
     let first_load_vaddr = 0u64
     let have_load = false
     let i = 0u64
@@ -183,13 +197,17 @@ priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
         let ph = base + e_phoff + i * e_phentsize
         if trace_read_u32_le(ph, 0) == 1u64 {
             let p_vaddr = rt_load_u64(ph, 16)
-            if !have_load || p_vaddr < first_load_vaddr {
-                first_load_vaddr = p_vaddr
+            let p_align = rt_load_u64(ph, 48)
+            let align = if p_align >= 4096 && (p_align & (p_align - 1u64)) == 0u64 { p_align } else { 4096u64 }
+            let aligned = p_vaddr - (p_vaddr % align)
+            if !have_load || aligned < first_load_vaddr {
+                first_load_vaddr = aligned
                 have_load = true
             }
         }
         i = i + 1
     }
+    if !have_load { return false }
     let j = 0u64
     while j < e_phnum {
         let ph = base + e_phoff + j * e_phentsize
@@ -197,7 +215,9 @@ priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
             let p_vaddr = rt_load_u64(ph, 16)
             let p_filesz = rt_load_u64(ph, 32)
             if p_filesz >= 28 && p_filesz <= 65536 && p_vaddr >= first_load_vaddr
-                && p_vaddr - first_load_vaddr <= 268_435_456 {
+                && p_vaddr - first_load_vaddr <= 268_435_456
+                && base <= std.u64.MAX - p_filesz - (p_vaddr - first_load_vaddr)
+                && trace_elf_note_readable(base + e_phoff, e_phentsize, e_phnum, p_vaddr, p_filesz) {
                 let note_base = base + (p_vaddr - first_load_vaddr)
                 let off = 0u64
                 while off + 12 <= p_filesz {
@@ -325,9 +345,7 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
     let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
     if g == 0 { return 1 }
-    // Seed the `BTR1` fallback before `trace_hooks` so its linked image ID
-    // extraction (and the re-extraction below) layers on top instead of
-    // being overwritten back to the fallback.
+    // Seed the `BTR1` fallback before `trace_hooks` so it can replace it with the linked image ID.
     if g != prev {
         rt_store_u64(g, TG_IMAGE, 0x31525442)
         rt_store_u64(g, TG_IMAGE + 8, 0)

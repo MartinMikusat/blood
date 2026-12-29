@@ -42,6 +42,57 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
 
+// Weak hidden default no-ops so binaries that do not link `std/rt/trace_ring.blood` link cleanly;
+// strong `@c_fn("blood_trace_*")` definitions from `std/rt/trace_ring.blood` override these
+// automatically at link time. Cached site IDs stay 0 while tracing is off, so every span below
+// is a guarded no-op with no allocation.
+#define BLOOD_TRACE_REC_FLOW_START 4u
+#define BLOOD_TRACE_REC_FLOW_END   6u
+#define BLOOD_TRACE_FLAG_NONE      0u
+#define BLOOD_TRACE_FLAG_DEADLINE  1u
+#define BLOOD_TRACE_FLAG_GPU       8u
+__attribute__((weak, visibility("hidden")))
+uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) {
+    (void)name_ptr; (void)name_len; (void)cat_ptr; (void)cat_len; return 0u;
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_next_flow_id(void) { return 0uLL; }
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+    (void)site_id; (void)flow_id; (void)arg0; (void)arg1; (void)flags; return 0uLL;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)site_id; (void)start_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+static inline uint32_t ui_trace_intern_cstr(const char *name, const char *cat) {
+    if (!name) return 0u;
+    uint64_t name_len = (uint64_t)strlen(name);
+    uint64_t cat_len = cat ? (uint64_t)strlen(cat) : 0uLL;
+    return blood_trace_intern((uint64_t)(uintptr_t)name, name_len, (uint64_t)(uintptr_t)(cat ? cat : ""), cat_len);
+}
+static inline uint32_t ui_trace_site_cached(_Atomic uint32_t *slot, const char *name, const char *cat) {
+    uint32_t id = atomic_load_explicit(slot, memory_order_relaxed);
+    if (id == 0u) {
+        id = ui_trace_intern_cstr(name, cat);
+        if (id != 0u) atomic_store_explicit(slot, id, memory_order_relaxed);
+    }
+    return id;
+}
+static inline uint64_t ui_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+    return site_id != 0u ? blood_trace_begin(site_id, flow_id, arg0, arg1, flags) : 0uLL;
+}
+static inline void ui_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    if (site_id != 0u && start_ns != 0uLL) blood_trace_end(site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta);
+}
+static inline void ui_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    if (site_id != 0u && flow_id != 0u) blood_trace_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta);
+}
+
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
 #define INITIAL_TRIS    4096u
@@ -1450,9 +1501,23 @@ uint64_t ui_gpu_render_scene(
     if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
     uint64_t t0 = now_ns();
 
+    static _Atomic uint32_t site_acquire = 0u;
+    static _Atomic uint32_t site_prepare = 0u;
+    static _Atomic uint32_t site_present = 0u;
+    static _Atomic uint32_t site_frame = 0u;
+    uint32_t site_acquire_id = ui_trace_site_cached(&site_acquire, "ui.gpu.acquire", "ui.gpu");
+    uint32_t site_prepare_id = ui_trace_site_cached(&site_prepare, "ui.gpu.prepare", "ui.gpu");
+    uint32_t site_present_id = ui_trace_site_cached(&site_present, "ui.gpu.present", "ui.gpu");
+    uint32_t site_frame_id = ui_trace_site_cached(&site_frame, "ui.gpu.frame", "ui.gpu");
+    uint64_t trace_flow_id = blood_trace_next_flow_id();
+    uint64_t trace_frame_id = (uint64_t)g->frame_ix;
+    uint64_t acquire_start_ns = ui_trace_begin(site_acquire_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU);
+    ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_START, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
     WGPUTexture frame_tex = NULL;
     WGPUTextureView view = acquire(g, &frame_tex);
+    ui_trace_end(site_acquire_id, acquire_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
     if (!view) {
+        ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
         release_unpresented_frame(g, NULL, frame_tex);
         return 0;
     }
@@ -1483,14 +1548,18 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     pop_scopes(g, &failed);
     if (failed) {
+        ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
         release_unpresented_frame(g, view, frame_tex);
         mark_device_lost(g);
         return 0;
     }
     g->prev_clip_count = cn;
 
+    uint64_t prepare_start_ns = ui_trace_begin(site_prepare_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU);
     WGPUCommandEncoder enc = create_encoder_checked(g);
     if (!enc) {
+        ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_end(site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1507,6 +1576,8 @@ uint64_t ui_gpu_render_scene(
     if (is_device_lost(g)) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
+        ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_end(site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1528,6 +1599,8 @@ uint64_t ui_gpu_render_scene(
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
+        ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_end(site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1558,11 +1631,15 @@ uint64_t ui_gpu_render_scene(
     pop_scopes(g, &failed);
     if (!cb || failed || is_device_lost(g)) {
         if (cb) wgpuCommandBufferRelease(cb);
+        ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_end(site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
+    ui_trace_end(site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
     wgpuCommandBufferRelease(cb);
+    uint64_t present_start_ns = ui_trace_begin(site_present_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU);
     bool presented = true;
     if (!g->headless) {
         if (is_device_lost(g)) {
@@ -1583,6 +1660,8 @@ uint64_t ui_gpu_render_scene(
             }
         }
     }
+    ui_trace_event(site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+    ui_trace_end(site_present_id, present_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
     uint64_t t1 = now_ns();
     if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
     return present_elapsed_us(presented, t0, t1);
