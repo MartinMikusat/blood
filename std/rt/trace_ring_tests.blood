@@ -1302,7 +1302,7 @@ test "stop publishes trailing live suppression and a pending crash without a flu
         trace_store(g + TG_BUSY, 1)
         rt_trace_flush_crash()
         trace_store(g + TG_BUSY, 0)
-        assert trace_load(g + TG_CRASH_PENDING) == 1
+        assert trace_load(g + TG_CRASH_PENDING) == trace_load(g + TG_GEN)
         assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == 0
         rt_trace_test_disable()
         assert trace_load(g + TG_CRASH_PENDING) == 0
@@ -1439,7 +1439,7 @@ test "a stop that times out stays pending until a restart finishes its teardown"
     }
 }
 
-test "a contended crash flush defers the live flag until the next flush" {
+test "crash flush marks a live capture while another flush holds the lock" {
     if std.os.target_os() >= 2 { return }
     provide { std.sys.Host } {
         let td = std.r#test.TempDir.with_prefix("btrm_crash_busy_")?
@@ -1451,17 +1451,61 @@ test "a contended crash flush defers the live flag until the next flush" {
         assert live != 0 && trace_load(g + TG_OFF) == 0
         let crash = TRACE_HEADER_FLAG_CRASH.to_u64() << 32
         let before = trace_load(live + BTRM_VERSION)
+        let gen = trace_load(g + TG_GEN)
+        assert gen != 0
         trace_store(g + TG_BUSY, 1)
         rt_trace_flush_crash()
+        let marked = trace_load(live + BTRM_VERSION)
         let held = trace_load(g + TG_BUSY)
         trace_store(g + TG_BUSY, 0)
         assert (before & crash) == 0
         assert held == 1
-        assert trace_load(g + TG_CRASH_PENDING) == 1
-        assert trace_load(live + BTRM_VERSION) == before
+        assert trace_load(g + TG_LIVE_PIN) == 0
+        assert trace_load(g + TG_CRASH_PENDING) == gen
+        assert marked == (before | crash)
         assert rt_trace_flush_now()
         assert trace_load(live + BTRM_VERSION) == (before | crash)
-        assert trace_load(g + TG_CRASH_PENDING) == 1
+        assert trace_load(g + TG_CRASH_PENDING) == gen
+    }
+}
+
+test "a late crash from an older generation cannot mark a restarted capture" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_crash_restart_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "restart.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let old = trace_load(g + TG_GEN)
+        assert old != 0
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        trace_store(g + TG_BUSY, 0)
+        assert trace_load(g + TG_CRASH_PENDING) == old
+        assert rt_trace_flush_now()
+        let first = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(first, 12) & TRACE_HEADER_FLAG_CRASH) != 0
+        assert trace_disable()
+        assert trace_load(g + TG_CRASH_PENDING) == 0
+
+        // Simulate a delayed store both before and after the new capture starts.
+        trace_store(g + TG_CRASH_PENDING, old)
+        assert rt_trace_test_enable(path, 0)
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == g && trace_load(g + TG_GEN) != old
+        assert trace_load(g + TG_CRASH_PENDING) == 0
+        trace_store(g + TG_CRASH_PENDING, old)
+        assert rt_trace_flush_now()
+        let second = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(second, 12) & TRACE_HEADER_FLAG_CRASH) == 0
+
+        let live_path = std.path.join(td.path(), "restart.btrm")
+        assert rt_trace_test_enable(live_path, 0)
+        trace_store(g + TG_CRASH_PENDING, old)
+        assert trace_disable()
+        let bytes = std.sys.Fs.read(live_path)?
+        assert (trace_test_rd64(bytes, BTRM_VERSION) & (TRACE_HEADER_FLAG_CRASH.to_u64() << 32)) == 0
     }
 }
 
@@ -1689,6 +1733,11 @@ test "trace ring rejects a cached slot that was retired or reclaimed" {
         trace_store(t + TT_TID, pool_tid() ^ 1u64)
         trace_store(t + TT_REG_GEN, new_gen << 1)
         trace_store(t + TT_ALIVE, 1)
+        trace_store(g + TG_REGISTRY, 1)
+        trace_tls_dtor(t)
+        trace_store(g + TG_REGISTRY, 0)
+        assert trace_load(t + TT_REG_GEN) == (new_gen << 1)
+        assert trace_load(t + TT_ALIVE) == 1
         trace_tls_dtor(t)
         assert trace_load(t + TT_ALIVE) == 1
         let manual = trace_load(t + TT_MANUAL_HW)
@@ -2312,7 +2361,7 @@ priv fn trace_test_assert_layout(fields: [u64], total: u64) {
 }
 
 test "trace global and thread layouts have unique aligned fields" {
-    let global: [u64; 104] = [
+    let global: [u64; 106] = [
         TG_MONO, 8, TG_WALL, 8, TG_PID, 8, TG_BASE, 8, TG_MIN, 8, TG_FLOW, 8, TG_DROPPED, 8,
         TG_BUSY, 8, TG_KEY, 8, TG_COUNT, 8, TG_CLOCK, 8, TG_IMAGE, 16, TG_FREQ, 8, TG_OFF, 8,
         TG_THREADS, 2048, TG_RETIRED_OVERWRITTEN, 8, TG_RETIRED_SUPPRESSED, 8,
@@ -2321,12 +2370,12 @@ test "trace global and thread layouts have unique aligned fields" {
         TG_HITCH_WARNINGS, 8, TG_HITCH_DUMPS, 8, TG_TEXT_LOAD, 8, TG_CATALOG_START, 8,
         TG_CATALOG_END, 8, TG_GEN, 8, TG_REG_SEQ, 8, TG_LIVE_BASE, 8, TG_LIVE_RETIRED, 8,
         TG_PATH, 4096, TG_SITES, 131072, TG_SNAPSHOT, 2048, TG_IDS, 8192, TG_INDEX, 8192,
-        TG_SPARES, 2048, TG_HITCH_RATIO_DUMP_NS, 8, TG_CRASH_PENDING, 8,
+        TG_SPARES, 2048, TG_HITCH_RATIO_DUMP_NS, 8, TG_CRASH_PENDING, 8, TG_LIVE_PIN, 8,
         TG_TICK_FREQ, 8, TG_TICK_BASE_NS, 8, TG_TICK_BASE_TICKS, 8, TG_HITCH_CRITICALS, 8,
         TG_HITCH_RATIO_PEAK_NS, 8, TG_HITCH_LOCK, 8, TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16,
         TG_WD_HEARTBEAT_NS, 8, TG_WD_AWAKE, 8, TG_WD_THREAD, 8, TG_WD_FREEZES, 8,
     ]
-    trace_test_assert_layout(global[0..104], TG_BYTES)
+    trace_test_assert_layout(global[0..106], TG_BYTES)
     assert TG_TICK_FREQ == 2704 && TG_TICK_BASE_NS == 2712 && TG_TICK_BASE_TICKS == 2720
     assert TG_TICK_BASE_TICKS + 8 <= TG_HITCH_CRITICALS
     assert TG_WD_HEARTBEAT_NS % 128 == 0 && TG_WD_HEARTBEAT_NS >= TG_HITCH_BUCKETS + HITCH_BUCKET_COUNT * 16
@@ -2337,7 +2386,7 @@ test "trace global and thread layouts have unique aligned fields" {
         TG_FLOW, TG_DROPPED, TG_BUSY, TG_COUNT, TG_RETIRED_OVERWRITTEN, TG_RETIRED_SUPPRESSED,
         TG_RETIRED_OVERFLOW, TG_DROPPED_THREADS, TG_REGISTRY, TG_LAST_HITCH_DUMP_NS,
         TG_HITCH_WARNINGS, TG_HITCH_DUMPS, TG_REG_SEQ, TG_LIVE_RETIRED, TG_HITCH_CRITICALS,
-        TG_HITCH_RATIO_PEAK_NS, TG_HITCH_LOCK, TG_HITCH_BUCKETS, TG_CRASH_PENDING,
+        TG_HITCH_RATIO_PEAK_NS, TG_HITCH_LOCK, TG_HITCH_BUCKETS, TG_CRASH_PENDING, TG_LIVE_PIN,
         TG_WD_HEARTBEAT_NS, TG_WD_AWAKE, TG_WD_THREAD, TG_WD_FREEZES,
     ]
     assert TG_HOT % 128 == 0 && TG_HOT + 128 <= TG_PATH

@@ -543,11 +543,12 @@ priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, ca
     if !record.auto && (flags & 1u8) != 0u8 {
         attrs.push(unsigned_attribute("blood.trace.deadline_ns", std.bytes.load_u64_le(bytes, at + 56u64)))
     }
+    if !record.auto && (flags & 16u8) != 0u8 {
+        attrs.push(Attribute.bool("blood.trace.dropped_frame", true))
+    }
     if !record.auto && (flags & 8u8) != 0u8 {
         let meta = std.bytes.load_u64_le(bytes, at + 56u64)
-        if (flags & 16u8) != 0u8 {
-            attrs.push(Attribute.bool("blood.trace.dropped_frame", true))
-        } else if kind == 6u8 && meta != 0u64 {
+        if (flags & 16u8) == 0u8 && kind == 6u8 && meta != 0u64 {
             attrs.push(unsigned_attribute("blood.trace.present_lateness_ns", meta))
         }
         if kind == 7u8 && meta != 0u64 { attrs.push(unsigned_attribute("blood.trace.gpu_queue_delay_ns", meta)) }
@@ -632,15 +633,17 @@ priv fn seg_rightmost(tree: Vec<u64>, size: u64, limit: u64, threshold: u64) -> 
     .None
 }
 
-// Non-auto spans parent to the rightmost enclosing positive-duration span on the same
-// ring and thread, using an iterative max-end segment tree per ring.
+// Manual spans, async intervals and instants parent to the rightmost enclosing
+// positive-duration span on the same ring and flow (which fixes the trace ID),
+// using an iterative max-end segment tree per group. Flow markers and counters
+// never parent.
 priv fn link_manual_parents(bytes: [u8], records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>) {
     let order: Vec<u64> = []
     for i in 0..records.len() {
         let rec = records[i].value
         if rec.auto || rec.start_ns == std.u64.MAX { continue }
         let kind = bytes[rec.offset + 29u64]
-        if kind == 3u8 || kind == 4u8 || kind == 5u8 || kind == 6u8 { continue }
+        if kind != 2u8 && kind != 3u8 && kind != 7u8 { continue }
         order.push(i)
     }
     if order.is_empty() { return }
@@ -649,7 +652,7 @@ priv fn link_manual_parents(bytes: [u8], records: [std.Reverse<BtrRecord>], mut 
         let rb = records[b].value
         let c = ra.ring_idx.cmp(rb.ring_idx)
         if !(c is .Equal) { return c }
-        let c = ra.tid.cmp(rb.tid)
+        let c = std.bytes.load_u64_le(bytes, ra.offset + 32u64).cmp(std.bytes.load_u64_le(bytes, rb.offset + 32u64))
         if !(c is .Equal) { return c }
         let c = ra.start_ns.cmp(rb.start_ns)
         if !(c is .Equal) { return c }
@@ -660,10 +663,11 @@ priv fn link_manual_parents(bytes: [u8], records: [std.Reverse<BtrRecord>], mut 
     let group_start: u64 = 0u64
     while group_start < order.len() {
         let first = records[order[group_start]].value
+        let first_flow = std.bytes.load_u64_le(bytes, first.offset + 32u64)
         let group_end = group_start + 1u64
         while group_end < order.len() {
             let next = records[order[group_end]].value
-            if next.ring_idx != first.ring_idx || next.tid != first.tid { break }
+            if next.ring_idx != first.ring_idx || std.bytes.load_u64_le(bytes, next.offset + 32u64) != first_flow { break }
             group_end += 1u64
         }
         let m = group_end - group_start
@@ -689,11 +693,13 @@ priv fn link_manual_parents(bytes: [u8], records: [std.Reverse<BtrRecord>], mut 
             if pos == 0u64 { continue }
             let i = order[group_start + pos]
             let rec = records[i].value
-            let end = rec.start_ns.saturating_add(rec.dur_ns)
-            let need = if end == 0u64 { 1u64 } else { end }
+            // Half-open containment: a zero-duration point must start before the parent ends.
+            let need = if rec.dur_ns > 0u64 { rec.start_ns.saturating_add(rec.dur_ns) } else { rec.start_ns + 1u64 }
             if seg_rightmost(tree, size, pos, need) is .Some(p_pos) {
                 let p = order[group_start + p_pos]
-                spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
+                if spans[p].context.span.trace_id == spans[i].context.span.trace_id {
+                    spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
+                }
             }
         }
         group_start = group_end

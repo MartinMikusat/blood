@@ -46,6 +46,9 @@ UI_LINUX_DEP_LIB("wgpu_native");
 // strong `@c_fn("blood_trace_*")` definitions from `std/rt/trace_ring.blood` override these
 // automatically at link time. Site IDs resolve to 0 while tracing is off, so every span below
 // is a guarded no-op with no allocation.
+#ifndef BLOOD_TRACE_REC_INSTANT
+#define BLOOD_TRACE_REC_INSTANT    3u
+#endif
 #define BLOOD_TRACE_REC_FLOW_START 4u
 #define BLOOD_TRACE_REC_FLOW_END   6u
 #define BLOOD_TRACE_FLAG_NONE      0u
@@ -151,19 +154,22 @@ static inline void ui_trace_gpu_frame_end(uint64_t trace_gen, uint32_t site_fram
         ui_trace_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, ui_trace_refresh_budget_ns());
     }
 }
-// Report a real render attempt that failed before acquire (device lost, or a target that could
-// not be (re)created) as one dropped FLOW_END. This runs before the frame's trace spans begin,
-// so it stands alone: no FLOW_START and no frame span to close. Harmless skips never reach it --
+// Report a real render attempt that failed before acquire (device lost, a target that could
+// not be (re)created, or a staging allocation failure) as one dropped INSTANT. This runs
+// before BLOOD_TRACE_REC_FLOW_START is emitted, so a FLOW_END here (even with a freshly
+// allocated flow id) would orphan an open flow in the profiler: emit INSTANT with flow_id 0
+// (directly, bypassing ui_trace_event's flow_id != 0 guard) carrying the frame in arg0, and
+// allocate no flow id. No frame span exists yet to close. Harmless skips never reach it --
 // occluded/minimized surfaces and zero sizes are taken in acquire/configure itself (configure
 // clamps to at least 1x1) and close cleanly there, so they must not be counted as drops.
+// Post-FLOW_START exits below keep ui_trace_flow_end, where FLOW_START was already emitted.
 static inline void ui_trace_preacquire_drop(uint64_t trace_frame_id) {
     uint64_t trace_gen = blood_trace_generation();
     if (trace_gen == 0uLL) return;
     static UiTraceSiteSlot site_frame;
     uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.gpu.frame", "ui.gpu");
     if (site_frame_id == 0u) return;
-    uint64_t trace_flow_id = blood_trace_next_flow_id_gen(trace_gen);
-    ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+    blood_trace_event_gen(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
 }
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
@@ -1514,7 +1520,10 @@ uint64_t ui_gpu_render_scene(
     uint32_t tn = 0u, base_t = 0u, ov_t = 0u, base_t_max = 0u, ov_t_max = 0u;
     if (tris && tri_count > 0u) {
         if (!g->tris) g->tris = calloc(g->tri_cap, sizeof(TriInst));
-        if (!g->tris) return 0;
+        if (!g->tris) {
+            ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+            return 0;
+        }
         ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, g->tri_cap,
             &base_t, &base_t_max, prim_base_mask, &ov_t, &ov_t_max, prim_ov_mask);
         tn = base_t + ov_t;

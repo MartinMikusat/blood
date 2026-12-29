@@ -55,11 +55,13 @@ priv const TG_HITCH_WARNINGS: u64 = 2272
 priv const TG_HITCH_DUMPS: u64 = 2280
 // Last thread registration generation handed out. Never reset while the mapping lives.
 priv const TG_REG_SEQ: u64 = 2320
-// A crash handler that misses TG_BUSY can only touch permanent storage.
+// Capture generation marked by a crash handler that missed TG_BUSY, or zero.
 priv const TG_CRASH_PENDING: u64 = 2328
 // Mapping of the previous `.btrm` capture, kept for one more session so a hook that was already
 // publishing when the capture stopped still writes to mapped memory.
 priv const TG_LIVE_RETIRED: u64 = 2336
+// Crash handlers may still hold a mapping across multiple capture restarts.
+priv const TG_LIVE_PIN: u64 = 2344
 // Read-mostly words that recording loads, alone on 128-byte lines (the Apple Silicon line size) so
 // the counters and locks above never invalidate them. Keep `TG_HOT + 128` and up free of hot writes.
 priv const TG_HOT: u64 = 2560
@@ -814,7 +816,10 @@ priv fn trace_live_detach(g: u64) {
     if live == 0 { return () }
     let old = rt_load_u64(g, TG_LIVE_RETIRED)
     rt_store_u64(g, TG_LIVE_RETIRED, live)
-    if old != 0 { let _ = provide { RtSys } { RtSys.munmap(old, BTRM_FILE_BYTES) } }
+    // An interrupted handler cannot release its pin until we return. Leave its mapping intact.
+    if old != 0 && trace_load(g + TG_LIVE_PIN) == 0 {
+        let _ = provide { RtSys } { RtSys.munmap(old, BTRM_FILE_BYTES) }
+    }
 }
 
 /// Claim only our registration. The sequentially consistent CAS and root load pair with
@@ -1002,6 +1007,7 @@ priv fn trace_configure_held(reused: u64, path: u64, n: u64, threshold: u64, hit
     let count = if g != reused { 0u64 } else { trace_load(g + TG_GEN) & 0xffff_ffffu64 }
     // Wrap within the low half and skip zero, leaving the PID half intact.
     let next = if count == 0xffff_ffffu64 { 1u64 } else { count + 1 }
+    trace_store(g + TG_CRASH_PENDING, 0)
     trace_store(g + TG_GEN, (pid << 32) | next)
     trace_store(g + TG_OFF, 0)
     g
@@ -1261,13 +1267,20 @@ priv fn trace_lock_bounded(at: u64) -> bool {
     true
 }
 
+priv fn trace_owns_registration(g: u64, t: u64) -> bool {
+    std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) == g
+        && std.rt.atomic_load_at<u64>(t + TT_TID, .Acquire) == pool_tid()
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) == 1
+}
+
 // Pin the registration across the identity check and the retirement request.
 // The OS destructor has no runtime TLS, so it supplies the observed generation.
+@overflow(wrap)
 priv fn trace_defer_retirement(g: u64, t: u64, reg: u64) {
     let word = reg << 1
     if word == 0 || !trace_claim(t + TT_REG_GEN, word, word | 1) { return () }
     defer trace_store(t + TT_REG_GEN, word)
-    if trace_load(t + TT_OWNER) == g && trace_load(t + TT_TID) == pool_tid() {
+    if trace_owns_registration(g, t) {
         let _ = trace_claim(t + TT_ALIVE, 1, 2)
     }
 }
@@ -1297,17 +1310,16 @@ priv fn trace_tls_dtor(val: u64) {
     // Runtime TLS may be gone and a later capture may have reassigned the slot.
     if val < 4096 { return () }
     let g = std.rt.atomic_load_at<u64>(val + TT_OWNER, .Acquire)
-    if !trace_ready(g) { return () }
+    if !trace_ready(g) || !trace_owns_registration(g, val) { return () }
     if !trace_lock_bounded(g + TG_REGISTRY) {
-        trace_defer_retirement(g, val, trace_load(val + TT_REG_GEN) >> 1)
+        if !trace_owns_registration(g, val) { return () }
+        let reg = trace_load(val + TT_REG_GEN) >> 1
+        // A slot recycled during the generation load must not be pinned by this destructor.
+        if trace_owns_registration(g, val) { trace_defer_retirement(g, val, reg) }
         return ()
     }
     defer trace_store(g + TG_REGISTRY, 0)
-    if std.rt.atomic_load_at<u64>(val + TT_OWNER, .Acquire) == g
-        && std.rt.atomic_load_at<u64>(val + TT_TID, .Acquire) == pool_tid()
-        && trace_load(val + TT_ALIVE) != 0 {
-        trace_retire(val)
-    }
+    if trace_owns_registration(g, val) { trace_retire(val) }
 }
 
 pub fn rt_trace_atfork_child() {
@@ -1371,7 +1383,7 @@ priv fn trace_teardown_held(g: u64) -> bool {
     if !trace_quiesce(g) { return false }
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
-        if trace_load(g + TG_CRASH_PENDING) != 0 { trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH) }
+        if trace_crash_pending(g) { trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH) }
         trace_live_sync(g, live)
     }
     let i = 0u64
@@ -1653,7 +1665,7 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
     let live = rt_load_u64(t, TT_LIVE_SLOT)
     if live != 0 {
         let sup = rt_load_u64(t, TT_SUPPRESSED)
-        if sup != 0 && rt_load_u64(live, BTRM_SLOT_SUPPRESSED) < sup {
+        if sup != 0 && std.rt.atomic_load_at<u64>(live + BTRM_SLOT_SUPPRESSED, .Relaxed) < sup {
             trace_live_raise(live + BTRM_SLOT_SUPPRESSED, sup)
         }
     }
@@ -2702,9 +2714,14 @@ priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
     trace_flush_locked(g, flags)
 }
 
+priv fn trace_crash_pending(g: u64) -> bool {
+    let pending = trace_load(g + TG_CRASH_PENDING)
+    pending != 0 && pending == trace_load(g + TG_GEN)
+}
+
 priv fn trace_flush_locked(g: u64, flags: u32) -> bool {
     if trace_load(g + TG_OFF) != 0 { return false }
-    let effective = if trace_load(g + TG_CRASH_PENDING) != 0 { flags | TRACE_HEADER_FLAG_CRASH } else { flags }
+    let effective = if trace_crash_pending(g) { flags | TRACE_HEADER_FLAG_CRASH } else { flags }
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
         if !trace_lock_bounded(g + TG_REGISTRY) { return false }
@@ -2728,12 +2745,26 @@ pub fn blood_rt_trace_exit() { let _ = trace_flush(0, false) }
 pub fn rt_trace_flush_crash() {
     let g = trace_load(root_at(ROOT_TRACE_STATE))
     if !trace_ready(g) { return () }
+    let gen = trace_load(g + TG_GEN)
+    if gen == 0 { return () }
     if !trace_claim(g + TG_BUSY, 0, 1) {
-        trace_store(g + TG_CRASH_PENDING, 1)
+        // A fatal signal may never return to the interrupted flush.
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_LIVE_PIN, 1, .AcqRel)
+        if trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
+            let live = trace_load(g + TG_LIVE_BASE)
+            // The pin preserves the mapping, but a restart can replace the base.
+            if live != 0 && trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
+                trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH)
+            }
+        }
+        let _ = std.rt.atomic_fetch_sub_at<u64>(g + TG_LIVE_PIN, 1, .Release)
+        if trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
+            trace_store(g + TG_CRASH_PENDING, gen)
+        }
         return ()
     }
     defer trace_store(g + TG_BUSY, 0)
-    if trace_load(g + TG_OFF) != 0 { return () }
+    if trace_load(g + TG_OFF) != 0 || trace_load(g + TG_GEN) != gen { return () }
     let live = trace_load(g + TG_LIVE_BASE)
     if live != 0 {
         trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH)

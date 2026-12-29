@@ -79,6 +79,9 @@ uint64_t blood_trace_refresh_period_ns(void) {
 #ifndef BLOOD_TRACE_FLAG_DROPPED
 #define BLOOD_TRACE_FLAG_DROPPED 16u
 #endif
+#ifndef BLOOD_TRACE_REC_INSTANT
+#define BLOOD_TRACE_REC_INSTANT 3u
+#endif
 __attribute__((weak, visibility("hidden")))
 void blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
     (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
@@ -250,13 +253,15 @@ static inline void ui_trace_frame_end(uint64_t expected_gen, uint32_t site, uint
 }
 
 // Close a frame the CPU dropped before present (permit or drawable timeout, allocation or
-// encode failure): emit the dropped FLOW_END that the presented/completed handlers emit for
-// GPU-side drops, then close the deadline span exactly as the committed path does. Only for
-// pre-commit exits; a committed frame's FLOW_END belongs to its presented/completed handler.
+// encode failure), then close the deadline span exactly as the committed path does. Only for
+// pre-commit exits, which run before BLOOD_TRACE_REC_FLOW_START is emitted (at commit, after
+// addCompletedHandler: registration): a FLOW_END here would orphan an open flow in the
+// profiler, so the drop is a standalone INSTANT with flow_id 0 carrying sub/frame in arg0/arg1.
+// A committed frame's FLOW_END belongs solely to its presented/completed handler.
 static inline void ui_trace_frame_drop(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
                                       uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
     if (expected_gen != 0uLL && site != 0u) {
-        blood_trace_event_gen(expected_gen, site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, flow, sub, frame, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
+        blood_trace_event_gen(expected_gen, site, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, sub, frame, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
     }
     ui_trace_frame_end(expected_gen, site, start, flow, frame, sub, sp, spid);
 }
@@ -437,6 +442,13 @@ enum {
 @interface UiMetalAsyncState : NSObject {
 @public
     _Atomic uint32_t fail_bits;
+    // Per-ring-slot exactly-once claim for the offscreen FLOW_END: reset to 0 by the
+    // committing frame (which holds that slot's inflight permit, returned only by the
+    // previous handler after it claimed), then claimed with atomic_exchange by whichever of
+    // addCompletedHandler: or the waiting caller's timeout branch fires first. Lives here,
+    // not on UiMetal/a slot, because the block retains this object but never m: a destroy
+    // that times out draining permits may free m while a late handler still runs.
+    _Atomic uint32_t offscreen_flow_closed[RING_COUNT];
 }
 @end
 
@@ -6045,6 +6057,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->async_state = [UiMetalAsyncState new];
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
+    for (uint32_t i = 0; i < RING_COUNT; i++) atomic_init(&m->async_state->offscreen_flow_closed[i], 0u);
     char init_diag[512] = { 0 };
     if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
@@ -7426,6 +7439,10 @@ uint64_t ui_metal_render_frame(
         uint64_t trace_flow_id = flow_id;
         uint64_t trace_submission_id = submission_id;
         uint64_t trace_frame_id = frame_id;
+        uint32_t trace_ri = ri;
+        // Arm the exactly-once FLOW_END claim for this ring slot before the handler can fire;
+        // the previous frame on this slot returned its permit only after claiming its own.
+        if (astate) atomic_store_explicit(&astate->offscreen_flow_closed[ri], 0u, memory_order_relaxed);
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
@@ -7459,7 +7476,17 @@ uint64_t ui_metal_render_frame(
                 }
             }
             if (end_flow_on_gpu && trace_gen != 0uLL) {
-                blood_trace_event_at_gen(trace_gen, trace_site_gpu, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                // Sole FLOW_END owner alongside the offscreen timeout branch, which claims the
+                // same flag when this handler has not fired within FRAME_WAIT_NS. A failed
+                // command buffer closes the flow as DROPPED, not clean.
+                bool claim = astate == nil
+                    || atomic_exchange_explicit(&astate->offscreen_flow_closed[trace_ri], 1u, memory_order_acq_rel) == 0u;
+                if (claim) {
+                    uint8_t end_flags = done.status == MTLCommandBufferStatusCompleted
+                        ? (uint8_t)BLOOD_TRACE_FLAG_GPU
+                        : (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED);
+                    blood_trace_event_at_gen(trace_gen, trace_site_gpu, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns, trace_flow_id, trace_submission_id, trace_frame_id, end_flags, 0uLL);
+                }
             }
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
@@ -7555,7 +7582,17 @@ uint64_t ui_metal_render_frame(
             }
             atomic_store(&m->offscreen_fresh, completed);
             if (!completed) {
-                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                // Post-FLOW_START (emitted at commit above), so this branch may close the flow
+                // itself -- but exactly once: if addCompletedHandler: already fired (failed
+                // command buffer) it claimed the flag and emitted FLOW_END (now with DROPPED);
+                // on timeout it has not, so claim here and emit DROPPED FLOW_END, then only
+                // close the deadline span (ui_trace_frame_drop would emit a second record).
+                bool claim = astate != nil
+                    && atomic_exchange_explicit(&astate->offscreen_flow_closed[ri], 1u, memory_order_acq_rel) == 0u;
+                if (claim && trace_gen != 0uLL && site_gpu_id != 0u && flow_id != 0uLL) {
+                    blood_trace_event_gen(trace_gen, site_gpu_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, flow_id, submission_id, frame_id, (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED), 0uLL);
+                }
+                ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             } else {
                 ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             }
