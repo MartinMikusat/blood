@@ -541,3 +541,72 @@ test "macho parallel adhoc signing matches binfmt byte for byte" {
     let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(fast.view_of()) ?? (fail MachoTestFail.Bad)
     assert verified.identifier == "blood.mseries"
 }
+
+/// The input for the parallel-relocation test: 300 functions (past the
+/// 256-function threshold), each carrying `Branch26` to `_main` (a defined
+/// function), `AdrpPage21`+`AddPageOff12` to the `_rodata` object, and
+/// `LdrPageOff12` to the `_exit` import's GOT slot.
+priv fn parallel_reloc_input() -> MachoLinkInput {
+    let funcs: Vec<MachoFunc> = Vec.with_capacity(300)
+    let fi: u64 = 0
+    while fi < 300 {
+        let name: str = if fi == 0 { "_main".clone() } else { "_f${fi}" }
+        funcs.push(MachoFunc {
+            name: name
+            code: words_bytes([0x9400_0000u32, 0x9000_0001u32, 0x9100_0021u32, 0xF940_0000u32, 0xD65F_03C0u32])
+            relocs: [
+                MachoReloc { offset: 0u64, kind: .Branch26, symbol: "_main", addend: 0i64 },
+                MachoReloc { offset: 4u64, kind: .AdrpPage21, symbol: "_rodata", addend: 0i64 },
+                MachoReloc { offset: 8u64, kind: .AddPageOff12, symbol: "_rodata", addend: 0i64 },
+                MachoReloc { offset: 12u64, kind: .LdrPageOff12, symbol: "_exit", addend: 0i64 },
+            ]
+            exported: fi == 0
+        })
+        fi += 1
+    }
+    MachoLinkInput {
+        entry_sym: "_main"
+        dylibs: []
+        imports: [MachoImport { dylib_index: 1u32, name: "_exit" }]
+        funcs: funcs
+        data: [MachoData { name: "_rodata", bytes: words_bytes([0x6F68_6568u32, 0x2D6F_6361u32, 0x006F_6863u32]), align: 8u64, writable: false }]
+        bss: []
+        tlvs: []
+        min_macos_major: 15u16
+        min_macos_minor: 0u16
+    }
+}
+
+/// With 300 functions the parallel relocation path patches every function
+/// in place: the link verifies ad-hoc, two links of the same input are
+/// byte-identical, and `_main`'s patched words carry exactly the encodings
+/// the parsed sections name — a zero-offset branch to itself, the `ADRP`
+/// page delta to `__const`, its in-page offset, and the GOT page offset
+/// shifted for the 8-byte-scaled `LDR`.
+test "macho parallel relocation patching is byte identical with exact encodings" {
+    let linked: MachoLinked = link_macho64_exe(parallel_reloc_input()) ?? (fail MachoTestFail.Bad)
+    let again: MachoLinked = link_macho64_exe(parallel_reloc_input()) ?? (fail MachoTestFail.Bad)
+    assert linked.bytes.len() == again.bytes.len()
+    let bi: u64 = 0
+    while bi < linked.bytes.len() {
+        assert linked.bytes[bi] == again.bytes[bi]
+        bi += 1
+    }
+    let verified: binfmt.VerifiedSignature = binfmt.verify_adhoc(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    assert verified.identifier == "blood.mseries"
+    let file: binfmt.Mach64File = binfmt.parse_macho64(linked.bytes.view_of()) ?? (fail MachoTestFail.Bad)
+    let text: binfmt.Section64 = section_offset(file, "__TEXT", "__text") ?? (fail MachoTestFail.Bad)
+    let ro: binfmt.Section64 = section_offset(file, "__TEXT", "__const") ?? (fail MachoTestFail.Bad)
+    let got: binfmt.Section64 = section_offset(file, "__DATA_CONST", "__got") ?? (fail MachoTestFail.Bad)
+    assert linked.text_bytes == text.size
+    assert text.size >= 300 * 20
+    let main_vm: u64 = linked.entry_vm
+    let main_off: u64 = main_vm - 0x100000000u64
+    assert main_vm == text.addr
+    assert branch_imm26(word_at(linked.bytes, main_off)) == 0
+    assert word_at(linked.bytes, main_off) == 0x9400_0000u32
+    let adrp_pc: u64 = main_vm + 4
+    assert adrp_imm21(word_at(linked.bytes, main_off + 4)) == ((ro.addr >> 12).to_i64() - (adrp_pc >> 12).to_i64())
+    assert ((word_at(linked.bytes, main_off + 8) >> 10) & 0xFFFu32).to_u64() == (ro.addr & 0xFFF)
+    assert ((word_at(linked.bytes, main_off + 12) >> 10) & 0xFFFu32).to_u64() == ((got.addr & 0xFFF) >> 3)
+}

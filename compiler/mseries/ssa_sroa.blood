@@ -1,5 +1,5 @@
 /// Scalar replacement of aggregates: splits non-escaping 16/24/32-byte slots into
-/// 8-byte scalar lanes that `ssa_promote_slots` can turn into SSA values.
+/// scalar or NEON register slots that `ssa_promote_slots` can turn into SSA values.
 namespace blood.mseries
 
 /// A value known to hold the address `slot + off`.
@@ -70,9 +70,11 @@ priv fn sroa_type_table(f: SsaFunc) -> Vec<SsaTy> {
 
 /// Records integer constants and slot addresses (`SlotAddr`, its copies, and small
 /// constant offsets from it). An address missed here only counts as an escape.
-priv fn sroa_scan_values(f: SsaFunc, mut addrs: Vec<Option<SroaAddr>>, mut consts: Vec<Option<u64>>) {
+priv fn sroa_scan_values(f: SsaFunc, mut addrs: Vec<Option<SroaAddr>>, mut consts: Vec<Option<u64>>) -> bool {
+    let vectors = false
     for b in f.blocks {
         for inst in b.insts {
+            if inst.op is .VecLoad || inst.op is .VecStore { vectors = true }
             if inst.dst is Option.Some(d) {
                 let di = d.id.to_u64()
                 match inst.op {
@@ -95,6 +97,7 @@ priv fn sroa_scan_values(f: SsaFunc, mut addrs: Vec<Option<SroaAddr>>, mut const
             }
         }
     }
+    vectors
 }
 
 /// Resolves a scalar access through `ptr` to an in-bounds, aligned slot location.
@@ -150,7 +153,167 @@ priv fn sroa_push_void(mut out: Vec<SsaInst>, op: SsaOp) {
     out.push(SsaInst { dst: Option.None, ty: SsaTy.Unit, op: op.clone(), facts: SsaFacts {} })
 }
 
-/// Expands an `n`-byte copy into 8-byte moves. Every load precedes every store, so
+// === Section: Vector slot analysis (sroa_vec) ===
+
+priv struct SroaVectors {
+    // One type per 16-byte half. Unit means the slot stays on the scalar path.
+    priv halves: Vec<SsaTy>
+    priv preserve_lanes: bool
+}
+
+priv fn sroa_vec_index(slot: SsaSlotId, off: u64) -> u64 {
+    slot.id.to_u64() * 2 + off / 16
+}
+
+priv fn sroa_vec_side(plan: SroaVectors, side: Option<SroaAddr>) -> Option<SroaAddr> {
+    if side is .Some(a) {
+        let i = sroa_vec_index(a.slot, 0)
+        if i < plan.halves.len() && plan.halves[i] != .Unit { return side }
+    }
+    Option.None
+}
+
+priv fn sroa_vec_access(
+    plan: SroaVectors, addrs: Vec<Option<SroaAddr>>, ptr: SsaVal, offset: i64,
+) -> Option<SroaAddr> {
+    if sroa_vec_side(plan, sroa_addr_of(addrs, ptr)) is .Some(a) {
+        return .Some(SroaAddr { slot: a.slot, off: (a.off.to_i64() + offset).to_u64() })
+    }
+    Option.None
+}
+
+priv fn sroa_vec_copy_end(
+    slots: Vec<Option<SsaSlot>>, side: Option<SroaAddr>, n: u64, mut blocked: Vec<bool>,
+) -> Option<u64> {
+    if side is .Some(a) {
+        if sroa_slot_of(slots, a.slot) is .Some(s) {
+            let k = a.slot.id.to_u64()
+            if a.off == 0 && s.size == n { return .Some(k) }
+            blocked[k] = true
+        }
+    }
+    Option.None
+}
+
+/// Analyze uses before scalar copy expansion loses vector widths. An unsupported
+/// use of any derived address disqualifies its entire backing slot.
+priv fn sroa_vectors(
+    f: SsaFunc, slots: Vec<Option<SsaSlot>>, addrs: Vec<Option<SroaAddr>>,
+    consts: Vec<Option<u64>>, types: Vec<SsaTy>,
+) -> SroaVectors {
+    let halves: Vec<SsaTy> = Vec.filled(slots.len() * 2, SsaTy.Unit)
+    let blocked: Vec<bool> = Vec.filled(slots.len(), true)
+    for s in f.slots {
+        if sroa_splittable(s) && s.size != 24 { blocked[s.id.id.to_u64()] = false }
+    }
+    let used: Vec<bool> = Vec.filled(addrs.len(), false)
+    let edges: Vec<(u64, u64)> = []
+    let preserve_lanes = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if sroa_defines_addr(addrs, inst) { continue }
+            match inst.op {
+                .VecLoad { ptr, offset } | .VecStore { ptr, offset, .. } => {
+                    let ty = inst.ty
+                    if inst.op is .VecStore { val, .. } {
+                        opt_mark_used(val, mut used)
+                        ty = sroa_ty_of(types, val)
+                    }
+                    if sroa_addr_of(addrs, ptr) is .Some(a) {
+                        let k = a.slot.id.to_u64()
+                        if k >= slots.len() || blocked[k] { continue }
+                        let .Some(s) = slots[k] else { continue }
+                        if !ssa_ty_is_vec(ty) || offset < -32 || offset > 16 {
+                            blocked[k] = true
+                            continue
+                        }
+                        let off = a.off.to_i64() + offset
+                        if off != 0 && !(off == 16 && s.size == 32) {
+                            blocked[k] = true
+                            continue
+                        }
+                        let i = sroa_vec_index(a.slot, off.to_u64())
+                        if halves[i] == .Unit { halves[i] = ty }
+                    }
+                }
+                .Memcpy { dst, src, len } => {
+                    if inst.dst is .None && optp_const_of(consts, len) is .Some(n) && (n == 16 || n == 32) {
+                        let d = sroa_vec_copy_end(slots, sroa_addr_of(addrs, dst), n, mut blocked)
+                        let s = sroa_vec_copy_end(slots, sroa_addr_of(addrs, src), n, mut blocked)
+                        if d is .Some(i) && s is .Some(j) { edges.push((i, j)) }
+                    } else {
+                        opt_collect_op(inst.op, mut used)
+                    }
+                }
+                .SlotLoad { slot, .. } | .SlotStore { slot, .. } => {
+                    if slot.id.to_u64() < blocked.len() { blocked[slot.id.to_u64()] = true }
+                    opt_collect_op(inst.op, mut used)
+                }
+                _ => {
+                    if inst.op is .VecReduceAdd || inst.op is .VecMovemask { preserve_lanes = true }
+                    opt_collect_op(inst.op, mut used)
+                }
+            }
+        }
+        opt_collect_term(b.term, mut used)
+    }
+    for i in 0..addrs.len() {
+        if used[i] && addrs[i] is .Some(a) && a.slot.id.to_u64() < blocked.len() {
+            blocked[a.slot.id.to_u64()] = true
+        }
+    }
+    // Propagate known half types through copy-only temporaries in either direction.
+    let changed = true
+    while changed {
+        changed = false
+        for edge in edges {
+            if blocked[edge.0] || blocked[edge.1] { continue }
+            for h in 0..2 {
+                let i = edge.0 * 2 + h
+                let j = edge.1 * 2 + h
+                if halves[i] == .Unit && halves[j] != .Unit {
+                    halves[i] = halves[j]
+                    changed = true
+                } else if halves[j] == .Unit && halves[i] != .Unit {
+                    halves[j] = halves[i]
+                    changed = true
+                }
+            }
+        }
+    }
+    for k in 0..slots.len() {
+        let i = k * 2
+        if blocked[k] {
+            halves[i] = .Unit
+            halves[i + 1] = .Unit
+        } else if halves[i] != .Unit || halves[i + 1] != .Unit {
+            if halves[i] == .Unit { halves[i] = .Vec128 { lane: .U8 } }
+            if halves[i + 1] == .Unit { halves[i + 1] = .Vec128 { lane: .U8 } }
+        }
+    }
+    SroaVectors { halves, preserve_lanes }
+}
+
+/// Vector Copy lowers to a NEON move. Bitcast would select a GPR move.
+/// Reductions and movemasks read the source lane, so keep a typed identity
+/// there that copy propagation cannot erase.
+priv fn sroa_vec_reinterpret(src: SsaVal, preserve_lanes: bool) -> SsaOp {
+    if preserve_lanes { .VecBin { op: .Or, lhs: src, rhs: src } } else { .Copy { src } }
+}
+
+priv fn sroa_vec_store(
+    mut out: Vec<SsaInst>, mut nv: u32, plan: SroaVectors, a: SroaAddr, val: SsaVal, ty: SsaTy,
+) {
+    let want = plan.halves[sroa_vec_index(a.slot, a.off)]
+    let v = if want == ty { val } else {
+        ssa_emit(mut out, mut nv, want, sroa_vec_reinterpret(val, plan.preserve_lanes), SsaFacts {})
+    }
+    sroa_push_void(mut out, .SlotStore { slot: a.slot, offset: a.off, val: v })
+}
+
+// === Section: Access canonicalization (sroa_canon) ===
+
+/// Expands an `n`-byte copy into register moves. Every load precedes every store, so
 /// a copy of a range onto itself stays correct.
 priv fn sroa_expand_copy(
     mut out: Vec<SsaInst>,
@@ -160,7 +323,39 @@ priv fn sroa_expand_copy(
     dst_side: Option<SroaAddr>,
     src_side: Option<SroaAddr>,
     n: u64,
+    plan: SroaVectors,
 ) {
+    let d = sroa_vec_side(plan, dst_side)
+    let s = sroa_vec_side(plan, src_side)
+    if d is .Some(_) || s is .Some(_) {
+        let loaded: Vec<(SsaVal, SsaTy)> = []
+        for h in 0..(n / 16) {
+            let at = h * 16
+            let ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+            let op = match s {
+                .Some(a) => {
+                    ty = plan.halves[sroa_vec_index(a.slot, at)]
+                    SsaOp.SlotLoad { slot: a.slot, offset: at }
+                }
+                .None => {
+                    if d is .Some(a) { ty = plan.halves[sroa_vec_index(a.slot, at)] }
+                    SsaOp.VecLoad { ptr: src, offset: at.to_i64() }
+                }
+            }
+            let v = ssa_emit(mut out, mut next_val, ty, op, SsaFacts {})
+            loaded.push((v, ty))
+        }
+        for h in 0..loaded.len() {
+            let at = h * 16
+            let v = loaded[h]
+            if d is .Some(a) {
+                sroa_vec_store(mut out, mut next_val, plan, SroaAddr { slot: a.slot, off: at }, v.0, v.1)
+            } else {
+                sroa_push_void(mut out, .VecStore { ptr: dst, offset: at.to_i64(), val: v.0 })
+            }
+        }
+        return
+    }
     let vals: Vec<SsaVal> = []
     let off: u64 = 0
     while off < n {
@@ -190,8 +385,12 @@ priv fn sroa_canon_rewrites(
     consts: Vec<Option<u64>>,
     slots: Vec<Option<SsaSlot>>,
     types: Vec<SsaTy>,
+    plan: SroaVectors,
 ) -> bool {
     match inst.op {
+        .VecLoad { ptr, offset } | .VecStore { ptr, offset, .. } => {
+            return sroa_vec_access(plan, addrs, ptr, offset) is .Some(_)
+        }
         SsaOp.Load { ptr, offset } => {
             if sroa_access(addrs, slots, ptr, offset, inst.ty) is Option.Some(_) { return true }
         }
@@ -223,13 +422,14 @@ priv fn sroa_canonicalize(
     consts: Vec<Option<u64>>,
     slots: Vec<Option<SsaSlot>>,
     types: Vec<SsaTy>,
+    plan: SroaVectors,
 ) {
     let nv: u32 = f.next_val
     let bi: u64 = 0
     while bi < f.blocks.len() {
         let rewrites = false
         for inst in f.blocks[bi].insts {
-            if sroa_canon_rewrites(inst, addrs, consts, slots, types) {
+            if sroa_canon_rewrites(inst, addrs, consts, slots, types, plan) {
                 rewrites = true
                 break
             }
@@ -245,6 +445,24 @@ priv fn sroa_canonicalize(
             ii += 1
             let done = false
             match inst.op {
+                .VecLoad { ptr, offset } => {
+                    if sroa_vec_access(plan, addrs, ptr, offset) is .Some(a) {
+                        let ty = plan.halves[sroa_vec_index(a.slot, a.off)]
+                        let op = SsaOp.SlotLoad { slot: a.slot, offset: a.off }
+                        if ty != inst.ty {
+                            let v = ssa_emit(mut out, mut nv, ty, op, SsaFacts {})
+                            op = sroa_vec_reinterpret(v, plan.preserve_lanes)
+                        }
+                        out.push(SsaInst { dst: inst.dst, ty: inst.ty, op: op, facts: inst.facts })
+                        done = true
+                    }
+                }
+                .VecStore { ptr, offset, val } => {
+                    if sroa_vec_access(plan, addrs, ptr, offset) is .Some(a) {
+                        sroa_vec_store(mut out, mut nv, plan, a, val, sroa_ty_of(types, val))
+                        done = true
+                    }
+                }
                 SsaOp.Load { ptr, offset } => {
                     if sroa_access(addrs, slots, ptr, offset, inst.ty) is Option.Some(a) {
                         out.push(SsaInst {
@@ -275,7 +493,7 @@ priv fn sroa_canonicalize(
                                 let dst_side = sroa_copy_side(addrs, slots, dst, n)
                                 let src_side = sroa_copy_side(addrs, slots, src, n)
                                 if sroa_at_base(dst_side) || sroa_at_base(src_side) {
-                                    sroa_expand_copy(mut out, mut nv, dst, src, dst_side, src_side, n)
+                                    sroa_expand_copy(mut out, mut nv, dst, src, dst_side, src_side, n, plan)
                                     done = true
                                 }
                             }
@@ -497,7 +715,7 @@ priv fn sroa_rewrite(
                 SsaOp.SlotLoad { slot, offset } => {
                     if sroa_lane_slot(lane_slots, slot, offset) is Option.Some(sub) {
                         let op = SsaOp.SlotLoad { slot: sub, offset: 0 }
-                        if ssa_ty_size(inst.ty) == 8 {
+                        if ssa_ty_size(inst.ty) == 8 || ssa_ty_is_vec(inst.ty) {
                             out.push(SsaInst { dst: inst.dst, ty: inst.ty, op: op, facts: inst.facts })
                         } else {
                             let t = ssa_emit(mut out, mut nv, SsaTy.U64, op, SsaFacts {})
@@ -514,7 +732,7 @@ priv fn sroa_rewrite(
                 SsaOp.SlotStore { slot, offset, val } => {
                     if sroa_lane_slot(lane_slots, slot, offset) is Option.Some(sub) {
                         let w = ssa_ty_size(sroa_store_ty(types, inst.ty, val))
-                        if w == 8 {
+                        if w == 8 || w == 16 {
                             out.push(SsaInst {
                                 dst: inst.dst,
                                 ty: inst.ty,
@@ -548,7 +766,7 @@ priv fn sroa_lane_slot(lane_slots: Vec<Option<SsaSlotId>>, slot: SsaSlotId, offs
     if i < lane_slots.len() { lane_slots[i] } else { Option.None }
 }
 
-/// Splits non-escaping aggregate slots into 8-byte scalar slots. Returns the number
+/// Splits non-escaping aggregates into scalar or vector slots. Returns the number
 /// of aggregates split. Run it right before `ssa_promote_slots`.
 ///
 /// One round reaches the fixed point: all copies expand before any slot is examined,
@@ -570,9 +788,14 @@ pub fn ssa_sroa(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let n_slots = slots.len()
     let addrs: Vec<Option<SroaAddr>> = Vec.filled(f.next_val.to_u64(), Option.None)
     let consts: Vec<Option<u64>> = Vec.filled(f.next_val.to_u64(), Option.None)
-    sroa_scan_values(f, mut addrs, mut consts)
+    let vectors = sroa_scan_values(f, mut addrs, mut consts)
     let types = sroa_type_table(f)
-    sroa_canonicalize(mut f, addrs, consts, slots, types)
+    let plan = if vectors {
+        sroa_vectors(f, slots, addrs, consts, types)
+    } else {
+        SroaVectors { halves: [], preserve_lanes: false }
+    }
+    sroa_canonicalize(mut f, addrs, consts, slots, types, plan)
 
     // Copy expansion added values, so the type table is rebuilt.
     types = sroa_type_table(f)
@@ -592,6 +815,22 @@ pub fn ssa_sroa(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let next_slot: u32 = n_slots.to_u32()
     let split: u64 = 0
     for slot in f.slots {
+        let i = sroa_vec_index(slot.id, 0)
+        if i < plan.halves.len() && plan.halves[i] != .Unit {
+            // Reuse a single-vector slot's id. A pair needs independent ids.
+            for h in 0..(slot.size / 16) {
+                let id = slot.id
+                if slot.size == 32 {
+                    id = SsaSlotId { id: next_slot }
+                    next_slot += 1
+                }
+                lane_slots[sroa_lane_index(slot.id, h * 16)] = .Some(id)
+                let sub = SsaSlot { id, ty: plan.halves[i + h], size: 16, align: 16, no_alias: slot.no_alias }
+                if slot.size == 16 { kept.push(sub) } else { fresh.push(sub) }
+            }
+            split += 1
+            continue
+        }
         let accessed = false
         if sroa_splittable(slot) && !blocked[slot.id.id.to_u64()] {
             let off: u64 = 0

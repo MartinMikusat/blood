@@ -2274,21 +2274,151 @@ priv fn optp_has_loop_const(f: SsaFunc) -> bool {
     false
 }
 
+// Operands of a pure, non-trapping integer instruction, or None for anything
+// that may trap, read memory, or have side effects.
+priv fn optp_pure_operands(op: SsaOp) -> Option<Vec<SsaVal>> {
+    match op {
+        .Bin { op: bop, lhs, rhs } => {
+            let pure = match bop {
+                SsaBinOp.Add => true
+                SsaBinOp.Sub => true
+                SsaBinOp.Mul => true
+                SsaBinOp.And => true
+                SsaBinOp.Or => true
+                SsaBinOp.Xor => true
+                SsaBinOp.Shl => true
+                SsaBinOp.ShrU => true
+                SsaBinOp.ShrS => true
+                SsaBinOp.Eq => true
+                SsaBinOp.Ne => true
+                SsaBinOp.LtS => true
+                SsaBinOp.LeS => true
+                SsaBinOp.GtS => true
+                SsaBinOp.GeS => true
+                SsaBinOp.LtU => true
+                SsaBinOp.LeU => true
+                SsaBinOp.GtU => true
+                SsaBinOp.GeU => true
+                _ => false
+            }
+            if !pure { return Option.None }
+            let ops: Vec<SsaVal> = [lhs, rhs]
+            .Some(ops)
+        }
+        .Un { op: uop, src } => {
+            let pure = match uop {
+                SsaUnOp.Neg => true
+                SsaUnOp.Not => true
+                SsaUnOp.BitNot => true
+                _ => false
+            }
+            if !pure { return Option.None }
+            let ops: Vec<SsaVal> = [src]
+            .Some(ops)
+        }
+        .Cast { op: cop, src } => {
+            let pure = match cop {
+                SsaCastOp.Sext => true
+                SsaCastOp.Zext => true
+                SsaCastOp.Trunc => true
+                SsaCastOp.Bitcast => true
+                _ => false
+            }
+            if !pure { return Option.None }
+            let ops: Vec<SsaVal> = [src]
+            .Some(ops)
+        }
+        _ => Option.None
+    }
+}
+
 // Keep the original SSA destination. The unique entry dominates every use,
 // including uses outside the loop. Later copies fold in the normal cleanup.
+// Also hoist loop-invariant pure ops (capped per loop to avoid spills).
 priv fn optp_hoist_loop_consts(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let n = f.blocks.len()
-    if n < 2 || !optp_has_loop_const(f) { return 0 }
+    if n < 2 { return 0 }
     let succs = optp_succs(f, optp_block_indices(f))
     let preds = optp_preds_from(n, succs)
     let tree = optp_dom(n, succs, preds)
     let cold = inl_cold_mask(f.blocks)
     let count: u64 = 0
+    if optp_has_loop_const(f) {
+        for h in tree.rpo {
+            let .Some(info) = optp_natural_loop(f, h, preds, tree, true) else { continue }
+            let pre = info.0
+            let in_loop = info.1
+            let moved: Map<OptpConstKey, SsaVal> = Map.new()
+            for b in tree.rpo {
+                if !in_loop[b] || cold[b] { continue }
+                let i: u64 = 0
+                while i < f.blocks[b].insts.len() {
+                    let at = i
+                    i += 1
+                    let .Some(dst) = f.blocks[b].insts[at].dst else { continue }
+                    let .Some(key) = optp_const_key(f.blocks[b].insts[at]) else { continue }
+                    if moved.lookup(key) is .Some(src) {
+                        f.blocks[b].insts[at].op = .Copy { src: src }
+                        stats.copy_propagated += 1
+                        continue
+                    }
+                    if moved.len() >= 4 || !optp_costly_const(key) { continue }
+                    let inst = f.blocks[b].insts.try_remove(at) ?? break
+                    f.blocks[pre].insts.push(move inst)
+                    moved.insert(key, dst)
+                    i = at
+                    count += 1
+                }
+            }
+        }
+    }
+    count += optp_hoist_loop_pure(mut f, preds, tree, cold)
+    count
+}
+
+// Hoist pure, non-trapping expressions whose operands are all defined outside
+// the natural loop into the unique preheader. Never speculates traps, loads,
+// stores, calls, or divisions; skips cold blocks and caps moves per loop.
+priv fn optp_hoist_loop_pure(
+    mut f: SsaFunc,
+    preds: Vec<Vec<u64>>,
+    tree: OptpDomTree,
+    cold: Vec<bool>,
+) -> u64 {
+    let count: u64 = 0
+    let table = optp_table_size(f)
     for h in tree.rpo {
         let .Some(info) = optp_natural_loop(f, h, preds, tree, true) else { continue }
         let pre = info.0
         let in_loop = info.1
-        let moved: Map<OptpConstKey, SsaVal> = Map.new()
+        if pre == h || pre >= in_loop.len() || in_loop[pre] { continue }
+        let def_in_loop: Vec<bool> = Vec.filled(table, false)
+        for b in 0..f.blocks.len() {
+            if !in_loop[b] { continue }
+            for p in f.blocks[b].params {
+                let vi = p.val.id.to_u64()
+                if vi < def_in_loop.len() { def_in_loop[vi] = true }
+            }
+            for inst in f.blocks[b].insts {
+                if inst.dst is Option.Some(dst) {
+                    let vi = dst.id.to_u64()
+                    if vi < def_in_loop.len() { def_in_loop[vi] = true }
+                }
+            }
+        }
+        // Move loop-local constants used by pure ops out first so a chain like
+        // ConstInt(7); Sub(len, c) can hoist in the same call.
+        let need_const: Vec<bool> = Vec.filled(table, false)
+        for b in 0..f.blocks.len() {
+            if !in_loop[b] || cold[b] { continue }
+            for inst in f.blocks[b].insts {
+                let .Some(ops) = optp_pure_operands(inst.op) else { continue }
+                for op in ops {
+                    let vi = op.id.to_u64()
+                    if vi < need_const.len() { need_const[vi] = true }
+                }
+            }
+        }
         for b in tree.rpo {
             if !in_loop[b] || cold[b] { continue }
             let i: u64 = 0
@@ -2296,19 +2426,48 @@ priv fn optp_hoist_loop_consts(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                 let at = i
                 i += 1
                 let .Some(dst) = f.blocks[b].insts[at].dst else { continue }
-                let .Some(key) = optp_const_key(f.blocks[b].insts[at]) else { continue }
-                if moved.lookup(key) is .Some(src) {
-                    f.blocks[b].insts[at].op = .Copy { src: src }
-                    stats.copy_propagated += 1
-                    continue
+                let vi = dst.id.to_u64()
+                if vi >= need_const.len() || !need_const[vi] { continue }
+                let is_const = match f.blocks[b].insts[at].op {
+                    .ConstInt { .. } | .ConstFloat { .. } => true
+                    _ => false
                 }
-                if moved.len() >= 4 || !optp_costly_const(key) { continue }
+                if !is_const { continue }
                 let inst = f.blocks[b].insts.try_remove(at) ?? break
                 f.blocks[pre].insts.push(move inst)
-                moved.insert(key, dst)
+                if vi < def_in_loop.len() { def_in_loop[vi] = false }
                 i = at
-                count += 1
             }
+        }
+        let hoisted: u64 = 0
+        for _pass in 0..2 {
+            let moved_this: u64 = 0
+            for b in tree.rpo {
+                if !in_loop[b] || cold[b] { continue }
+                let i: u64 = 0
+                while i < f.blocks[b].insts.len() {
+                    let at = i
+                    i += 1
+                    let .Some(dst) = f.blocks[b].insts[at].dst else { continue }
+                    if hoisted >= 6 { break }
+                    let .Some(ops) = optp_pure_operands(f.blocks[b].insts[at].op) else { continue }
+                    let invariant = true
+                    for op in ops {
+                        let vi = op.id.to_u64()
+                        if vi < def_in_loop.len() && def_in_loop[vi] { invariant = false }
+                    }
+                    if !invariant { continue }
+                    let inst = f.blocks[b].insts.try_remove(at) ?? break
+                    f.blocks[pre].insts.push(move inst)
+                    let vi = dst.id.to_u64()
+                    if vi < def_in_loop.len() { def_in_loop[vi] = false }
+                    i = at
+                    hoisted += 1
+                    moved_this += 1
+                    count += 1
+                }
+            }
+            if moved_this == 0 || hoisted >= 6 { break }
         }
     }
     count

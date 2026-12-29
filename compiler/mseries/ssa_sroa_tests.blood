@@ -307,3 +307,139 @@ test "mseries sroa keeps a narrow pointer load of a scalar slot" {
     assert ssa_promote_slots(mut f, mut stats) == 0
     verify_ssa_func(f, false)?
 }
+
+priv fn sroa_t_vec_load(dst: u32, ty: SsaTy, ptr: u32, offset: i64) -> SsaInst {
+    sroa_t_inst(dst, ty, .VecLoad { ptr: sroa_t_v(ptr), offset })
+}
+
+priv fn sroa_t_vec_store(ptr: u32, offset: i64, val: u32) -> SsaInst {
+    sroa_t_void(.VecStore { ptr: sroa_t_v(ptr), offset, val: sroa_t_v(val) })
+}
+
+test "mseries sroa promotes both halves of a vector copy around an add" {
+    let ty = SsaTy.Vec128 { lane: SsaLane.U32 }
+    let f = sroa_t_func(
+        [.Ptr, .Ptr], [sroa_t_agg(0, 32)],
+        [
+            sroa_t_addr(2, 0), sroa_t_const(3, 32), sroa_t_copy(2, 0, 3),
+            sroa_t_const(4, 16),
+            sroa_t_inst(5, .Ptr, .Bin { op: .Add, lhs: sroa_t_v(2), rhs: sroa_t_v(4) }),
+            sroa_t_vec_load(6, ty, 2, 0), sroa_t_vec_load(7, ty, 5, 0),
+            sroa_t_inst(8, ty, .VecBin { op: .Add, lhs: sroa_t_v(6), rhs: sroa_t_v(7) }),
+            sroa_t_vec_store(2, 0, 8), sroa_t_vec_store(2, 16, 6),
+            sroa_t_copy(1, 2, 3)
+        ], ty, 8
+    )
+    let stats = SsaOptStats {}
+    verify_ssa_func(f, true)?
+    assert ssa_sroa(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    assert f.slots.len() == 2
+    for s in f.slots {
+        assert s.ty == ty && s.size == 16 && s.align == 16
+    }
+    assert ssa_promote_slots(mut f, mut stats) == 2
+    verify_ssa_func(f, true)?
+    assert f.slots.len() == 0 && sroa_t_mem_ops(f) == 0
+    let loads: u64 = 0
+    let stores: u64 = 0
+    for inst in f.blocks[0].insts {
+        match inst.op {
+            .VecLoad { ptr, offset } => {
+                assert ptr.id == 0 && stores == 0 && offset == loads.to_i64() * 16
+                if inst.dst is .Some(v) {
+                    let id: u32 = if loads == 0 { 6 } else { 7 }
+                    assert sroa_t_origin(f, id) == v.id
+                }
+                loads += 1
+            }
+            .VecStore { ptr, offset, val } => {
+                assert ptr.id == 1 && offset == stores.to_i64() * 16
+                if offset == 0 { assert sroa_t_origin(f, val.id) == 8 }
+                else { assert sroa_t_origin(f, val.id) == sroa_t_origin(f, 6) }
+                stores += 1
+            }
+            .Load | .Store => { assert false }
+            _ => ()
+        }
+    }
+    assert loads == 2 && stores == 2
+}
+
+test "mseries sroa promotes one copied vector in place" {
+    let ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let f = sroa_t_func(
+        [.Ptr], [sroa_t_agg(3, 16)],
+        [sroa_t_addr(1, 3), sroa_t_const(2, 16), sroa_t_copy(1, 0, 2), sroa_t_vec_load(3, ty, 1, 0)],
+        ty, 3
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 1
+    assert f.slots.len() == 1 && f.slots[0].id.id == 3 && f.slots[0].ty == ty
+    verify_ssa_func(f, true)?
+    assert ssa_promote_slots(mut f, mut stats) == 1
+    assert f.slots.len() == 0 && sroa_t_mem_ops(f) == 0
+    verify_ssa_func(f, true)?
+}
+
+test "mseries sroa propagates vector mode backwards through copy-only slots" {
+    let ty = SsaTy.Vec128 { lane: SsaLane.U32 }
+    let f = sroa_t_func(
+        [.Ptr], [sroa_t_agg(0, 32), sroa_t_agg(1, 32), sroa_t_agg(2, 32)],
+        [
+            sroa_t_addr(1, 0), sroa_t_addr(2, 1), sroa_t_addr(3, 2), sroa_t_const(4, 32),
+            sroa_t_copy(1, 0, 4), sroa_t_copy(2, 1, 4), sroa_t_copy(3, 2, 4),
+            sroa_t_vec_load(5, ty, 3, 16)
+        ], ty, 5
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 3
+    assert f.slots.len() == 6
+    for s in f.slots { assert ssa_ty_is_vec(s.ty) }
+    verify_ssa_func(f, true)?
+    assert ssa_promote_slots(mut f, mut stats) == 6
+    assert sroa_t_mem_ops(f) == 0
+    verify_ssa_func(f, true)?
+}
+
+test "mseries sroa preserves byte copies across word arithmetic" {
+    let bytes = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let words = SsaTy.Vec128 { lane: SsaLane.U32 }
+    let f = sroa_t_func(
+        [.Ptr], [sroa_t_agg(0, 16)],
+        [
+            sroa_t_addr(1, 0), sroa_t_vec_load(2, bytes, 0, 0), sroa_t_vec_store(1, 0, 2),
+            sroa_t_vec_load(3, words, 1, 0),
+            sroa_t_inst(4, words, .VecBin { op: .Add, lhs: sroa_t_v(3), rhs: sroa_t_v(3) }),
+            sroa_t_vec_store(1, 0, 4), sroa_t_vec_load(5, bytes, 1, 0)
+        ], bytes, 5
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    assert ssa_promote_slots(mut f, mut stats) == 1
+    verify_ssa_func(f, true)?
+    assert sroa_t_mem_ops(f) == 0
+    assert sroa_t_origin(f, 3) == 2 && sroa_t_origin(f, 5) == 4
+    for inst in f.blocks[0].insts {
+        assert !(inst.op is .Cast)
+    }
+}
+
+test "mseries sroa rejects scalar access or an escaping vector address" {
+    let ty = SsaTy.Vec128 { lane: SsaLane.U32 }
+    let f = sroa_t_func(
+        [ty], [sroa_t_agg(0, 32), sroa_t_agg(1, 32)],
+        [
+            sroa_t_addr(1, 0), sroa_t_vec_store(1, 0, 0),
+            sroa_t_inst(2, .U32, .Load { ptr: sroa_t_v(1), offset: 4 }),
+            sroa_t_addr(3, 1), sroa_t_vec_store(3, 16, 0),
+            sroa_t_void(.Call { sym: "sink", args: [sroa_t_v(3)], is_c_abi: false })
+        ], .U32, 2
+    )
+    let stats = SsaOptStats {}
+    assert ssa_sroa(mut f, mut stats) == 0
+    assert f.slots.len() == 2
+    for s in f.slots { assert s.ty is .Agg }
+    verify_ssa_func(f, true)?
+}

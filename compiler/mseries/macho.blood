@@ -368,6 +368,67 @@ priv fn macho_import_indices(imports: Vec<MachoImport>) -> std.Map<str, u64> {
     indices
 }
 
+/// Fewest functions for the parallel relocation-patching path in
+/// [[emit_macho_body]]; smaller links (and any branch-island link) keep the
+/// serial patcher, whose output the parallel path reproduces byte for byte.
+priv const PAR_RELOC_MIN_FUNCS: u64 = 256
+
+/// One function's relocation-patching job: the function itself (patched in
+/// place, never cloned), its file offset, and the first patch error in
+/// relocation order, read back in index order after the parallel join.
+priv struct RelocJob {
+    priv func: MachoFunc
+    priv off: u64
+    priv err: Option<str> = Option.None
+}
+
+/// Patches every relocation of `f` in place in `f.code`, exactly as the
+/// serial loop in [[emit_macho_body]] patches `b`: same validation, same
+/// resolution, same encodings, same error messages. The caller guarantees
+/// no branch-island redirects are live, so a branch goes straight to its
+/// target. Returns the first error message in relocation order, if any;
+/// relocations before it stay patched, as on the serial path's `fail`.
+priv fn patch_func_relocs_in_place(mut f: MachoFunc, func_off: u64, func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64) -> Option<str> {
+    let ri: u64 = 0
+    while ri < f.relocs.len() {
+        let r: MachoReloc = f.relocs[ri]
+        if r.offset % 4 != 0 || r.offset + 4 > f.code.len() { return Option.Some("relocation outside function code") }
+        let base_target: u64 = match resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), r.kind) {
+            Option.Some(addr) => addr,
+            Option.None => return Option.Some("unknown relocation symbol ${r.symbol}"),
+        }
+        let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
+        let pc_vm: u64 = BASE_VM + func_off + r.offset
+        let word: u32 = std.bytes.load_u32_le(f.code.view_of(), r.offset)
+        let patched: u32 = match r.kind {
+            .Branch26 => match patch_branch26(word, pc_vm, target) {
+                Option.Some(w) => w,
+                Option.None => return Option.Some("branch relocation out of range"),
+            },
+            .AdrpPage21 => match patch_adrp(word, pc_vm, target) {
+                Option.Some(w) => w,
+                Option.None => return Option.Some("adrp relocation out of range"),
+            },
+            .TlvPage21 => match patch_adrp(word, pc_vm, target) {
+                Option.Some(w) => w,
+                Option.None => return Option.Some("tlv adrp relocation out of range"),
+            },
+            .AddPageOff12 => patch_imm12(word, target & 0xFFF),
+            .TlvPageOff12 => patch_imm12(word, target & 0xFFF),
+            .LdrPageOff12 => {
+                if (target & 7) != 0 { return Option.Some("ldr page offset is not 8B aligned") }
+                patch_imm12(word, (target & 0xFFF) >> 3)
+            },
+        }
+        f.code[r.offset] = (patched & 0xFFu32).to_u8()
+        f.code[r.offset + 1] = ((patched >> 8) & 0xFFu32).to_u8()
+        f.code[r.offset + 2] = ((patched >> 16) & 0xFFu32).to_u8()
+        f.code[r.offset + 3] = ((patched >> 24) & 0xFFu32).to_u8()
+        ri += 1
+    }
+    Option.None
+}
+
 // Compare against the original layout. Leave half the range for island growth.
 // A function is indivisible, so an oversized function gets its own region.
 priv fn place_branch_islands(funcs: Vec<MachoFunc>, imports: Vec<MachoImport>, stub_off: u64, limit: u64, mut func_offs: Vec<u64>, mut redirects: std.Map<u64, u64>) -> u64 fails { MachoError } {
@@ -644,10 +705,10 @@ priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64)
     let data_seg_vmsize: u64 = round_up(if data_seg_vm_end > data_seg_off { data_seg_vm_end - data_seg_off } else { 1 }, PAGE)
     if data_seg_off + data_seg_vmsize > 0xFFFF_FFFF { fail bad("data exceeds Mach-O offsets") }
     let linkedit_off: u64 = data_seg_off + data_seg_vmsize
-    link_macho64_finish(entry_sym, dylibs, eff_imports, funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_idx, min_major, min_minor, cmds_size)?
+    link_macho64_finish(entry_sym, dylibs, eff_imports, move funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_idx, min_major, min_minor, cmds_size)?
 }
 
-priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_idx: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
+priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<MachoImport>, move funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_idx: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
     let entry_off: u64 = func_offs[entry_idx]
     let nimp: u64 = eff_imports.len()
     let text_seg_filesize: u64 = const_off + const_size
@@ -742,10 +803,10 @@ priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<M
     if final_size > 0xFFFF_FFFF { fail bad("image exceeds Mach-O offsets") }
     let linkedit_filesize: u64 = final_size - linkedit_off
     let linkedit_vmsize: u64 = round_up(linkedit_filesize, PAGE)
-    emit_macho_image(dylibs, eff_imports, funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_off, text_seg_filesize, text_seg_vmsize, chained_off, chained_size, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, trie, trie_off, trie_size, syms, str_offs, ext_start, undef_start, symtab_off, indirect_off, strings_off, strings_size, sig_off, sig_size, final_size, linkedit_filesize, linkedit_vmsize, min_major, min_minor, cmds_size)?
+    emit_macho_image(dylibs, eff_imports, move funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_off, text_seg_filesize, text_seg_vmsize, chained_off, chained_size, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, trie, trie_off, trie_size, syms, str_offs, ext_start, undef_start, symtab_off, indirect_off, strings_off, strings_size, sig_off, sig_size, final_size, linkedit_filesize, linkedit_vmsize, min_major, min_minor, cmds_size)?
 }
 
-priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_off: u64, text_seg_filesize: u64, text_seg_vmsize: u64, chained_off: u64, chained_size: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, trie: Vec<u8>, trie_off: u64, trie_size: u64, syms: Vec<Sym>, str_offs: Vec<u64>, ext_start: u64, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, strings_size: u64, sig_off: u64, sig_size: u64, final_size: u64, linkedit_filesize: u64, linkedit_vmsize: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
+priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, move funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_off: u64, text_seg_filesize: u64, text_seg_vmsize: u64, chained_off: u64, chained_size: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, trie: Vec<u8>, trie_off: u64, trie_size: u64, syms: Vec<Sym>, str_offs: Vec<u64>, ext_start: u64, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, strings_size: u64, sig_off: u64, sig_size: u64, final_size: u64, linkedit_filesize: u64, linkedit_vmsize: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
     let nimp: u64 = eff_imports.len()
     let ndata_sect: u32 = if has_tlv { 4 } else { 2 }
     let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(final_size)
@@ -860,7 +921,7 @@ priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs:
     put_linkedit_data(mut b, lc, binfmt.LC_CODE_SIGNATURE, sig_off, sig_size)
     lc += 16
     if lc != 32 + cmds_size { fail bad("internal load command layout mismatch") }
-    emit_macho_body(move b, eff_imports, funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, got_off, thread_bss_off, chained_off, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, data_seg_off, trie, trie_off, syms, str_offs, undef_start, symtab_off, indirect_off, strings_off, entry_off, text_size)?
+    emit_macho_body(move b, eff_imports, move funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, got_off, thread_bss_off, chained_off, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, data_seg_off, trie, trie_off, syms, str_offs, undef_start, symtab_off, indirect_off, strings_off, entry_off, text_size)?
 }
 
 priv fn put_starts_segment(mut b: std.bytes.Bytes, at: u64, size: u64, segment_offset: u64, page_count: u64) {
@@ -917,12 +978,42 @@ priv fn sign_adhoc_fast(move image: Vec<u8>, ident: str) -> Vec<u8> fails { Mach
     bytes.into_vec()
 }
 
-priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, got_off: u64, thread_bss_off: u64, chained_off: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, data_seg_off: u64, trie: Vec<u8>, trie_off: u64, syms: Vec<Sym>, str_offs: Vec<u64>, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, entry_off: u64, text_size: u64) -> MachoLinked fails { MachoError } {
+priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, move funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, got_off: u64, thread_bss_off: u64, chained_off: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, data_seg_off: u64, trie: Vec<u8>, trie_off: u64, syms: Vec<Sym>, str_offs: Vec<u64>, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, entry_off: u64, text_size: u64) -> MachoLinked fails { MachoError } {
     let nimp: u64 = eff_imports.len()
+    let parallel_relocs: bool = redirects.len() == 0 && funcs.len() >= PAR_RELOC_MIN_FUNCS
+    // Build the symbol tables while `funcs` is still borrowed, before any
+    // function code is copied into `b` or `move funcs` is consumed into
+    // patch jobs below. One pass over the symbols in reverse so the earliest
+    // entry of a duplicated `norm_sym` key wins, exactly as the old forward
+    // linear scans did: `func_addr` first, then `imp_idx`, then `other_addr`
+    // filling tlvs, bss and data in that order and finally `HEADER_NAME`
+    // only when no object already claims its label.
+    let func_addr = macho_func_addresses(funcs, func_offs)
+    let imp_idx = macho_import_indices(eff_imports)
+    let other_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(data.len() + bss.len() + tlvs.len() + 1)
+    let addr_k: u64 = tlvs.len()
+    while addr_k > 0 {
+        addr_k -= 1
+        other_addr.insert(norm_sym(tlvs[addr_k].name), BASE_VM + tlv_offs[addr_k])
+    }
+    addr_k = bss.len()
+    while addr_k > 0 {
+        addr_k -= 1
+        other_addr.insert(norm_sym(bss[addr_k].name), BASE_VM + bss_offs[addr_k])
+    }
+    addr_k = data.len()
+    while addr_k > 0 {
+        addr_k -= 1
+        other_addr.insert(norm_sym(data[addr_k].name), BASE_VM + data_offs[addr_k])
+    }
+    let header_key: str = norm_sym(HEADER_NAME)
+    if !other_addr.contains_str(header_key) { other_addr.insert(header_key.clone(), BASE_VM) }
     let i: u64 = 0
-    while i < funcs.len() {
-        b.copy_from_slice(func_offs[i], funcs[i].code.view_of(), 0, funcs[i].code.len())
-        i += 1
+    if !parallel_relocs {
+        while i < funcs.len() {
+            b.copy_from_slice(func_offs[i], funcs[i].code.view_of(), 0, funcs[i].code.len())
+            i += 1
+        }
     }
     i = 0
     while i < data.len() {
@@ -1024,64 +1115,76 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
         b.put_u32_le(indirect_off + 4 * i, (undef_start + i).to_u32())
         i += 1
     }
-    // One pass over the symbols in reverse so the earliest entry of a duplicated
-    // `norm_sym` key wins, exactly as the old forward linear scans did: `func_addr` first,
-    // then `imp_idx`, then `other_addr` filling tlvs, bss and data in that order and finally
-    // `HEADER_NAME` only when no object already claims its label.
-    let func_addr = macho_func_addresses(funcs, func_offs)
-    let imp_idx = macho_import_indices(eff_imports)
-    let other_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(data.len() + bss.len() + tlvs.len() + 1)
-    let addr_k: u64 = tlvs.len()
-    while addr_k > 0 {
-        addr_k -= 1
-        other_addr.insert(norm_sym(tlvs[addr_k].name), BASE_VM + tlv_offs[addr_k])
-    }
-    addr_k = bss.len()
-    while addr_k > 0 {
-        addr_k -= 1
-        other_addr.insert(norm_sym(bss[addr_k].name), BASE_VM + bss_offs[addr_k])
-    }
-    addr_k = data.len()
-    while addr_k > 0 {
-        addr_k -= 1
-        other_addr.insert(norm_sym(data[addr_k].name), BASE_VM + data_offs[addr_k])
-    }
-    let header_key: str = norm_sym(HEADER_NAME)
-    if !other_addr.contains_str(header_key) { other_addr.insert(header_key.clone(), BASE_VM) }
-    i = 0
-    while i < funcs.len() {
-        let reloc_scan: u64 = 0
-        while reloc_scan < funcs[i].relocs.len() {
-            let r: MachoReloc = funcs[i].relocs[reloc_scan]
-            if r.offset % 4 != 0 || r.offset + 4 > funcs[i].code.len() { fail bad("relocation outside function code") }
-            let at_off: u64 = func_offs[i] + r.offset
-            let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
-            let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
-            let pc_vm: u64 = BASE_VM + at_off
-            let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)
-            let patched: u32 = match r.kind {
-                .Branch26 => {
-                    let dest: u64 = target
-                    if redirects.len() > 0 {
-                        if redirects.lookup(at_off) is .Some(off) {
-                            dest = emit_branch_veneer(mut b, off, target)?
-                        }
-                    }
-                    patch_branch26(word, pc_vm, dest) ?? (fail bad("branch relocation out of range"))
-                },
-                .AdrpPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("adrp relocation out of range")),
-                .TlvPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("tlv adrp relocation out of range")),
-                .AddPageOff12 => patch_imm12(word, target & 0xFFF),
-                .TlvPageOff12 => patch_imm12(word, target & 0xFFF),
-                .LdrPageOff12 => {
-                    if (target & 7) != 0 { fail bad("ldr page offset is not 8B aligned") }
-                    patch_imm12(word, (target & 0xFFF) >> 3)
-                },
-            }
-            b.put_u32_le(at_off, patched)
-            reloc_scan += 1
+    if parallel_relocs {
+        // Patch each function's code in place in parallel (no redirects are
+        // live on this path), then copy the patched code into `b`. Disjoint
+        // chunks of `jobs` are patched concurrently with read-only symbol
+        // tables; errors are reported afterwards in deterministic index
+        // order, and the copied bytes are exactly the serial path's.
+        let jobs: Vec<RelocJob> = Vec.with_capacity(funcs.len())
+        let ji: u64 = 0
+        for f in move funcs {
+            jobs.push(RelocJob { func: move f, off: func_offs[ji], err: Option.None })
+            ji += 1
         }
-        i += 1
+        let workers: u64 = provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.Tasks.width() }
+        let denom: u64 = if workers > 0 { workers * 8 } else { 8 }
+        let raw_chunk: u64 = (jobs.len() + denom - 1) / denom
+        let chunk: u64 = if raw_chunk > 0 { raw_chunk } else { 1 }
+        let all: [RelocJob] = jobs.view_of_mut()
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_for_chunks_mut<RelocJob>(mut all, chunk, |_c: u64, mut part: [RelocJob]| -> () {
+                for j in 0..part.len() {
+                    part[j].err = patch_func_relocs_in_place(mut part[j].func, part[j].off, func_addr, imp_idx, other_addr, stub_off, got_off)
+                }
+            })
+        }
+        i = 0
+        while i < jobs.len() {
+            if jobs[i].err is Option.Some(msg) { fail bad(msg) }
+            i += 1
+        }
+        i = 0
+        while i < jobs.len() {
+            b.copy_from_slice(jobs[i].off, jobs[i].func.code.view_of(), 0, jobs[i].func.code.len())
+            i += 1
+        }
+    } else {
+        i = 0
+        while i < funcs.len() {
+            let reloc_scan: u64 = 0
+            while reloc_scan < funcs[i].relocs.len() {
+                let r: MachoReloc = funcs[i].relocs[reloc_scan]
+                if r.offset % 4 != 0 || r.offset + 4 > funcs[i].code.len() { fail bad("relocation outside function code") }
+                let at_off: u64 = func_offs[i] + r.offset
+                let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
+                let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
+                let pc_vm: u64 = BASE_VM + at_off
+                let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)
+                let patched: u32 = match r.kind {
+                    .Branch26 => {
+                        let dest: u64 = target
+                        if redirects.len() > 0 {
+                            if redirects.lookup(at_off) is .Some(off) {
+                                dest = emit_branch_veneer(mut b, off, target)?
+                            }
+                        }
+                        patch_branch26(word, pc_vm, dest) ?? (fail bad("branch relocation out of range"))
+                    },
+                    .AdrpPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("adrp relocation out of range")),
+                    .TlvPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("tlv adrp relocation out of range")),
+                    .AddPageOff12 => patch_imm12(word, target & 0xFFF),
+                    .TlvPageOff12 => patch_imm12(word, target & 0xFFF),
+                    .LdrPageOff12 => {
+                        if (target & 7) != 0 { fail bad("ldr page offset is not 8B aligned") }
+                        patch_imm12(word, (target & 0xFFF) >> 3)
+                    },
+                }
+                b.put_u32_le(at_off, patched)
+                reloc_scan += 1
+            }
+            i += 1
+        }
     }
     let image: Vec<u8> = b.into_vec()
     let signed_bytes: Vec<u8> = sign_adhoc_fast(move image, SIGN_IDENT)?
