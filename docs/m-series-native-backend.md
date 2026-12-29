@@ -178,23 +178,75 @@ Measured on macOS ARM64 with exact LLVM output/CRC/hash parity, `codesign --veri
 - Native ARM64 + NEON emission: `MInst.AluShift`, `MSub`, `Ubfx` (`(x >> s) & mask`), `TstRR` + `Tbz`/`Tbnz` (range-guarded), full 64-bit logical bitmask & shifted-12 (`lsl #12`) immediates, 64-bit `UDiv -> UMulH+LSR`, inline LSE atomics (`ldar`/`stlr`/`ldaddal`/`dmb ish`), 4× hardware CRC-32 IEEE, `sha256*`, NEON `VecRorImm` (scratch-free when `vd != vs`), `VecSwizzle` (`tbl.16b`), and `VecBin.Zip1`/`Zip2` (`zip1`/`zip2` `.4s`/`.2d`).
 - Unified thread-local runtime state (`MachoTlv __blood_rt_state_tls`), inline constant-slot `RtStateGet`/`RtStateSet` with pure `TlvAddr` CSE/LICM, native macOS futex park/wake (`os_sync_wait_on_address` / `os_sync_wake_by_address_{any,all}`), and parallel Mach-O codesign + relocation patching.
 
-#### Remaining High-ROI Work
+#### Remaining High-ROI Work (Beating LLVM `< 1.00×` Roadmap)
 
-1. **[x] Weighted hot-call-site inlining, cold-path outlining, and `str`/`Arena` SSA passes** (core landed in Waves 1–27; follow-up: eliminate redundant `Vec` retain+drop pairs in `bir_to_ssa.blood` / `unpack_block_ownership` to close remaining Stage 2 `decode_ns` gap vs Stage 1).
-2. **[x] Native Apple Silicon NEON vector emission for `Simd` ops** (core landed in Waves 1–27: 128-bit arithmetic/bitwise/FMA/swizzle/rotate/zip1/zip2/SROA; follow-up: `udot`/`sdot`, `shrn`, paired `stp`/`ldp d` saves for `saved_doubles`).
-3. **[x] Loop-level register promotion, LICM, and bounds-check hoisting** (core landed in Waves 1–27; follow-up: loop-carried accumulator register pinning and cross-block store forwarding).
-4. **[ ] Hot-spill packing `< 0x1f8` and CFG shrink-wrapping**
-   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/mir_emit.blood`.
-   - Sort spill slots by dynamic loop weight so hot spills pack inside `[sp/x29, #0..0x1f8]` (504 B `stp`/`ldp` direct range) instead of size/index order, and shrink-wrap call-free fast switch arms to skip `stp`/`ldp x19..x28`. (Darwin 128 B red-zone leaf frames and `stp`/`ldp` slot pairing already landed.)
-5. **[ ] Live-range splitting and macro-op fusion scheduling**
-   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/mir_opt.blood`, `compiler/mseries/mir_emit.blood`.
-   - Split live intervals around loops and calls with copy coalescing; keep `adds`/`subs`/`ands`/`cmp`/`tst` + `b.cc` adjacent for macro-op fusion; add Lemire `fastmod`/`fastrange`. (`udiv -> umulh+lsr`, `ldp`/`stp` pairing, `tst`, `tbz`/`tbnz`, and `ubfx` already landed.)
-6. **[ ] Native Apple Silicon crypto stubs (`AES`, `SHA-1`, `SHA-512`, `GHASH`, `PMULL`)**
-   - *Target:* `compiler/mseries/a64_simd.blood`, `compiler/mseries/rt_extra.blood`, `compiler/mseries/bir_to_ssa.blood`.
-   - Extend native emission beyond `crc32*` and `sha256*` to cover `aese`/`aesmc`, `aesd`/`aesimc`, `pmull`, `sha1*`, and `sha512*`.
-7. **[ ] Deterministic hot-first Mach-O function ordering**
-   - *Target:* `compiler/mseries/macho.blood`.
-   - Replace pure alphabetical function sorting with deterministic entry/hot-first, cold-last bucketed placement while keeping symbol-name tie-breaking for reproducible bootstrap hashes.
+**Measured per-kernel baseline (`bench.mseries.workload --measure`, 8-kernel geomean `1.70×` LLVM):**
+
+| Kernel | LLVM | Native | Multiplier | Primary Disassembly Deficit |
+|---|---:|---:|---:|---|
+| `struct_sroa` | 0.94 ms | 0.96 ms | **1.02×** | 3 loop-invariant constant reloads/iter from stack |
+| `closure_effects` | 0.53 ms | 0.59 ms | **1.12×** | 3 indirect `blr` thunk calls/iter vs. LLVM branchless inline |
+| `enum_fails` | 2.01 ms | 2.61 ms | **1.30×** | Stack round-trip of niche/error state vs. register `csel` |
+| `arena_scratch` | 1.04 ms | 1.41 ms | **1.35×** | Out-of-line arena allocation call + scalar fill/zero |
+| `str_sso_scan` | 14.42 ms | 23.01 ms | **1.60×** | 22-insn short-string loop re-decoding SSO + bounds check every byte |
+| `fp_simd_dot` | 3.54 ms | 7.59 ms | **2.14×** | Scalar FP + 2 bounds checks/elem vs. LLVM vectorized multiply |
+| `bounds_sum` | 8.08 ms | 25.21 ms | **3.12×** | Scalar 2× unroll (7 insns/elem) vs. LLVM 8-wide NEON (2.1 insns/elem) |
+| `vec_sort_hash` | 3.31 ms | 12.18 ms | **3.69×** | Heavy spills (81 stack ops/round) + out-of-line sort/map/allocator calls |
+
+**Phase 1 — Closing the gap to `1.00×` (structural deficits):**
+
+1. **[ ] Expand allocatable register pools (`X0..X8`, `V0..V7`), ABI copy coalescing, and direct FP spills**
+   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/mir_emit.blood`.
+   - Allocate non-crossing virtuals from `X0..X8` and `V0..V7` (plus non-crossing `V8..V15`) guarded by exact fixed physical-register interference intervals, coalesce ABI argument/return moves, and emit direct 1-instruction `ldr`/`str d` scalar-FP spills instead of the 2-instruction GPR detour.
+   - *Acceptance check:* `vec_sort_hash` and `struct_sroa` spill counts drop measurably; `diff-fuzz` and unit suites pass with zero clobbers.
+2. **[ ] Defer semantic check lowering past inlining + unified post-inline range, bounds, and SSO hoisting**
+   - *Target:* `compiler/mseries/driver.blood`, `compiler/mseries/ssa_opt.blood`, `compiler/mseries/ssa_opt_passes.blood`.
+   - Keep `BoundsCheck` and `Checked*` abstract through module inlining so post-inline range/bounds proofs eliminate checks exposed by inlining; hoist read-only loop-invariant `str` SSO header decodes and equal-length slice bounds checks (`fp_simd_dot`, `str_sso_scan`).
+   - *Acceptance check:* `fp_simd_dot` inner-loop bounds checks drop to zero; `str_sso_scan` short-string loop hoists SSO decode to preheader; exact trap parity holds.
+3. **[ ] Closure devirtualization, hot-body-only inliner budgets, cold slow-path outlining, and `Arena` fast-path**
+   - *Target:* `compiler/mseries/ssa_inline.blood`, `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_sroa.blood`.
+   - Devirtualize `CallIndirect` on known `ConstSymAddr` closure thunks between inline rounds; exclude cold trap/error blocks from callee size caps while refusing `*_slow` allocator slow paths; inline the 3-instruction `Arena` bump-pointer fast path and keep niche/error wrappers in registers.
+   - *Acceptance check:* `closure_effects` executes zero indirect `blr` calls; `arena_scratch` inlines fast-path bump allocation; `__text` stays bounded.
+4. **[ ] Counted-loop NEON auto-vectorizer and basic-block SLP vectorizer**
+   - *Target:* `compiler/mseries/ssa_opt_passes.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/a64_simd.blood`.
+   - Vectorize contiguous non-aliasing reductions (`+`/`^`/`|`/`&`/`min`/`max`), `f32x4`/`f64x2` `fmla` dot products, and bulk zero/copy loops with scalar remainders; add straight-line SLP for hash/crypto/bit-extract rounds (`bounds_sum`, `fp_simd_dot`, `bhash --blake3`, `kl_eval32`).
+   - *Acceptance check:* `bounds_sum` and `fp_simd_dot` reach `<= 1.05×` LLVM with exact checksum parity.
+5. **[ ] Core ARM64 instruction selection, live-range splitting, shrink-wrapping, and layout**
+   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/mir_opt.blood`, `compiler/mseries/mir_emit.blood`, `compiler/mseries/macho.blood`.
+   - Add live-range splitting around calls/loops, CFG shrink-wrapping, pre-emit adjacent load/store grouping for `ldp`/`stp`, `ccmp`/`ccmn`, `csinc`/`csneg`/`csinv`, `madd`/`umaddl`, `bfi`/`sbfx`, post-indexed `ldr`/`ldp`, signed const-div + Lemire `fastmod`, 16 B hot loop-header alignment, and native `AES`/`SHA-1`/`SHA-512`/`PMULL` crypto emission.
+   - *Acceptance check:* Measurable instruction/cycle reduction with `> 0` live fires per pass and zero parity regressions.
+
+**Phase 2 — Pushing reliably below `1.00×` (Blood + closed-world + Apple Silicon advantages):**
+
+6. **[ ] Whole-program Interprocedural Register Allocation (IPRA)**
+   - *Target:* `compiler/mseries/driver.blood`, `compiler/mseries/mir.blood`.
+   - Compile private functions bottom-up and record exact touched GPR and 128-bit NEON register bitmasks so callers preserve live GPRs and vectors in untouched caller-saved registers across private calls with zero spills or prologue saves.
+   - *Acceptance check:* `-8% to -18%` retired instructions on call-dense macro workloads (`blood_slice`, `vec_sort_hash`, `compress`, self-hosted compiler).
+7. **[ ] Register-rich private multi-word ABI (`X0..X7` / `Q0..Q7`) and zero-stack `fails` returns**
+   - *Target:* `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/mir.blood`.
+   - Pass and return `str` (3 GPRs), slices (2 GPRs), `Option`/niche enums (1–2 GPRs), and 16–64 B structs directly in registers for private functions; return `fails` status in a dedicated register/flag without stack error cells.
+   - *Acceptance check:* Zero `sret` stack traffic on private multi-word calls; exact ABI parity across `diff-fuzz` and Stage-2 self-host.
+8. **[ ] First-class `str` SSO provenance, `CAP_LIMIT < 2^48` wrap proofs, and ownership/MemorySSA RC & copy elision**
+   - *Target:* `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_opt_passes.blood`.
+   - Feed BIR `OwnershipOp`, `BirCallMut`, `ParamBorrow` immutability, `str` SSO provenance, and `len < 2^48` directly into cross-block MemorySSA to eliminate redundant loads, `memcpy`s, overflow wrap guards, and paired retain+drop calls that LLVM cannot prove safe.
+   - *Acceptance check:* `str_sso_scan`, `blood_slice`, and Stage-2 `decode_ns` drop below LLVM with `BLOOD_RT_SCRUB=1` parity.
+9. **[ ] First-class `Arena` cursor pinning and call-graph hot-chain Mach-O function ordering**
+   - *Target:* `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_opt_passes.blood`, `compiler/mseries/macho.blood`.
+   - Pin the active `Arena` cursor/limit in registers across `Arena` scopes (eliminating repeated TLS calls) and replace alphabetical sorting within Mach-O buckets with deterministic call-graph hot-chain ordering + cold-block splitting for Apple Silicon's 192 KiB L1i.
+   - *Acceptance check:* `arena_scratch < 0.85×` LLVM; deterministic bootstrap hashes preserved; macro L1i/BTB cycle wins verified.
+
+**Ranked 6-wave execution target:**
+
+| Wave | Track | Effort | Expected Geomean Target |
+|---:|---|---|---|
+| 1 | Full register pool (`X0..X8`, `V0..V7`) + ABI coalescing + direct FP spills | Medium | `1.70× → ~1.40×` |
+| 2 | Defer semantic check lowering past inlining + post-inline range/bounds/SSO hoisting | Medium | `~1.40× → ~1.22×` |
+| 3 | Closure devirtualization + hot-only inliner + slow-path outlining + `Arena` fast-path | Medium | `~1.22× → ~1.08×` |
+| 4 | Counted-loop NEON vectorizer + basic-block SLP vectorizer | High | `~1.08× → ~0.98×` |
+| 5 | Whole-program IPRA + private multi-word ABI + live-range splitting | High | `~0.98× → ~0.90×` |
+| 6 | Ownership/MemorySSA RC & copy elision + ARM64 isel (`ccmp`/`csinc`/post-index/Lemire) + call-graph Mach-O layout | Medium | **`~0.83×–0.88×`** |
+
+**Guardrails:** Gate every wave on full-iteration `--measure` kernels plus macro holdouts (`blood_slice`, `bench/compress`, `bhash`), track `__text` size and spill counts alongside runtime, delete zero-fire passes, and keep `diff-fuzz` + `BLOOD_RT_SCRUB=1` parity green.
 
 #### Tier 4 — Conditional / Deferred (Do Not Prioritize Yet)
 
