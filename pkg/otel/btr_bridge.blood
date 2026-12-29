@@ -1,7 +1,9 @@
 /// Offline conversion of little-endian BTR1 captures to completed OTLP spans.
 namespace otel;
 
-/// Selection runs before the span limit, in capture order.
+/// Selection runs before the span limit. When more than `max_spans` records are
+/// selected, the newest by `(start_ns, seq)` are kept, so a crash capture retains
+/// the spans closest to the trap.
 pub struct BtrExportConfig {
     pub service_name: str = "blood",
     pub scope_name: str = "blood.trace",
@@ -11,7 +13,8 @@ pub struct BtrExportConfig {
     pub max_spans: u64 = 4096u64,
 }
 
-/// Export clipping is independent of loss reported by the recorder.
+/// Spans are in chronological `(start_ns, seq)` order. `dropped_spans` counts export
+/// clipping only and is independent of loss reported by the recorder.
 pub struct BtrExport {
     pub resource: Resource,
     pub spans: Vec<SpanData>,
@@ -29,6 +32,8 @@ pub enum BtrDecodeError {
     BadSection,
     BadUtf8,
     CountOverflow,
+    /// The header clock is not in the nanosecond domain (`0` or `1_000_000_000` Hz).
+    BadClockFreq,
 }
 
 priv struct BtrSite {
@@ -43,13 +48,16 @@ priv struct BtrRecord {
     priv offset: u64,
     priv tid: u64,
     priv auto: bool,
+    priv seq: u64,
+    priv start_ns: u64,
+    priv dur_ns: u64,
+    priv depth: u16,
 }
 
 priv struct BtrIndex {
     priv sites: Map<u32, BtrSite>,
     priv catalog: Vec<BtrSite> = [],
     priv records: Vec<BtrRecord> = [],
-    priv dropped: u64 = 0u64,
     priv loss: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64],
 }
 
@@ -85,7 +93,8 @@ priv fn read_sites(data: [u8], image: [u8], auto: bool, mut index: BtrIndex) fai
     if at != data.len() { fail BtrDecodeError.BadSection }
 }
 
-// Match the profiler's safe-ICF display and use the first lexical source location.
+// Match the profiler's safe-ICF display: up to three distinct names and files, and the
+// first entry's line, because aliases share one address and no merged line is meaningful.
 priv fn catalog_sites(catalog: Vec<BtrSite>) -> Map<u32, BtrSite> {
     let order: Vec<u64> = [i for i in 0..catalog.len()]
     order.sort_by(|a: u64, b: u64| -> std.Ordering {
@@ -103,6 +112,9 @@ priv fn catalog_sites(catalog: Vec<BtrSite>) -> Map<u32, BtrSite> {
         let id = catalog[first].id
         let name = catalog[first].name.clone()
         let distinct = 1u64
+        let source = catalog[first].source.clone()
+        let files: Vec<str> = []
+        if !source.is_empty() { files.push(source.clone()) }
         pos += 1u64
         while pos < order.len() && catalog[order[pos]].id == id {
             let current = order[pos]
@@ -113,12 +125,20 @@ priv fn catalog_sites(catalog: Vec<BtrSite>) -> Map<u32, BtrSite> {
                     name.push(catalog[current].name)
                 }
             }
+            if !catalog[current].source.is_empty() && !files.contains(catalog[current].source) {
+                files.push(catalog[current].source.clone())
+                if files.len() == 1u64 {
+                    source = catalog[current].source.clone()
+                } else if files.len() <= 3u64 {
+                    source.push(" / ")
+                    source.push(catalog[current].source)
+                }
+            }
             pos += 1u64
         }
         if distinct > 3u64 { name.push(" (+${distinct - 3u64})") }
-        sites.insert(id, BtrSite {
-            id, name: move name, source: catalog[first].source.clone(), line: catalog[first].line,
-        })
+        if files.len() > 3u64 { source.push(" (+${files.len() - 3u64})") }
+        sites.insert(id, BtrSite { id, name: move name, source: move source, line: catalog[first].line })
     }
     move sites
 }
@@ -128,7 +148,7 @@ priv fn check_rows(size: u64, count: u64, stride: u64) fails { BtrDecodeError } 
     if count * stride != size { fail BtrDecodeError.BadSection }
 }
 
-priv fn read_sections(bytes: [u8], cfg: BtrExportConfig) -> BtrIndex fails { BtrDecodeError } {
+priv fn read_sections(bytes: [u8], config: BtrExportConfig) -> BtrIndex fails { BtrDecodeError } {
     let index = BtrIndex { sites: Map.new<u32, BtrSite>() }
     let sections = std.bytes.load_u32_le(bytes, 80).to_u64()
     let at = 96u64
@@ -137,7 +157,7 @@ priv fn read_sections(bytes: [u8], cfg: BtrExportConfig) -> BtrIndex fails { Btr
         let kind = std.bytes.load_u32_le(bytes, at)
         let size = std.bytes.load_u64_le(bytes, at + 8u64)
         at += 16u64
-        if size > bytes.len() - at { fail BtrDecodeError.BadSection }
+        if size > bytes.len() - at { fail BtrDecodeError.Truncated }
         let data = bytes[at..at + size]
         if kind == 1u32 || kind == 2u32 {
             read_sites(data, bytes[56u64..72u64], kind == 2u32, mut index)?
@@ -151,7 +171,7 @@ priv fn read_sections(bytes: [u8], cfg: BtrExportConfig) -> BtrIndex fails { Btr
             let tid = std.bytes.load_u64_le(data, 0)
             let count = std.bytes.load_u64_le(data, 8)
             check_rows(size - 16u64, count, stride)?
-            let enabled = if auto { cfg.include_auto } else { cfg.include_manual }
+            let enabled = if auto { config.include_auto } else { config.include_manual }
             for i in 0..count {
                 let row = 16u64 + i * stride
                 let tag = data[row + 29u64]
@@ -159,19 +179,22 @@ priv fn read_sections(bytes: [u8], cfg: BtrExportConfig) -> BtrIndex fails { Btr
                     fail BtrDecodeError.BadSection
                 }
                 if enabled {
-                    if index.records.len() < cfg.max_spans {
-                        index.records.push(BtrRecord { offset: at + row, tid, auto })
-                    } else {
-                        index.dropped += 1u64
-                    }
+                    index.records.push(BtrRecord {
+                        offset: at + row, tid, auto,
+                        seq: std.bytes.load_u64_le(data, row),
+                        start_ns: std.bytes.load_u64_le(data, row + 8u64),
+                        dur_ns: std.bytes.load_u64_le(data, row + 16u64),
+                        depth: std.bytes.load_u16_le(data, row + 30u64),
+                    })
                 }
             }
         } else if kind == 6u32 {
             if size != 40u64 { fail BtrDecodeError.BadSection }
             for i in 0..5u64 { index.loss[i] = std.bytes.load_u64_le(data, i * 8u64) }
-        } else {
+        } else if kind == 0u32 {
             fail BtrDecodeError.BadSection
         }
+        // Later format revisions may add section kinds. Their bounds are checked above.
         at += size
     }
     if at != bytes.len() { fail BtrDecodeError.BadSection }
@@ -186,16 +209,19 @@ priv fn unsigned_attribute(key: str, value: u64) -> Attribute {
 
 priv fn record_context(bytes: [u8], record: BtrRecord, flow: u64) -> TraceContext {
     let pid = std.bytes.load_u64_le(bytes, 48)
-    let hi = std.hash.mix64(std.bytes.load_u64_le(bytes, 56) ^ std.hash.mix64(pid))
-    let lo = std.hash.mix64(std.bytes.load_u64_le(bytes, 64) ^ std.hash.mix64(flow))
-    let seq = std.bytes.load_u64_le(bytes, record.offset)
+    // The wall anchor separates runs of one image that reuse a PID.
+    let anchor_wall_ns = std.bytes.load_u64_le(bytes, 40)
+    let run = std.hash.mix64(anchor_wall_ns)
+    let hi = std.hash.mix64(std.bytes.load_u64_le(bytes, 56) ^ std.hash.mix64(pid ^ run))
+    let lo = std.hash.mix64(std.bytes.load_u64_le(bytes, 64) ^ std.hash.mix64(flow ^ run))
     let thread = std.hash.mix64(record.tid)
     let seed = if record.auto { std.hash.mix64(thread ^ 1u64) } else { std.hash.mix64(thread) }
-    let ids = IdGenerator.seeded(seed ^ seq)
+    let ids = IdGenerator.seeded(seed ^ record.seq)
     let trace_id = match std.log.TraceId.from_u64s(hi, lo) {
         .Some(id) => id,
         .None => {
-            let fallback = IdGenerator.seeded(0)
+            let mixed = std.hash.mix64(pid ^ std.hash.mix64(record.seq ^ anchor_wall_ns))
+            let fallback = IdGenerator.seeded(mixed | 1u64)
             fallback.next_trace_id()
         },
     }
@@ -204,19 +230,17 @@ priv fn record_context(bytes: [u8], record: BtrRecord, flow: u64) -> TraceContex
     } }
 }
 
-priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, cfg: BtrExportConfig) -> SpanData {
+priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, config: BtrExportConfig) -> SpanData {
     let at = record.offset
     let mono = std.bytes.load_u64_le(bytes, 32)
     let wall = std.bytes.load_u64_le(bytes, 40)
-    let ts = std.bytes.load_u64_le(bytes, at + 8u64)
+    let ts = record.start_ns
     let start = if ts >= mono { wall.saturating_add(ts - mono) } else { wall.saturating_sub(mono - ts) }
     let id = std.bytes.load_u32_le(bytes, at + 24u64)
     let flags = bytes[at + 28u64]
     let kind = bytes[at + 29u64]
     let flow = if record.auto { 0u64 } else { std.bytes.load_u64_le(bytes, at + 32u64) }
-    let duration = if kind == 1u8 || kind == 2u8 || kind == 7u8 {
-        std.bytes.load_u64_le(bytes, at + 16u64)
-    } else { 0u64 }
+    let duration = if kind == 1u8 || kind == 2u8 || kind == 7u8 { record.dur_ns } else { 0u64 }
     let attrs: Vec<Attribute> = [
         Attribute.int("blood.trace.kind", kind.to_i64()),
         unsigned_attribute("blood.trace.tid", record.tid),
@@ -232,6 +256,9 @@ priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, cf
             site.name.clone()
         },
         .None => if record.auto { "fn_$id" } else { "site_$id" },
+    }
+    if record.auto || record.depth > 0u16 {
+        attrs.push(Attribute.int("blood.trace.depth", record.depth.to_i64()))
     }
     if flow != 0u64 { attrs.push(unsigned_attribute("blood.trace.flow_id", flow)) }
     if kind == 8u8 {
@@ -249,27 +276,69 @@ priv fn record_span(bytes: [u8], record: BtrRecord, sites: Map<u32, BtrSite>, cf
     SpanData {
         context: record_context(bytes, record, flow), name: move name, kind: .Internal,
         start_time_unix_nano: start, end_time_unix_nano: start.saturating_add(duration),
-        attributes: move attrs, status: move status, scope: Scope.new(cfg.scope_name, cfg.scope_version),
+        attributes: move attrs, status: move status, scope: Scope.new(config.scope_name, config.scope_version),
     }
 }
 
-/// Validate the entire capture, including filtered and clipped sections. Point
+// `spans[i]` comes from `records[i]`. Visiting outer spans first means the last span seen
+// one level up is the only candidate parent. If it does not enclose the child, the real
+// parent was lost or clipped and the child stays a root.
+priv fn link_parents(records: [BtrRecord], mut spans: Vec<SpanData>) {
+    let order: Vec<u64> = [i for i in 0..records.len() if records[i].auto]
+    order.sort_by(|a: u64, b: u64| -> std.Ordering {
+        let x = records[a]
+        let y = records[b]
+        x.tid.cmp(y.tid).then(x.start_ns.cmp(y.start_ns)).then(y.dur_ns.cmp(x.dur_ns)).then(x.depth.cmp(y.depth))
+    })
+    let latest: Map<u16, u64> = Map.new()
+    let tid = 0u64
+    for i in order {
+        let child = records[i]
+        if child.tid != tid {
+            latest = Map.new<u16, u64>()
+            tid = child.tid
+        }
+        if child.depth > 0u16 {
+            if latest.lookup(child.depth - 1u16) is .Some(p) {
+                let parent = records[p]
+                let end = child.start_ns.saturating_add(child.dur_ns)
+                if parent.start_ns <= child.start_ns && end <= parent.start_ns.saturating_add(parent.dur_ns) {
+                    spans[i].parent_span_id = .Some(spans[p].context.span.span_id)
+                }
+            }
+        }
+        latest.insert(child.depth, i)
+    }
+}
+
+/// Validate the entire capture, including filtered and clipped sections, then keep the
+/// newest `config.max_spans` selected records in chronological order. Unknown section kinds
+/// are skipped. Auto spans link to their enclosing retained span on the same thread. Point
 /// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
 pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
     if bytes.len() < 96u64 { fail BtrDecodeError.Truncated }
     if std.bytes.load_u64_le(bytes, 0) != 0x31525442u64 { fail BtrDecodeError.BadMagic }
     if std.bytes.load_u32_le(bytes, 8) != 1u32 { fail BtrDecodeError.BadVersion }
     if std.bytes.load_u32_le(bytes, 84) != 96u32 { fail BtrDecodeError.BadHeaderBytes }
+    let freq = std.bytes.load_u64_le(bytes, 24)
+    if freq != 0u64 && freq != 1_000_000_000u64 { fail BtrDecodeError.BadClockFreq }
     let index = read_sections(bytes, config)?
     let catalog = catalog_sites(index.catalog)
+    // Offsets break ties between threads, whose sequence numbers are independent.
+    index.records.sort_by(|a: BtrRecord, b: BtrRecord| -> std.Ordering {
+        a.start_ns.cmp(b.start_ns).then(a.seq.cmp(b.seq)).then(a.offset.cmp(b.offset))
+    })
+    let dropped = index.records.len().saturating_sub(config.max_spans)
+    let records = index.records.view_of()[dropped..index.records.len()]
     let spans: Vec<SpanData> = []
-    for record in index.records.view_of() {
+    for record in records {
         if record.auto {
             spans.push(record_span(bytes, record, catalog, config))
         } else {
             spans.push(record_span(bytes, record, index.sites, config))
         }
     }
+    link_parents(records, mut spans)
     let resource = Resource.with_service_name(config.service_name)
     resource.attributes.push(unsigned_attribute("process.pid", std.bytes.load_u64_le(bytes, 48)))
     resource.attributes.push(Attribute.str("blood.trace.image_id", std.enc.hex_str(bytes[56u64..72u64])))
@@ -284,6 +353,6 @@ pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { Bt
         resource.attributes.push(unsigned_attribute(keys[i], index.loss[i]))
     }
     BtrExport {
-        resource: move resource, spans: move spans, dropped_spans: index.dropped, total_loss: total,
+        resource: move resource, spans: move spans, dropped_spans: dropped, total_loss: total,
     }
 }
