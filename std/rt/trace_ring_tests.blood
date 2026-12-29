@@ -403,8 +403,12 @@ test "watchdog freeze reports the active auto frame without a manual span" {
         std.rt.atomic_store_at<u64>(g + TG_TEXT_LOAD, 0x40000, .Release)
         let site = rt_trace_intern_site("watchdog.freeze", "watchdog")
         rt_trace_watchdog_heartbeat()
-        rt_trace_auto_enter(0x40120)
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        assert rt_trace_register_catalog(0, 0, 24_000_000)
+        rt_trace_auto_enter(0x40120, 24_000_000)
         let t = rt_trace_thread_ptr()
+        assert trace_load(t + TT_STACK + 8) == (TICK_TAG | 24_000_000u64)
         assert trace_load(t + TT_ACTIVE_DEPTH) == 0
         let entered = monotonic_ns()
         while monotonic_ns() <= entered {}
@@ -416,7 +420,7 @@ test "watchdog freeze reports the active auto frame without a manual span" {
         assert ((word >> 32) & TRACE_FLAG_HITCH.to_u64()) != 0
         assert trace_load(slot + 48) == (TRACE_WATCHDOG_AUTO_BIT | 0x120u64)
         assert trace_load(slot + 56) > 0
-        rt_trace_auto_exit(0x40120)
+        rt_trace_auto_exit(0x40120, 24_000_024)
         assert trace_load(t + TT_AUTO_DEPTH) == 0
     }
 }
@@ -752,6 +756,62 @@ test "live thread churn recycles retired slots without dropping writers" {
             assert trace_test_rd64(bytes, slot + BTRM_SLOT_MANUAL_HW) == 1
             assert trace_test_rd32(bytes, slot + BTRM_SLOT_MANUAL + 24) == site
         }
+    }
+}
+
+test "auto counter conversion preserves multi-hour durations and fractional seconds" {
+    let ns = 43_200_125_000_000u64
+    for freq in [1_000_000_000u64, 24_000_000u64, 50_000_000u64] {
+        let ticks = 43_200 * freq + freq / 8
+        assert trace_ns_to_ticks(ns, freq) == ticks
+        assert trace_ticks_to_ns(ticks, freq) == ns
+    }
+    assert trace_ticks_to_ns(1, 24_000_000) == 41
+    assert trace_ns_to_ticks(41, 24_000_000) == 0
+    assert trace_ticks_to_ns(ns, 0) == ns
+    assert trace_ns_to_ticks(ns, 18_000_000_001) == ns
+}
+
+test "auto counter refreshes an early thread and anchors only published durations" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_ticks_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "ticks.btr")
+        assert rt_trace_test_enable(path, 100_001)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 0)
+        assert rt_trace_register_catalog(0, 0, 18_000_000_001)
+        let t = trace_thread(g)
+        assert t >= 4096 && rt_load_u64(t, TT_TICK_FREQ) == 0
+        assert rt_trace_register_catalog(0, 0, 24_000_000)
+        rt_trace_auto_enter(42, 10_000)
+        assert rt_load_u64(t, TT_TICK_FREQ) == 24_000_000
+        assert rt_load_u64(t, TT_MIN_CACHE) == 2_401
+        assert trace_start_ns(g, TICK_TAG | 12_400u64) == trace_load(g + TG_TICK_BASE_NS) + 100_000
+        rt_trace_auto_exit(42, 12_400)
+        assert trace_load(t + TT_SUPPRESSED) == 1
+        assert trace_load(t + TT_AUTO_HW) == 0
+        rt_trace_auto_enter(42, 20_000)
+        let before = monotonic_ns()
+        rt_trace_auto_exit(42, 24_800)
+        let after = monotonic_ns()
+        assert trace_load(t + TT_AUTO_HW) == 1
+        let slot = rt_load_u64(t, TT_AUTO_PTR)
+        let dur = trace_load(slot + 16)
+        let end_ns = trace_load(slot + 8) + dur
+        assert dur == 200_000
+        assert before <= end_ns && end_ns <= after
+        assert rt_trace_test_enable(path, 0)
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == g
+        assert trace_load(g + TG_TICK_FREQ) == 24_000_000
+        rt_trace_auto_enter(42, 30_000)
+        rt_trace_auto_exit(42)
+        let next = rt_trace_thread_ptr()
+        assert trace_load(rt_load_u64(next, TT_AUTO_PTR) + 8) == trace_load(g + TG_TICK_BASE_NS)
     }
 }
 
@@ -1176,17 +1236,17 @@ test "trace ring auto catalog shares one text base with the auto records" {
         assert (trace_init_tag() & 7) == 2
         let flags = tls_get(TLS_FLAGS)
         tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
-        let busy = blood_rt_trace_register_catalog(table, table + 32)
+        let busy = blood_rt_trace_register_catalog(table, table + 32, 0)
         tls_set(TLS_FLAGS, flags)
         assert busy == 0
-        assert blood_rt_trace_register_catalog(0, 0) == 1
-        assert blood_rt_trace_register_catalog(table, table + 32) == 1
+        assert blood_rt_trace_register_catalog(0, 0, 0) == 1
+        assert blood_rt_trace_register_catalog(table, table + 32, 0) == 1
         let g = trace_load(root_at(ROOT_TRACE_STATE))
         assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire) == table + 32
         assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire) == table
         assert std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire) == fn_lo
-        blood_rt_trace_auto_enter(fn_hi)
-        blood_rt_trace_auto_exit(fn_hi)
+        blood_rt_trace_auto_enter(fn_hi, 0)
+        blood_rt_trace_auto_exit(fn_hi, 0)
         assert rt_trace_flush_now()
         trace_test_drop_catalog()
         rt_free_host(table)
@@ -1303,7 +1363,7 @@ test "auto catalog text_load_addr header field matches lowest registered functio
         rt_store_u64(desc1, 8, (file - desc1) | (42u64 << 32))
         let flags = tls_get(TLS_FLAGS)
         tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
-        let busy = blood_rt_trace_register_catalog(table, table + 32)
+        let busy = blood_rt_trace_register_catalog(table, table + 32, 0)
         tls_set(TLS_FLAGS, flags)
         assert busy == 0
         assert rt_trace_register_catalog(table, table + 32)
@@ -1546,7 +1606,7 @@ priv fn trace_test_assert_layout(fields: [u64], total: u64) {
 }
 
 test "trace global and thread layouts have unique aligned fields" {
-    let global: [u64; 98] = [
+    let global: [u64; 104] = [
         TG_MONO, 8, TG_WALL, 8, TG_PID, 8, TG_BASE, 8, TG_MIN, 8, TG_FLOW, 8, TG_DROPPED, 8,
         TG_BUSY, 8, TG_KEY, 8, TG_COUNT, 8, TG_CLOCK, 8, TG_IMAGE, 16, TG_FREQ, 8, TG_OFF, 8,
         TG_THREADS, 2048, TG_RETIRED_OVERWRITTEN, 8, TG_RETIRED_SUPPRESSED, 8,
@@ -1555,11 +1615,14 @@ test "trace global and thread layouts have unique aligned fields" {
         TG_HITCH_WARNINGS, 8, TG_HITCH_DUMPS, 8, TG_TEXT_LOAD, 8, TG_CATALOG_START, 8,
         TG_CATALOG_END, 8, TG_GEN, 8, TG_REG_SEQ, 8, TG_LIVE_BASE, 8, TG_LIVE_RETIRED, 8,
         TG_PATH, 4096, TG_SITES, 131072, TG_SNAPSHOT, 2048, TG_IDS, 8192, TG_INDEX, 8192,
-        TG_SPARES, 2048, TG_REFRESH_NS, 8, TG_HITCH_RATIO_DUMP_NS, 8, TG_HITCH_CRITICALS, 8,
+        TG_SPARES, 2048, TG_REFRESH_NS, 8, TG_HITCH_RATIO_DUMP_NS, 8,
+        TG_TICK_FREQ, 8, TG_TICK_BASE_NS, 8, TG_TICK_BASE_TICKS, 8, TG_HITCH_CRITICALS, 8,
         TG_HITCH_RATIO_PEAK_NS, 8, TG_HITCH_LOCK, 8, TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16,
         TG_WD_HEARTBEAT_NS, 8, TG_WD_AWAKE, 8, TG_WD_THREAD, 8, TG_WD_FREEZES, 8,
     ]
-    trace_test_assert_layout(global[0..98], TG_BYTES)
+    trace_test_assert_layout(global[0..104], TG_BYTES)
+    assert TG_TICK_FREQ == 2704 && TG_TICK_BASE_NS == 2712 && TG_TICK_BASE_TICKS == 2720
+    assert TG_TICK_BASE_TICKS + 8 <= TG_HITCH_CRITICALS
     assert TG_WD_HEARTBEAT_NS % 128 == 0 && TG_WD_HEARTBEAT_NS >= TG_HITCH_BUCKETS + HITCH_BUCKET_COUNT * 16
     assert TG_WD_FREEZES + 8 <= TG_WD_HEARTBEAT_NS + 128 && TG_WD_HEARTBEAT_NS + 128 <= TG_PATH
     // Recording reads the hot words, so no counter or lock may share or neighbor their line.
@@ -1578,18 +1641,19 @@ test "trace global and thread layouts have unique aligned fields" {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }
     }
-    let thread: [u64; 60] = [
+    let thread: [u64; 62] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
         TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
         TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8, TT_SUPPRESSED_PTR, 8,
         TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
-        TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8,
+        TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8, TT_TICK_FREQ, 8,
         TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
     ]
-    trace_test_assert_layout(thread[0..60], TT_BYTES)
+    trace_test_assert_layout(thread[0..62], TT_BYTES)
     assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
-    assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_MANUAL_STACK
+    assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_TICK_FREQ
+    assert TT_TICK_FREQ == 312 && TT_TICK_FREQ + 8 <= TT_MANUAL_STACK
     assert TT_MANUAL_STACK + TT_MANUAL_STACK_CAP * 16 <= TT_STACK
     // Registration zeroes everything below `TT_STATS`, so the cursors must stay there.
     assert TT_REG_GEN < TT_STATS && TT_MANUAL_NEXT < TT_STATS && TT_AUTO_NEXT < TT_STATS

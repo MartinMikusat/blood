@@ -119,7 +119,9 @@ static inline void ui_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_
 // Close the `ui.gpu.frame` deadline span with the live refresh budget; every return path of the
 // frame render below goes through this so begin/end and FLOW_START/FLOW_END always balance.
 static inline void ui_trace_gpu_frame_end(uint32_t site_frame_id, uint64_t frame_start_ns, uint64_t trace_flow_id, uint64_t trace_frame_id) {
-    ui_trace_end(site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, ui_trace_refresh_budget_ns());
+    if (site_frame_id != 0u && frame_start_ns != 0uLL) {
+        ui_trace_end(site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, ui_trace_refresh_budget_ns());
+    }
 }
 
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.

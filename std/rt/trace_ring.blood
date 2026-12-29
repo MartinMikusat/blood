@@ -72,9 +72,12 @@ priv const TG_CATALOG_END: u64 = TG_HOT + 32
 priv const TG_GEN: u64 = TG_HOT + 40
 // Shared `.btrm` mapping of the active capture, or `0` when it writes `.btr` snapshots.
 priv const TG_LIVE_BASE: u64 = TG_HOT + 48
-// Hitch settings, alone on a read-mostly line. A mapping keeps its refresh period across captures.
+// Read-mostly settings. A mapping keeps its refresh period and counter frequency across captures.
 priv const TG_REFRESH_NS: u64 = 2688
 priv const TG_HITCH_RATIO_DUMP_NS: u64 = 2696
+priv const TG_TICK_FREQ: u64 = 2704
+priv const TG_TICK_BASE_NS: u64 = 2712
+priv const TG_TICK_BASE_TICKS: u64 = 2720
 // Written only after a missed deadline, two lines or more past `TG_HOT`. `TG_HITCH_LOCK` is a
 // try-lock over the peak and the buckets, which are `{ epoch_100ms: u64, excess_ns: u64 }` pairs.
 priv const TG_HITCH_CRITICALS: u64 = 2816
@@ -129,12 +132,14 @@ priv const TT_AUTO_CAP: u64 = 232
 priv const TT_AUTO_HW_PTR: u64 = 240
 priv const TT_SUPPRESSED_PTR: u64 = 248
 priv const TT_OVERFLOW_PTR: u64 = 256
-// Copy of `TG_MIN` from registration, so an exit hook filters without reading shared state.
+// Minimum duration in thread counter units (nanoseconds when TT_TICK_FREQ is zero).
 // A capture sets its threshold before any thread registers in it.
 priv const TT_MIN_CACHE: u64 = 264
 priv const TT_ACTIVE_DEPTH: u64 = 288
 priv const TT_AUTO_DEPTH: u64 = 296
 priv const TT_ACTIVE_SEQ: u64 = 304
+priv const TT_TICK_FREQ: u64 = 312
+priv const TICK_TAG: u64 = 0x8000_0000_0000_0000u64
 // 16-entry manual active-span stack (`{ site_id: u64, start_ns: u64 }`), preserving outer spans
 // when nested inner spans close before the watchdog samples.
 priv const TT_MANUAL_STACK: u64 = 320
@@ -878,6 +883,8 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())
     rt_store_u64(g, TG_FREQ, 1_000_000_000)
     rt_store_u64(g, TG_MIN, threshold)
+    trace_store(g + TG_TICK_BASE_NS, 0)
+    trace_store(g + TG_TICK_BASE_TICKS, 0)
     trace_store(g + TG_HITCH_DUMP_NS, hitch_dump_ns)
     trace_store(g + TG_HITCH_COOLDOWN_NS, 30_000_000_000)
     trace_store(g + TG_LAST_HITCH_DUMP_NS, 0)
@@ -1074,7 +1081,7 @@ priv fn trace_register(g: u64) -> u64 {
     std.rt.atomic_store_at<u64>(t + TT_TID, tid, .Release)
     let shared = if live != 0 { live + BTRM_THREADS_OFF + idx * BTRM_THREAD_STRIDE } else { 0u64 }
     trace_route(t, shared)
-    rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
+    let _ = trace_cache_tick_freq(g, t)
     std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, 0, .Relaxed)
     std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, 0, .Relaxed)
     std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, 0, .Relaxed)
@@ -1669,7 +1676,7 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
             let auto_start = std.rt.atomic_load_at<u64>(frame + 8, .Acquire)
             if fn_addr != 0 && std.rt.atomic_load_at<u64>(wt + TT_AUTO_DEPTH, .Acquire) == auto_depth {
                 active_site = trace_auto_rel(g, fn_addr) | TRACE_WATCHDOG_AUTO_BIT
-                start = auto_start
+                start = trace_start_ns(g, auto_start)
             }
         }
     }
@@ -1745,11 +1752,55 @@ priv fn trace_sext32(raw: u64) -> u64 {
     if (word & 0x8000_0000u64) != 0u64 { 0xffff_ffff_0000_0000u64 | word } else { word }
 }
 
+// Split whole seconds before multiplying. The frequency bound keeps either remainder product in u64.
+priv fn trace_ticks_to_ns(ticks: u64, freq: u64) -> u64 {
+    if freq == 0 || freq == 1_000_000_000 || freq > 18_000_000_000 { return ticks }
+    let secs = ticks / freq
+    let fraction = ((ticks % freq) * 1_000_000_000) / freq
+    if secs > (std.u64.MAX - fraction) / 1_000_000_000 { return std.u64.MAX }
+    secs * 1_000_000_000 + fraction
+}
+
+priv fn trace_ns_to_ticks(ns: u64, freq: u64) -> u64 {
+    if freq == 0 || freq == 1_000_000_000 || freq > 18_000_000_000 { return ns }
+    let secs = ns / 1_000_000_000
+    let fraction = ((ns % 1_000_000_000) * freq) / 1_000_000_000
+    if secs > (std.u64.MAX - fraction) / freq { return std.u64.MAX }
+    secs * freq + fraction
+}
+
+priv fn trace_cache_tick_freq(g: u64, t: u64) -> u64 {
+    let freq = std.rt.atomic_load_at<u64>(g + TG_TICK_FREQ, .Acquire)
+    let minimum = rt_load_u64(g, TG_MIN)
+    let ticks = trace_ns_to_ticks(minimum, freq)
+    // Round the filter up so a fractional tick cannot admit a sub-threshold span.
+    if ticks < std.u64.MAX && trace_ticks_to_ns(ticks, freq) < minimum { ticks += 1 }
+    rt_store_u64(t, TT_MIN_CACHE, ticks)
+    rt_store_u64(t, TT_TICK_FREQ, freq)
+    freq
+}
+
+// Only the watchdog and an exit missing its counter sample need the capture anchor.
+priv fn trace_start_ns(g: u64, stamp: u64) -> u64 {
+    if (stamp & TICK_TAG) == 0 { return stamp }
+    let base = std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire)
+    if base == 0 { return 0 }
+    let origin = std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_TICKS, .Relaxed)
+    let freq = std.rt.atomic_load_at<u64>(g + TG_TICK_FREQ, .Acquire)
+    let tick = stamp & ~TICK_TAG
+    if tick < origin {
+        let earlier = trace_ticks_to_ns(origin - tick, freq)
+        return if earlier <= base { base - earlier } else { 0u64 }
+    }
+    let elapsed = trace_ticks_to_ns(tick - origin, freq)
+    if elapsed <= std.u64.MAX - base { base + elapsed } else { std.u64.MAX }
+}
+
 /// Publish the compiler's 16-byte auto-descriptor table (`fn_rel: i32`, `name_rel: i32`,
 /// `file_rel: i32`, `line: u32`) for `SEC_AUTO_CATALOG`, and republish the image base both the
 /// catalog and `SEC_AUTO_RECORDS` offsets are relative to: the lowest descriptor's function.
 @overflow(wrap)
-pub fn rt_trace_register_catalog(start: u64, end: u64) -> bool {
+pub fn rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64 = 0) -> bool {
     if !trace_guard() { return false }
     defer trace_leave()
     let g = trace_global()
@@ -1760,6 +1811,10 @@ pub fn rt_trace_register_catalog(start: u64, end: u64) -> bool {
         let stopped = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
         if !trace_ready(stopped) { return false }
         g = stopped
+    }
+    // Even an image without descriptors can supply the hardware clock.
+    if tick_freq > 0 && tick_freq <= 18_000_000_000 {
+        std.rt.atomic_store_at<u64>(g + TG_TICK_FREQ, tick_freq, .Release)
     }
     // An unresolved weak section must stay pending while stopped.
     if start == end { return active }
@@ -1798,7 +1853,7 @@ priv fn trace_auto_register() -> u64 {
 
 // A registered thread uses a lightweight non-atomic TLS reentrancy bit instead of `trace_guard`
 // (skipping the root-state atomic load while staying safe if a signal or FFI callback re-enters).
-pub fn rt_trace_auto_enter(fn_addr: u64) {
+pub fn rt_trace_auto_enter(fn_addr: u64, tick: u64 = 0) {
     let t = rt_trace_thread_ptr()
     if t >= 4096 {
         let g = rt_load_u64(t, TT_OWNER)
@@ -1824,8 +1879,23 @@ pub fn rt_trace_auto_enter(fn_addr: u64) {
         return ()
     }
     let frame = tls_get(TLS_TRACE_STACK) + depth * 16
+    let stamp = 0u64
+    if tick != 0 && tick < TICK_TAG {
+        let g = rt_load_u64(t, TT_OWNER)
+        // A manual span may have registered this thread before the compiler registered the catalog.
+        if rt_load_u64(t, TT_TICK_FREQ) != 0 || trace_cache_tick_freq(g, t) != 0 {
+            // Claim the pair once. Contending threads use nanoseconds until publication.
+            if std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Relaxed) != 0 {
+                stamp = tick | TICK_TAG
+            } else if trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) {
+                std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, monotonic_ns(), .Release)
+                stamp = tick | TICK_TAG
+            }
+        }
+    }
+    if stamp == 0 { stamp = monotonic_ns() }
     std.rt.atomic_store_at<u64>(frame, fn_addr, .Relaxed)
-    std.rt.atomic_store_at<u64>(frame + 8, monotonic_ns(), .Relaxed)
+    std.rt.atomic_store_at<u64>(frame + 8, stamp, .Relaxed)
     tls_set(TLS_TRACE_DEPTH, depth + 1)
     std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth + 1, .Release)
 }
@@ -1855,7 +1925,7 @@ priv fn trace_auto_rel(g: u64, fn_addr: u64) -> u64 {
 }
 
 @overflow(wrap)
-pub fn rt_trace_auto_exit(fn_addr: u64) {
+pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
     let t = rt_trace_thread_ptr()
     let packed = tls_get(TLS_TRACE_DEPTH)
     if t < 4096 || packed == 0 { return () }
@@ -1870,7 +1940,6 @@ pub fn rt_trace_auto_exit(fn_addr: u64) {
         return ()
     }
     let stack = tls_get(TLS_TRACE_STACK)
-    let now = monotonic_ns()
     let depth = logical_depth - overflow_count
     while depth != 0 {
         depth = depth - 1
@@ -1878,11 +1947,32 @@ pub fn rt_trace_auto_exit(fn_addr: u64) {
         if rt_load_u64(frame, 0) == fn_addr {
             tls_set(TLS_TRACE_DEPTH, depth)
             std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Release)
-            let start = rt_load_u64(frame, 8)
-            let dur = if now >= start { now - start } else { 0u64 }
-            if dur < rt_load_u64(t, TT_MIN_CACHE) {
-                trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
-                return ()
+            let stamp = rt_load_u64(frame, 8)
+            let start = 0u64
+            let dur = 0u64
+            if (stamp & TICK_TAG) != 0 && tick != 0 {
+                let first = stamp & ~TICK_TAG
+                let delta = if tick >= first { tick - first } else { 0u64 }
+                if delta < rt_load_u64(t, TT_MIN_CACHE) {
+                    trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
+                    return ()
+                }
+                dur = trace_ticks_to_ns(delta, rt_load_u64(t, TT_TICK_FREQ))
+                let now = monotonic_ns()
+                start = if now >= dur { now - dur } else { 0u64 }
+            } else {
+                let now = monotonic_ns()
+                let owner = rt_load_u64(t, TT_OWNER)
+                if owner < 4096 { return () }
+                start = trace_start_ns(owner, stamp)
+                dur = if now >= start { now - start } else { 0u64 }
+                let minimum = if rt_load_u64(t, TT_TICK_FREQ) == 0 {
+                    rt_load_u64(t, TT_MIN_CACHE)
+                } else { rt_load_u64(owner, TG_MIN) }
+                if dur < minimum {
+                    trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
+                    return ()
+                }
             }
             let g = rt_load_u64(t, TT_OWNER)
             if g < 4096 { return () }
@@ -2310,14 +2400,14 @@ pub fn blood_trace_flush() -> u32 {
 }
 
 @c_fn("blood_rt_trace_auto_enter")
-pub fn blood_rt_trace_auto_enter(fn_addr: u64) { rt_trace_auto_enter(fn_addr) }
+pub fn blood_rt_trace_auto_enter(fn_addr: u64, tick: u64) { rt_trace_auto_enter(fn_addr, tick) }
 
 @c_fn("blood_rt_trace_auto_exit")
-pub fn blood_rt_trace_auto_exit(fn_addr: u64) { rt_trace_auto_exit(fn_addr) }
+pub fn blood_rt_trace_auto_exit(fn_addr: u64, tick: u64) { rt_trace_auto_exit(fn_addr, tick) }
 
 @c_fn("blood_rt_trace_register_catalog")
-pub fn blood_rt_trace_register_catalog(start: u64, end: u64) -> u32 {
-    if rt_trace_register_catalog(start, end) { 1u32 } else { 0u32 }
+pub fn blood_rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64) -> i32 {
+    if rt_trace_register_catalog(start, end, tick_freq) { 1i32 } else { 0i32 }
 }
 
 priv fn trace_root_c_hooks() {
@@ -2334,7 +2424,7 @@ priv fn trace_root_c_hooks() {
     blood_trace_interval(0u32, 0, 0, 0, 0, 0, 0u8, 0)
     let _ = blood_trace_flush()
     blood_rt_trace_crash_flush()
-    blood_rt_trace_auto_enter(0)
-    blood_rt_trace_auto_exit(0)
-    let _ = blood_rt_trace_register_catalog(0, 0)
+    blood_rt_trace_auto_enter(0, 0)
+    blood_rt_trace_auto_exit(0, 0)
+    let _ = blood_rt_trace_register_catalog(0, 0, 0)
 }
