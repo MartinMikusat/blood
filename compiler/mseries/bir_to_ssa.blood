@@ -508,6 +508,15 @@ priv fn b2s_bin(
     b2s_emit(mut insts, mut next_val, ty, SsaOp.Bin { op, lhs, rhs }, SsaFacts {})
 }
 
+/// Whether `reg` holds a `view` or `mut` of its value rather than the value itself.
+priv fn b2s_is_view_ptr(ctx: B2sCtx, reg: u32) -> bool {
+    if reg.to_u64() >= ctx.reg_types.len() { return false }
+    match ctx.types[ctx.reg_types[reg.to_u64()].to_u64()] {
+        compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
+        _ => false,
+    }
+}
+
 priv fn b2s_closure_reg(ctx: B2sCtx, reg: u32) -> bool {
     match ctx.types[ctx.reg_types[reg.to_u64()].to_u64()] {
         .Fn { .. } | .Closure { .. } => true,
@@ -858,10 +867,7 @@ priv fn b2s_load_reg_direct(
             Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "direct register $reg read before its definition" },
         }
     }
-    let slot = b2s_reg_slot(ctx, reg)?
-    let ty = b2s_reg_ty(ctx, reg)?
-    if b2s_closure_reg(ctx, reg) { return b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)? }
-    b2s_emit(mut insts, mut next_val, ty, SsaOp.SlotLoad { slot: b2s_slot(slot), offset: 0 }, SsaFacts {})
+    b2s_load_reg(ctx, mut insts, mut next_val, reg)?
 }
 
 /// Direct-register store: a `direct_regs` register records its single SSA value with no
@@ -880,14 +886,7 @@ priv fn b2s_store_reg_direct(
         ctx.direct_vals[reg.to_u64()] = Option.Some(val)
         return
     }
-    let slot = b2s_reg_slot(ctx, reg)?
-    if b2s_closure_reg(ctx, reg) {
-        let dest = b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?
-        b2s_copy_bytes(mut insts, mut next_val, dest, val, 16)
-        return
-    }
-    let sty = b2s_reg_store_ty(ctx, reg)?
-    b2s_push_void(mut insts, sty, SsaOp.SlotStore { slot: b2s_slot(slot), offset: 0, val }, SsaFacts {})
+    b2s_store_reg(ctx, mut insts, mut next_val, reg, val)?
 }
 
 priv fn b2s_ptr_add(
@@ -905,11 +904,7 @@ priv fn b2s_proved(bounds: compiler.Bounds) -> bool {
     match bounds { compiler.Bounds.Proved => true, _ => false }
 }
 
-priv fn b2s_bounds_emit(mut insts: Vec<SsaInst>, idx: SsaVal, len: SsaVal, site: u64, proved: bool) {
-    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.BoundsCheck { idx, len, site }, SsaFacts { proved_bounds: proved })
-}
-
-priv fn b2s_bounds_emit_kind(mut insts: Vec<SsaInst>, idx: SsaVal, len: SsaVal, site: u64, proved: bool, trap_kind: u8) {
+priv fn b2s_bounds_emit(mut insts: Vec<SsaInst>, idx: SsaVal, len: SsaVal, site: u64, proved: bool, trap_kind: u8 = std.rt.TRAP_BOUNDS_CHECK) {
     b2s_push_void(mut insts, SsaTy.Unit, SsaOp.BoundsCheck { idx, len, site, trap_kind }, SsaFacts { proved_bounds: proved })
 }
 
@@ -1212,6 +1207,55 @@ priv fn b2s_enum_variant_count(ctx: B2sCtx, def: u32) -> u32 fails { BirLowerErr
         if e.def == def { return e.variants.len().to_u32() }
     }
     fail BirLowerError { unit: ctx.unit.clone(), msg: "unknown enum def $def" }
+}
+
+/// Decode an enum's variant index into `dst`. The enum is read through `ptr`,
+/// or from the stack slot `src_slot` when `ptr` is `None`.
+priv fn b2s_emit_enum_tag(
+    mut ctx: B2sCtx,
+    mut insts: Vec<SsaInst>,
+    mut next_val: u32,
+    dst: u32,
+    enum_hash: u32,
+    ptr: Option<SsaVal>,
+    src_slot: u32,
+) -> () fails { BirLowerError } {
+    let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, enum_hash) {
+        Option.Some(l) => l,
+        Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
+    }
+    if layout.encoding is compiler.EnumEncoding.Uninhabited {
+        fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" }
+    }
+    let dst_ty = b2s_reg_ty(ctx, dst)?
+    let raw_ty = b2s_scalar_ty(layout.tag)
+    let raw_off: u64 = 0
+    if layout.encoding is compiler.EnumEncoding.Niche { niche } {
+        raw_ty = b2s_scalar_ty(niche.scalar)
+        raw_off = niche.offset
+    }
+    let raw = match ptr {
+        Option.Some(p) => b2s_load_at(mut insts, mut next_val, raw_ty, p, raw_off.to_i64()),
+        Option.None => b2s_emit(mut insts, mut next_val, raw_ty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: raw_off }, SsaFacts {}),
+    }
+    let tag = raw
+    if layout.encoding is compiler.EnumEncoding.Niche { niche } {
+        tag = b2s_const_int(mut insts, mut next_val, dst_ty, niche.dataful_variant.to_u64())
+        let vcount = b2s_enum_variant_count(ctx, enum_hash)?
+        for vi in 0..vcount {
+            if compiler.encoded_unit(layout, vi) is Option.Some(sentinel) {
+                let sv = b2s_const_int(mut insts, mut next_val, raw_ty, sentinel)
+                let eq = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, raw, sv)
+                let vtag = b2s_const_int(mut insts, mut next_val, dst_ty, vi.to_u64())
+                tag = b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Select { cond: eq, then_v: vtag, else_v: tag }, SsaFacts {})
+            }
+        }
+    } else if ssa_ty_size(dst_ty) < ssa_ty_size(raw_ty) {
+        tag = b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Cast { op: SsaCastOp.Trunc, src: raw }, SsaFacts {})
+    } else if ssa_ty_size(dst_ty) > ssa_ty_size(raw_ty) {
+        tag = b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Cast { op: SsaCastOp.Zext, src: raw }, SsaFacts {})
+    }
+    b2s_store_reg(ctx, mut insts, mut next_val, dst, tag)?
 }
 
 priv fn b2s_enum_variant_field_ty(ctx: B2sCtx, def: u32, variant_idx: u32, field_idx: u64) -> u32 fails { BirLowerError } {
@@ -2299,7 +2343,7 @@ priv fn b2s_scalar_binary(
     let cmp_ty = SsaTy.Bool
     if op is compiler.BirBinOp.ShlChecked || op is compiler.BirBinOp.ShrChecked {
         let bits = b2s_const_int(mut insts, mut next_val, SsaTy.U64, ssa_ty_size(ty) * 8)
-        b2s_bounds_emit_kind(mut insts, rhs, bits, 0, false, std.rt.TRAP_SHIFT_OUT_OF_BOUNDS)
+        b2s_bounds_emit(mut insts, rhs, bits, 0, false, std.rt.TRAP_SHIFT_OUT_OF_BOUNDS)
     }
     match op {
         compiler.BirBinOp.IntAddChecked => (b2s_emit(mut insts, mut next_val, ty, SsaOp.CheckedAdd { lhs, rhs, signed, site: 0 }, SsaFacts {}), ty),
@@ -2766,7 +2810,7 @@ priv fn b2s_lane_binary(
         for i in 0..count {
             let divisor = if broadcast { rhs } else { b2s_lane_read(mut insts, mut next_val, elem, rhs, (i * size).to_i64()) }
             // Unsigned 0 < divisor holds for every nonzero bit pattern.
-            b2s_bounds_emit_kind(mut insts, zero, divisor, site, false, std.rt.TRAP_DIVISION_BY_ZERO)
+            b2s_bounds_emit(mut insts, zero, divisor, site, false, std.rt.TRAP_DIVISION_BY_ZERO)
             divisors.push(divisor)
         }
     }
@@ -4498,10 +4542,7 @@ priv fn b2s_lower_op(
             let pt = b2s_place_ty(ctx, place)?
             let pty = b2s_ty(ctx, pt)?
             let psz = ssa_ty_size(pty)
-            let src_is_view = src.to_u64() < ctx.reg_types.len() && (match ctx.types[ctx.reg_types[src.to_u64()].to_u64()] {
-                compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
-                _ => false,
-            })
+            let src_is_view = b2s_is_view_ptr(ctx, src)
             let slot_aliased = place.projections.len() == 0 && (ctx.const_slot_syms.lookup(place.root) is Option.Some(_))
             let root_idx = b2s_bir_slot_index(ctx, place.root)?
             let root_borrowed = root_idx.to_u64() < ctx.slot_borrowed.len() && ctx.slot_borrowed[root_idx.to_u64()]
@@ -4992,65 +5033,19 @@ priv fn b2s_lower_op(
             }
         }
         compiler.BirOp.ExtractEnumTag { dst, enum_hash, src } => {
-            let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, enum_hash) {
-                Option.Some(l) => l,
-                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
-            }
-            let tag_ty = b2s_scalar_ty(layout.tag)
-            let dst_ty = b2s_reg_ty(ctx, dst)?
-            let is_view_ptr = src.to_u64() < ctx.reg_types.len() && (match ctx.types[ctx.reg_types[src.to_u64()].to_u64()] {
-                compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
-                _ => false,
-            })
             let src_slot = b2s_reg_slot(ctx, src)?
-            match layout.encoding {
-                compiler.EnumEncoding.Uninhabited => fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" },
-                compiler.EnumEncoding.Niche { niche } => {
-                    let nty = b2s_scalar_ty(niche.scalar)
-                    let raw = if is_view_ptr {
-                        let ptr = b2s_load_reg(ctx, mut insts, mut next_val, src)?
-                        b2s_load_at(mut insts, mut next_val, nty, ptr, niche.offset.to_i64())
-                    } else {
-                        b2s_emit(mut insts, mut next_val, nty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: niche.offset }, SsaFacts {})
-                    }
-                    let tag = b2s_const_int(mut insts, mut next_val, dst_ty, niche.dataful_variant.to_u64())
-                    let vcount = b2s_enum_variant_count(ctx, enum_hash)?
-                    let vi: u32 = 0
-                    while vi < vcount {
-                        if compiler.encoded_unit(layout, vi) is Option.Some(sentinel) {
-                            let sv = b2s_const_int(mut insts, mut next_val, nty, sentinel)
-                            let eq = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, raw, sv)
-                            let vtag = b2s_const_int(mut insts, mut next_val, dst_ty, vi.to_u64())
-                            tag = b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Select { cond: eq, then_v: vtag, else_v: tag }, SsaFacts {})
-                        }
-                        vi += 1
-                    }
-                    b2s_store_reg(ctx, mut insts, mut next_val, dst, tag)?
-                }
-                compiler.EnumEncoding.Tagged | compiler.EnumEncoding.Fieldless => {
-                    let val = if is_view_ptr {
-                        let ptr = b2s_load_reg(ctx, mut insts, mut next_val, src)?
-                        b2s_load_at(mut insts, mut next_val, tag_ty, ptr, 0)
-                    } else {
-                        b2s_emit(mut insts, mut next_val, tag_ty, SsaOp.SlotLoad { slot: b2s_slot(src_slot), offset: 0 }, SsaFacts {})
-                    }
-                    let out = if ssa_ty_size(dst_ty) < ssa_ty_size(tag_ty) {
-                        b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Cast { op: SsaCastOp.Trunc, src: val }, SsaFacts {})
-                    } else if ssa_ty_size(dst_ty) > ssa_ty_size(tag_ty) {
-                        b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Cast { op: SsaCastOp.Zext, src: val }, SsaFacts {})
-                    } else { val }
-                    b2s_store_reg(ctx, mut insts, mut next_val, dst, out)?
-                }
+            let ptr: Option<SsaVal> = if b2s_is_view_ptr(ctx, src) {
+                .Some(b2s_load_reg(ctx, mut insts, mut next_val, src)?)
+            } else {
+                .None
             }
+            b2s_emit_enum_tag(mut ctx, mut insts, mut next_val, dst, enum_hash, ptr, src_slot)?
         }
         compiler.BirOp.ExtractEnumField { dst, enum_hash, variant_idx, field_idx, src } => {
             let fty_idx = b2s_enum_variant_field_ty(ctx, enum_hash, variant_idx, field_idx)?
             let fty = b2s_ty(ctx, fty_idx)?
             let fsz = ssa_ty_size(fty)
-            let is_view_ptr = src.to_u64() < ctx.reg_types.len() && (match ctx.types[ctx.reg_types[src.to_u64()].to_u64()] {
-                compiler.BirTypeNode.View { .. } | compiler.BirTypeNode.Mut { .. } => true,
-                _ => false,
-            })
+            let is_view_ptr = b2s_is_view_ptr(ctx, src)
             if b2s_is_cell_variant(ctx, enum_hash, variant_idx) {
                 let (poff, foff) = b2s_variant_cell_field_offset(mut ctx, enum_hash, variant_idx, field_idx)?
                 let base_p = if is_view_ptr {
@@ -5218,42 +5213,8 @@ priv fn b2s_lower_op(
             }
         }
         compiler.BirOp.ReadRecTag { dst, enum_hash, place } => {
-            let layout = match compiler.enum_layout(ctx.m, mut ctx.memo, enum_hash) {
-                Option.Some(l) => l,
-                Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "enum layout failed" },
-            }
-            let tag_ty = b2s_scalar_ty(layout.tag)
-            let dst_ty = b2s_reg_ty(ctx, dst)?
             let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
-            match layout.encoding {
-                compiler.EnumEncoding.Uninhabited => fail BirLowerError { unit: ctx.unit.clone(), msg: "uninhabited enum value" },
-                compiler.EnumEncoding.Niche { niche } => {
-                    let nty = b2s_scalar_ty(niche.scalar)
-                    let raw = b2s_load_at(mut insts, mut next_val, nty, ptr, niche.offset.to_i64())
-                    let tag = b2s_const_int(mut insts, mut next_val, dst_ty, niche.dataful_variant.to_u64())
-                    let vcount = b2s_enum_variant_count(ctx, enum_hash)?
-                    let vi: u32 = 0
-                    while vi < vcount {
-                        if compiler.encoded_unit(layout, vi) is Option.Some(sentinel) {
-                            let sv = b2s_const_int(mut insts, mut next_val, nty, sentinel)
-                            let eq = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, raw, sv)
-                            let vtag = b2s_const_int(mut insts, mut next_val, dst_ty, vi.to_u64())
-                            tag = b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Select { cond: eq, then_v: vtag, else_v: tag }, SsaFacts {})
-                        }
-                        vi += 1
-                    }
-                    b2s_store_reg(ctx, mut insts, mut next_val, dst, tag)?
-                }
-                compiler.EnumEncoding.Tagged | compiler.EnumEncoding.Fieldless => {
-                    let val = b2s_load_at(mut insts, mut next_val, tag_ty, ptr, 0)
-                    let out = if ssa_ty_size(dst_ty) < ssa_ty_size(tag_ty) {
-                        b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Cast { op: SsaCastOp.Trunc, src: val }, SsaFacts {})
-                    } else if ssa_ty_size(dst_ty) > ssa_ty_size(tag_ty) {
-                        b2s_emit(mut insts, mut next_val, dst_ty, SsaOp.Cast { op: SsaCastOp.Zext, src: val }, SsaFacts {})
-                    } else { val }
-                    b2s_store_reg(ctx, mut insts, mut next_val, dst, out)?
-                }
-            }
+            b2s_emit_enum_tag(mut ctx, mut insts, mut next_val, dst, enum_hash, .Some(ptr), 0)?
         }
         compiler.BirOp.TypeSize { dst, ty, query } => {
             let val: u64 = match query {
