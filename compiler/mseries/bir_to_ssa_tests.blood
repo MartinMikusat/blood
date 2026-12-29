@@ -2422,3 +2422,231 @@ test "floating remainder calls the matching C math function" {
         assert found
     }
 }
+
+test "view slice lowers as a 16-byte pair across LendPlace, Deref, and Index" {
+    let u64_ty = compiler.BirTypeNode.Scalar { scalar: .U64 }
+    let slice_ty = compiler.BirTypeNode.Slice { elem: 1 }
+    let view_slice_ty = compiler.BirTypeNode.View { elem: 2 }
+    let types: Vec<compiler.BirTypeNode> = [.Unit, u64_ty, slice_ty, view_slice_ty]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "xs", ty: 2, kind: .Local },
+        compiler.BirSlot { id: 1, name: "vs", ty: 3, kind: .Local },
+    ]
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .LendPlace { dst: 0, place: compiler.BirPlace { root: 0, projections: [] } } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .StorePlace { place: compiler.BirPlace { root: 1, projections: [] }, src: 0 } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .LoadPlace {
+            dst: 2,
+            place: compiler.BirPlace {
+                root: 1,
+                projections: [.Deref { elem_ty: 2, mutable: false }, .Index { index: 1, elem_ty: 1, bounds: .Checked }],
+            },
+        } },
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [3, 1, 1], 1, 2, "b2s.view_slice_pair")?
+    // Slot 1 (`vs: view [u64]`) and reg 0 (`LendPlace` dst) must both be 16-byte pairs, not 8-byte pointers.
+    assert f.slots[1].size == 16
+    assert f.slots[2].size == 16
+    // `LendPlace` into `view [u64]` must store both ptr (offset 0) and len (offset 8) into reg 0's slot.
+    let saw_off0 = false
+    let saw_off8 = false
+    // `Deref` + `Index` on `view [u64]` must read directly from slot 1 without an extra Ptr deref of slot 1.
+    let slot1_ptr: Option<u32> = .None
+    let ptr_loads_of_slot1 = 0u64
+    let len_loads_of_slot1 = 0u64
+    for inst in f.blocks[0].insts {
+        match inst.op {
+            .SlotStore { slot, offset, .. } if slot.id == 2 => {
+                if offset == 0 { saw_off0 = true }
+                if offset == 8 { saw_off8 = true }
+            }
+            .SlotAddr { slot } if slot.id == 1 => {
+                if inst.dst is .Some(v) { slot1_ptr = .Some(v.id) }
+            }
+            .Load { ptr, offset } if slot1_ptr is .Some(p) && ptr.id == p => {
+                if offset == 0 && inst.ty == SsaTy.Ptr { ptr_loads_of_slot1 += 1 }
+                if offset == 8 && inst.ty == SsaTy.U64 { len_loads_of_slot1 += 1 }
+            }
+            _ => ()
+        }
+    }
+    assert saw_off0 && saw_off8
+    // Exactly one data-ptr load at offset 0 (for indexing) and one len load at offset 8 (no extra deref load!).
+    assert ptr_loads_of_slot1 == 1 && len_loads_of_slot1 == 1
+}
+
+test "indirect CCall consumes params[0] for the function pointer so out-params stay aligned" {
+    let u64_ty = compiler.BirTypeNode.Scalar { scalar: .U64 }
+    let u32_ty = compiler.BirTypeNode.Scalar { scalar: .U32 }
+    let types: Vec<compiler.BirTypeNode> = [.Unit, u64_ty, u32_ty]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "major", ty: 2, kind: .Local },
+        compiler.BirSlot { id: 1, name: "minor", ty: 2, kind: .Local },
+        compiler.BirSlot { id: 2, name: "patch", ty: 2, kind: .Local },
+    ]
+    let sig = compiler.CSignature {
+        symbol: "indirect:version",
+        kind: .Indirect,
+        params: [
+            .Int { scalar: .U64 },
+            .ScalarPtr { scalar: .U32, nullable: false },
+            .ScalarPtr { scalar: .U32, nullable: false },
+            .ScalarPtr { scalar: .U32, nullable: false },
+        ],
+        ret: .Void,
+        errno: false,
+        variadic_from: .None,
+        callbacks: [],
+    }
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0x1000 } } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .CCall {
+            dst: 1,
+            errno: .None,
+            sig,
+            args: [
+                .ByValue { reg: 0, convention: .Read },
+                .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Inout },
+                .ByPlace { place: compiler.BirPlace { root: 1, projections: [] }, convention: .Inout },
+                .ByPlace { place: compiler.BirPlace { root: 2, projections: [] }, convention: .Inout },
+            ],
+        } },
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [1, 0], 0, 1, "b2s.indirect_ccall_align")?
+    let val_is_slot_addr: Vec<bool> = Vec.filled(f.next_val.to_u64(), false)
+    let found_call = false
+    for inst in f.blocks[0].insts {
+        if inst.op is .SlotAddr { .. } && inst.dst is .Some(v) {
+            val_is_slot_addr[v.id.to_u64()] = true
+        }
+        if inst.op is .CallIndirect { args, is_c_abi, .. } {
+            assert is_c_abi && args.len() == 3
+            assert val_is_slot_addr[args[0].id.to_u64()]
+            assert val_is_slot_addr[args[1].id.to_u64()]
+            assert val_is_slot_addr[args[2].id.to_u64()]
+            found_call = true
+        }
+    }
+    assert found_call
+}
+
+test "BufLen and BufGet dereference a thin view buf<u32> place before reading header" {
+    let u32_ty = compiler.BirTypeNode.Scalar { scalar: .U32 }
+    let u64_ty = compiler.BirTypeNode.Scalar { scalar: .U64 }
+    let buf_ty = compiler.BirTypeNode.Buf { elem: 1 }
+    let view_buf_ty = compiler.BirTypeNode.View { elem: 3 }
+    let types: Vec<compiler.BirTypeNode> = [.Unit, u32_ty, u64_ty, buf_ty, view_buf_ty]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "vb", ty: 4, kind: .Local },
+    ]
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .BufLen { dst: 0, source: .Place { place: place.clone() } } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .Const { dst: 1, value: .Scalar { scalar: .U64, bits: 0 } } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .BufGet { dst: 2, source: .Place { place }, index: 1, bounds: .Checked, take: false } },
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [2, 2, 1], 1, 2, "b2s.view_buf_deref")?
+    let slot0_addr: Set<u32> = Set.new()
+    let derefed: Set<u32> = Set.new()
+    let bad_len_load = false
+    let good_len_loads = 0u64
+    for inst in f.blocks[0].insts {
+        match inst.op {
+            .SlotAddr { slot } if slot.id == 0 => {
+                if inst.dst is .Some(v) { let _ = slot0_addr.insert(v.id) }
+            }
+            .Load { ptr, offset } => {
+                if slot0_addr.contains(ptr.id) {
+                    if offset == 0 && inst.ty == SsaTy.Ptr {
+                        if inst.dst is .Some(v) { let _ = derefed.insert(v.id) }
+                    } else if offset == 8 {
+                        bad_len_load = true
+                    }
+                } else if derefed.contains(ptr.id) && offset == 8 {
+                    good_len_loads += 1
+                }
+            }
+            _ => ()
+        }
+    }
+    assert !bad_len_load && good_len_loads == 2
+}
+
+test "borrowed LoadPlace of an enum holding an inline str emits a rehome thunk" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit,
+        .Str,
+        .Enum { def: 77 },
+    ]
+    let edef = compiler.UnitEnumDef {
+        def: 77,
+        hash: Option.None,
+        group: [],
+        repr: compiler.BirRepr.Default,
+        variants: [
+            compiler.BirVariantDef { name: "Ptr", fields: [compiler.BirField { name: "name", ty: 1 }], field_ranges: [Option.None] },
+            compiler.BirVariantDef { name: "Dead", fields: [], field_ranges: [] },
+        ],
+    }
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "s", ty: 2, kind: .ParamBorrow },
+    ]
+    let own_read = compiler.OwnershipOp.Read {
+        dst: 0,
+        access: .Root { at: compiler.BirPlace { root: 0, projections: [] } },
+        loan: 0,
+    }
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, ownership: .Some(own_read), op: .LoadPlace { dst: 0, place: compiler.BirPlace { root: 0, projections: [] } } },
+        compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: .Const { dst: 1, value: .Unit } },
+    ]
+    let block = compiler.BirBlock { id: 0, label: "entry", insts, term: .Return { value: 1, origin: .None }, loop_origin: .None }
+    let f = compiler.BirFunction {
+        def: 0, always_inline: false, budget: .None, overflow: .None,
+        params: [compiler.BirParam { name: "s", slot: 0, ty: 2, convention: .Read }],
+        return_type: 0, slots, reg_types: [2, 0], blocks: [block],
+        uses_arena: false, fails: .None, wired: [], needs: [], call_caps: [],
+        counted: .Some(compiler.FnOwnership {
+            slots: [compiler.RcFlags { needs_zero: false, borrowed: true }],
+            regs: [
+                compiler.RcFlags { needs_zero: false, borrowed: true },
+                compiler.RcFlags { needs_zero: false, borrowed: false },
+            ],
+            blocks: [compiler.BlockOwnership {
+                entry: [.Init],
+                dead_on_entry: [],
+                insts: [
+                    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] },
+                    compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] },
+                ],
+            }],
+        }),
+    }
+    let input = compiler.UnitInput {
+        target: "aarch64-apple-darwin", self_sym: b2s_test_syms()?, function: f,
+        steps: .Off, located: false, unchecked_bounds: false, recoverable_handles: false,
+        types, structs: [], enums: [edef], callees: [], runtime: [], services: [], consts: [], rt_decls: [], leaves: [],
+    }
+    let data: Vec<SsaData> = []
+    let thunks: Vec<SsaFunc> = []
+    let func = lower_unit_input_to_ssa_with_thunks(input, "b2s.rehome_enum", false, mut data, mut thunks)?
+    let called_rehome = false
+    for b in func.blocks {
+        for inst in b.insts {
+            if inst.op is .Call { sym, args, .. } && sym.starts_with("__blood_ms_rehome_") {
+                assert args.len() == 2
+                called_rehome = true
+            }
+        }
+    }
+    assert called_rehome
+    let saw_thunk = false
+    for t in thunks {
+        if t.name.starts_with("__blood_ms_rehome_") {
+            saw_thunk = true
+            assert t.params.len() == 2
+        }
+    }
+    assert saw_thunk
+}
