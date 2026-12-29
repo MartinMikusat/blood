@@ -1405,20 +1405,19 @@ priv fn qv2_mseries_basename(path: str) -> str {
     path[last..path.len].clone()
 }
 
-/// Builds and validates the FFI companion dylib at a pid-unique staged path
-/// beside `out_path`, never at the live `${out_path}.ffi.dylib`: a failed
-/// clang/nm rebuild must not destroy an existing working companion. The
-/// install name still names the final path, and the caller renames the
-/// staged file into place only after the executable links successfully
-/// (removing only the staged file when it does not). Returns
-/// `(install_name, exported_symbols, staged_path)`; ownership of the staged
-/// file passes to the caller.
+/// Builds and validates the FFI companion dylib at a generation-unique staged
+/// path beside `out_path`, giving it an immutable generation-specific install
+/// name (`@loader_path/<base>.ffi.<gen>.dylib`). The caller publishes the
+/// companion first and then atomically renames the staged executable into
+/// `out_path`, so an existing executable and its companion are never torn or
+/// destroyed by a failed or concurrent rebuild.
 priv fn qv2_mseries_build_ffi_dylib(
     spec: blood.emit.NativeLinkSpec,
     out_path: str,
-) -> (str, Vec<str>, str) needs { std.os.Libc, std.sys.Fs } fails { HostRefusal } {
-    let final_path = "${out_path}.ffi.dylib"
-    let dylib_path = "${out_path}.ffi.tmp.${std.os.current_pid()}.dylib"
+    gen: str,
+) -> (str, Vec<str>, str, str) needs { std.sys.Fs } fails { HostRefusal } {
+    let final_path = "${out_path}.ffi.${gen}.dylib"
+    let dylib_path = "${out_path}.ffi.tmp.${gen}.dylib"
     let kept = false
     defer {
         if !kept { let _ = try std.sys.Fs.remove(dylib_path.clone()) }
@@ -1489,7 +1488,7 @@ priv fn qv2_mseries_build_ffi_dylib(
         fail HostRefusal { text: "mseries backend: nm returned 0 exported symbols for $dylib_path (stdout_bytes=${nm_out.len})" }
     }
     kept = true
-    (install_name, syms, dylib_path.clone())
+    (install_name, syms, dylib_path.clone(), final_path)
 }
 
 fn qv2_artifacts(
@@ -1547,35 +1546,58 @@ fn qv2_artifacts(
                 || root.native.inputs.libs.len() > 0
                 || root.native.inputs.lib_dirs.len() > 0
                 || root.native.inputs.ld_flags.len() > 0
-            let (ffi_dylib, ffi_syms, ffi_staged) = if has_ffi {
-                qv2_mseries_build_ffi_dylib(root.native, out)?
+            let gen = "${std.os.current_pid()}_${std.rt.monotonic_ns()}"
+            let (ffi_dylib, ffi_syms, ffi_staged, ffi_final) = if has_ffi {
+                qv2_mseries_build_ffi_dylib(root.native, out, gen)?
             } else {
-                ("", Vec.new<str>(), "")
+                ("", Vec.new<str>(), "", "")
+            }
+            let exe_staged = "${out}.tmp.${gen}"
+            let exe_committed = false
+            let dylib_published = false
+            defer {
+                if !exe_committed {
+                    let _ = try std.sys.Fs.remove(exe_staged.clone())
+                    if has_ffi {
+                        if dylib_published {
+                            let _ = try std.sys.Fs.remove(ffi_final.clone())
+                        } else if !ffi_staged.is_empty() {
+                            let _ = try std.sys.Fs.remove(ffi_staged.clone())
+                        }
+                    }
+                }
             }
             let report = try {
                 provide { std.sys.SystemFs } {
-                    blood.mseries.build_closed_bundle_mseries_with_ffi(prog, !dev, out, ffi_dylib, ffi_syms)?
+                    blood.mseries.build_closed_bundle_mseries_with_ffi(prog, !dev, exe_staged.clone(), ffi_dylib, ffi_syms)?
                 }
             } catch {
                 blood.mseries.MSeriesBuildError { msg } => {
-                    if has_ffi && !ffi_staged.is_empty() {
-                        let _ = try std.sys.Fs.remove(ffi_staged.clone())
-                    }
                     fail HostRefusal { text: "mseries backend: $msg" }
                 }
             }
             if has_ffi {
-                let moved: bool = try {
-                    std.sys.Fs.rename(ffi_staged.clone(), "${out}.ffi.dylib")?
+                let moved_dylib: bool = try {
+                    std.sys.Fs.rename(ffi_staged.clone(), ffi_final.clone())?
                     true
                 } catch {
                     _ => false
                 }
-                if !moved {
-                    let _ = try std.sys.Fs.remove(ffi_staged.clone())
-                    fail HostRefusal { text: "mseries backend: failed to install FFI dylib ${out}.ffi.dylib" }
+                if !moved_dylib {
+                    fail HostRefusal { text: "mseries backend: failed to install FFI dylib $ffi_final" }
                 }
+                dylib_published = true
             }
+            let moved_exe: bool = try {
+                std.sys.Fs.rename(exe_staged.clone(), out.clone())?
+                true
+            } catch {
+                _ => false
+            }
+            if !moved_exe {
+                fail HostRefusal { text: "mseries backend: failed to install executable $out" }
+            }
+            exe_committed = true
             let show_prof = provide { std.sys.SystemEnv } { std.sys.Env.var("BLOOD_MSERIES_PROFILE") }
             if show_prof is Option.Some(v) && !v.is_empty() && v != "0" {
                 provide { std.sys.SystemStdio } { std.sys.Stdio.eprintln(report.profile_line()) }

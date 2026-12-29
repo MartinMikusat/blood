@@ -359,18 +359,14 @@ priv fn adrp_word(rd: u64, pc: u64, target: u64) -> u32 {
     0x9000_0000u32 | shl(imm21 & 3, 29).to_u32() | shl((imm21 >> 2) & 0x7_FFFF, 5).to_u32() | rd.to_u32()
 }
 
-/// The VM address a relocation names, resolved against the three symbol tables
-/// [[emit_macho_body]] builds once — `func_addr`, then `imp_idx`, then `other_addr` (data,
-/// bss, tlvs, then `HEADER_NAME`, the same priority the linear scan used): a defined
-/// symbol, a stub target for a branch to an import, a GOT slot for a page reference to an
-/// import, or a TLV descriptor for a TLV page reference. Local tables are keyed by
-/// [[norm_sym]], so each lookup is `O(1)`; `imp_idx` is keyed by the exact [[import_name]]
-/// spelling instead, so `exit` and `_exit` never share a bucket. `key` is the borrowed
-/// [[norm_key]] slice of the relocation's spelling and `imp_key` the borrowed
-/// [[import_name]] bytes, so every probe hashes and compares bytes in place and a link
-/// allocates no key string per relocation.
-priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, key: [u8], imp_key: [u8], kind: MachoRelocKind) -> Option<u64> {
-    match func_addr.lookup_bytes(key) {
+/// The VM address a relocation names, resolved in exact-first order: exact local
+/// spelling, then exact import spelling, then normalized local alias, then `other_addr`
+/// (data, bss, tlvs, then `HEADER_NAME`). So local `exit` plus imported `_exit` resolve
+/// `exit` locally and `_exit` to the `__exit` stub, while `helper` <-> `_helper` still
+/// alias when no exact import matches. `exact_key` is the borrowed exact spelling, `key`
+/// the borrowed [[norm_key]] slice, and `imp_key` the borrowed [[import_name]] bytes.
+priv fn resolve_target(exact_func_addr: std.Map<str, u64>, func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, exact_key: [u8], key: [u8], imp_key: [u8], kind: MachoRelocKind) -> Option<u64> {
+    match exact_func_addr.lookup_bytes(exact_key) {
         Option.Some(addr) => Option.Some(addr),
         Option.None => match imp_idx.lookup_bytes(imp_key) {
             Option.Some(idx) => {
@@ -378,7 +374,10 @@ priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>,
                 let slot: u64 = if page_branch { stub_off + 12 * idx } else { got_off + 8 * idx }
                 Option.Some(BASE_VM + slot)
             },
-            Option.None => other_addr.lookup_bytes(key),
+            Option.None => match func_addr.lookup_bytes(key) {
+                Option.Some(addr) => Option.Some(addr),
+                Option.None => other_addr.lookup_bytes(key),
+            },
         },
     }
 }
@@ -420,6 +419,17 @@ priv fn macho_func_addresses(funcs: Vec<MachoFunc>, func_offs: Vec<u64>) -> std.
     addresses
 }
 
+// Keyed by exact `funcs[i].name` spelling, for [[resolve_target]] precedence step 1.
+priv fn macho_exact_func_addresses(funcs: Vec<MachoFunc>, func_offs: Vec<u64>) -> std.Map<str, u64> {
+    let addresses: std.Map<str, u64> = std.Map.with_capacity<str, u64>(funcs.len())
+    let i: u64 = funcs.len()
+    while i > 0 {
+        i -= 1
+        addresses.insert(funcs[i].name.clone(), BASE_VM + func_offs[i])
+    }
+    addresses
+}
+
 // Keyed by the exact Mach-O import spelling ([[import_name]]), not [[norm_sym]]:
 // `exit` binds `_exit` and `_exit` binds `__exit`, distinct symbols that
 // [[norm_sym]] would merge into one bucket. Reverse insertion keeps the
@@ -454,14 +464,15 @@ priv struct RelocJob {
 /// no branch-island redirects are live, so a branch goes straight to its
 /// target. Returns the first error message in relocation order, if any;
 /// relocations before it stay patched, as on the serial path's `fail`.
-priv fn patch_func_relocs_in_place(mut f: MachoFunc, func_off: u64, func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64) -> Option<str> {
+priv fn patch_func_relocs_in_place(mut f: MachoFunc, func_off: u64, exact_func_addr: std.Map<str, u64>, func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64) -> Option<str> {
     let ri: u64 = 0
     while ri < f.relocs.len() {
         let r: MachoReloc = f.relocs[ri]
         if r.offset % 4 != 0 || r.offset + 4 > f.code.len() { return Option.Some("relocation outside function code") }
         let imp_name: str = import_name(r.symbol)
         let imp_key: [u8] = imp_name
-        let base_target: u64 = match resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), imp_key, r.kind) {
+        let exact_key: [u8] = r.symbol
+        let base_target: u64 = match resolve_target(exact_func_addr, func_addr, imp_idx, other_addr, stub_off, got_off, exact_key, norm_key(r.symbol), imp_key, r.kind) {
             Option.Some(addr) => addr,
             Option.None => return Option.Some("unknown relocation symbol ${r.symbol}"),
         }
@@ -501,6 +512,7 @@ priv fn patch_func_relocs_in_place(mut f: MachoFunc, func_off: u64, func_addr: s
 // A function is indivisible, so an oversized function gets its own region.
 priv fn place_branch_islands(funcs: Vec<MachoFunc>, imports: Vec<MachoImport>, stub_off: u64, limit: u64, mut func_offs: Vec<u64>, mut redirects: std.Map<u64, u64>) -> u64 fails { MachoError } {
     let addresses = macho_func_addresses(funcs, func_offs)
+    let exact_addresses = macho_exact_func_addresses(funcs, func_offs)
     let indices = macho_import_indices(imports)
     let other: std.Map<str, u64> = std.Map.new<str, u64>()
     let span: u64 = limit / 2
@@ -524,7 +536,8 @@ priv fn place_branch_islands(funcs: Vec<MachoFunc>, imports: Vec<MachoImport>, s
                 // and let final resolution diagnose undefined symbols as usual.
                 let imp_name: str = import_name(r.symbol)
                 let imp_key: [u8] = imp_name
-                let resolved: Option<u64> = resolve_target(addresses, indices, other, stub_off, 0, norm_key(r.symbol), imp_key, r.kind)
+                let exact_key: [u8] = r.symbol
+                let resolved: Option<u64> = resolve_target(exact_addresses, addresses, indices, other, stub_off, 0, exact_key, norm_key(r.symbol), imp_key, r.kind)
                 if resolved is .Some(addr) {
                     let delta: i64 = addr.to_i64() + r.addend - pc - r.offset.to_i64()
                     if delta >= -span.to_i64() && delta < span.to_i64() { continue }
@@ -657,11 +670,13 @@ priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64)
     for imp in eff_imports {
         if imp.dylib_index < 1 || imp.dylib_index.to_u64() > dylibs.len() { fail bad("import dylib ordinal out of range") }
     }
+    let seen_funcs: std.Map<str, bool> = std.Map.with_capacity<str, bool>(funcs.len())
     let chk: u64 = 0
     while chk < funcs.len() {
         if funcs[chk].name.is_empty() || funcs[chk].name.contains("\0") { fail bad("invalid function name") }
         if funcs[chk].code.len() % 4 != 0 { fail bad("function code is not word aligned") }
-        if chk > 0 && eq_name(funcs[chk - 1].name, funcs[chk].name) { fail bad("duplicate function name") }
+        if seen_funcs.lookup_bytes(norm_key(funcs[chk].name)) is .Some(_) { fail bad("duplicate function symbol ${norm_sym(funcs[chk].name)}") }
+        seen_funcs.insert(norm_sym(funcs[chk].name), true)
         chk += 1
     }
     chk = 0
@@ -811,6 +826,11 @@ priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<M
         var_scan_main += 1
     }
     exports.sort_by(|a: Export, b: Export| -> Ordering { std.Ord.cmp(a.label, b.label) })
+    let exp_chk: u64 = 1
+    while exp_chk < exports.len() {
+        if exports[exp_chk].label == exports[exp_chk - 1].label { fail bad("duplicate export symbol ${exports[exp_chk].label}") }
+        exp_chk += 1
+    }
     let trie: Vec<u8> = build_exports_trie(exports)
     let trie_size: u64 = trie.len()
     let dc_pages: u64 = dc_vmsize / PAGE
@@ -1063,10 +1083,11 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
     // function code is copied into `b` or `move funcs` is consumed into
     // patch jobs below. One pass over the symbols in reverse so the earliest
     // entry of a duplicated `norm_sym` key wins, exactly as the old forward
-    // linear scans did: `func_addr` first, then `imp_idx`, then `other_addr`
+    // linear scans did: exact local, then `imp_idx`, then `func_addr`, then `other_addr`
     // filling tlvs, bss and data in that order and finally `HEADER_NAME`
     // only when no object already claims its label.
     let func_addr = macho_func_addresses(funcs, func_offs)
+    let exact_func_addr = macho_exact_func_addresses(funcs, func_offs)
     let imp_idx = macho_import_indices(eff_imports)
     let other_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(data.len() + bss.len() + tlvs.len() + 1)
     let addr_k: u64 = tlvs.len()
@@ -1155,7 +1176,7 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
         let boot_idx: u64 = nimp
         i = 0
         while i < nimp {
-            if eq_name(eff_imports[i].name, "__tlv_bootstrap") { boot_idx = i; break }
+            if import_name(eff_imports[i].name) == "__tlv_bootstrap" { boot_idx = i; break }
             i += 1
         }
         if boot_idx >= nimp { fail bad("tlv bootstrap import missing") }
@@ -1213,7 +1234,7 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_for_chunks_mut<RelocJob>(mut all, chunk, |_c: u64, mut part: [RelocJob]| -> () {
                 for j in 0..part.len() {
-                    part[j].err = patch_func_relocs_in_place(mut part[j].func, part[j].off, func_addr, imp_idx, other_addr, stub_off, got_off)
+                    part[j].err = patch_func_relocs_in_place(mut part[j].func, part[j].off, exact_func_addr, func_addr, imp_idx, other_addr, stub_off, got_off)
                 }
             })
         }
@@ -1237,7 +1258,8 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
                 let at_off: u64 = func_offs[i] + r.offset
                 let imp_name: str = import_name(r.symbol)
                 let imp_key: [u8] = imp_name
-                let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), imp_key, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
+                let exact_key: [u8] = r.symbol
+                let base_target: u64 = resolve_target(exact_func_addr, func_addr, imp_idx, other_addr, stub_off, got_off, exact_key, norm_key(r.symbol), imp_key, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
                 let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
                 let pc_vm: u64 = BASE_VM + at_off
                 let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)
