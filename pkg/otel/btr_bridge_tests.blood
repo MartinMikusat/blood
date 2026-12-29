@@ -653,6 +653,66 @@ test "BTRM bounds maximum high water marks and saturates recorder loss" {
     assert exp.spans.len() == 2u64
 }
 
+priv fn expect_live_error(snap1: [u8], snap2: [u8], expected: BtrDecodeError) {
+    let result: Result<BtrExport, BtrDecodeError> = try { btr_to_otel_live(snap1, snap2, BtrExportConfig {})? }
+    assert result.err() == Option<BtrDecodeError>.Some(expected)
+}
+
+test "BTRM live double read ignores mutable header ranges and exports every committed span" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    // Flags, text load address, counts and losses move while the recorder runs.
+    snap2.put_u32_le(12, 5)
+    snap2.put_u64_le(72, 0x1234_5678)
+    snap2.put_u64_le(104, 9)
+    snap2.put_u64_le(120, 1)
+    snap2.put_u64_le(128, 11)
+    let single = btr_to_otel(snap1.view_of(), BtrExportConfig {})?
+    let live = btr_to_otel_live(snap1.view_of(), snap2.view_of(), BtrExportConfig {})?
+    assert live.spans.len() == 4u64
+    assert live.dropped_spans == 0u64
+    assert live.total_loss == single.total_loss
+    assert live.resource == single.resource
+    for i in 0..single.spans.len() { assert live.spans[i] == single.spans[i] }
+}
+
+test "BTRM live double read drops a slot the writer replaced between reads" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    let thread = std.bytes.load_u64_le(snap1.view_of(), 192)
+    // Corrupt the tag byte of the first retained manual slot in snap2 to simulate a torn write:
+    // snap2 metadata validation must still pass and the torn slot must be counted as overwritten.
+    let at = thread + 4096u64 + 29u64
+    snap2[at] = 99u8
+    let single = btr_to_otel(snap1.view_of(), BtrExportConfig {})?
+    let live = btr_to_otel_live(snap1.view_of(), snap2.view_of(), BtrExportConfig {})?
+    assert live.spans.len() == 3u64
+    assert live.total_loss == single.total_loss + 1u64
+    assert live.resource.attributes.contains(Attribute.int("blood.trace.loss.overwritten", 6))
+    assert live.spans[0] == single.spans[0]
+    assert live.spans[1] == single.spans[1]
+    assert live.spans[2] == single.spans[3]
+    assert live.spans[2].start_time_unix_nano == 9060u64
+}
+
+test "BTRM live double read rejects a different image or layout between reads" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    snap2.put_u64_le(56, 43)
+    expect_live_error(snap1.view_of(), snap2.view_of(), .ImageIdMismatch)
+    let layout = mapped_capture()
+    layout.put_u64_le(88, 2)
+    expect_live_error(snap1.view_of(), layout.view_of(), .BadSection)
+    let moved = mapped_capture()
+    moved.put_u64_le(192, 135_168)
+    expect_live_error(snap1.view_of(), moved.view_of(), .BadSection)
+    // Neither snapshot may be a packed or corrupt capture.
+    let whole = mapped_capture()
+    expect_live_error(sample_capture().view_of(), whole.view_of(), .BadMagic)
+    expect_live_error(snap1.view_of(), snap1.view_of()[0u64..4095u64], .Truncated)
+    expect_live_error(snap1.view_of()[0u64..4095u64], whole.view_of(), .Truncated)
+}
+
 test "BTR1 renders a loss counter above the signed range as exact decimal text" {
     let capture = sample_capture()
     // The first word of the kind-6 loss section is `blood.trace.loss.suppressed`.

@@ -173,8 +173,9 @@ priv struct BtrRing {
 
 // Packed sections contain count rows. Mapped rings use count as the high-water
 // mark, so iterate by retained length to avoid incrementing a maximum sequence.
+// `second` is the later read of the same live capture, or empty for a single read.
 priv fn read_ring(
-    bytes: [u8], ring: BtrRing, config: BtrExportConfig, mut index: BtrIndex,
+    bytes: [u8], second: [u8], ring: BtrRing, config: BtrExportConfig, mut index: BtrIndex,
     mut newest: std.BinaryHeap<std.Reverse<BtrRecord>>,
 ) fails { BtrDecodeError } {
     let cap = if config.max_spans > BTR_MAX_SPANS_CAP { BTR_MAX_SPANS_CAP } else { config.max_spans }
@@ -196,6 +197,15 @@ priv fn read_ring(
                 let loss = if seq > expected { 1u64 } else { 2u64 }
                 index.loss[loss] = index.loss[loss].saturating_add(1u64)
                 continue
+            }
+            // The sequence word can still hold the old value while the writer replaces
+            // the payload. Compare the whole slot before decoding either read.
+            if second.len() != 0u64 {
+                if offset + stride > second.len() { fail BtrDecodeError.Truncated }
+                if !std.bytes.eq(bytes[offset..offset + stride], second[offset..offset + stride]) {
+                    index.loss[1] = index.loss[1].saturating_add(1u64)
+                    continue
+                }
             }
         }
         let tag = bytes[offset + 29u64]
@@ -247,7 +257,8 @@ priv fn read_sections(
             let count = std.bytes.load_u64_le(data, 8)
             check_rows(size - 16u64, count, stride)?
             let ring = BtrRing { base: at + 16u64, tid, ring_idx, auto, count }
-            read_ring(bytes, ring, config, mut index, mut newest)?
+            // Packed sections are never live, so there is no second read to compare.
+            read_ring(bytes, [], ring, config, mut index, mut newest)?
             // Count empty and disabled rings too, so filtering never changes IDs.
             ring_idx += 1u64
         } else if kind == 6u32 {
@@ -287,10 +298,20 @@ priv fn btrm_sites(bytes: [u8], base: u64, mut index: BtrIndex) fails { BtrDecod
     }
 }
 
-priv fn read_btrm(
-    bytes: [u8], config: BtrExportConfig, mut index: BtrIndex,
-    mut newest: std.BinaryHeap<std.Reverse<BtrRecord>>,
-) fails { BtrDecodeError } {
+priv struct BtrmLayout {
+    priv max_threads: u64,
+    priv manual_cap: u64,
+    priv auto_cap: u64,
+    priv catalog_bytes: u64,
+    priv thread_count: u64,
+    priv sites: u64,
+    priv catalog: u64,
+    priv threads: u64,
+    priv stride: u64,
+    priv auto_offset: u64,
+}
+
+priv fn btrm_layout(bytes: [u8]) -> BtrmLayout fails { BtrDecodeError } {
     let max_threads = std.bytes.load_u64_le(bytes, 80)
     let manual_cap = std.bytes.load_u64_le(bytes, 88)
     let auto_cap = std.bytes.load_u64_le(bytes, 96)
@@ -314,28 +335,40 @@ priv fn read_btrm(
     if threads > bytes.len() || stride > (bytes.len() - threads) / max_threads {
         fail BtrDecodeError.Truncated
     }
-    btrm_sites(bytes, sites, mut index)?
-    if catalog_bytes > 0u64 {
-        read_sites(bytes[catalog..catalog + catalog_bytes], bytes[56u64..72u64], true, true, mut index)?
+    BtrmLayout { max_threads, manual_cap, auto_cap, catalog_bytes, thread_count, sites, catalog, threads, stride, auto_offset }
+}
+
+priv fn btrm_metadata(bytes: [u8], layout: BtrmLayout, mut index: BtrIndex) fails { BtrDecodeError } {
+    btrm_sites(bytes, layout.sites, mut index)?
+    if layout.catalog_bytes > 0u64 {
+        read_sites(bytes[layout.catalog..layout.catalog + layout.catalog_bytes], bytes[56u64..72u64], true, true, mut index)?
     }
+}
+
+priv fn read_btrm(
+    bytes: [u8], second: [u8], config: BtrExportConfig, mut index: BtrIndex,
+    mut newest: std.BinaryHeap<std.Reverse<BtrRecord>>,
+) fails { BtrDecodeError } {
+    let layout = btrm_layout(bytes)?
+    btrm_metadata(bytes, layout, mut index)?
     // The recorder includes dropped threads in incomplete records.
     for i in 0..5u64 { index.loss[i] = std.bytes.load_u64_le(bytes, 128u64 + i * 8u64) }
-    let count = if thread_count < max_threads { thread_count } else { max_threads }
+    let count = if layout.thread_count < layout.max_threads { layout.thread_count } else { layout.max_threads }
     for i in 0..count {
-        let slot = threads + i * stride
+        let slot = layout.threads + i * layout.stride
         let tid = std.bytes.load_u64_le(bytes, slot)
         index.loss[0] = index.loss[0].saturating_add(std.bytes.load_u64_le(bytes, slot + 32u64))
         index.loss[3] = index.loss[3].saturating_add(std.bytes.load_u64_le(bytes, slot + 40u64))
         let manual = BtrRing {
             base: slot + 4096u64, tid, ring_idx: i * 2u64, auto: false,
-            count: std.bytes.load_u64_le(bytes, slot + 16u64), capacity: .Some(manual_cap),
+            count: std.bytes.load_u64_le(bytes, slot + 16u64), capacity: .Some(layout.manual_cap),
         }
         let auto = BtrRing {
-            base: slot + auto_offset, tid, ring_idx: i * 2u64 + 1u64, auto: true,
-            count: std.bytes.load_u64_le(bytes, slot + 24u64), capacity: .Some(auto_cap),
+            base: slot + layout.auto_offset, tid, ring_idx: i * 2u64 + 1u64, auto: true,
+            count: std.bytes.load_u64_le(bytes, slot + 24u64), capacity: .Some(layout.auto_cap),
         }
-        read_ring(bytes, manual, config, mut index, mut newest)?
-        read_ring(bytes, auto, config, mut index, mut newest)?
+        read_ring(bytes, second, manual, config, mut index, mut newest)?
+        read_ring(bytes, second, auto, config, mut index, mut newest)?
     }
 }
 
@@ -467,6 +500,47 @@ priv fn link_parents(records: [std.Reverse<BtrRecord>], mut spans: Vec<SpanData>
 /// and link to the first enclosing span with a later sequence. Point
 /// records become zero-duration spans. Unix times and total loss saturate at u64 bounds.
 pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
+    btr_to_otel_read(bytes, [], config)?
+}
+
+/// Live double read of one BTRM v1 capture. Both snapshots must have valid headers, layout, and
+/// metadata, agree on every immutable header range, and agree on each retained slot's bytes; slots
+/// the writer tore or overwrote mid-wrap count as `blood.trace.loss.overwritten` instead of
+/// exporting corrupt bytes. Mutable flags, text load address, counts and loss counters may differ.
+pub fn btr_to_otel_live(snap1: [u8], snap2: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
+    btrm_header(snap1)?
+    btrm_header(snap2)?
+    btrm_same_layout(snap1, snap2)?
+    // Validate snap2's layout and metadata without rejecting torn ring slots in snap2.
+    let layout2 = btrm_layout(snap2)?
+    let tmp = BtrIndex { sites: Map.new<u32, BtrSite>() }
+    btrm_metadata(snap2, layout2, mut tmp)?
+    btr_to_otel_read(snap1, snap2, config)?
+}
+
+// Flags, text load address, counts and losses move while the recorder runs, so compare
+// only the header ranges that must hold still between two reads of the same capture.
+priv fn btrm_same_layout(snap1: [u8], snap2: [u8]) fails { BtrDecodeError } {
+    if !std.bytes.eq(snap1[56u64..72u64], snap2[56u64..72u64]) { fail BtrDecodeError.ImageIdMismatch }
+    if !std.bytes.eq(snap1[0u64..12u64], snap2[0u64..12u64]) ||
+        !std.bytes.eq(snap1[16u64..56u64], snap2[16u64..56u64]) ||
+        !std.bytes.eq(snap1[80u64..104u64], snap2[80u64..104u64]) ||
+        !std.bytes.eq(snap1[168u64..208u64], snap2[168u64..208u64]) {
+        fail BtrDecodeError.BadSection
+    }
+}
+
+priv fn btrm_header(bytes: [u8]) fails { BtrDecodeError } {
+    if bytes.len() < 8u64 { fail BtrDecodeError.Truncated }
+    if std.bytes.load_u64_le(bytes, 0u64) != 0x4d525442u64 { fail BtrDecodeError.BadMagic }
+    if bytes.len() < 4096u64 { fail BtrDecodeError.Truncated }
+    if std.bytes.load_u32_le(bytes, 8u64) != 1u32 { fail BtrDecodeError.BadVersion }
+    let freq = std.bytes.load_u64_le(bytes, 24u64)
+    if freq != 0u64 && freq != 1_000_000_000u64 { fail BtrDecodeError.BadClockFreq }
+}
+
+// Only the stable single-read path passes an empty second slice.
+priv fn btr_to_otel_read(bytes: [u8], second: [u8], config: BtrExportConfig) -> BtrExport fails { BtrDecodeError } {
     if bytes.len() < 96u64 { fail BtrDecodeError.Truncated }
     let magic = std.bytes.load_u64_le(bytes, 0)
     let mapped = magic == 0x4d525442u64
@@ -479,7 +553,7 @@ pub fn btr_to_otel(bytes: [u8], config: BtrExportConfig) -> BtrExport fails { Bt
     let index = BtrIndex { sites: Map.new<u32, BtrSite>() }
     let newest: std.BinaryHeap<std.Reverse<BtrRecord>> = std.BinaryHeap.new()
     if mapped {
-        read_btrm(bytes, config, mut index, mut newest)?
+        read_btrm(bytes, second, config, mut index, mut newest)?
     } else {
         read_sections(bytes, config, mut index, mut newest)?
     }
