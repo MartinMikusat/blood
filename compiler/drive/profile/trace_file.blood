@@ -114,6 +114,7 @@ pub struct TraceRecord {
     arg_meta: u64,
     tid: u64,
     auto: bool,
+    priv ring_idx: u64 = 0u64,
 }
 
 /// All five `SEC_LOSS_SUMMARY` counters.
@@ -180,6 +181,8 @@ pub struct TraceFlow {
     start_ns: u64,
     end_ns: Option<u64>,
     closed: bool,
+    priv has_start: bool = false,
+    priv flow_start_ns: u64 = 0u64,
 }
 
 /// Aggregated latency distribution per flow origin name.
@@ -297,14 +300,14 @@ priv fn trace_catalog_into(data: [u8], cur: u64, pend: u64, off: u64, mapped: bo
 }
 
 // Both callers bound the complete record before inspecting its sequence word.
-priv fn trace_record_into(data: [u8], c: u64, seq: u64, tid: u64, is_auto: bool, mut out: TraceFileData) {
+priv fn trace_record_into(data: [u8], c: u64, seq: u64, tid: u64, ring_idx: u64, is_auto: bool, mut out: TraceFileData) {
     let start_ns: u64 = std.bytes.load_u64_le(data, c + 8u64)
     let dur_ns: u64 = std.bytes.load_u64_le(data, c + 16u64)
     let sid: u32 = std.bytes.load_u32_le(data, c + 24u64)
     let fl: u8 = data[c + 28u64]
     let kd: u8 = data[c + 29u64]
     let depth: u16 = std.bytes.load_u16_le(data, c + 30u64)
-    let rec = TraceRecord { seq, start_ns, dur_ns, site_id: sid, flags: fl, kind: kd, depth, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid, auto: is_auto }
+    let rec = TraceRecord { seq, start_ns, dur_ns, site_id: sid, flags: fl, kind: kd, depth, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid, ring_idx, auto: is_auto }
     if !is_auto {
         rec.flow_id = std.bytes.load_u64_le(data, c + 32u64)
         rec.arg0 = std.bytes.load_u64_le(data, c + 40u64)
@@ -348,6 +351,7 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
     if header_bytes != TRACE_HEADER_BYTES { return .Err(.BadHeaderBytes { header_bytes }) }
     let section_count: u32 = match trace_u32(data, 80u64, data.len()) { .Ok(v) => v, .Err(e) => return .Err(e) }
     let out = trace_data(data, section_count)
+    let next_ring_idx: u64 = 0u64
     let off: u64 = 96u64
     for _si in 0..section_count.to_u64() {
         match trace_need(data.len(), off, 16u64, "section header") { .Err(e) => return .Err(e), .Ok(()) => {} }
@@ -411,9 +415,10 @@ pub fn decode_trace_file(raw: Vec<u8>) -> Result<TraceFileData, TraceDecodeError
             for _i in 0..rcount {
                 match trace_need(pend, c, stride, "record") { .Err(e) => return .Err(e), .Ok(()) => {} }
                 let seq: u64 = match trace_u64(data, c, pend) { .Ok(v) => v, .Err(e) => return .Err(e) }
-                trace_record_into(data, c, seq, tid, is_auto, mut out)
+                trace_record_into(data, c, seq, tid, next_ring_idx, is_auto, mut out)
                 c += stride
             }
+            next_ring_idx += 1u64
             if c != pend { return .Err(.BadSection { kind, offset: off }) }
         } else if kind == TRACE_SEC_LOSS_SUMMARY {
             if payload != 40u64 { return .Err(.BadSection { kind, offset: off }) }
@@ -455,7 +460,7 @@ priv fn btrm_sites_into(data: [u8], sites: u64, mut out: TraceFileData) -> Resul
     .Ok(())
 }
 
-priv fn btrm_ring_into(data: [u8], second: [u8], base: u64, cap: u64, hw: u64, is_auto: bool, mut thread: TraceThreadInfo, mut out: TraceFileData) {
+priv fn btrm_ring_into(data: [u8], second: [u8], base: u64, cap: u64, hw: u64, ring_idx: u64, is_auto: bool, mut thread: TraceThreadInfo, mut out: TraceFileData) {
     let stride = if is_auto { 32u64 } else { 64u64 }
     // Iterate by count so even MAX as a high-water mark needs no hw + 1.
     let skipped = if hw > cap { hw - cap } else { 0u64 }
@@ -467,7 +472,7 @@ priv fn btrm_ring_into(data: [u8], second: [u8], base: u64, cap: u64, hw: u64, i
         // The sequence word can still be old while the writer replaces the payload.
         // Compare the entire slot, including that word, before decoding either ring.
         if seq == expected && (second.len() == 0u64 || std.bytes.eq(data[entry..entry + stride], second[entry..entry + stride])) {
-            trace_record_into(data, entry, seq, thread.tid, is_auto, mut out)
+            trace_record_into(data, entry, seq, thread.tid, ring_idx, is_auto, mut out)
             if is_auto { thread.auto_records += 1u64 } else { thread.manual_records += 1u64 }
         } else if seq >= expected {
             thread.overwritten = trace_add_sat(thread.overwritten, 1u64)
@@ -596,8 +601,22 @@ priv fn decode_btrm_file(bytes: [u8], second: [u8]) -> Result<TraceFileData, Tra
             overwritten: 0u64, incomplete: 0u64,
             shadow_overflows: std.bytes.load_u64_le(bytes, slot + 40u64),
         }
-        btrm_ring_into(bytes, second, slot + 4096u64, layout.manual_cap, std.bytes.load_u64_le(bytes, slot + 16u64), false, mut thread, mut out)
-        btrm_ring_into(bytes, second, slot + auto_offset, layout.auto_cap, std.bytes.load_u64_le(bytes, slot + 24u64), true, mut thread, mut out)
+        let m_count = std.bytes.load_u64_le(bytes, slot + 16u64)
+        let a_count = std.bytes.load_u64_le(bytes, slot + 24u64)
+        if second.len() != 0u64 {
+            let second_tid = std.bytes.load_u64_le(second, slot)
+            if second_tid != thread.tid {
+                // Reuse restarts both sequences, even when the record bytes match.
+                thread.suppressed = 0u64
+                thread.shadow_overflows = 0u64
+                thread.overwritten = trace_add_sat(m_count, a_count)
+                out.loss.overwritten = trace_add_sat(out.loss.overwritten, thread.overwritten)
+                out.threads.push(thread)
+                continue
+            }
+        }
+        btrm_ring_into(bytes, second, slot + 4096u64, layout.manual_cap, m_count, i * 2u64, false, mut thread, mut out)
+        btrm_ring_into(bytes, second, slot + auto_offset, layout.auto_cap, a_count, i * 2u64 + 1u64, true, mut thread, mut out)
         out.loss.suppressed = trace_add_sat(out.loss.suppressed, thread.suppressed)
         out.loss.overwritten = trace_add_sat(out.loss.overwritten, thread.overwritten)
         out.loss.incomplete = trace_add_sat(out.loss.incomplete, thread.incomplete)
@@ -710,6 +729,7 @@ priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
     let order: Vec<u64> = [i for i in 0..records.len()]
     order.sort_by_key(|i: u64| -> u64 { std.u64.MAX - records[i].seq })
     order.sort_by_key(|i: u64| -> u64 { records[i].tid })
+    order.sort_by_key(|i: u64| -> u64 { records[i].ring_idx })
     let heads: Vec<Option<u64>> = []
     let prev_at_depth: Vec<Option<u64>> = []
     prev_at_depth.reserve(records.len())
@@ -722,7 +742,7 @@ priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
             heads.reserve(need - heads.len())
             while heads.len() < need { heads.push(.None) }
         }
-        if heads[depth] is .Some(previous) && records[previous].tid == child.tid {
+        if heads[depth] is .Some(previous) && records[previous].ring_idx == child.ring_idx && records[previous].tid == child.tid {
             prev_at_depth[i] = .Some(previous)
         }
         heads[depth] = .Some(i)
@@ -732,7 +752,7 @@ priv fn trace_auto_self_ns(records: Vec<TraceRecord>) -> Vec<u64> {
         for _step in 0..64u64 {
             let .Some(p) = candidate else { break }
             let parent = records[p]
-            if parent.tid != child.tid { break }
+            if parent.ring_idx != child.ring_idx || parent.tid != child.tid { break }
             if parent.seq > child.seq && parent.start_ns <= child.start_ns &&
                 end <= trace_add_sat(parent.start_ns, parent.dur_ns) {
                 out[p] = if out[p] >= child.dur_ns { out[p] - child.dur_ns } else { 0u64 }
@@ -905,8 +925,14 @@ pub fn trace_flows(data: TraceFileData) -> Vec<TraceFlow> {
         match by_id.lookup(rec.flow_id) {
             .Some(idx) => {
                 out[idx].steps += 1u64
-                if rec.kind == TRACE_REC_FLOW_START { out[idx].name = name }
-                if rec.start_ns < out[idx].start_ns { out[idx].start_ns = rec.start_ns }
+                if rec.kind == TRACE_REC_FLOW_START && (!out[idx].has_start || rec.start_ns < out[idx].flow_start_ns) {
+                    out[idx].has_start = true
+                    out[idx].flow_start_ns = rec.start_ns
+                    out[idx].start_ns = rec.start_ns
+                    out[idx].name = name
+                } else if !out[idx].has_start && rec.start_ns < out[idx].start_ns {
+                    out[idx].start_ns = rec.start_ns
+                }
                 if rec.kind == TRACE_REC_FLOW_END {
                     if !out[idx].closed || rec.start_ns > (out[idx].end_ns ?? 0u64) {
                         out[idx].end_ns = .Some(rec.start_ns)
@@ -916,14 +942,20 @@ pub fn trace_flows(data: TraceFileData) -> Vec<TraceFlow> {
             }
             .None => {
                 by_id.insert(rec.flow_id, out.len())
-                out.push(TraceFlow { flow_id: rec.flow_id, name, steps: 1u64, start_ns: rec.start_ns, end_ns: if rec.kind == TRACE_REC_FLOW_END { .Some(rec.start_ns) } else { .None }, closed: rec.kind == TRACE_REC_FLOW_END })
+                let has_start = rec.kind == TRACE_REC_FLOW_START
+                let closed = rec.kind == TRACE_REC_FLOW_END
+                out.push(TraceFlow {
+                    flow_id: rec.flow_id, name, steps: 1u64, start_ns: rec.start_ns,
+                    has_start, flow_start_ns: if has_start { rec.start_ns } else { 0u64 },
+                    end_ns: if closed { .Some(rec.start_ns) } else { .None }, closed,
+                })
             }
         }
     }
     move out
 }
 
-/// Open flows contribute to counts only. Rank origins by closed-flow p95.
+/// Flows missing either endpoint contribute to counts only. Rank origins by closed-flow p95.
 pub fn trace_flow_stats(data: TraceFileData, filter: str = "") -> Vec<TraceFlowStat> {
     trace_group_flows(trace_flows(data), filter)
 }
@@ -948,9 +980,9 @@ priv fn trace_group_flows(flows: Vec<TraceFlow>, filter: str) -> Vec<TraceFlowSt
             }
         }
         stats[idx].count += 1u64
-        if flow.closed && flow.end_ns is .Some(end) {
+        if flow.has_start && flow.closed && flow.end_ns is .Some(end) {
             stats[idx].closed += 1u64
-            samples[idx].push(if end >= flow.start_ns { end - flow.start_ns } else { 0u64 })
+            samples[idx].push(if end >= flow.flow_start_ns { end - flow.flow_start_ns } else { 0u64 })
         } else {
             stats[idx].open += 1u64
         }
