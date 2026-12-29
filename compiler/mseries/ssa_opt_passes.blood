@@ -2230,6 +2230,7 @@ priv struct OptpConstKey {
     priv ty: u64
     priv bits: u64
     priv floating: bool
+    priv header_offset: i64 = -1
 }
 
 priv fn optp_const_key(inst: SsaInst) -> Option<OptpConstKey> {
@@ -2318,6 +2319,20 @@ priv fn optp_dom_const_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if n < 2 { return 0 }
     let succs = optp_succs(f, optp_block_indices(f))
     let tree = optp_dom(n, succs, optp_preds_from(n, succs))
+    optp_dom_cse(mut f, tree, true, mut stats)
+}
+
+priv fn optp_dom_key(inst: SsaInst, constants: bool) -> Option<OptpConstKey> {
+    if inst.facts.invariant_load && inst.op is .Load { ptr, offset } && (offset == 0 || offset == 8) {
+        return .Some(OptpConstKey {
+            ty: optp_ty_ord(inst.ty), bits: ptr.id.to_u64(), floating: false, header_offset: offset
+        })
+    }
+    if constants { optp_const_key(inst) } else { .None }
+}
+
+priv fn optp_dom_cse(mut f: SsaFunc, tree: OptpDomTree, constants: bool, mut stats: SsaOptStats) -> u64 {
+    let n = f.blocks.len()
     let events: Vec<u64> = Vec.filled(2 * tree.rpo.len() + 1, n)
     for b in tree.rpo {
         events[tree.tin[b]] = b
@@ -2339,9 +2354,10 @@ priv fn optp_dom_const_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         mark[b] = undo.len()
         for i in 0..f.blocks[b].insts.len() {
             let .Some(dst) = f.blocks[b].insts[i].dst else { continue }
-            let .Some(key) = optp_const_key(f.blocks[b].insts[i]) else { continue }
+            let .Some(key) = optp_dom_key(f.blocks[b].insts[i], constants) else { continue }
             if available.lookup(key) is .Some(src) {
                 f.blocks[b].insts[i].op = .Copy { src: src }
+                f.blocks[b].insts[i].facts.invariant_load = false
                 stats.copy_propagated += 1
                 count += 1
             } else {
@@ -2501,6 +2517,7 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         } else {
                             let c = optp_cse_canon(canon, canon_gen, gen, SsaVal { id: vals[hit] })
                             f.blocks[bi].insts[ii].op = SsaOp.Copy { src: c }
+                            f.blocks[bi].insts[ii].facts.invariant_load = false
                             if dst0 is Option.Some(dv) {
                                 canon[dv.id.to_u64()] = c.id
                                 canon_gen[dv.id.to_u64()] = gen
@@ -2762,10 +2779,10 @@ priv fn optp_loop_ptr_invariant(
 // hoists only in a barrier-free (clean) loop. Hoisting here (inside
 // `ssa_prove_bounds_and_ranges`, before `ssa_licm`) lets LICM then lift the
 // pure computation derived from the hoisted slot value as well.
-priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree) {
+priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree, headers: bool) {
     let has_loop_header = false
     for h in tree.rpo {
-        if h != 0 && preds[h].len() == 2 {
+        if h != 0 && (preds[h].len() == 2 || (headers && preds[h].len() > 2)) {
             has_loop_header = true
             break
         }
@@ -2813,12 +2830,34 @@ priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree)
             }
         }
     }
+    let cold: Vec<bool> = if headers { inl_cold_mask(f.blocks) } else { [] }
     for h in tree.rpo {
-        if h == 0 || preds[h].len() != 2 { continue }
-        let collected = optp_natural_loop(f, h, preds, tree, false)
+        if h == 0 || preds[h].len() < 2 || (!headers && preds[h].len() != 2) { continue }
+        let collected = optp_natural_loop(f, h, preds, tree, headers)
         if collected is Option.Some(info) {
             let pre = info.0
             let in_loop = info.1
+            // Borrowed descriptors are readable even on a zero-trip path. Move
+            // the definition itself so the following dominator walk sees it.
+            if headers {
+                for b in tree.rpo {
+                    if !in_loop[b] || cold[b] { continue }
+                    let i: u64 = 0
+                    while i < f.blocks[b].insts.len() {
+                        let at = i
+                        i += 1
+                        if !f.blocks[b].insts[at].facts.invariant_load { continue }
+                        let .Load { ptr, .. } = f.blocks[b].insts[at].op else { continue }
+                        let .Some(dst) = f.blocks[b].insts[at].dst else { continue }
+                        if !optp_loop_ptr_invariant(ptr, pre, in_loop, def_blk, tree) { continue }
+                        let inst = f.blocks[b].insts.try_remove(at) ?? break
+                        f.blocks[pre].insts.push(move inst)
+                        def_blk[dst.id.to_u64()] = pre
+                        i = at
+                    }
+                }
+            }
+            if preds[h].len() != 2 || !(f.blocks[pre].term is .Jump) { continue }
             let slot_written: Vec<bool> = Vec.filled(nslots, false)
             let clean = true
             let bs: u64 = 0
@@ -2861,7 +2900,7 @@ priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree)
             while ii < f.blocks[h].insts.len() {
                 let ty = f.blocks[h].insts[ii].ty
                 let dst = f.blocks[h].insts[ii].dst
-                if clean && f.blocks[h].insts[ii].op is .Load { ptr, offset } && dst is .Some(d) {
+                if clean && !f.blocks[h].insts[ii].facts.invariant_load && f.blocks[h].insts[ii].op is .Load { ptr, offset } && dst is .Some(d) {
                     if optp_cse_entry(f.blocks[h].insts[ii].op, ty) is .Some(key) {
                         let source: Option<SsaVal> = .None
                         for prev in available {
@@ -2923,7 +2962,7 @@ priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree)
                     while jj < f.blocks[bi].insts.len() {
                         let ty2 = f.blocks[bi].insts[jj].ty
                         let dst2 = f.blocks[bi].insts[jj].dst
-                        if clean && f.blocks[bi].insts[jj].op is .Load { .. } && dst2 is .Some(_) {
+                        if clean && !f.blocks[bi].insts[jj].facts.invariant_load && f.blocks[bi].insts[jj].op is .Load { .. } && dst2 is .Some(_) {
                             if optp_cse_entry(f.blocks[bi].insts[jj].op, ty2) is .Some(key2) {
                                 let source2: Option<SsaVal> = .None
                                 for prev in available {
@@ -3379,6 +3418,7 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
 
 priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let has_load = false
+    let headers = false
     let has_slot_load = false
     let has_copy = false
     if f.blocks.len() == 0 { return 0 }
@@ -3386,7 +3426,10 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     for b in f.blocks {
         for inst in b.insts {
             match inst.op {
-                .Load => has_load = true
+                .Load => {
+                    has_load = true
+                    if inst.facts.invariant_load { headers = true }
+                }
                 .SlotLoad => has_slot_load = true
                 .Copy => has_copy = true
                 SsaOp.BoundsCheck { .. } => if !inst.facts.proved_bounds { has_checkable = true }
@@ -3396,7 +3439,7 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             }
         }
     }
-    if !has_checkable && !has_slot_load { return 0 }
+    if !has_checkable && !has_slot_load && !headers { return 0 }
     let n = f.blocks.len()
     let id_to_idx = optp_block_indices(f)
     let succs = optp_succs(f, id_to_idx)
@@ -3404,7 +3447,9 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let tree = optp_dom(n, succs, preds)
     if has_load || has_slot_load {
         optp_refresh_next_val(mut f)
-        optp_loop_loads(mut f, preds, tree)
+        if headers && has_copy { opt_copy_propagate(mut f, mut stats) }
+        optp_loop_loads(mut f, preds, tree, headers)
+        if headers { let _ = optp_dom_cse(mut f, tree, false, mut stats) }
     }
     if has_load || has_copy { opt_copy_propagate(mut f, mut stats) }
     if !has_checkable { return 0 }

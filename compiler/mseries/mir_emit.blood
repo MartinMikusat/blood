@@ -726,7 +726,7 @@ priv fn emit_frame_restore(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_ba
     }
 }
 
-priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>, trap_stub: Option<A64Label>) fails { A64Error } {
+priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>, trap_stub: Option<A64Label>, epilogue_stub: Option<A64Label>) fails { A64Error } {
     match term {
         .Br { target } => {
             if next_block is Option.Some(nb) && target == nb { return }
@@ -763,15 +763,23 @@ priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slo
             }
         }
         .Ret => {
-            emit_frame_restore(mut b, f, doubles, slot_base)
-            a64_ret(mut b)
+            if epilogue_stub is Option.Some(ep) {
+                // The shared epilogue is bound immediately after the last block,
+                // so only the final `.Ret` falls through into it.
+                if next_block is Option.None { return }
+                a64_b(mut b, ep)
+            } else {
+                emit_frame_restore(mut b, f, doubles, slot_base)
+                a64_ret(mut b)
+            }
         }
         .Trap { kind, site } => {
             a64_mov_u64(mut b, .X0, kind.to_u64())
             a64_mov_u64(mut b, .X1, site)
             if trap_stub is Option.Some(stub) {
-                // Fall through when the stub is bound immediately after this block.
-                if next_block is Option.None { return }
+                // Fall through only when the stub is bound immediately after this
+                // block; a shared epilogue is bound first, so branch past it.
+                if next_block is Option.None && epilogue_stub is Option.None { return }
                 a64_b(mut b, stub)
             } else {
                 a64_bl_sym(mut b, "__blood_rt_trap", 0)
@@ -779,6 +787,15 @@ priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slo
             }
         }
     }
+}
+
+/// Dual 128-bit SIMD pair with a signed 7-bit offset scaled by 16:
+/// `stp q, q, [Xn, #imm7*16]` (`0xAD00_0000`) or the `L=1` load form
+/// (`0xAD40_0000`). `Rn=31` is SP in both, exactly like `a64_stp_d`.
+priv fn emit_q_pair(mut b: A64Buf, r1: Fpr, r2: Fpr, base: Gpr, offset: i64, load: bool) {
+    let imm7 = (offset / 16).to_u32() & 0x7Fu32
+    let opc: u32 = if load { 0xAD40_0000 } else { 0xAD00_0000 }
+    a64_emit_u32(mut b, opc | (imm7 << 15) | (fpr_num(r2) << 10) | (gpr_num(base) << 5) | fpr_num(r1))
 }
 
 priv fn emit_stp_ldp_pair(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64, slots: Vec<MSlot>, slot_base: Gpr, below_fp: i64) -> bool fails { A64Error } {
@@ -855,6 +872,29 @@ priv fn emit_stp_ldp_pair(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64, 
         }
         return false
     }
+    if insts[i] is .VStore { src: s1, base: b1, offset: o1 } && insts[i + 1] is .VStore { src: s2, base: b2, offset: o2 } {
+        if b1 == b2 && o2 == o1 + 16 && o1 >= -1024 && o1 <= 1008 && o1 % 16 == 0 {
+            let base1 = physical(b1)?
+            if base1 != .Xzr {
+                emit_q_pair(mut b, float_reg(s1)?, float_reg(s2)?, base1, o1, false)
+                return true
+            }
+        }
+        return false
+    }
+    if insts[i] is .VLoad { dst: d1, base: b1, offset: o1 } && insts[i + 1] is .VLoad { dst: d2, base: b2, offset: o2 } {
+        if b1 == b2 && o2 == o1 + 16 && o1 >= -1024 && o1 <= 1008 && o1 % 16 == 0 {
+            let base1 = physical(b1)?
+            let r1 = float_reg(d1)?
+            let r2 = float_reg(d2)?
+            // `ldp` with `Rt == Rt2` is UNPREDICTABLE on ARM64.
+            if r1 != r2 && base1 != .Xzr {
+                emit_q_pair(mut b, r1, r2, base1, o1, true)
+                return true
+            }
+        }
+        return false
+    }
     false
 }
 
@@ -881,10 +921,23 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
     let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
     for _block in f.blocks { labels.push(a64_label(mut b)) }
     let trap_count = 0u64
+    let ret_count = 0u64
     for block in f.blocks {
-        if block.term is MTerm.Trap { .. } { trap_count += 1 }
+        match block.term {
+            .Trap { .. } => trap_count += 1
+            .Ret => ret_count += 1
+            _ => ()
+        }
     }
     let trap_stub: Option<A64Label> = if trap_count >= 2 {
+        Option.Some(a64_label(mut b))
+    } else {
+        Option.None
+    }
+    // Multi-return functions with a real frame share one restore + `ret` tail
+    // instead of duplicating it at every early return.
+    let epilogue_stub: Option<A64Label> = if slot_base is .X29 && ret_count >= 2 &&
+        f.saved_gprs.len() + doubles.len() >= 2 {
         Option.Some(a64_label(mut b))
     } else {
         Option.None
@@ -909,7 +962,12 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         } else {
             Option.None
         }
-        emit_term(mut b, f.blocks[bi].term, f, doubles, slot_base, labels, next_block, trap_stub)?
+        emit_term(mut b, f.blocks[bi].term, f, doubles, slot_base, labels, next_block, trap_stub, epilogue_stub)?
+    }
+    if epilogue_stub is Option.Some(ep) {
+        a64_bind(mut b, ep)?
+        emit_frame_restore(mut b, f, doubles, slot_base)
+        a64_ret(mut b)
     }
     if trap_stub is Option.Some(stub) {
         a64_bind(mut b, stub)?

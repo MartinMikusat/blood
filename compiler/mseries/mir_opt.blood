@@ -1205,6 +1205,148 @@ priv fn fold_redundant_extends(mut f: MirFunc, mut stats: MirOptStats) {
     }
 }
 
+priv fn zext_load_bits(width: MWidth) -> u8 {
+    match width {
+        MWidth.B1 => 8u8,
+        MWidth.B2 => 16u8,
+        MWidth.B4 => 32u8,
+        MWidth.B8 => 64u8,
+    }
+}
+
+priv fn zext_lsr_bits(imm: u64) -> u8 {
+    if imm >= 64 { return 64u8 }
+    if imm >= 56 { 8u8 } else if imm >= 48 { 16u8 } else if imm >= 32 { 32u8 } else { 64u8 }
+}
+
+priv fn zext_known(bits: Vec<u8>, safe: Vec<bool>, writes: Vec<u64>, r: MReg) -> u8 {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < bits.len() && k < writes.len() && writes[k] == 1 && safe[k] {
+            return bits[k]
+        }
+    }
+    64u8
+}
+
+priv fn zext_note(mut bits: Vec<u8>, mut safe: Vec<bool>, writes: Vec<u64>, dst: MReg, v: u8) -> bool {
+    if dst is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < bits.len() && k < writes.len() && writes[k] == 1 {
+            if !safe[k] || v < bits[k] {
+                bits[k] = v
+                safe[k] = true
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ARM64 writes to W registers (ldrb/ldrh/ldr w, cset, clz, ctz, popcnt,
+// movemask) already zero the upper 32 bits. Track a sound upper bit-width for
+// single-definition virtual registers and collapse matching zero-extends,
+// masks and algebraic identities into copies before copy propagation.
+priv fn mir_opt_elim_zext(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStats) {
+    let nv = writes.len()
+    let bits = Vec.filled(nv, 64u8)
+    let safe = Vec.filled(nv, false)
+    let changed = true
+    while changed {
+        changed = false
+        for b in 0..f.blocks.len() {
+            for i in 0..f.blocks[b].insts.len() {
+                match f.blocks[b].insts[i] {
+                    MInst.Load { width, dst, .. } | MInst.LoadIdx { width, dst, .. } |
+                    MInst.LoadSlot { width, dst, .. } => {
+                        let v = zext_load_bits(width)
+                        if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
+                    }
+                    MInst.CSet { dst, .. } => {
+                        if zext_note(mut bits, mut safe, writes, dst, 1u8) { changed = true }
+                    }
+                    MInst.MovImm { dst, imm } => {
+                        let z = mir_opt_zext_for_imm(imm)
+                        let v: u8 = if z == 0 { 64u8 } else { z }
+                        if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
+                    }
+                    MInst.Unary { op, dst, .. } => {
+                        let v: u8 = match op {
+                            MUnaryOp.Uxtb => 8u8,
+                            MUnaryOp.Uxth => 16u8,
+                            MUnaryOp.Uxtw => 32u8,
+                            MUnaryOp.Clz | MUnaryOp.Ctz | MUnaryOp.Popcnt => 8u8,
+                            _ => 64u8,
+                        }
+                        if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
+                    }
+                    MInst.VMovemask { dst, .. } => {
+                        if zext_note(mut bits, mut safe, writes, dst, 32u8) { changed = true }
+                    }
+                    MInst.AluRI { op, dst, imm, .. } => {
+                        let v: u8 = match op {
+                            MAluOp.And => {
+                                let z = mir_opt_zext_for_imm(imm)
+                                if z == 0 { 64u8 } else { z }
+                            }
+                            MAluOp.Lsr => zext_lsr_bits(imm),
+                            _ => 64u8,
+                        }
+                        if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
+                    }
+                    MInst.Mov { dst, src } => {
+                        let v = zext_known(bits, safe, writes, src)
+                        if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
+                    }
+                    MInst.CSel { dst, lhs, rhs, .. } => {
+                        let lv = zext_known(bits, safe, writes, lhs)
+                        let rv = zext_known(bits, safe, writes, rhs)
+                        let v = if lv > rv { lv } else { rv }
+                        if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            match f.blocks[b].insts[i] {
+                MInst.Unary { op, dst, src } => {
+                    let want: u8 = match op {
+                        MUnaryOp.Uxtb => 8u8,
+                        MUnaryOp.Uxth => 16u8,
+                        MUnaryOp.Uxtw => 32u8,
+                        _ => 0u8,
+                    }
+                    if want != 0 && zext_known(bits, safe, writes, src) <= want {
+                        f.blocks[b].insts[i] = MInst.Mov { dst: dst, src: src }
+                        stats.extend_removed += 1
+                    }
+                }
+                MInst.AluRI { op, dst, lhs, imm } => {
+                    let known = zext_known(bits, safe, writes, lhs)
+                    let mask = op == MAluOp.And && (
+                        (imm == 0xff && known <= 8) ||
+                        (imm == 0xffff && known <= 16) ||
+                        (imm == 0xffffffff && known <= 32)
+                    )
+                    let identity = imm == 0 && (
+                        op == MAluOp.Or || op == MAluOp.Xor || op == MAluOp.Lsl ||
+                        op == MAluOp.Lsr || op == MAluOp.Asr
+                    )
+                    let mul_one = op == MAluOp.Mul && imm == 1
+                    if mask || identity || mul_one {
+                        f.blocks[b].insts[i] = MInst.Mov { dst: dst, src: lhs }
+                        if mask { stats.extend_removed += 1 } else { stats.add_zero_removed += 1 }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
 priv fn fold_constant_uses(mut block: MBlock, has_imm: Vec<bool>, immv: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
     let zero = MReg.Phys { id: 32 }
     for i in 0..block.insts.len() {
@@ -1365,6 +1507,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     }
 
     fold_redundant_extends(mut f, mut stats)
+    mir_opt_elim_zext(mut f, writes, mut stats)
 
     for b in 0..nb {
         let cleaned = std.mem.take(mut f.blocks[b].insts)

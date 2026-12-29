@@ -445,3 +445,120 @@ test "native mseries hardware aes128 matches FIPS 197 Appendix B" {
     let out = run_simd_entry(simd_aes_entry()?)?
     assert out.status is std.sys.Exit.Code { code: 0 }
 }
+
+test "mseries crc32_ieee unrolls 32 bytes with ldp and four crc32x and no unconditional branch" {
+    let crc = ms_crc32_ieee()?
+    assert crc.code.len() % 4 == 0
+    let ldp0: u64 = 0
+    let ldp16: u64 = 0
+    let crc_x3: u64 = 0
+    let crc_x4: u64 = 0
+    let crc_x5: u64 = 0
+    let crc_x6: u64 = 0
+    let branches: u64 = 0
+    let at: u64 = 0
+    while at < crc.code.len() {
+        let w = simd_word_at(crc.code, at)
+        // ldp x3, x4, [x1, #0] and ldp x5, x6, [x1, #16].
+        if w == 0xA940_1023 { ldp0 += 1 }
+        if w == 0xA941_1825 { ldp16 += 1 }
+        // crc32x w0, w0, x3..x6: 0x9AC0_4C00 | (rm << 16).
+        if w == 0x9AC3_4C00 { crc_x3 += 1 }
+        if w == 0x9AC4_4C00 { crc_x4 += 1 }
+        if w == 0x9AC5_4C00 { crc_x5 += 1 }
+        if w == 0x9AC6_4C00 { crc_x6 += 1 }
+        // Unconditional `b` has the top six bits 000101.
+        if (w >> 26) == 5 { branches += 1 }
+        at += 4
+    }
+    assert ldp0 == 1
+    assert ldp16 == 1
+    // x3 is also consumed by the 8-byte tail loop.
+    assert crc_x3 == 2
+    assert crc_x4 == 1
+    assert crc_x5 == 1
+    assert crc_x6 == 1
+    assert branches == 0
+}
+
+// Bit-exact IEEE 802.3 CRC-32 (reflected, polynomial 0xEDB88320) over `bytes`.
+priv fn crc32_ieee_reference(bytes: Vec<u8>) -> u64 {
+    let crc: u64 = 0xFFFF_FFFF
+    let i: u64 = 0
+    while i < bytes.len() {
+        crc = crc ^ bytes[i].to_u64()
+        let bit: u64 = 0
+        while bit < 8 {
+            if crc % 2 == 1 {
+                crc = (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc = crc >> 1
+            }
+            bit += 1
+        }
+        i += 1
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+priv fn crc32_pattern_byte(i: u64) -> u64 {
+    (i * 31 + 7) % 256
+}
+
+priv fn crc32_pattern_bytes(len: u64) -> Vec<u8> {
+    let bytes: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        bytes.push(crc32_pattern_byte(i).to_u8())
+        i += 1
+    }
+    bytes
+}
+
+priv fn check_crc32_len(mut b: A64Buf, failed: A64Label, len: u64, expected: u64) {
+    a64_mov_u64(mut b, .X0, 0)
+    a64_mov_sp(mut b, .X1, .Sp)
+    a64_mov_u64(mut b, .X2, len)
+    a64_bl_sym(mut b, "__blood_ms_crc32_ieee", 0)
+    a64_mov_u64(mut b, .X16, expected)
+    a64_cmp_x(mut b, .X0, .X16)
+    a64_b_cond(mut b, .Ne, failed)
+}
+
+priv fn simd_crc32_edges_entry() -> MachoFunc fails { A64Error } {
+    let b = a64_new()
+    let failed = a64_label(mut b)
+    let done = a64_label(mut b)
+    a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
+    a64_mov_sp(mut b, .X29, .Sp)
+    a64_sub_imm_x(mut b, .Sp, .Sp, 128)
+    let i: u64 = 0
+    while i < 97 {
+        a64_mov_u64(mut b, .X16, crc32_pattern_byte(i))
+        a64_strb_imm(mut b, .X16, .Sp, i.to_u32())
+        i += 1
+    }
+    let lens: Vec<u64> = [0, 1, 7, 8, 15, 16, 31, 32, 33, 63, 64, 97]
+    let n: u64 = 0
+    while n < lens.len() {
+        check_crc32_len(mut b, failed, lens[n], crc32_ieee_reference(crc32_pattern_bytes(lens[n])))
+        n += 1
+    }
+    a64_mov_u64(mut b, .X0, 0)
+    a64_b(mut b, done)
+    a64_bind(mut b, failed)?
+    a64_mov_u64(mut b, .X0, 1)
+    a64_bind(mut b, done)?
+    a64_add_imm_x(mut b, .Sp, .Sp, 128)
+    a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
+    a64_ret(mut b)
+    finish_func(move b, "user_main", false)?
+}
+
+test "native mseries hardware crc32 matches IEEE reference at edge lengths" {
+    // The reference itself is pinned to the standard check value.
+    assert crc32_ieee_reference(std.bytes.of_str("123456789")) == 0xCBF4_3926
+    if !simd_apple_silicon() { return }
+    let out = run_simd_entry(simd_crc32_edges_entry()?)?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}
