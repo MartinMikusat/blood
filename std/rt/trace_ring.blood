@@ -202,6 +202,7 @@ priv fn trace_inc(p: u64) -> u64 {
 }
 
 // Only the owning thread increments these counters. Snapshots can read them concurrently.
+@inline(always)
 @overflow(wrap)
 priv fn trace_local_inc(addr: u64) {
     let v = rt_load_u64(addr, 0) + 1
@@ -1014,10 +1015,12 @@ pub fn rt_trace_set_image_id(lo: u64, hi: u64) {
 // The root pointer is the process epoch. A child invalidates it without TLS.
 // Callers may run outside `trace_guard` or nested in another hook, so a stale slot clears only
 // the cached words and never the guard bit, which belongs to whichever frame set it.
+@inline(always)
+@overflow(wrap)
 priv fn rt_trace_thread_ptr() -> u64 {
     let t = tls_get(TLS_TRACE_STATE)
     if t == 0 { return 0 }
-    let epoch = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Acquire)
+    let epoch = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Relaxed)
     if trace_is_off(epoch) || (t >= 4096 && !trace_slot_current(t, epoch)) {
         trace_clear_tls()
         return 0
@@ -1027,12 +1030,13 @@ priv fn rt_trace_thread_ptr() -> u64 {
 
 // Whether the cached slot still belongs to this thread's registration. The OS destructor can
 // retire a slot while TLS still caches it, and another thread may then reclaim the same address.
-// `TT_ALIVE` is read before `TT_REG_GEN`: a reclaimed slot seen alive also shows its new generation.
+// `TT_ALIVE` is read with `.Acquire` before `TT_REG_GEN`: a reclaimed slot seen alive also shows its new generation.
 @inline(always)
+@overflow(wrap)
 priv fn trace_slot_current(t: u64, epoch: u64) -> bool {
-    std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) == epoch
+    std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == epoch
         && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) != 0
-        && std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Acquire) == tls_get(TLS_TRACE_GEN)
+        && std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Relaxed) == tls_get(TLS_TRACE_GEN)
 }
 
 priv fn trace_register(g: u64) -> u64 {
@@ -1081,7 +1085,9 @@ priv fn trace_register(g: u64) -> u64 {
     std.rt.atomic_store_at<u64>(t + TT_TID, tid, .Release)
     let shared = if live != 0 { live + BTRM_THREADS_OFF + idx * BTRM_THREAD_STRIDE } else { 0u64 }
     trace_route(t, shared)
-    let _ = trace_cache_tick_freq(g, t)
+    // Keep the threshold in ns until the first sampled enter observes a published anchor.
+    rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
+    rt_store_u64(t, TT_TICK_FREQ, 0)
     std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, 0, .Relaxed)
     std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, 0, .Relaxed)
     std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, 0, .Relaxed)
@@ -1124,6 +1130,7 @@ priv fn trace_thread(g: u64) -> u64 {
     t
 }
 
+@cold
 priv fn trace_clear_tls() {
     tls_set(TLS_TRACE_STATE, 0)
     tls_set(TLS_TRACE_STACK, 0)
@@ -1769,15 +1776,21 @@ priv fn trace_ns_to_ticks(ns: u64, freq: u64) -> u64 {
     secs * freq + fraction
 }
 
-priv fn trace_cache_tick_freq(g: u64, t: u64) -> u64 {
+priv fn trace_cache_tick_freq(g: u64, t: u64, tick: u64) -> bool {
     let freq = std.rt.atomic_load_at<u64>(g + TG_TICK_FREQ, .Acquire)
+    if freq == 0 { return false }
+    // Contenders stay in ns until the winning thread publishes both halves of the anchor.
+    if std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire) == 0 {
+        if !trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) { return false }
+        std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, monotonic_ns(), .Release)
+    }
     let minimum = rt_load_u64(g, TG_MIN)
     let ticks = trace_ns_to_ticks(minimum, freq)
     // Round the filter up so a fractional tick cannot admit a sub-threshold span.
     if ticks < std.u64.MAX && trace_ticks_to_ns(ticks, freq) < minimum { ticks += 1 }
     rt_store_u64(t, TT_MIN_CACHE, ticks)
     rt_store_u64(t, TT_TICK_FREQ, freq)
-    freq
+    true
 }
 
 // Only the watchdog and an exit missing its counter sample need the capture anchor.
@@ -1842,30 +1855,48 @@ pub fn rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64 = 0) -> bo
     true
 }
 
-/// Register this thread for its first automatic span. Returns `0` when tracing is off, the thread
-/// was denied a slot, or another hook on this thread is already running.
-priv fn trace_auto_register() -> u64 {
-    if !trace_guard() { return 0 }
-    defer trace_leave()
-    let g = trace_global()
-    if g == 0 { 0u64 } else { trace_thread(g) }
+@inline(always)
+@overflow(wrap)
+priv fn trace_auto_push(t: u64, depth: u64, fn_addr: u64, stamp: u64) {
+    let frame = tls_get(TLS_TRACE_STACK) + depth * 16
+    std.rt.atomic_store_at<u64>(frame, fn_addr, .Relaxed)
+    std.rt.atomic_store_at<u64>(frame + 8, stamp, .Relaxed)
+    tls_set(TLS_TRACE_DEPTH, depth + 1)
+    // The watchdog samples this depth twice for best-effort attribution.
+    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth + 1, .Relaxed)
 }
 
-// A registered thread uses a lightweight non-atomic TLS reentrancy bit instead of `trace_guard`
-// (skipping the root-state atomic load while staying safe if a signal or FFI callback re-enters).
+@overflow(wrap)
 pub fn rt_trace_auto_enter(fn_addr: u64, tick: u64 = 0) {
     let t = rt_trace_thread_ptr()
-    if t >= 4096 {
-        let g = rt_load_u64(t, TT_OWNER)
-        if g < 4096 || std.rt.atomic_load_at<u64>(g + TG_OFF, .Relaxed) != 0 { return () }
-    } else {
-        t = trace_auto_register()
-        if t == 0 { return () }
-    }
     let tls_flags = tls_get(TLS_FLAGS)
     if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
     tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
-    defer tls_set(TLS_FLAGS, tls_flags)
+    let depth = tls_get(TLS_TRACE_DEPTH)
+    if t >= 4096 && depth < 256 && tick != 0 && tick < TICK_TAG && rt_load_u64(t, TT_TICK_FREQ) != 0 {
+        let g = rt_load_u64(t, TT_OWNER)
+        if g >= 4096 && std.rt.atomic_load_at<u64>(g + TG_OFF, .Relaxed) == 0 {
+            trace_auto_push(t, depth, fn_addr, tick | TICK_TAG)
+        }
+        tls_set(TLS_FLAGS, tls_flags)
+        return ()
+    }
+    trace_auto_enter_cold(t, fn_addr, tick)
+}
+
+// Both cold hooks inherit the active bit and release it on every return.
+@cold
+priv fn trace_auto_enter_cold(cached: u64, fn_addr: u64, tick: u64) {
+    defer trace_leave()
+    let t = cached
+    if t < 4096 {
+        let g = trace_global()
+        if g == 0 { return () }
+        t = trace_thread(g)
+        if t == 0 { return () }
+    }
+    let g = rt_load_u64(t, TT_OWNER)
+    if g < 4096 || std.rt.atomic_load_at<u64>(g + TG_OFF, .Relaxed) != 0 { return () }
     let depth = tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64
     if depth >= 256 {
         // Preserve ordinary recursion when stored and unstored frames share an address.
@@ -1878,26 +1909,10 @@ pub fn rt_trace_auto_enter(fn_addr: u64, tick: u64 = 0) {
         if depth < 0xffff_ffffu64 { trace_depth(t, depth + 1) }
         return ()
     }
-    let frame = tls_get(TLS_TRACE_STACK) + depth * 16
-    let stamp = 0u64
-    if tick != 0 && tick < TICK_TAG {
-        let g = rt_load_u64(t, TT_OWNER)
-        // A manual span may have registered this thread before the compiler registered the catalog.
-        if rt_load_u64(t, TT_TICK_FREQ) != 0 || trace_cache_tick_freq(g, t) != 0 {
-            // Claim the pair once. Contending threads use nanoseconds until publication.
-            if std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Relaxed) != 0 {
-                stamp = tick | TICK_TAG
-            } else if trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) {
-                std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, monotonic_ns(), .Release)
-                stamp = tick | TICK_TAG
-            }
-        }
-    }
-    if stamp == 0 { stamp = monotonic_ns() }
-    std.rt.atomic_store_at<u64>(frame, fn_addr, .Relaxed)
-    std.rt.atomic_store_at<u64>(frame + 8, stamp, .Relaxed)
-    tls_set(TLS_TRACE_DEPTH, depth + 1)
-    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth + 1, .Release)
+    let stamp = if tick != 0 && tick < TICK_TAG && trace_cache_tick_freq(g, t, tick) {
+        tick | TICK_TAG
+    } else { monotonic_ns() }
+    trace_auto_push(t, depth, fn_addr, stamp)
 }
 
 priv fn trace_depth(t: u64, logical_depth: u64) {
@@ -1932,7 +1947,30 @@ pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
     let tls_flags = tls_get(TLS_FLAGS)
     if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
     tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
-    defer tls_set(TLS_FLAGS, tls_flags)
+    // Any overflow count puts the packed word above the stored stack limit.
+    if packed <= 256 && tick != 0 && tick < TICK_TAG {
+        let depth = packed - 1
+        let frame = tls_get(TLS_TRACE_STACK) + depth * 16
+        let stamp = rt_load_u64(frame, 8)
+        if rt_load_u64(frame, 0) == fn_addr && (stamp & TICK_TAG) != 0 {
+            let first = stamp & ~TICK_TAG
+            let delta = if tick >= first { tick - first } else { 0u64 }
+            if delta < rt_load_u64(t, TT_MIN_CACHE) {
+                tls_set(TLS_TRACE_DEPTH, depth)
+                std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Relaxed)
+                trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
+                tls_set(TLS_FLAGS, tls_flags)
+                return ()
+            }
+        }
+    }
+    trace_auto_exit_slow(t, fn_addr, tick, packed)
+}
+
+@cold
+@overflow(wrap)
+priv fn trace_auto_exit_slow(t: u64, fn_addr: u64, tick: u64, packed: u64) {
+    defer trace_leave()
     let logical_depth = packed & 0xffff_ffffu64
     let overflow_count = packed >> 32
     if overflow_count != 0 && rt_load_u64(t, TT_OVERFLOW_ADDR) == fn_addr {
@@ -1950,7 +1988,7 @@ pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
             let stamp = rt_load_u64(frame, 8)
             let start = 0u64
             let dur = 0u64
-            if (stamp & TICK_TAG) != 0 && tick != 0 {
+            if (stamp & TICK_TAG) != 0 && tick != 0 && tick < TICK_TAG {
                 let first = stamp & ~TICK_TAG
                 let delta = if tick >= first { tick - first } else { 0u64 }
                 if delta < rt_load_u64(t, TT_MIN_CACHE) {
@@ -1959,12 +1997,20 @@ pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
                 }
                 dur = trace_ticks_to_ns(delta, rt_load_u64(t, TT_TICK_FREQ))
                 let now = monotonic_ns()
-                start = if now >= dur { now - dur } else { 0u64 }
+                if dur == std.u64.MAX || now < dur {
+                    trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
+                    return ()
+                }
+                start = now - dur
             } else {
                 let now = monotonic_ns()
                 let owner = rt_load_u64(t, TT_OWNER)
                 if owner < 4096 { return () }
                 start = trace_start_ns(owner, stamp)
+                if (stamp & TICK_TAG) != 0 && start == 0 {
+                    trace_local_inc(rt_load_u64(t, TT_SUPPRESSED_PTR))
+                    return ()
+                }
                 dur = if now >= start { now - start } else { 0u64 }
                 let minimum = if rt_load_u64(t, TT_TICK_FREQ) == 0 {
                     rt_load_u64(t, TT_MIN_CACHE)
