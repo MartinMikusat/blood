@@ -649,7 +649,7 @@ priv fn b2s_analyze_direct_regs(mut ctx: B2sCtx, f: compiler.BirFunction) -> Vec
             let (d0, d1) = compiler.op_defs(inst.op)
             let safe = true
             match inst.op {
-                compiler.BirOp.Const { .. } | compiler.BirOp.Unary { .. } | compiler.BirOp.MathUnary { .. }
+                compiler.BirOp.Const { .. } | compiler.BirOp.MathUnary { .. }
                 | compiler.BirOp.BlackBox { .. } | compiler.BirOp.CheckBounds { .. } | compiler.BirOp.BufLen { .. }
                 | compiler.BirOp.SliceLen { .. } | compiler.BirOp.ArenaSave { .. } | compiler.BirOp.ArenaRestore { .. }
                 | compiler.BirOp.StoreLe { .. } | compiler.BirOp.TypeSize { .. } | compiler.BirOp.TargetOs { .. }
@@ -663,8 +663,14 @@ priv fn b2s_analyze_direct_regs(mut ctx: B2sCtx, f: compiler.BirFunction) -> Vec
                 | compiler.BirOp.RtTrap { .. } | compiler.BirOp.RtFreeGuarded { .. } | compiler.BirOp.RtStateGet { .. }
                 | compiler.BirOp.RtStateSet { .. } | compiler.BirOp.RtAtomicLoadU64 { .. }
                 | compiler.BirOp.RtAtomicStoreU64 { .. } => ()
+                compiler.BirOp.Unary { dst, ty, src, .. } => {
+                    if ty.to_u64() < ctx.types.len() && (compiler.lane_emit_parts(ctx.m, ty) is Option.Some) {
+                        if dst.to_u64() < n { bad[dst.to_u64()] = true }
+                        if src.to_u64() < n { bad[src.to_u64()] = true }
+                    }
+                }
                 compiler.BirOp.Binary { dst, operand_ty, lhs, rhs, .. } => {
-                    if operand_ty.to_u64() < ctx.types.len() && (ctx.types[operand_ty.to_u64()] is compiler.BirTypeNode.Simd { .. }) {
+                    if operand_ty.to_u64() < ctx.types.len() && (compiler.lane_emit_parts(ctx.m, operand_ty) is Option.Some) {
                         if dst.to_u64() < n { bad[dst.to_u64()] = true }
                         if lhs.to_u64() < n { bad[lhs.to_u64()] = true }
                         if rhs.to_u64() < n { bad[rhs.to_u64()] = true }
@@ -2166,6 +2172,16 @@ priv fn b2s_lower_unary(
     src: SsaVal,
 ) -> (SsaVal, SsaTy) fails { BirLowerError } {
     let ty = b2s_ty(ctx, ty_idx)?
+    b2s_lower_unary_ty(mut insts, mut next_val, ty, op, src)
+}
+
+priv fn b2s_lower_unary_ty(
+    mut insts: Vec<SsaInst>,
+    mut next_val: u32,
+    ty: SsaTy,
+    op: compiler.BirUnaryOp,
+    src: SsaVal,
+) -> (SsaVal, SsaTy) {
     match op {
         compiler.BirUnaryOp.IntNegChecked => {
             let zero = b2s_const_int(mut insts, mut next_val, ty, 0)
@@ -3695,17 +3711,39 @@ priv fn b2s_lower_op(
             }
         }
         compiler.BirOp.Unary { dst, ty, op, src } => {
-            let src_v = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)?
-            let (val, _) = b2s_lower_unary(ctx, mut insts, mut next_val, ty, op, src_v)?
-            b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, val)?
-        }
-        compiler.BirOp.Binary { dst, operand_ty, op, lhs, rhs } => {
-            if operand_ty.to_u64() < ctx.types.len() && (ctx.types[operand_ty.to_u64()] is compiler.BirTypeNode.Simd { .. }) {
-                let parts = b2s_lanes(ctx, operand_ty)?
-                let elem = b2s_scalar_ty(parts.scalar)
+            if ty.to_u64() < ctx.types.len() && (compiler.lane_emit_parts(ctx.m, ty) is Option.Some(parts)) {
+                let elem = if parts.bool_lane { SsaTy.Bool } else { b2s_scalar_ty(parts.scalar) }
                 let size = ssa_ty_size(elem)
                 let n = parts.width.to_u64()
-                let rhs_is_simd = rhs.to_u64() < ctx.reg_types.len() && ctx.reg_types[rhs.to_u64()].to_u64() < ctx.types.len() && (ctx.types[ctx.reg_types[rhs.to_u64()].to_u64()] is compiler.BirTypeNode.Simd { .. })
+                let sp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
+                let dp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                if parts.bool_lane && n == 16 && (op is compiler.BirUnaryOp.BoolNot) {
+                    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+                    let v = b2s_emit(mut insts, mut next_val, vty, SsaOp.VecLoad { ptr: sp, offset: 0 }, SsaFacts {})
+                    let one = b2s_const_int(mut insts, mut next_val, SsaTy.U8, 1)
+                    let ones = b2s_emit(mut insts, mut next_val, vty, SsaOp.VecSplat { src: one }, SsaFacts {})
+                    let out = b2s_emit(mut insts, mut next_val, vty, SsaOp.VecBin { op: SsaVecBinOp.Xor, lhs: v, rhs: ones }, SsaFacts {})
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.VecStore { ptr: dp, offset: 0, val: out }, SsaFacts {})
+                } else {
+                    for i in 0..n {
+                        let off = (i * size).to_i64()
+                        let sv = b2s_load_at(mut insts, mut next_val, elem, sp, off)
+                        let (val, _) = b2s_lower_unary_ty(mut insts, mut next_val, elem, op, sv)
+                        b2s_write(mut insts, elem, dp, off, val)
+                    }
+                }
+            } else {
+                let src_v = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)?
+                let (val, _) = b2s_lower_unary(ctx, mut insts, mut next_val, ty, op, src_v)?
+                b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, val)?
+            }
+        }
+        compiler.BirOp.Binary { dst, operand_ty, op, lhs, rhs } => {
+            if operand_ty.to_u64() < ctx.types.len() && (compiler.lane_emit_parts(ctx.m, operand_ty) is Option.Some(parts)) {
+                let elem = if parts.bool_lane { SsaTy.Bool } else { b2s_scalar_ty(parts.scalar) }
+                let size = ssa_ty_size(elem)
+                let n = parts.width.to_u64()
+                let rhs_is_simd = rhs.to_u64() < ctx.reg_types.len() && ctx.reg_types[rhs.to_u64()].to_u64() < ctx.types.len() && (compiler.lane_emit_parts(ctx.m, ctx.reg_types[rhs.to_u64()]) is Option.Some)
                 let lp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, lhs)?
                 let rp = if rhs_is_simd { b2s_slot_addr_reg(ctx, mut insts, mut next_val, rhs)? } else { lp }
                 let rv_scalar = if rhs_is_simd { lp } else { b2s_load_reg(ctx, mut insts, mut next_val, rhs)? }

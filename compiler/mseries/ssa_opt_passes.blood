@@ -2225,6 +2225,67 @@ priv fn optp_cse_canon_entry(
     OptpCseEntry { tag: e.tag, sub: e.sub, ty: e.ty, a: a, b: b, val: e.val }
 }
 
+@derive(Copy, Eq, Hash)
+priv struct OptpConstKey {
+    priv ty: u64
+    priv bits: u64
+    priv floating: bool
+}
+
+priv fn optp_const_key(inst: SsaInst) -> Option<OptpConstKey> {
+    match inst.op {
+        .ConstInt { val } if val > 4095 => .Some(OptpConstKey {
+            ty: optp_ty_ord(inst.ty), bits: val, floating: false
+        })
+        .ConstFloat { bits } => .Some(OptpConstKey {
+            ty: optp_ty_ord(inst.ty), bits: bits, floating: true
+        })
+        _ => .None
+    }
+}
+
+// Replay the dominator DFS timestamps. Only first definitions push keys,
+// so leaving a subtree never removes an ancestor's binding.
+priv fn optp_dom_const_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let n = f.blocks.len()
+    if n < 2 { return 0 }
+    let succs = optp_succs(f, optp_block_indices(f))
+    let tree = optp_dom(n, succs, optp_preds_from(n, succs))
+    let events: Vec<u64> = Vec.filled(2 * tree.rpo.len() + 1, n)
+    for b in tree.rpo {
+        events[tree.tin[b]] = b
+        events[tree.tout[b]] = b
+    }
+    let available: Map<OptpConstKey, SsaVal> = Map.new()
+    let undo: Vec<OptpConstKey> = []
+    let mark: Vec<u64> = Vec.filled(n, 0)
+    let count: u64 = 0
+    for time in 1..events.len() {
+        let b = events[time]
+        if time == tree.tout[b] {
+            while undo.len() > mark[b] {
+                let key = undo.pop() ?? break
+                let _ = available.remove(key)
+            }
+            continue
+        }
+        mark[b] = undo.len()
+        for i in 0..f.blocks[b].insts.len() {
+            let .Some(dst) = f.blocks[b].insts[i].dst else { continue }
+            let .Some(key) = optp_const_key(f.blocks[b].insts[i]) else { continue }
+            if available.lookup(key) is .Some(src) {
+                f.blocks[b].insts[i].op = .Copy { src: src }
+                stats.copy_propagated += 1
+                count += 1
+            } else {
+                available.insert(key, dst)
+                undo.push(key)
+            }
+        }
+    }
+    count
+}
+
 /// Local common-subexpression elimination within each basic block, using an
 /// open-addressed hash table keyed by the expression (tags/subs/tys/a/b slot
 /// vectors) so lookup is O(1) instead of a linear scan of the block prefix.
@@ -2232,6 +2293,7 @@ priv fn optp_cse_canon_entry(
 /// are resolved through copies, so a chain of duplicates collapses in one pass.
 pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
+    let constants = if f.blocks.len() > 1 { optp_dom_const_cse(mut f, mut stats) } else { 0 }
     let has_store = false
     let slot_size: u64 = 0
     for s in f.slots { slot_size = std.num.max(slot_size, s.id.id.to_u64() + 1) }
@@ -2395,7 +2457,7 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         }
         bi += 1
     }
-    count
+    count + constants
 }
 
 priv struct OptpRange {
@@ -2991,8 +3053,143 @@ priv fn optp_lt_holds(
     false
 }
 
+// === Section: Small pure diamonds (optp_ifconv) ===
+
+priv fn optp_ifconv_safe_op(op: SsaOp) -> bool {
+    match op {
+        .ConstInt | .ConstFloat | .ConstSymAddr | .Copy | .Un | .Cast | .Select | .SlotAddr => true
+        .Bin => opt_is_pure(op)
+        _ => false
+    }
+}
+
+// Count uses in each definition's own block and across the function in one scan.
+// Jump arguments count as local uses, including both arguments of a shared value.
+priv fn optp_ifconv_escapes(f: SsaFunc) -> Vec<bool> {
+    let size = f.next_val.to_u64()
+    let total: Vec<u32> = Vec.filled(size, 0)
+    let local: Vec<u32> = Vec.filled(size, 0)
+    for block in f.blocks {
+        for inst in block.insts {
+            if inst.dst is .Some(d) { local[d.id.to_u64()] = total[d.id.to_u64()] }
+        }
+        for inst in block.insts { opt_count_op(inst.op, mut total) }
+        opt_count_term(block.term, mut total)
+        for inst in block.insts {
+            if inst.dst is .Some(d) {
+                let i = d.id.to_u64()
+                local[i] = total[i] - local[i]
+            }
+        }
+    }
+    let escapes: Vec<bool> = Vec.filled(size, false)
+    for i in 0..size { escapes[i] = total[i] != local[i] }
+    escapes
+}
+
+priv fn optp_ifconv_arm(block: SsaBlock, escapes: Vec<bool>) -> bool {
+    if !block.params.is_empty() || block.insts.len() > 2 { return false }
+    for inst in block.insts {
+        if !optp_ifconv_safe_op(inst.op) { return false }
+        if inst.dst is .Some(d) {
+            if d.id.to_u64() >= escapes.len() || escapes[d.id.to_u64()] { return false }
+        }
+    }
+    true
+}
+
+priv fn optp_ifconv_one(
+    mut f: SsaFunc, b: u64, indices: Vec<u64>, preds: Vec<Vec<u64>>, escapes: Vec<bool>,
+) -> bool {
+    let n = f.blocks.len()
+    let .Branch { cond, then_bb, then_args, else_bb, else_args, .. } = f.blocks[b].term.clone() else { return false }
+    let ti = optp_block_index(indices, then_bb, n)
+    let ei = optp_block_index(indices, else_bb, n)
+    if ti >= n || ei >= n || ti == ei || ti == b || ei == b { return false }
+
+    // A direct edge already carries the join arguments. An empty edge must
+    // cross exactly one private arm, since a join always has parameters.
+    let t = then_args
+    let e = else_args
+    let tj = then_bb
+    let ej = else_bb
+    if t.is_empty() {
+        if ti == 0 || preds[ti].len() != 1 || preds[ti][0] != b { return false }
+        if !optp_ifconv_arm(f.blocks[ti], escapes) { return false }
+        let .Jump { target, args } = f.blocks[ti].term.clone() else { return false }
+        if target == then_bb { return false }
+        tj = target
+        t = args
+    }
+    if e.is_empty() {
+        if ei == 0 || preds[ei].len() != 1 || preds[ei][0] != b { return false }
+        if !optp_ifconv_arm(f.blocks[ei], escapes) { return false }
+        let .Jump { target, args } = f.blocks[ei].term.clone() else { return false }
+        if target == else_bb { return false }
+        ej = target
+        e = args
+    }
+    if tj != ej || tj == f.blocks[b].id { return false }
+    let j = optp_block_index(indices, tj, n)
+    if j >= n || t.is_empty() || t.len() > 2 || e.len() != t.len() || f.blocks[j].params.len() != t.len() {
+        return false
+    }
+    for p in f.blocks[j].params {
+        if !ssa_ty_is_int(p.ty) && p.ty != SsaTy.Bool && p.ty != SsaTy.Ptr { return false }
+    }
+    let arms: Vec<u64> = [ti, ei]
+    for i in arms {
+        if i == j { continue }
+        let moved = std.mem.replace(mut f.blocks[i].insts, [])
+        for inst in move moved { f.blocks[b].insts.push(move inst) }
+        f.blocks[i].term = .Trap { kind: 0, site: 0 }
+    }
+    let selected: Vec<SsaVal> = []
+    for k in 0..t.len() {
+        let v = ssa_alloc_val(mut f)
+        let ty = f.blocks[j].params[k].ty
+        f.blocks[b].insts.push(SsaInst {
+            dst: .Some(v), ty: ty, facts: SsaFacts {},
+            op: .Select { cond: cond, then_v: t[k], else_v: e[k] }
+        })
+        selected.push(v)
+    }
+    f.blocks[b].term = .Jump { target: tj, args: selected }
+    true
+}
+
+priv fn optp_if_convert(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let count: u64 = 0
+    for _round in 0..4 {
+        let n = f.blocks.len()
+        if n < 3 { break }
+        let candidates: Vec<u64> = []
+        for b in 0..n {
+            if f.blocks[b].term is .Branch { candidates.push(b) }
+        }
+        if candidates.is_empty() { break }
+        optp_refresh_next_val(mut f)
+        let indices = optp_block_indices(f)
+        let preds = optp_preds_from(n, optp_succs(f, indices))
+        let escapes = optp_ifconv_escapes(f)
+        let before = count
+        for b in candidates {
+            if optp_ifconv_one(mut f, b, indices, preds, escapes) { count += 1 }
+        }
+        if count == before { break }
+        let _ = ssa_simplify_cfg(mut f, mut stats)
+    }
+    count
+}
+
 /// Proves BoundsCheck/CheckedAdd/CheckedSub facts from dominating comparisons and ranges.
 pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let proved = optp_prove_ranges(mut f, mut stats)
+    let _ = optp_if_convert(mut f, mut stats)
+    proved
+}
+
+priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let has_load = false
     let has_slot_load = false
     let has_copy = false
@@ -3490,7 +3687,7 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
     rotated
 }
 
-/// A single-block bottom-tested counted loop cleared for 2x unrolling.
+/// A single-block bottom-tested counted loop cleared for unrolling.
 priv struct OptpUnrollInfo {
     priv h: u64
     priv iv_k: u64
@@ -3572,7 +3769,7 @@ priv fn optp_u2_banned(op: SsaOp) -> bool {
 ///
 /// `guarded` records that every outside predecessor reaches `h` only through
 /// a branch whose taken edge already proved `iv < limit` (the shape loop
-/// rotation produces), so the guard may subtract 1 from `limit` without a
+/// rotation produces), so the guard may subtract `iv` from `limit` without a
 /// zero-trip check. Unguarded loops get that zero-trip check in the guard
 /// instead, which needs every exit argument to be a parameter or an outside
 /// value rather than a body result.
@@ -3723,8 +3920,7 @@ priv fn optp_u2_clone_body(
     mut f: SsaFunc, insts: Vec<SsaInst>, param_vals: Vec<SsaVal>, inputs: Vec<SsaVal>,
     skip: SsaVal, then_args: Vec<SsaVal>, else_args: Vec<SsaVal>,
 ) -> (Vec<SsaInst>, Vec<SsaVal>, Vec<SsaVal>) {
-    optp_refresh_next_val(mut f)
-    let size = optp_table_size(f)
+    let size = f.next_val.to_u64()
     let copies: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
     let k: u64 = 0
     while k < param_vals.len() {
@@ -3779,152 +3975,128 @@ priv fn optp_u2_param_vals(params: Vec<SsaBlockParam>) -> Vec<SsaVal> {
     out
 }
 
-/// Rewrites the single-block loop at `info.h` in place. The original block
-/// keeps its id and parameters as the entry guard, so outside predecessors
-/// need no rewriting. The guard splits entries into a 2x unrolled loop
-/// (`u2`, reusing the head's slot under a fresh id) and a one-iteration
-/// tail. `u2` is the sole predecessor of `post_u2`, so the exit test there
-/// references `u2` values directly with no block parameters. The guard
-/// computes `limit - 1` only on entries where `iv < limit` already holds
-/// (proved by the caller, or by the guard's own zero-trip branch), so the
-/// subtraction never underflows, even at `limit == U64.MAX`.
-priv fn optp_u2_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
+/// Keep the original entry id and parameters. Once iv < limit is known,
+/// remaining = limit - iv is exact, even at U64.MAX. Each full group
+/// advances by at most remaining, so its final iv cannot wrap.
+priv fn optp_unroll_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
     let h = info.h
     let h_id = f.blocks[h].id
     let orig_params = f.blocks[h].params.clone()
     let orig_insts = f.blocks[h].insts.clone()
-    let param_vals = optp_u2_param_vals(orig_params.clone())
-    let then_args: Vec<SsaVal> = []
-    let else_args: Vec<SsaVal> = []
-    let else_bb = h_id
-    match f.blocks[h].term.clone() {
-        SsaTerm.Branch { then_args: ta, else_args: ea, else_bb: eb, .. } => {
-            then_args = ta
-            else_args = ea
-            else_bb = eb
-        }
-        _ => ()
-    }
+    let width: u64 = if orig_insts.len() <= 8 && orig_params.len() <= 4 { 4 } else { 2 }
+    let param_vals = optp_u2_param_vals(orig_params)
+    let .Branch { then_args, else_args, else_bb, .. } = f.blocks[h].term.clone() else { return }
     optp_refresh_next_val(mut f)
-    let next_id0 = ssa_next_block_id(f)
-    let u2_id = SsaBlockId { id: next_id0 }
-    let post_id = SsaBlockId { id: next_id0 + 1 }
-    let tail_id = SsaBlockId { id: next_id0 + 2 }
-    let guard2_id = SsaBlockId { id: next_id0 + 3 }
-    let p1 = optp_u2_block_params(mut f, orig_params.clone())
-    let pt = optp_u2_block_params(mut f, orig_params.clone())
-    let pg: Vec<SsaBlockParam> = []
-    if !info.guarded { pg = optp_u2_block_params(mut f, orig_params.clone()) }
-    let p1_vals = optp_u2_param_vals(p1.clone())
-    let pt_vals = optp_u2_param_vals(pt.clone())
-    let pg_vals = optp_u2_param_vals(pg.clone())
-    let (insts1, then1, _) = optp_u2_clone_body(
-        mut f, orig_insts.clone(), param_vals.clone(), p1_vals, info.cond, then_args.clone(), else_args.clone()
-    )
-    let (insts2, then2, else2) = optp_u2_clone_body(
-        mut f, orig_insts.clone(), param_vals.clone(), then1, info.cond, then_args.clone(), else_args.clone()
-    )
-    let (insts_t, _, else_t) = optp_u2_clone_body(
-        mut f, orig_insts.clone(), param_vals.clone(), pt_vals, info.cond, then_args.clone(), else_args.clone()
-    )
-    // The guard owns `limit - 1` for `u2`; unguarded entries first take a
-    // zero-trip branch straight to the original exit.
-    let lim_m1: SsaVal = SsaVal { id: 0 }
-    let guard_insts: Vec<SsaInst> = []
-    let guard_term = SsaTerm.Trap { kind: 0, site: 0 }
-    let guard2_insts: Vec<SsaInst> = []
-    let guard2_term = SsaTerm.Trap { kind: 0, site: 0 }
-    if info.guarded {
-        let one = ssa_alloc_val(mut f)
-        guard_insts.push(SsaInst {
-            dst: Option.Some(one), ty: SsaTy.U64, op: SsaOp.ConstInt { val: 1 }, facts: SsaFacts {}
-        })
-        let lm1 = ssa_alloc_val(mut f)
-        guard_insts.push(SsaInst {
-            dst: Option.Some(lm1), ty: SsaTy.U64,
-            op: SsaOp.Bin { op: SsaBinOp.Sub, lhs: info.limit, rhs: one }, facts: SsaFacts {}
-        })
-        lim_m1 = lm1
-        let has_two = ssa_alloc_val(mut f)
-        guard_insts.push(SsaInst {
-            dst: Option.Some(has_two), ty: SsaTy.Bool,
-            op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: param_vals[info.iv_k], rhs: lm1 }, facts: SsaFacts {}
-        })
-        guard_term = SsaTerm.Branch {
-            cond: has_two, then_bb: u2_id, then_args: param_vals.clone(),
-            else_bb: tail_id, else_args: param_vals.clone(), cold_else: false
-        }
-    } else {
-        let has_any = ssa_alloc_val(mut f)
-        guard_insts.push(SsaInst {
-            dst: Option.Some(has_any), ty: SsaTy.Bool,
-            op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: param_vals[info.iv_k], rhs: info.limit }, facts: SsaFacts {}
-        })
-        guard_term = SsaTerm.Branch {
-            cond: has_any, then_bb: guard2_id, then_args: param_vals.clone(),
+    let next_id = ssa_next_block_id(f)
+    let body_id = SsaBlockId { id: next_id }
+    let post_id = SsaBlockId { id: next_id + 1 }
+    let tail_id = SsaBlockId { id: next_id + 2 }
+    let body_params = optp_u2_block_params(mut f, orig_params)
+    let tail_params = optp_u2_block_params(mut f, orig_params)
+    let guard_id = h_id
+    let guard_params = orig_params.clone()
+    if !info.guarded {
+        guard_id = SsaBlockId { id: next_id + 3 }
+        guard_params = optp_u2_block_params(mut f, orig_params)
+        let any = ssa_alloc_val(mut f)
+        f.blocks[h].insts = [SsaInst {
+            dst: .Some(any), ty: .Bool, facts: SsaFacts {},
+            op: .Bin { op: .LtU, lhs: param_vals[info.iv_k], rhs: info.limit }
+        }]
+        f.blocks[h].term = .Branch {
+            cond: any, then_bb: guard_id, then_args: param_vals.clone(),
             else_bb: else_bb, else_args: else_args.clone(), cold_else: false
         }
-        let one = ssa_alloc_val(mut f)
-        guard2_insts.push(SsaInst {
-            dst: Option.Some(one), ty: SsaTy.U64, op: SsaOp.ConstInt { val: 1 }, facts: SsaFacts {}
-        })
-        let lm1 = ssa_alloc_val(mut f)
-        guard2_insts.push(SsaInst {
-            dst: Option.Some(lm1), ty: SsaTy.U64,
-            op: SsaOp.Bin { op: SsaBinOp.Sub, lhs: info.limit, rhs: one }, facts: SsaFacts {}
-        })
-        lim_m1 = lm1
-        let has_two = ssa_alloc_val(mut f)
-        guard2_insts.push(SsaInst {
-            dst: Option.Some(has_two), ty: SsaTy.Bool,
-            op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: pg_vals[info.iv_k], rhs: lm1 }, facts: SsaFacts {}
-        })
-        guard2_term = SsaTerm.Branch {
-            cond: has_two, then_bb: u2_id, then_args: pg_vals.clone(),
-            else_bb: tail_id, else_args: pg_vals.clone(), cold_else: false
+    }
+    let inputs = optp_u2_param_vals(guard_params)
+    let group = ssa_alloc_val(mut f)
+    let guard_insts: Vec<SsaInst> = [SsaInst {
+        dst: .Some(group), ty: .U64, op: .ConstInt { val: width }, facts: SsaFacts {}
+    }]
+    let full = optp_has_group(mut f, mut guard_insts, info.limit, inputs[info.iv_k], group)
+    let guard = SsaBlock {
+        id: guard_id, params: guard_params, insts: guard_insts,
+        term: .Branch {
+            cond: full, then_bb: body_id, then_args: inputs.clone(),
+            else_bb: tail_id, else_args: inputs, cold_else: false
         }
     }
-    let u2_insts: Vec<SsaInst> = []
-    for inst in move insts1 { u2_insts.push(move inst) }
-    for inst in move insts2 { u2_insts.push(move inst) }
-    let u2_cond = ssa_alloc_val(mut f)
-    u2_insts.push(SsaInst {
-        dst: Option.Some(u2_cond), ty: SsaTy.Bool,
-        op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: then2[info.iv_k], rhs: lim_m1 }, facts: SsaFacts {}
-    })
-    let has_rem = ssa_alloc_val(mut f)
-    let post_insts: Vec<SsaInst> = [SsaInst {
-        dst: Option.Some(has_rem), ty: SsaTy.Bool,
-        op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: then2[info.iv_k], rhs: info.limit }, facts: SsaFacts {}
-    }]
-    f.blocks[h] = SsaBlock { id: h_id, params: orig_params.clone(), insts: guard_insts, term: guard_term }
-    if !info.guarded {
-        f.blocks.push(SsaBlock { id: guard2_id, params: pg, insts: guard2_insts, term: guard2_term })
+    if info.guarded { f.blocks[h] = guard } else { f.blocks.push(guard) }
+
+    let body: Vec<SsaInst> = []
+    let carried = optp_u2_param_vals(body_params)
+    let exit_args: Vec<SsaVal> = []
+    for copy_i in 0..width {
+        let (insts, back, done) = optp_u2_clone_body(
+            mut f, orig_insts, param_vals, carried, info.cond, then_args, else_args
+        )
+        for inst in move insts { body.push(move inst) }
+        carried = back
+        if copy_i + 1 == width { exit_args = done }
     }
+    let again = optp_has_group(mut f, mut body, info.limit, carried[info.iv_k], group)
     f.blocks.push(SsaBlock {
-        id: u2_id, params: p1, insts: u2_insts,
-        term: SsaTerm.Branch {
-            cond: u2_cond, then_bb: u2_id, then_args: then2.clone(),
+        id: body_id, params: body_params, insts: body,
+        term: .Branch {
+            cond: again, then_bb: body_id, then_args: carried.clone(),
             else_bb: post_id, else_args: [], cold_else: false
         }
     })
+    let has_rem = ssa_alloc_val(mut f)
     f.blocks.push(SsaBlock {
-        id: post_id, params: [], insts: post_insts,
-        term: SsaTerm.Branch {
-            cond: has_rem, then_bb: tail_id, then_args: then2.clone(),
-            else_bb: else_bb, else_args: else2, cold_else: false
+        id: post_id, params: [],
+        insts: [SsaInst {
+            dst: .Some(has_rem), ty: .Bool, facts: SsaFacts {},
+            op: .Bin { op: .LtU, lhs: carried[info.iv_k], rhs: info.limit }
+        }],
+        term: .Branch {
+            cond: has_rem, then_bb: tail_id, then_args: carried,
+            else_bb: else_bb, else_args: exit_args, cold_else: false
         }
     })
-    f.blocks.push(SsaBlock {
-        id: tail_id, params: pt, insts: insts_t,
-        term: SsaTerm.Jump { target: else_bb, args: else_t }
-    })
+
+    // A pair leaves at most one iteration. A group of four can leave three.
+    let (tail, back, done) = optp_u2_clone_body(
+        mut f, orig_insts, param_vals, optp_u2_param_vals(tail_params), info.cond, then_args, else_args
+    )
+    let tail_term = if width == 4 {
+        let more = ssa_alloc_val(mut f)
+        tail.push(SsaInst {
+            dst: .Some(more), ty: .Bool, facts: SsaFacts {},
+            op: .Bin { op: .LtU, lhs: back[info.iv_k], rhs: info.limit }
+        })
+        SsaTerm.Branch {
+            cond: more, then_bb: tail_id, then_args: back,
+            else_bb: else_bb, else_args: done, cold_else: false
+        }
+    } else {
+        SsaTerm.Jump { target: else_bb, args: done }
+    }
+    f.blocks.push(SsaBlock { id: tail_id, params: tail_params, insts: tail, term: tail_term })
 }
 
-/// 2x-unrolls at most four small single-block counted loops per function,
+priv fn optp_has_group(
+    mut f: SsaFunc, mut insts: Vec<SsaInst>, limit: SsaVal, iv: SsaVal, group: SsaVal,
+) -> SsaVal {
+    let remaining = ssa_alloc_val(mut f)
+    let full = ssa_alloc_val(mut f)
+    insts.push(SsaInst {
+        dst: .Some(remaining), ty: .U64, facts: SsaFacts {},
+        op: .Bin { op: .Sub, lhs: limit, rhs: iv }
+    })
+    insts.push(SsaInst {
+        dst: .Some(full), ty: .Bool, facts: SsaFacts {},
+        op: .Bin { op: .GeU, lhs: remaining, rhs: group }
+    })
+    full
+}
+
+/// Unrolls at most four small single-block counted loops per function,
 /// then cleans up the duplicated constants and dead tests. Runs after loop
 /// rotation, which produces the guarded bottom-tested shape this pass wants.
 priv fn optp_unroll_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    // Newly appended scalar remainder loops must stay scalar.
+    let original_n = f.blocks.len()
     let unrolled: u64 = 0
     let go = true
     while go && unrolled < 4 {
@@ -3934,8 +4106,8 @@ priv fn optp_unroll_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64
         let preds = optp_preds_from(n, succs)
         let found: Option<OptpUnrollInfo> = Option.None
         let h: u64 = 1
-        while h < n && found is Option.None {
-            match optp_u2_info(f, h, preds.clone()) {
+        while h < original_n && found is Option.None {
+            match optp_u2_info(f, h, preds) {
                 Option.Some(info) => found = Option.Some(info)
                 Option.None => ()
             }
@@ -3943,7 +4115,7 @@ priv fn optp_unroll_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64
         }
         match found {
             Option.Some(info) => {
-                optp_u2_apply(mut f, info)
+                optp_unroll_apply(mut f, info)
                 unrolled += 1
             }
             Option.None => go = false
@@ -3976,7 +4148,10 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
         let _ = ssa_promote_slots(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)
         ssa_optimize(mut f, true, mut stats)
-        let _ = ssa_simplify_cfg(mut f, mut stats)
+    }
+    let converted = optp_if_convert(mut f, mut stats)
+    if !pre_opted || sroa_n > 0 || converted > 0 {
+        if converted == 0 { let _ = ssa_simplify_cfg(mut f, mut stats) }
         let _ = ssa_prune_block_params(mut f, mut stats)
     }
     let sr = ssa_strength_reduce(mut f, mut stats)

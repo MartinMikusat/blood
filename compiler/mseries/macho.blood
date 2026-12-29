@@ -78,7 +78,21 @@ priv fn c_name(name: str) -> str {
 }
 
 /// Whether two spellings name the same symbol, with or without `_`.
-priv fn eq_name(a: str, b: str) -> bool { a == b || c_name(a) == c_name(b) }
+/// Compares the [[norm_key]] buckets in place, so a pass over a symbol table costs no
+/// string allocations, unlike spelling both names through [[c_name]] first.
+priv fn eq_name(a: str, b: str) -> bool {
+    if a == b { return true }
+    std.bytes.eq(norm_key(a), norm_key(b))
+}
+
+/// The [[norm_sym]] bucket key as a borrowed slice: `name` without one leading `_`.
+/// `norm_sym(name)` holds exactly these bytes, so probing a `Map<str, V>` with it through
+/// `lookup_bytes` finds the same entry while allocating no key string per lookup.
+priv fn norm_key(name: str) -> [u8] {
+    let bytes: [u8] = name
+    if bytes.len == 0 || bytes[0] != 95u8 { return bytes }
+    bytes[1..bytes.len]
+}
 
 /// The canonical bucket key [[eq_name]] compares by: `norm_sym(a) == norm_sym(b)` holds
 /// exactly when `eq_name(a, b)` does, so every spelling of one symbol lands in one `Map`
@@ -282,17 +296,18 @@ priv fn adrp_word(rd: u64, pc: u64, target: u64) -> u32 {
 /// symbol, a stub target for a branch to an import, a GOT slot for a page reference to an
 /// import, or a TLV descriptor for a TLV page reference. Keying by [[norm_sym]] makes each
 /// lookup `O(1)`, so emitting `R` relocations costs `O(R)` probes over `O(N)` tables.
-priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, symbol: str, kind: MachoRelocKind) -> Option<u64> {
-    let key: str = norm_sym(symbol)
-    match func_addr.lookup_str(key) {
+/// `key` is the borrowed [[norm_key]] slice of the relocation's spelling, so every probe
+/// hashes and compares bytes in place and a link allocates no key string per relocation.
+priv fn resolve_target(func_addr: std.Map<str, u64>, imp_idx: std.Map<str, u64>, other_addr: std.Map<str, u64>, stub_off: u64, got_off: u64, key: [u8], kind: MachoRelocKind) -> Option<u64> {
+    match func_addr.lookup_bytes(key) {
         Option.Some(addr) => Option.Some(addr),
-        Option.None => match imp_idx.lookup_str(key) {
+        Option.None => match imp_idx.lookup_bytes(key) {
             Option.Some(idx) => {
                 let page_branch: bool = kind == .Branch26 || kind == .AdrpPage21 || kind == .AddPageOff12
                 let slot: u64 = if page_branch { stub_off + 12 * idx } else { got_off + 8 * idx }
                 Option.Some(BASE_VM + slot)
             },
-            Option.None => other_addr.lookup_str(key),
+            Option.None => other_addr.lookup_bytes(key),
         },
     }
 }
@@ -361,7 +376,7 @@ priv fn place_branch_islands(funcs: Vec<MachoFunc>, imports: Vec<MachoImport>, s
                 if r.kind != .Branch26 { continue }
                 // Other sections have no address yet. Reserve a veneer for them
                 // and let final resolution diagnose undefined symbols as usual.
-                if resolve_target(addresses, indices, other, stub_off, 0, r.symbol, r.kind) is .Some(addr) {
+                if resolve_target(addresses, indices, other, stub_off, 0, norm_key(r.symbol), r.kind) is .Some(addr) {
                     let delta: i64 = addr.to_i64() + r.addend - pc - r.offset.to_i64()
                     if delta >= -span.to_i64() && delta < span.to_i64() { continue }
                 }
@@ -633,7 +648,7 @@ priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<M
     let chained_off: u64 = linkedit_off
     let trie_off: u64 = round_up(chained_off + chained_size, 8)
     let bss_ord: u32 = if has_tlv { 8 } else { 6 }
-    let syms: Vec<Sym> = []
+    let syms: Vec<Sym> = Vec.with_capacity(funcs.len() + data.len() + bss.len() + tlvs.len() + nimp + 1)
     let scan: u64 = 0
     while scan < funcs.len() {
         let ext: bool = funcs[scan].exported || eq_name(funcs[scan].name, entry_sym) || eq_name(funcs[scan].name, "_main")
@@ -949,7 +964,7 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
             let r: MachoReloc = funcs[i].relocs[reloc_scan]
             if r.offset % 4 != 0 || r.offset + 4 > funcs[i].code.len() { fail bad("relocation outside function code") }
             let at_off: u64 = func_offs[i] + r.offset
-            let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, r.symbol, r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
+            let base_target: u64 = resolve_target(func_addr, imp_idx, other_addr, stub_off, got_off, norm_key(r.symbol), r.kind) ?? (fail bad("unknown relocation symbol ${r.symbol}"))
             let target: u64 = if r.addend >= 0 { base_target + r.addend.to_u64() } else { base_target - (-r.addend).to_u64() }
             let pc_vm: u64 = BASE_VM + at_off
             let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)

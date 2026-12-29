@@ -574,9 +574,11 @@ test "mir_opt threads jumps after eliminating redundant moves" {
         MInst.Mov { src, .. } => assert src == z
         _ => fail MirVerifyError { func: "thread_jump", msg: "expected final move" },
     }
+    assert f.blocks.len() == 2
     assert f.blocks[1].insts.is_empty()
+    assert f.blocks[1].term is MTerm.Ret
     match f.blocks[0].term.clone() {
-        MTerm.Br { target } => assert target == 2
+        MTerm.Br { target } => assert target == 1
         _ => fail MirVerifyError { func: "thread_jump", msg: "expected direct jump" },
     }
     verify_mir(f, true)?
@@ -1022,9 +1024,10 @@ test "mir_opt post-ra preserves distinct trap sites and kinds when sinking dupli
 
 test "mir_opt post-ra sinks cold trap blocks and remaps targets" {
     let f = mir_opt_t_func("trap_sink")
-    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    let reg = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Cbz { reg, then_bb: 1, else_bb: 2 }))
     f.blocks.push(mir_opt_t_block(1, [], MTerm.Trap { kind: 1, site: 4 }))
-    f.blocks.push(mir_opt_t_block(2, [], MTerm.Br { target: 3 }))
+    f.blocks.push(mir_opt_t_block(2, [MInst.MovImm { dst: MReg.Phys { id: 1 }, imm: 1 }], MTerm.Br { target: 3 }))
     f.blocks.push(mir_opt_t_block(3, [], MTerm.Ret))
     let stats = MirOptStats {}
     mir_optimize_post_ra(mut f, mut stats)
@@ -1034,7 +1037,10 @@ test "mir_opt post-ra sinks cold trap blocks and remaps targets" {
         assert f.blocks[i].id == i.to_u32()
     }
     match f.blocks[0].term.clone() {
-        MTerm.Br { target } => assert target == 3
+        MTerm.Cbz { then_bb, else_bb, .. } => {
+            assert then_bb == 3
+            assert else_bb == 1
+        }
         _ => fail MirVerifyError { func: "trap_sink", msg: "entry terminator was not remapped" },
     }
     match f.blocks[1].term.clone() {
@@ -1434,4 +1440,127 @@ test "mir_opt post-ra folds scratch mov after dead slot load" {
     assert g.blocks[0].insts[0] is MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: 16 }, slot: 0, offset: 0 }
     assert g.blocks[0].insts[1] is MInst.Mov { dst: MReg.Phys { id: 26 }, src: MReg.Phys { id: 16 } }
     verify_mir(g, true)?
+}
+
+test "mir_opt pre-ra folds large direct offset into load and deletes add" {
+    let f = mir_opt_t_func("addr_fold_large_load")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 384 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 1
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Load { width, base: b, offset, .. } => {
+            assert width == MWidth.B8
+            assert b == base
+            assert offset == 384
+        }
+        _ => fail MirVerifyError { func: "addr_fold_large_load", msg: "expected folded load" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra folds large direct offset into byte store" {
+    let f = mir_opt_t_func("addr_fold_large_store")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 1 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 384 },
+        MInst.Store { width: MWidth.B1, src: val, base: addr, offset: 4 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 1
+    assert stats.dead_insts_removed == 1
+    assert f.blocks[0].insts.len() == 2
+    match f.blocks[0].insts[1] {
+        MInst.Store { width, src, base: b, offset } => {
+            assert width == MWidth.B1
+            assert src == val
+            assert b == base
+            assert offset == 388
+        }
+        _ => fail MirVerifyError { func: "addr_fold_large_store", msg: "expected folded store" },
+    }
+    verify_mir(f, false)?
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+}
+
+test "mir_opt pre-ra rejects multi-def base and huge address offsets" {
+    let f = mir_opt_t_func("addr_fold_multi_base")
+    f.next_vreg = 2
+    let base = MReg.Virt { id: 0 }
+    let addr = MReg.Virt { id: 1 }
+    let val = MReg.Phys { id: 0 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: base, src: x },
+        MInst.Mov { dst: base, src: x },
+        MInst.AluRI { op: MAluOp.Add, dst: addr, lhs: base, imm: 384 },
+        MInst.Load { width: MWidth.B8, dst: val, base: addr, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 0
+    match f.blocks[0].insts[3] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == addr
+            assert offset == 0
+        }
+        _ => fail MirVerifyError { func: "addr_fold_multi_base", msg: "expected unchanged load" },
+    }
+    verify_mir(f, false)?
+
+    let g = mir_opt_t_func("addr_fold_huge_imm")
+    g.next_vreg = 2
+    let gbase = MReg.Virt { id: 0 }
+    let gaddr = MReg.Virt { id: 1 }
+    let gval = MReg.Phys { id: 0 }
+    let gx = MReg.Phys { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Mov { dst: gbase, src: gx },
+        MInst.AluRI { op: MAluOp.Add, dst: gaddr, lhs: gbase, imm: 100000 },
+        MInst.Load { width: MWidth.B8, dst: gval, base: gaddr, offset: 0 },
+    ], MTerm.Ret))
+    let gstats = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut gstats)
+    assert gstats.addr_folded == 0
+    match g.blocks[0].insts[2] {
+        MInst.Load { base: b, offset, .. } => {
+            assert b == gaddr
+            assert offset == 0
+        }
+        _ => fail MirVerifyError { func: "addr_fold_huge_imm", msg: "expected unchanged huge-offset load" },
+    }
+    verify_mir(g, false)?
+}
+
+test "mir_opt post-ra prunes unreachable empty jump trampolines" {
+    let f = mir_opt_t_func("prune_trampoline")
+    f.blocks.push(mir_opt_t_block(0, [], MTerm.Br { target: 1 }))
+    f.blocks.push(mir_opt_t_block(1, [], MTerm.Br { target: 2 }))
+    f.blocks.push(mir_opt_t_block(2, [], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert f.blocks.len() == 2
+    assert f.blocks[0].term is MTerm.Br { target: 1 }
+    assert f.blocks[1].term is MTerm.Ret
+    verify_mir(f, true)?
 }

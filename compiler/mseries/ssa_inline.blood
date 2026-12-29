@@ -544,6 +544,7 @@ priv struct InlCalleeSummary {
     priv hot_insts: u64
     priv total_insts: u64
     priv block_count: u64
+    priv hot_block_count: u64
     priv has_calls: bool
     priv call_sites: Vec<str>
     priv can_inline: bool
@@ -556,6 +557,7 @@ priv fn inl_empty_summary() -> InlCalleeSummary {
         hot_insts: 0,
         total_insts: 0,
         block_count: 0,
+        hot_block_count: 0,
         has_calls: false,
         call_sites: [],
         can_inline: false,
@@ -606,6 +608,16 @@ priv fn inl_has_loop(f: SsaFunc) -> bool {
     inl_has_back_edge(n, succs, rpo_num)
 }
 
+/// Atomic helpers `ssa_to_mir` lowers to a single ARM64 instruction
+/// (`__blood_ms_atomic_{load,store,rmw_add}_*`, `__blood_ms_atomic_fence`),
+/// so calling one is not a real call for inlining purposes.
+priv fn inl_is_single_inst_atomic(sym: str) -> bool {
+    sym == "__blood_ms_atomic_fence"
+        || sym.starts_with("__blood_ms_atomic_load_")
+        || sym.starts_with("__blood_ms_atomic_store_")
+        || sym.starts_with("__blood_ms_atomic_rmw_add_")
+}
+
 /// Cold runtime helpers (drop/retain thunks, traps) must never be inlined.
 priv fn inl_is_cold_thunk(name: str) -> bool {
     name.starts_with("__blood_ms_drop_")
@@ -617,6 +629,7 @@ priv fn inl_is_cold_thunk(name: str) -> bool {
 priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
     let cold = inl_cold_mask(f.blocks)
     let hot: u64 = 0
+    let hot_blocks: u64 = 0
     let total: u64 = 0
     let call_sites: Vec<str> = []
     let has_calls = false
@@ -625,12 +638,17 @@ priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
     while bi < f.blocks.len() {
         let ilen = f.blocks[bi].insts.len()
         total += ilen
-        if bi < cold.len() && !cold[bi] { hot += ilen }
+        if bi < cold.len() && !cold[bi] {
+            hot += ilen
+            hot_blocks += 1
+        }
         let ii: u64 = 0
         while ii < ilen {
             match f.blocks[bi].insts[ii].op {
+                // Only real calls count: `BoundsCheck` ops and `Trap`
+                // terminators fall through to `_` and never set this.
                 SsaOp.Call { sym, is_c_abi, .. } => {
-                    has_calls = true
+                    if is_c_abi || !inl_is_single_inst_atomic(sym) { has_calls = true }
                     if !is_c_abi {
                         if sym == f.name { self_rec = true }
                         call_sites.push(sym.clone())
@@ -656,6 +674,7 @@ priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
         hot_insts: hot,
         total_insts: total,
         block_count: f.blocks.len(),
+        hot_block_count: hot_blocks,
         has_calls: has_calls,
         call_sites: call_sites,
         can_inline: can_inline,
@@ -799,9 +818,13 @@ priv fn inl_try_site(
     // clobbers caller-saved registers and forces loop values onto the stack,
     // and at a cold site of a large caller it leaves a stray call to a
     // comparator-sized leaf. Exempt it from the normal caller-size cap,
-    // while never inlining loops.
+    // while never inlining loops. In a hot loop the budget is hot
+    // instructions and non-cold blocks, so cold `Trap` blocks (and their
+    // constants) do not disqualify a leaf like `insert_dual_17`; the total
+    // cap still bounds the copied code size.
     let tiny_leaf = !has_loop && !summaries[ki].has_calls
-        && ((in_loop && callee_total <= 56 && summaries[ki].block_count <= 10)
+        && ((in_loop && callee_hot <= 64 && callee_total <= 88
+                && summaries[ki].hot_block_count <= 10 && summaries[ki].block_count <= 14)
             || (!in_loop && callee_total <= 28 && summaries[ki].block_count <= 6))
     if tiny_leaf {
         if caller_insts > 8000 { return (false, 0, 0) }
@@ -994,7 +1017,7 @@ priv fn inl_splice(
     caller.next_val = next_val
 }
 
-priv const INL_SITE_LIMIT: u64 = 32
+priv const INL_SITE_LIMIT: u64 = 48
 
 priv struct InlJob {
     priv func: SsaFunc
@@ -1116,6 +1139,8 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
 
         // Slot n is absent. Freeze each called, eligible body once so a
         // caller never observes another caller's edits from this round.
+        // `can_inline` caps total at 140, above the `tiny_leaf` total cap
+        // of 88, so every `tiny_leaf` callee is in this pool.
         let callee_slot: Vec<u64> = Vec.filled(n, n)
         let callee_pool: Vec<SsaFunc> = []
         for ki in 0..n {
