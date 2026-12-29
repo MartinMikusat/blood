@@ -1012,6 +1012,216 @@ test "mseries keeps a small aggregate slot with mixed access types in memory" {
     verify_ssa_func(f, true)?
 }
 
+/// A `Vec128` slot written on both arms of a branch and read at the join.
+priv fn optp_t_vec_diamond(slot_ty: SsaTy, vec_ty: SsaTy) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 0 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let arm1 = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [],
+        insts: [optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 1 } })],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+    let arm2 = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 2 } })],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+    let join = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [optp_t_inst(3, vec_ty, SsaOp.SlotLoad { slot: slot, offset: 0 })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    SsaFunc {
+        name: "vec_diamond",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Bool },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: vec_ty },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: vec_ty }
+        ],
+        ret_ty: vec_ty,
+        slots: [SsaSlot { id: slot, ty: slot_ty, size: 16, align: 16, no_alias: false }],
+        blocks: [entry, arm1, arm2, join],
+        next_val: 4
+    }
+}
+
+test "mseries promotes a Vec128 slot read before any write in one block" {
+    let vec_ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let slot = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, vec_ty, SsaOp.SlotLoad { slot: slot, offset: 0 }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: slot, offset: 0, val: SsaVal { id: 0 } }),
+            optp_t_inst(2, vec_ty, SsaOp.SlotLoad { slot: slot, offset: 0 }),
+            optp_t_inst(3, vec_ty, SsaOp.VecBin { op: SsaVecBinOp.Add, lhs: SsaVal { id: 1 }, rhs: SsaVal { id: 2 } })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    let f = SsaFunc {
+        name: "vec_single",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: vec_ty }],
+        ret_ty: vec_ty,
+        slots: [SsaSlot { id: slot, ty: vec_ty, size: 16, align: 16, no_alias: false }],
+        blocks: [entry],
+        next_val: 4
+    }
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    let splats: u64 = 0
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.VecSplat { .. } { splats += 1 }
+        }
+    }
+    assert splats == 1
+    verify_ssa_func(f, true)?
+}
+
+test "mseries promotes a Vec128 slot across blocks to a block param" {
+    let vec_ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let f = optp_t_vec_diamond(vec_ty, vec_ty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    assert f.blocks[3].params.len() == 1
+    assert f.blocks[3].params[0].ty == vec_ty
+    verify_ssa_func(f, true)?
+}
+
+test "mseries promotes a 16-byte aggregate slot accessed only as Vec128" {
+    let vec_ty = SsaTy.Vec128 { lane: SsaLane.F64 }
+    let f = optp_t_vec_diamond(SsaTy.Agg { size: 16, align: 16 }, vec_ty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    assert f.blocks[3].params.len() == 1
+    assert f.blocks[3].params[0].ty == vec_ty
+    verify_ssa_func(f, true)?
+}
+
+test "mseries strength reduces small 64-bit multiplies to shift-add and shift-sub" {
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(3, SsaTy.U64, SsaOp.ConstInt { val: 3 }),
+            optp_t_inst(4, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 0 }, rhs: SsaVal { id: 3 } }),
+            optp_t_inst(5, SsaTy.I64, SsaOp.ConstInt { val: 9 }),
+            optp_t_inst(6, SsaTy.I64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 5 }, rhs: SsaVal { id: 1 } }),
+            optp_t_inst(7, SsaTy.U64, SsaOp.ConstInt { val: 31 }),
+            optp_t_inst(8, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 0 }, rhs: SsaVal { id: 7 } }),
+            optp_t_inst(9, SsaTy.U8, SsaOp.ConstInt { val: 3 }),
+            optp_t_inst(10, SsaTy.U8, SsaOp.Bin { op: SsaBinOp.Mul, lhs: SsaVal { id: 2 }, rhs: SsaVal { id: 9 } }),
+            optp_t_inst(11, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: SsaVal { id: 4 }, rhs: SsaVal { id: 8 } })
+        ],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 11 }) }
+    }
+    let f = SsaFunc {
+        name: "mul_shift",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.U64 },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.I64 },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: SsaTy.U8 }
+        ],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry],
+        next_val: 12
+    }
+    let stats = SsaOptStats {}
+    let count = ssa_strength_reduce(mut f, mut stats)
+    assert count == 3
+    // Mul(x, 3) on U64 becomes Add(x, Shl(x, 1)).
+    if optp_t_find_op(f, 4) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Add
+            assert lhs.id == 0
+            if optp_t_find_op(f, rhs.id) is Option.Some(sop) {
+                if sop is SsaOp.Bin { op: sop_op, lhs: sx, rhs: sk } {
+                    assert sop_op == SsaBinOp.Shl
+                    assert sx.id == 0
+                    if optp_t_find_op(f, sk.id) is Option.Some(kop) {
+                        if kop is SsaOp.ConstInt { val } { assert val == 1 } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Mul(9, y) on I64 becomes Add(y, Shl(y, 3)).
+    if optp_t_find_op(f, 6) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Add
+            assert lhs.id == 1
+            if optp_t_find_op(f, rhs.id) is Option.Some(sop) {
+                if sop is SsaOp.Bin { op: sop_op, lhs: sx, rhs: sk } {
+                    assert sop_op == SsaBinOp.Shl
+                    assert sx.id == 1
+                    if optp_t_find_op(f, sk.id) is Option.Some(kop) {
+                        if kop is SsaOp.ConstInt { val } { assert val == 3 } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Mul(x, 31) on U64 becomes Sub(Shl(x, 5), x).
+    if optp_t_find_op(f, 8) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, lhs, rhs } {
+            assert op == SsaBinOp.Sub
+            assert rhs.id == 0
+            if optp_t_find_op(f, lhs.id) is Option.Some(sop) {
+                if sop is SsaOp.Bin { op: sop_op, lhs: sx, rhs: sk } {
+                    assert sop_op == SsaBinOp.Shl
+                    assert sx.id == 0
+                    if optp_t_find_op(f, sk.id) is Option.Some(kop) {
+                        if kop is SsaOp.ConstInt { val } { assert val == 5 } else { assert false }
+                    } else { assert false }
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+    // Mul(z, 3) on U8 stays untouched.
+    if optp_t_find_op(f, 10) is Option.Some(opv) {
+        if opv is SsaOp.Bin { op, .. } { assert op == SsaBinOp.Mul } else { assert false }
+    } else { assert false }
+    verify_ssa_func(f, true)?
+}
+
 test "mseries local CSE collapses a duplicate address chain in one pass" {
     let f = optp_t_strength()
     f.params = [

@@ -16,6 +16,7 @@ pub struct MirOptStats {
     pub fmadd_fused: u64 = 0,
     pub msub_fused: u64 = 0,
     pub ror_fused: u64 = 0,
+    pub alu_shift_fused: u64 = 0,
     pub extend_removed: u64 = 0,
 }
 
@@ -99,7 +100,7 @@ priv fn sets_compare_flags(inst: MInst) -> bool {
 
 priv fn mir_opt_preserves_flags(inst: MInst) -> bool {
     match inst {
-        .Mov | .VMov | .FUnary { op: .FMov, .. } => true
+        .Mov | .AluShift | .VMov | .FUnary { op: .FMov, .. } => true
         _ => false
     }
 }
@@ -185,7 +186,7 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, src)
                 }
-                MInst.AluRR { dst, lhs, rhs, .. } => {
+                MInst.AluRR { dst, lhs, rhs, .. } | MInst.AluShift { dst, lhs, rhs, .. } => {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, lhs)
                     mir_opt_u(mut uses, rhs)
@@ -291,6 +292,9 @@ priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
         MInst.Mov { dst, src } => .Some(MInst.Mov { dst: dst, src: copy_use(m, src) }),
         MInst.AluRR { op, dst, lhs, rhs } => .Some(MInst.AluRR {
             op: op, dst: dst, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
+        }),
+        MInst.AluShift { op, shift, amount, dst, lhs, rhs } => .Some(MInst.AluShift {
+            op, shift, amount, dst, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
         }),
         MInst.MSub { dst, mul_l, mul_r, sub_from } => .Some(MInst.MSub {
             dst: dst, mul_l: copy_use(m, mul_l), mul_r: copy_use(m, mul_r), sub_from: copy_use(m, sub_from),
@@ -459,7 +463,7 @@ priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
             drop_use(mut uses, lhs)
             true
         }
-        MInst.AluRR { op, dst, lhs, rhs } => {
+        MInst.AluRR { op, dst, lhs, rhs } | MInst.AluShift { op, dst, lhs, rhs, .. } => {
             if op == MAluOp.UDiv || op == MAluOp.SDiv || !is_dead_reg(dst, uses) { return false }
             drop_use(mut uses, lhs)
             drop_use(mut uses, rhs)
@@ -768,9 +772,57 @@ priv fn fuse_adjacent(
     insts.truncate(kept)
 }
 
+// The shift index is shared across blocks. Recheck the destination locally
+// and keep the original read if the source changes before the consumer.
+priv fn shifted_operand(
+    insts: Vec<MInst>, shifts: Vec<u64>, at: u64, tmp: MReg,
+) -> Option<(MShift, u32, MReg)> {
+    let MReg.Virt { id } = tmp else { return .None }
+    if id.to_u64() >= shifts.len() { return .None }
+    let def_i = shifts[id.to_u64()]
+    if def_i >= at { return .None }
+    let MInst.AluRI { op, dst, lhs, imm } = insts[def_i] else { return .None }
+    if dst != tmp || lhs == tmp || !shifted_gpr(lhs) || imm == 0 || imm >= 64 { return .None }
+    let shift: MShift = match op {
+        .Lsl => .Lsl
+        .Lsr => .Lsr
+        .Asr => .Asr
+        _ => return .None
+    }
+    for j in (def_i + 1)..at {
+        if mir_opt_writes_dst(insts[j], lhs) { return .None }
+        if lhs is .Phys && (insts[j] is .CallDirect || insts[j] is .CallIndirect || insts[j] is .TlvAddr) {
+            return .None
+        }
+    }
+    .Some((shift, imm.to_u32(), lhs))
+}
+
+priv fn fuse_alu_shifts(mut insts: Vec<MInst>, shifts: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
+    for i in 0..insts.len() {
+        let MInst.AluRR { op, dst, lhs, rhs } = insts[i] else { continue }
+        if !supports_shifted_rhs(op) || !shifted_gpr(dst) || dst is .Phys { id: 32 } { continue }
+        if !shifted_gpr(lhs) || !shifted_gpr(rhs) { continue }
+        let left = lhs
+        let tmp = rhs
+        let operand = shifted_operand(insts, shifts, i, rhs)
+        if operand is .None && op != MAluOp.Sub {
+            left = rhs
+            tmp = lhs
+            operand = shifted_operand(insts, shifts, i, lhs)
+        }
+        let .Some((shift, amount, input)) = operand else { continue }
+        insts[i] = MInst.AluShift { op, shift, amount, dst, lhs: left, rhs: input }
+        // DCE removes the single-use shift and releases its original input read.
+        drop_use(mut uses, tmp)
+        mir_opt_u(mut uses, input)
+        stats.alu_shift_fused += 1
+    }
+}
+
 // Index single-definition shifts by virtual destination. Checking both destinations
 // also rejects stale indices from earlier blocks. DCE removes the consumed shifts.
-priv fn fuse_rotates(mut f: MirFunc, writes: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
+priv fn fuse_shifts(mut f: MirFunc, writes: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
     let shifts = Vec.filled(writes.len(), std.u64.MAX)
     for b in 0..f.blocks.len() {
         for i in 0..f.blocks[b].insts.len() {
@@ -801,6 +853,8 @@ priv fn fuse_rotates(mut f: MirFunc, writes: Vec<u64>, mut uses: Vec<u64>, mut s
             mir_opt_u(mut uses, x)
             stats.ror_fused += 1
         }
+        // Give complementary shifts priority over a single shifted OR operand.
+        fuse_alu_shifts(mut f.blocks[b].insts, shifts, mut uses, mut stats)
     }
 }
 
@@ -909,7 +963,7 @@ priv fn fold_redundant_extends(mut f: MirFunc, mut stats: MirOptStats) {
                     mir_opt_set_bits(mut zext, dst, z)
                     mir_opt_set_bits(mut sext, dst, s)
                 }
-                MInst.AluRR { dst, .. } | MInst.MSub { dst, .. } | MInst.CSel { dst, .. } |
+                MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } | MInst.MSub { dst, .. } | MInst.CSel { dst, .. } |
                 MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } |
                 MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } | MInst.VReduceAdd { dst, .. } => {
                     mir_opt_set_bits(mut zext, dst, 0u8)
@@ -1095,7 +1149,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     for b in 0..nb {
         fold_constant_uses(mut f.blocks[b], has_imm, immv, mut live_uses, mut stats)
     }
-    fuse_rotates(mut f, live_writes, mut live_uses, mut stats)
+    fuse_shifts(mut f, live_writes, mut live_uses, mut stats)
     remove_dead(mut f, mut live_uses, mut stats)
     for b in 0..nb {
         let branch = f.blocks[b].term is .BrCond
@@ -1221,7 +1275,7 @@ priv fn fold_redundant_extends_allocated(mut insts: Vec<MInst>, mut stats: MirOp
                     sext[p] = 0u8
                 }
             }
-            MInst.AluRR { dst, .. } | MInst.MSub { dst, .. } | MInst.CSel { dst, .. } |
+            MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } | MInst.MSub { dst, .. } | MInst.CSel { dst, .. } |
             MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
             MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } | MInst.VReduceAdd { dst, .. } => {
                 mir_opt_pset_bits(mut zext, dst, 0u8)
@@ -1306,7 +1360,9 @@ priv fn mir_opt_reg_is(r: MReg, id: u32) -> bool {
 priv fn mir_opt_reads_phys(inst: MInst, id: u32) -> bool {
     match inst {
         MInst.Mov { src, .. } => mir_opt_reg_is(src, id),
-        MInst.AluRR { lhs, rhs, .. } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
+        MInst.AluRR { lhs, rhs, .. } | MInst.AluShift { lhs, rhs, .. } => {
+            mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id)
+        }
         MInst.MSub { mul_l, mul_r, sub_from, .. } => {
             mir_opt_reg_is(mul_l, id) || mir_opt_reg_is(mul_r, id) || mir_opt_reg_is(sub_from, id)
         }
@@ -1344,6 +1400,7 @@ priv fn mir_opt_writes_phys(inst: MInst, id: u32) -> bool {
 priv fn mir_opt_writes_dst(inst: MInst, reg: MReg) -> bool {
     match inst {
         MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
+        MInst.AluShift { dst, .. } |
         MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
         MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
         MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } |
@@ -1499,6 +1556,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
                 if dst is MReg.Phys { id } { slot_cache_clear_reg(mut has_slot, id) }
             }
             MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
+            MInst.AluShift { dst, .. } |
             MInst.MSub { dst, .. } | MInst.Unary { dst, .. } |
             MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
             MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
