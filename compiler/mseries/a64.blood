@@ -452,6 +452,19 @@ pub fn a64_subs_imm_x(mut b: A64Buf, rd: Gpr, rn: Gpr, imm: u32) requires imm < 
     a64_emit_u32(mut b, 0xF100_0000 | (imm << 10) | (gpr_num(rn) << 5) | gpr_num(rd))
 }
 
+// Shifted 12-bit forms: the encoded imm12 is shifted left by 12.
+pub fn a64_add_imm_x_lsl12(mut b: A64Buf, rd: Gpr, rn: Gpr, imm12: u32) requires imm12 < 4096 {
+    a64_emit_u32(mut b, 0x9140_0000 | ((imm12 & 0xFFF) << 10) | (gpr_num(rn) << 5) | gpr_num(rd))
+}
+
+pub fn a64_sub_imm_x_lsl12(mut b: A64Buf, rd: Gpr, rn: Gpr, imm12: u32) requires imm12 < 4096 {
+    a64_emit_u32(mut b, 0xD140_0000 | ((imm12 & 0xFFF) << 10) | (gpr_num(rn) << 5) | gpr_num(rd))
+}
+
+pub fn a64_cmp_imm_x_lsl12(mut b: A64Buf, rn: Gpr, imm12: u32) requires imm12 < 4096 {
+    a64_emit_u32(mut b, 0xF140_001F | ((imm12 & 0xFFF) << 10) | (gpr_num(rn) << 5))
+}
+
 pub fn a64_madd_x(mut b: A64Buf, rd: Gpr, rn: Gpr, rm: Gpr, ra: Gpr) {
     a64_emit_u32(mut b, 0x9B00_0000 | (gpr_num(ra) << 10) | (gpr_num(rm) << 16) | (gpr_num(rn) << 5) | gpr_num(rd))
 }
@@ -575,22 +588,122 @@ pub fn a64_movn_x(mut b: A64Buf, rd: Gpr, imm: u16, shift: u32) requires shift <
     a64_emit_u32(mut b, 0x9280_0000 | ((shift / 16) << 21) | (imm.to_u32() << 5) | gpr_num(rd))
 }
 
-// A repeating element is encodable exactly when it has one rising edge.
-// Count edges across all copies, including the boundary between bits 63 and 0.
-priv fn a64_logical_bits(value: u64) -> Option<u32> {
-    if value == 0 || value == std.u64.MAX { return .None }
-    let width: u64 = 64
-    while width > 2 && value.rotate_right(width / 2) == value {
-        width /= 2
+// ARMv8-A DecodeBitMasks encoding. A mask is encodable exactly when its
+// smallest repeating element is a single circular run of 1 bits (0 and all-1
+// are excluded). Returns (n_bit, immr, imms).
+pub fn a64_encode_logical_imm64(val: u64) -> Option<(u32, u32, u32)> {
+    if val == 0 || val == std.u64.MAX { return .None }
+    let size: u64 = 64
+    let v: u64 = val
+    let reduced = true
+    while size > 2 && reduced {
+        let half: u64 = size / 2
+        let mask: u64 = (1u64 << half) - 1
+        if (v & mask) == ((v >> half) & mask) {
+            v = v & mask
+            size = half
+        } else {
+            reduced = false
+        }
     }
-    let copies: u64 = 64 / width
-    let starts = value & (value.rotate_right(63) ^ std.u64.MAX)
-    if starts.popcount() != copies { return .None }
-    let ones = value.popcount() / copies
-    let rotation: u64 = (width - starts.trailing_zeros()) % width
-    let imms: u64 = ((128 - 2 * width) | (ones - 1)) & 63
-    let n: u32 = if width == 64 { 1 } else { 0 }
-    .Some((n << 22) | (rotation.to_u32() << 16) | (imms.to_u32() << 10))
+    let elem_mask: u64 = if size == 64 { std.u64.MAX } else { (1u64 << size) - 1 }
+    let r_found: u64 = 0
+    let rot_found: u64 = 0
+    let found = false
+    let r: u64 = 0
+    while r < size && !found {
+        let rot: u64 = if r == 0 { v } else { ((v >> r) | (v << (size - r))) & elem_mask }
+        if (rot & 1) == 1 && ((rot >> (size - 1)) & 1) == 0 {
+            r_found = r
+            rot_found = rot
+            found = true
+        } else {
+            r += 1
+        }
+    }
+    if !found { return .None }
+    let ones: u64 = 0
+    while ((rot_found >> ones) & 1) == 1 { ones += 1 }
+    let expected: u64 = (1u64 << ones) - 1
+    if rot_found != expected { return .None }
+    let immr: u32 = if r_found == 0 { 0 } else { (size - r_found).to_u32() }
+    let n_bit: u32 = if size == 64 { 1 } else { 0 }
+    let size_prefix: u32 = match size {
+        64 => 0u32
+        32 => 0u32
+        16 => 0x20u32
+        8 => 0x30u32
+        4 => 0x38u32
+        _ => 0x3Cu32
+    }
+    let imms: u32 = size_prefix | (ones - 1).to_u32()
+    .Some((n_bit, immr, imms))
+}
+
+/// Inverse of a64_encode_logical_imm64, following the DecodeBitMasks fields:
+/// N and the imms prefix select the element size, the low imms bits give the
+/// run length minus one, and immr rotates the run within the element.
+pub fn a64_decode_logical_imm64(n_bit: u32, immr: u32, imms: u32) -> Option<u64> {
+    let esize: u64 = 0
+    let s: u32 = 0
+    if n_bit == 1 {
+        esize = 64
+        s = imms & 63
+    } else if (imms & 0x20) == 0 {
+        esize = 32
+        s = imms & 31
+    } else if (imms & 0x30) == 0x20 {
+        esize = 16
+        s = imms & 15
+    } else if (imms & 0x38) == 0x30 {
+        esize = 8
+        s = imms & 7
+    } else if (imms & 0x3C) == 0x38 {
+        esize = 4
+        s = imms & 3
+    } else if (imms & 0x3E) == 0x3C {
+        esize = 2
+        s = imms & 1
+    } else {
+        return .None
+    }
+    let ones: u64 = s.to_u64() + 1
+    if ones >= esize { return .None }
+    if immr.to_u64() >= esize { return .None }
+    let elem_mask: u64 = (1u64 << ones) - 1
+    let elem: u64 = if immr == 0 {
+        elem_mask
+    } else {
+        let full_mask: u64 = if esize == 64 { std.u64.MAX } else { (1u64 << esize) - 1 }
+        ((elem_mask >> immr.to_u64()) | (elem_mask << (esize - immr.to_u64()))) & full_mask
+    }
+    let result: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        result = result | (elem << shift)
+        shift += esize
+    }
+    if result == 0 || result == std.u64.MAX { return .None }
+    .Some(result)
+}
+
+priv fn a64_logical_bits(value: u64) -> Option<u32> {
+    let .Some((n_bit, immr, imms)) = a64_encode_logical_imm64(value) else { return .None }
+    .Some((n_bit << 22) | (immr << 16) | (imms << 10))
+}
+
+/// Encoded logical-immediate forms. Callers must apply the register-31 rule:
+/// Rd=31 encodes SP (not XZR) and Rn=31 encodes XZR (not SP).
+pub fn a64_and_imm_x_encoded(mut b: A64Buf, rd: Gpr, rn: Gpr, n_bit: u32, immr: u32, imms: u32) {
+    a64_emit_u32(mut b, 0x9200_0000 | (n_bit << 22) | (immr << 16) | (imms << 10) | (gpr_num(rn) << 5) | gpr_num(rd))
+}
+
+pub fn a64_orr_imm_x_encoded(mut b: A64Buf, rd: Gpr, rn: Gpr, n_bit: u32, immr: u32, imms: u32) {
+    a64_emit_u32(mut b, 0xB200_0000 | (n_bit << 22) | (immr << 16) | (imms << 10) | (gpr_num(rn) << 5) | gpr_num(rd))
+}
+
+pub fn a64_eor_imm_x_encoded(mut b: A64Buf, rd: Gpr, rn: Gpr, n_bit: u32, immr: u32, imms: u32) {
+    a64_emit_u32(mut b, 0xD200_0000 | (n_bit << 22) | (immr << 16) | (imms << 10) | (gpr_num(rn) << 5) | gpr_num(rd))
 }
 
 /// Return false and leave the buffer unchanged for an unencodable mask.

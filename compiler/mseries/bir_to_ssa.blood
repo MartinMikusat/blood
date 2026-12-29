@@ -51,7 +51,7 @@ priv struct B2sCtx {
     priv reg_slot_map: Vec<u32>
     priv non_direct_reg_count: u32
     priv static_str_regs: Vec<bool>
-    priv shift_counts: Vec<Option<u64>>
+    priv const_int_regs: Vec<Option<u64>>
     priv static_str_lits: Map<u32, B2sStaticStr>
     /// Per register: the index of the local slot a copy-free `str` load reads, or `u32.MAX`.
     priv str_alias_slots: Vec<u32>
@@ -175,7 +175,7 @@ priv fn b2s_is_str_ty(ctx: B2sCtx, ty_idx: u64) -> bool {
 }
 
 /// Share the single-definition scan between static string ownership and SIMD
-/// immediates. A second definition anywhere invalidates a constant, even in a loop.
+/// immediates and array indices. A second definition anywhere invalidates a constant.
 priv fn b2s_constant_regs(
     types: Vec<compiler.BirTypeNode>,
     reg_types: Vec<u32>,
@@ -183,11 +183,15 @@ priv fn b2s_constant_regs(
 ) -> (Vec<bool>, Vec<Option<u64>>) {
     let def_counts: Vec<u32> = Vec.filled(reg_types.len(), 0u32)
     let str_const_defs: Vec<bool> = Vec.filled(reg_types.len(), false)
+    let need_constants = false
     for b in f.blocks {
         for inst in b.insts {
             match inst.op {
                 compiler.BirOp.StrConst { dst, .. } => {
                     if dst.to_u64() < str_const_defs.len() { str_const_defs[dst.to_u64()] = true }
+                }
+                .MakeTuple { ty, .. } => {
+                    if ty.to_u64() < types.len() && types[ty.to_u64()] is .Array { need_constants = true }
                 }
                 _ => ()
             }
@@ -201,14 +205,13 @@ priv fn b2s_constant_regs(
         }
     }
     let out: Vec<bool> = Vec.with_capacity(reg_types.len())
-    let has_simd = false
     for i in 0..reg_types.len() {
         let ty = reg_types[i].to_u64()
-        if ty < types.len() && (types[ty] is compiler.BirTypeNode.Simd) { has_simd = true }
+        if ty < types.len() && (types[ty] is compiler.BirTypeNode.Simd) { need_constants = true }
         out.push(def_counts[i] == 1 && str_const_defs[i] && ty < types.len()
             && (types[ty] is compiler.BirTypeNode.Str))
     }
-    if !has_simd { return (out, []) }
+    if !need_constants { return (out, []) }
     let counts: Vec<Option<u64>> = Vec.filled(reg_types.len(), Option.None)
     let splats: Vec<(u32, u32)> = []
     for block in f.blocks {
@@ -2482,8 +2485,8 @@ priv fn b2s_try_vec_shift(
     vec_info: Option<(SsaTy, u64)>, op: compiler.BirBinOp, rhs: u32,
     input: SsaVal, output: SsaVal,
 ) -> bool {
-    if rhs.to_u64() >= ctx.shift_counts.len() { return false }
-    let .Some(count) = ctx.shift_counts[rhs.to_u64()] else { return false }
+    if rhs.to_u64() >= ctx.const_int_regs.len() { return false }
+    let .Some(count) = ctx.const_int_regs[rhs.to_u64()] else { return false }
     let .Some(info) = vec_info else { return false }
     let (ty, chunks) = info
     let SsaTy.Vec128 { lane } = ty else { return false }
@@ -3852,6 +3855,118 @@ priv fn b2s_lower_make_array_repeat_into(
         let count_v = b2s_const_int(mut insts, mut next_val, SsaTy.U64, count)
         b2s_emit_retain_range(mut ctx, mut insts, mut next_val, elem_ty, dst_ptr, count_v, esz)?
     }
+}
+
+priv struct B2sArrayLoad {
+    priv slot: u32
+    priv offset: u64
+    priv elem: u32
+    priv inst: u64
+}
+
+/// Validate the entire literal before suppressing any scalar reads.
+priv fn b2s_array_plan(ctx: B2sCtx, ty: u32, elems: Vec<u32>, loads: Map<u32, B2sArrayLoad>) -> Option<Vec<B2sArrayLoad>> {
+    if ty.to_u64() >= ctx.types.len() { return .None }
+    let .Array { elem, len } = ctx.types[ty.to_u64()] else { return .None }
+    if len.to_u64() != elems.len() { return .None }
+    let lanes = match b2s_scalar_of(ctx.types, elem) {
+        .Some(.U8) if len == 16 || len == 32 => 16u64,
+        .Some(.U32) | .Some(.I32) | .Some(.F32) if len == 8 => 4u64,
+        _ => return .None,
+    }
+    let plan: Vec<B2sArrayLoad> = Vec.with_capacity(elems.len())
+    for i in 0..elems.len() {
+        let .Some(load) = loads.lookup(elems[i]) else { return .None }
+        if load.elem != elem { return .None }
+        if lanes == 16 {
+            if i > 0 && load.slot != plan[0].slot { return .None }
+        } else if load.offset % 16 != (i % lanes) * 4 { return .None }
+        if i % lanes != 0 {
+            let first = plan[i - i % lanes]
+            if first.slot != load.slot || first.offset / 16 != load.offset / 16 { return .None }
+        }
+        plan.push(load)
+    }
+    .Some(plan)
+}
+
+/// Only cross constants, checked scalar reads and bounds checks. Any write,
+/// lend, call or unknown operation can invalidate even a different aliased slot.
+priv fn b2s_plan_arrays(
+    ctx: B2sCtx, block: compiler.BirBlock, reads: Vec<u32>,
+    mut plans: Map<u64, Vec<B2sArrayLoad>>, mut skipped: Set<u64>,
+) -> () fails { BirLowerError } {
+    let loads: Map<u32, B2sArrayLoad> = Map.new()
+    for ii in 0..block.insts.len() {
+        let inst = block.insts[ii]
+        if inst.ownership is .Some(.Drop) { loads.clear(); continue }
+        match inst.op {
+            .Const { dst, .. } => { let _ = loads.remove(dst) }
+            .CheckBounds => ()
+            .LoadPlace { dst, place } => {
+                let _ = loads.remove(dst)
+                if place.projections.len() != 1 { loads.clear(); continue }
+                let .Index { index, elem_ty, .. } = place.projections[0] else { loads.clear(); continue }
+                let slot = b2s_bir_slot_index(ctx, place.root)?
+                let ty = ctx.slots[slot.to_u64()].ty
+                if ty.to_u64() >= ctx.types.len() { loads.clear(); continue }
+                let .Array { elem, len } = ctx.types[ty.to_u64()] else { loads.clear(); continue }
+                let width = match b2s_scalar_of(ctx.types, elem) {
+                    .Some(.U8) if len == 16 || len == 32 => 1u64,
+                    .Some(.U32) | .Some(.I32) | .Some(.F32) if len >= 4 => 4u64,
+                    _ => { loads.clear(); continue },
+                }
+                if dst.to_u64() >= reads.len() || elem_ty != elem || index.to_u64() >= ctx.const_int_regs.len() { continue }
+                let .Some(idx) = ctx.const_int_regs[index.to_u64()] else { continue }
+                if idx < len.to_u64() && idx * width < 32 {
+                    loads.insert(dst, B2sArrayLoad { slot, offset: idx * width, elem, inst: ii })
+                }
+            }
+            .MakeTuple { ty, elems, .. } => {
+                if loads.len() > 0 && b2s_array_plan(ctx, ty, elems, loads) is .Some(plan) {
+                    for i in 0..elems.len() {
+                        if reads[elems[i].to_u64()] == 1 { let _ = skipped.insert(plan[i].inst) }
+                    }
+                    plans.insert(ii, move plan)
+                }
+                loads.clear()
+            }
+            _ => loads.clear()
+        }
+    }
+}
+
+priv fn b2s_emit_array(
+    ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, mut data_out: Vec<SsaData>,
+    dst: u32, plan: Vec<B2sArrayLoad>,
+) -> () fails { BirLowerError } {
+    let bytes = plan.len() != 8
+    let lanes = if bytes { 16u64 } else { 4u64 }
+    let ty = SsaTy.Vec128 { lane: if bytes { SsaLane.U8 } else { SsaLane.U32 } }
+    let results: Vec<SsaVal> = Vec.with_capacity(2)
+    let mask: Option<SsaVal> = .None
+    for h in 0..plan.len() / lanes {
+        let start = h * lanes
+        let base = plan[start].offset / 16 * 16
+        let ptr = b2s_root_ptr(ctx, mut insts, mut next_val, plan[start].slot)
+        let table = b2s_vec_load(mut insts, mut next_val, ty, ptr, base.to_i64())
+        if !bytes { results.push(table); continue }
+        let indices: Vec<u8> = Vec.with_capacity(16)
+        for i in 0..16 { indices.push((plan[start + i].offset - base).to_u8()) }
+        let src = if mask is .Some(prev) && indices == data_out[data_out.len() - 1].bytes {
+            prev
+        } else {
+            let sym = "b2s_swz_${data_out.len()}"
+            data_out.push(SsaData { name: sym.clone(), bytes: indices, align: 16, writable: false })
+            let addr = b2s_emit(mut insts, mut next_val, .Ptr, .ConstSymAddr { sym }, SsaFacts {})
+            b2s_vec_load(mut insts, mut next_val, ty, addr, 0)
+        }
+        mask = .Some(src)
+        // TBL takes its indices in src and the input bytes in table.
+        results.push(b2s_emit(mut insts, mut next_val, ty, .VecSwizzle { src, table }, SsaFacts {}))
+    }
+    let out = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+    for h in 0..results.len() { b2s_vec_store(mut insts, out, (h * 16).to_i64(), results[h]) }
 }
 
 priv fn b2s_lower_op(
@@ -6338,7 +6453,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     let bir_slot_count = f.slots.len().to_u32()
     let (const_reg_syms, const_slot_syms) = b2s_const_alias_maps(f.clone(), consts.clone(), ty_table.clone())
     let f_for_direct = f.clone()
-    let (static_str_regs, shift_counts) = b2s_constant_regs(types.clone(), f.reg_types.clone(), f.clone())
+    let (static_str_regs, const_int_regs) = b2s_constant_regs(types.clone(), f.reg_types.clone(), f.clone())
     let ctx = B2sCtx {
         unit: fn_name.clone(),
         m,
@@ -6380,7 +6495,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         reg_slot_map: [],
         non_direct_reg_count: 0,
         static_str_regs,
-        shift_counts,
+        const_int_regs,
         static_str_lits: Map.new(),
         str_alias_slots: [],
     }
@@ -6453,9 +6568,13 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     // Whole-function read counts let the block loop fuse a single-use
     // `MakeArrayRepeat` directly into its consuming `StorePlace`.
     let reg_read_counts: Vec<u32> = Vec.filled(ctx.reg_types.len(), 0u32)
+    let array_blocks: Set<u64> = Set.new()
     let scan_reads: Vec<u32> = []
     for bi in 0..f.blocks.len() {
         for inst in f.blocks[bi].insts {
+            if inst.op is .MakeTuple { ty, .. } && ty.to_u64() < ctx.types.len() && ctx.types[ty.to_u64()] is .Array {
+                let _ = array_blocks.insert(bi)
+            }
             scan_reads.clear()
             compiler.op_push_reads(inst.op, mut scan_reads)
             for r in scan_reads {
@@ -6511,6 +6630,11 @@ pub fn lower_unit_input_to_ssa_with_thunks(
             for reg in own.blocks[bi].dead_on_entry {
                 b2s_end_reg(mut ctx, mut insts, mut next_val, reg, false)?
             }
+        }
+        let plans: Map<u64, Vec<B2sArrayLoad>> = Map.new()
+        let skipped: Set<u64> = Set.new()
+        if array_blocks.contains(bi) {
+            b2s_plan_arrays(ctx, f.blocks[bi], reg_read_counts, mut plans, mut skipped)?
         }
         let ii: u64 = 0
         while ii < f.blocks[bi].insts.len() {
@@ -6588,7 +6712,11 @@ pub fn lower_unit_input_to_ssa_with_thunks(
                 ii += 2
                 continue
             }
-            b2s_lower_op(mut ctx, mut insts, mut next_val, inst, mut data_out)?
+            if plans.len() > 0 && plans.remove(ii) is .Some(plan) && inst.op is .MakeTuple { dst, .. } {
+                b2s_emit_array(ctx, mut insts, mut next_val, mut data_out, dst, plan)?
+            } else if skipped.len() == 0 || !skipped.contains(ii) {
+                b2s_lower_op(mut ctx, mut insts, mut next_val, inst, mut data_out)?
+            }
             if f.counted is .Some(own) {
                 let row = own.blocks[bi].insts[ii]
                 b2s_post_kills(mut ctx, mut insts, mut next_val, inst, row)?

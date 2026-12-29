@@ -119,6 +119,17 @@ priv fn optp_preds_from(n: u64, succs: Vec<Vec<u64>>) -> Vec<Vec<u64>> {
     preds
 }
 
+/// A natural loop header needs its entry edge plus a back edge, so it always
+/// has at least two distinct predecessors. When no block has that many, the
+/// CFG cannot contain a loop: a loop pass can skip its dominator tree and all
+/// of its loop scans, which is the common case in straight-line code.
+priv fn optp_may_have_loop(preds: Vec<Vec<u64>>) -> bool {
+    for ps in preds {
+        if ps.len() >= 2 { return true }
+    }
+    false
+}
+
 priv fn optp_reachable(n: u64, succs: Vec<Vec<u64>>) -> Vec<bool> {
     let visited: Vec<bool> = Vec.filled(n, false)
     if n == 0 { return visited }
@@ -2337,10 +2348,23 @@ priv fn optp_pure_operands(op: SsaOp) -> Option<Vec<SsaVal>> {
 // Also hoist loop-invariant pure ops (capped per loop to avoid spills).
 priv fn optp_hoist_loop_consts(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let n = f.blocks.len()
-    if n < 2 { return 0 }
+    if n <= 1 { return 0 }
     let succs = optp_succs(f, optp_block_indices(f))
     let preds = optp_preds_from(n, succs)
-    let tree = optp_dom(n, succs, preds)
+    if !optp_may_have_loop(preds) { return 0 }
+    optp_hoist_loop_consts_dom(mut f, mut stats, preds, optp_dom(n, succs, preds))
+}
+
+// Neither this pass nor `optp_dom_cse` rewrites the CFG (`blocks.len()`,
+// terminators and edges stay identical; only instructions move inside existing
+// blocks), so a caller that runs both builds `(succs, preds, tree)` once
+// instead of once per pass and hands the tree in here.
+priv fn optp_hoist_loop_consts_dom(
+    mut f: SsaFunc, mut stats: SsaOptStats, preds: Vec<Vec<u64>>, tree: OptpDomTree,
+) -> u64 {
+    // No block has two predecessors, so there is no loop to hoist out of:
+    // skip the cold mask and both instruction scans.
+    if !optp_may_have_loop(preds) { return 0 }
     let cold = inl_cold_mask(f.blocks)
     let count: u64 = 0
     if optp_has_loop_const(f) {
@@ -2476,6 +2500,10 @@ priv fn optp_hoist_loop_pure(
 // Replay the dominator DFS timestamps. Only first definitions push keys,
 // so leaving a subtree never removes an ancestor's binding.
 priv fn optp_dom_const_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    // A one-block function's dominator tree is just `[0]`, and the per-block
+    // CSE that follows already folds everything dominance would here, so the
+    // block-index, successor, predecessor and dominator builds are skipped
+    // entirely (this is the single most common function shape).
     let n = f.blocks.len()
     if n < 2 { return 0 }
     let succs = optp_succs(f, optp_block_indices(f))
@@ -2596,6 +2624,15 @@ priv fn optp_dom_cse(mut f: SsaFunc, tree: OptpDomTree, constants: bool, mut sta
 pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
     let constants = if f.blocks.len() > 1 { optp_dom_const_cse(mut f, mut stats) } else { 0 }
+    optp_local_block_cse(mut f, mut stats, constants)
+}
+
+/// The per-block half of `ssa_local_cse`: the open-addressed expression table
+/// plus store-to-load forwarding. `constants` is the count the caller's
+/// dominator CSE already folded (0 when that pass was skipped), so a caller
+/// that built the dominator tree for another pass can reuse it instead of
+/// paying for `optp_dom_const_cse` again.
+priv fn optp_local_block_cse(mut f: SsaFunc, mut stats: SsaOptStats, constants: u64) -> u64 {
     let has_store = false
     let slot_size: u64 = 0
     for s in f.slots { slot_size = std.num.max(slot_size, s.id.id.to_u64() + 1) }
@@ -4655,8 +4692,10 @@ priv fn optp_has_group(
 /// then cleans up the duplicated constants and dead tests. Runs after loop
 /// rotation, which produces the guarded bottom-tested shape this pass wants.
 priv fn optp_unroll_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
-    // Newly appended scalar remainder loops must stay scalar.
+    // Newly appended scalar remainder loops must stay scalar. Candidate headers
+    // start at block 1, so a one-block function has none: skip the CFG build.
     let original_n = f.blocks.len()
+    if original_n < 2 { return 0 }
     let unrolled: u64 = 0
     let go = true
     while go && unrolled < 4 {
@@ -4715,9 +4754,24 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
         let _ = ssa_prune_block_params(mut f, mut stats)
     }
     let sr = ssa_strength_reduce(mut f, mut stats)
-    // Local CSE starts by folding constants along the dominator tree.
-    let hoisted = optp_hoist_loop_consts(mut f, mut stats)
-    let cse = ssa_local_cse(mut f, mut stats)
+    // Loop-const hoisting and dominator CSE never touch the CFG, so one
+    // `(succs, preds, tree)` serves both instead of one tree per pass: half
+    // the dominator builds on every multi-block function. A one-block function
+    // has a single-node dominator tree and no loop, so both are skipped and
+    // only the per-block CSE table runs.
+    let hoisted: u64 = 0
+    let cse: u64 = 0
+    if f.blocks.len() > 1 {
+        let n = f.blocks.len()
+        let succs = optp_succs(f, optp_block_indices(f))
+        let preds = optp_preds_from(n, succs)
+        let tree = optp_dom(n, succs, preds)
+        hoisted = optp_hoist_loop_consts_dom(mut f, mut stats, preds, tree)
+        let dom_hits = optp_dom_cse(mut f, tree, true, mut stats)
+        cse = optp_local_block_cse(mut f, mut stats, dom_hits)
+    } else {
+        cse = optp_local_block_cse(mut f, mut stats, 0)
+    }
     let licm = ssa_licm(mut f, mut stats)
     if sr + hoisted + cse + licm > 0 {
         let _ = ssa_prune_block_params(mut f, mut stats)

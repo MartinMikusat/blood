@@ -37,11 +37,9 @@ priv fn mir_opt_u(mut uses: Vec<u64>, r: MReg) {
 /// Whether `imm` fits the ARM64 immediate form of `op`.
 priv fn mir_opt_imm_fits(op: MAluOp, imm: u64) -> bool {
     match op {
-        MAluOp.Add => imm < 4096,
-        MAluOp.Sub => imm < 4096,
-        MAluOp.Lsl => imm < 64,
-        MAluOp.Lsr => imm < 64,
-        MAluOp.Asr | MAluOp.Ror => imm < 64,
+        MAluOp.Add | MAluOp.Sub => imm < 4096 || ((imm & 0xFFF) == 0 && (imm >> 12) <= 4095),
+        MAluOp.And | MAluOp.Or | MAluOp.Xor => a64_encode_logical_imm64(imm) is .Some,
+        MAluOp.Lsl | MAluOp.Lsr | MAluOp.Asr | MAluOp.Ror => imm < 64,
         _ => false,
     }
 }
@@ -309,17 +307,20 @@ priv fn fold_operand(r: MReg, op: MAluOp, immv: Vec<u64>, mut uses: Vec<u64>) ->
 
 priv fn fold_immediate(inst: MInst, immv: Vec<u64>, mut uses: Vec<u64>) -> Option<MInst> {
     // ADD/SUB immediate (including CMP) interpret register 31 as SP, not XZR.
+    // Logical immediates interpret Rd=31 as SP and Rn=31 as XZR.
+    let sp = MReg.Phys { id: 31 }
     let zero = MReg.Phys { id: 32 }
     match inst {
         MInst.AluRR { op, dst, lhs, rhs } => {
             let arithmetic = op == MAluOp.Add || op == MAluOp.Sub
-            if arithmetic && dst == zero { return .None }
-            if !arithmetic || lhs != zero {
+            let logical = op == MAluOp.And || op == MAluOp.Or || op == MAluOp.Xor
+            if (arithmetic || logical) && dst == zero { return .None }
+            if (!arithmetic || lhs != zero) && (!logical || lhs != sp) {
                 if fold_operand(rhs, op, immv, mut uses) is .Some(imm) {
                     return .Some(MInst.AluRI { op: op, dst: dst, lhs: lhs, imm: imm })
                 }
             }
-            if op == MAluOp.Add && rhs != zero {
+            if (op == MAluOp.Add && rhs != zero) || (logical && rhs != sp) {
                 if fold_operand(lhs, op, immv, mut uses) is .Some(imm) {
                     return .Some(MInst.AluRI { op: op, dst: dst, lhs: rhs, imm: imm })
                 }
@@ -1299,11 +1300,6 @@ priv fn zext_load_bits(width: MWidth) -> u8 {
     }
 }
 
-priv fn zext_lsr_bits(imm: u64) -> u8 {
-    if imm >= 64 { return 64u8 }
-    if imm >= 56 { 8u8 } else if imm >= 48 { 16u8 } else if imm >= 32 { 32u8 } else { 64u8 }
-}
-
 priv fn zext_known(bits: Vec<u8>, safe: Vec<bool>, writes: Vec<u64>, r: MReg) -> u8 {
     if r is MReg.Virt { id } {
         let k = id.to_u64()
@@ -1368,13 +1364,22 @@ priv fn mir_opt_elim_zext(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptSta
                     MInst.VMovemask { dst, .. } => {
                         if zext_note(mut bits, mut safe, writes, dst, 32u8) { changed = true }
                     }
-                    MInst.AluRI { op, dst, imm, .. } => {
+                    MInst.AluRI { op, dst, lhs, imm } => {
+                        let lb = zext_known(bits, safe, writes, lhs)
                         let v: u8 = match op {
                             MAluOp.And => {
                                 let z = mir_opt_zext_for_imm(imm)
-                                if z == 0 { 64u8 } else { z }
+                                if z == 0 { lb } else if z < lb { z } else { lb }
                             }
-                            MAluOp.Lsr => zext_lsr_bits(imm),
+                            MAluOp.Or | MAluOp.Xor => {
+                                let z = mir_opt_zext_for_imm(imm)
+                                let ib: u8 = if z == 0 { 64u8 } else { z }
+                                if ib > lb { ib } else { lb }
+                            }
+                            MAluOp.Lsr => {
+                                let lb64 = lb.to_u64()
+                                if imm >= lb64 { 1u8 } else { (lb64 - imm).to_u8() }
+                            }
                             _ => 64u8,
                         }
                         if zext_note(mut bits, mut safe, writes, dst, v) { changed = true }
@@ -1466,6 +1471,101 @@ priv fn narrow_consumer_ok(inst: MInst, tmp: MReg, bits: u8) -> bool {
             }
         }
         _ => false,
+    }
+}
+
+priv fn combine_add_sub(op1: MAluOp, c1: u64, op2: MAluOp, c2: u64) -> Option<(MAluOp, u64)> {
+    if op1 == MAluOp.Add && op2 == MAluOp.Add {
+        if c1 <= std.u64.MAX - c2 { return .Some((MAluOp.Add, c1 + c2)) }
+        return .None
+    }
+    if op1 == MAluOp.Sub && op2 == MAluOp.Sub {
+        if c1 <= std.u64.MAX - c2 { return .Some((MAluOp.Sub, c1 + c2)) }
+        return .None
+    }
+    if op1 == MAluOp.Add && op2 == MAluOp.Sub {
+        if c1 >= c2 { return .Some((MAluOp.Add, c1 - c2)) }
+        return .Some((MAluOp.Sub, c2 - c1))
+    }
+    if op1 == MAluOp.Sub && op2 == MAluOp.Add {
+        if c1 >= c2 { return .Some((MAluOp.Sub, c1 - c2)) }
+        return .Some((MAluOp.Add, c2 - c1))
+    }
+    .None
+}
+
+// Fold `tmp = base +/- c1; dst = tmp +/- c2` within one block into a single
+// `dst = base +/- (c1 +/- c2)` when `tmp` is a single-definition virtual.
+priv fn fold_chained_add_sub(mut block: MBlock, writes: Vec<u64>, mut stats: MirOptStats) {
+    let nv = writes.len()
+    let has_def = Vec.filled(nv, false)
+    let def_base: Vec<MReg> = Vec.filled(nv, MReg.Phys { id: 32 })
+    let def_op: Vec<MAluOp> = Vec.filled(nv, MAluOp.Add)
+    let def_c1 = Vec.filled(nv, 0u64)
+    let active: Vec<u64> = Vec.new()
+    for i in 0..block.insts.len() {
+        let repl: Option<MInst> = .None
+        match block.insts[i] {
+            MInst.AluRI { op: op2, dst, lhs, imm: c2 } => {
+                if (op2 == MAluOp.Add || op2 == MAluOp.Sub) && lhs is MReg.Virt { id: lk } {
+                    let k = lk.to_u64()
+                    if k < nv && has_def[k] {
+                        let base = def_base[k]
+                        let op1 = def_op[k]
+                        let c1 = def_c1[k]
+                        if combine_add_sub(op1, c1, op2, c2) is .Some((new_op, new_imm)) {
+                            if new_imm == 0 {
+                                repl = .Some(MInst.Mov { dst: dst, src: base })
+                            } else {
+                                repl = .Some(MInst.AluRI { op: new_op, dst: dst, lhs: base, imm: new_imm })
+                            }
+                            stats.imm_folded += 1
+                        }
+                    }
+                }
+            }
+            _ => ()
+        }
+        if repl is .Some(new_inst) {
+            block.insts[i] = new_inst
+        }
+        // A physical base cannot be tracked across a call or any write to it.
+        if active.len() > 0 {
+            let is_call = block.insts[i] is .CallDirect || block.insts[i] is .CallIndirect
+            let write_idx: u64 = 0
+            for a in 0..active.len() {
+                let k = active[a]
+                if !has_def[k] { continue }
+                let clobbered = match def_base[k] {
+                    MReg.Phys { id } => {
+                        if is_call { true } else { mir_opt_writes_phys(block.insts[i], id) }
+                    }
+                    MReg.Virt { .. } => mir_opt_writes_dst(block.insts[i], def_base[k]),
+                }
+                if clobbered {
+                    has_def[k] = false
+                } else {
+                    active[write_idx] = k
+                    write_idx += 1
+                }
+            }
+            while active.len() > write_idx { let _ = active.pop() ?? break }
+        }
+        match block.insts[i] {
+            MInst.AluRI { op, dst, lhs, imm } => {
+                if (op == MAluOp.Add || op == MAluOp.Sub) && dst is MReg.Virt { id: dk } {
+                    let k = dk.to_u64()
+                    if k < nv && dst != lhs && writes[k] == 1 {
+                        if !has_def[k] { active.push(k) }
+                        has_def[k] = true
+                        def_base[k] = lhs
+                        def_op[k] = op
+                        def_c1[k] = imm
+                    }
+                }
+            }
+            _ => ()
+        }
     }
 }
 
@@ -1664,6 +1764,9 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
 
     fold_redundant_extends(mut f, mut stats)
     mir_opt_elim_zext(mut f, writes, mut stats)
+    for b in 0..nb {
+        fold_chained_add_sub(mut f.blocks[b], writes, mut stats)
+    }
 
     for b in 0..nb {
         let cleaned = std.mem.take(mut f.blocks[b].insts)
@@ -2173,11 +2276,18 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
                 if !slot_cache_off_direct(offset, 16) { slot_cache_clear_scratch(mut has_slot) }
             }
             MInst.VLoadSlot { .. } => slot_cache_clear_scratch(mut has_slot),
-            MInst.CmpRI { imm, .. } => {
-                if imm >= 4096 { slot_cache_clear_scratch(mut has_slot) }
+            MInst.CmpRI { lhs, imm } => {
+                if !mir_opt_imm_fits(MAluOp.Sub, imm) || lhs == (MReg.Phys { id: 32 }) {
+                    slot_cache_clear_scratch(mut has_slot)
+                }
             }
-            MInst.AluRI { op, dst, imm, .. } => {
-                if !mir_opt_imm_fits(op, imm) { slot_cache_clear_scratch(mut has_slot) }
+            MInst.AluRI { op, dst, lhs, imm } => {
+                let sp = MReg.Phys { id: 31 }
+                let zero = MReg.Phys { id: 32 }
+                let direct = mir_opt_imm_fits(op, imm)
+                    && (!(op == MAluOp.Add || op == MAluOp.Sub) || (dst != zero && lhs != zero))
+                    && (!(op == MAluOp.And || op == MAluOp.Or || op == MAluOp.Xor) || (dst != zero && lhs != sp))
+                if !direct { slot_cache_clear_scratch(mut has_slot) }
                 if dst is MReg.Phys { id } { slot_cache_clear_reg(mut has_slot, id) }
             }
             MInst.VMovemask { dst, .. } => {
