@@ -134,7 +134,7 @@ priv const TT_OVERFLOW_PTR: u64 = 256
 // Minimum duration in thread counter units (nanoseconds when TT_TICK_FREQ is zero).
 // A capture sets its threshold before any thread registers in it.
 priv const TT_MIN_CACHE: u64 = 264
-// Writers currently recording through this slot. Teardown waits for zero before it reroutes the slot.
+// `1` while the owning thread records through this slot, else `0`. Teardown reroutes the slot only at `0`.
 priv const TT_IN_FLIGHT: u64 = 272
 priv const TT_ACTIVE_DEPTH: u64 = 288
 priv const TT_AUTO_DEPTH: u64 = 296
@@ -814,26 +814,32 @@ priv fn trace_live_detach(g: u64, quiet: bool) {
     if old != 0 { let _ = provide { RtSys } { RtSys.munmap(old, BTRM_FILE_BYTES) } }
 }
 
-/// Mark the calling thread as recording through `t`. The recheck after the increment pairs with
-/// `trace_disable`, which stops the capture before it reads the count: either teardown sees this
-/// writer, or the writer sees the stop and backs out. Pair a `true` result with `trace_writer_leave`.
+/// Mark the calling thread as recording through `t`. The caller holds `trace_guard`, so the owning
+/// thread never nests here and a plain flag is enough. The `SeqCst` store then load of `TG_OFF`
+/// pairs with `trace_disable`, which stores `TG_OFF` before it loads the flag: either teardown sees
+/// this writer, or the writer sees the stop and backs out. Pair `true` with `trace_writer_leave`.
+@inline(always)
+@overflow(wrap)
 priv fn trace_writer_enter(g: u64, t: u64) -> bool {
-    let _ = trace_inc(t + TT_IN_FLIGHT)
-    if trace_load(root_at(ROOT_TRACE_STATE)) == g && trace_load(g + TG_OFF) == 0 && trace_slot_current(t, g) {
+    std.rt.atomic_store_at<u64>(t + TT_IN_FLIGHT, 1, .SeqCst)
+    if std.rt.atomic_load_at<u64>(g + TG_OFF, .SeqCst) == 0
+        && std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Relaxed) == g
+        && trace_slot_current(t, g)
+    {
         return true
     }
-    trace_writer_leave(t)
+    // Back out without clobbering a new owner if the slot was recycled while we were stalled.
+    if std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Acquire) == tls_get(TLS_TRACE_GEN) {
+        std.rt.atomic_store_at<u64>(t + TT_IN_FLIGHT, 0, .Release)
+    }
     false
 }
 
-/// Saturates at zero because a slot reset may clear the count under a writer that is backing out.
+/// The release store publishes every record written through `t` to a teardown that reads `0`.
+@inline(always)
+@overflow(wrap)
 priv fn trace_writer_leave(t: u64) {
-    let at = t + TT_IN_FLIGHT
-    loop {
-        let old = trace_load(at)
-        if old == 0 || trace_claim(at, old, old - 1) { return () }
-        spin_loop_hint()
-    }
+    std.rt.atomic_store_at<u64>(t + TT_IN_FLIGHT, 0, .Release)
 }
 
 /// Wait for every registered writer of the stopped capture `g`. Returns `false` when one is still
@@ -1545,10 +1551,12 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
 priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
     if site_id == 0 || !trace_guard() { return 0 }
     defer trace_leave()
-    let g = trace_global()
-    if g == 0 { return 0 }
+    // A cached slot names its capture. `trace_writer_enter` rechecks both.
+    let t = rt_trace_thread_ptr()
+    let g = if t >= 4096 { rt_load_u64(t, TT_OWNER) } else { trace_global() }
+    if g < 4096 { return 0 }
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
-    let t = trace_thread(g)
+    if t < 4096 { t = trace_thread(g) }
     if t == 0 || !trace_writer_enter(g, t) { return 0 }
     defer trace_writer_leave(t)
     let start = monotonic_ns()
@@ -1843,10 +1851,12 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
 priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
     if site == 0 || kind == TRACE_REC_AUTO_SPAN || !trace_guard() { return () }
     defer trace_leave()
-    let g = trace_global()
-    if g == 0 { return () }
+    // A cached slot names its capture. `trace_writer_enter` rechecks both.
+    let t = rt_trace_thread_ptr()
+    let g = if t >= 4096 { rt_load_u64(t, TT_OWNER) } else { trace_global() }
+    if g < 4096 { return () }
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return () }
-    let t = trace_thread(g)
+    if t < 4096 { t = trace_thread(g) }
     if t == 0 || !trace_writer_enter(g, t) { return () }
     defer trace_writer_leave(t)
     let ts = start
