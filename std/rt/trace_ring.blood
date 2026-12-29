@@ -482,7 +482,8 @@ priv fn trace_live_path(path: u64, n: u64) -> bool {
 priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
     // `O_NONBLOCK` keeps a FIFO at the target path from blocking startup.
     let fd = trace_open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC)
-    if fd < 0 { return false }
+    // Only ENOENT proves the destination is absent; EMFILE/EACCES must never unlink a live capture.
+    if fd < 0 { return rt_posix_errno(0) != std.os.ENOENT }
     let buf = ProfOutBuf { bytes: [0u8; 4096] }
     let base = prof_out_buf_addr(buf)
     let want = 56u64
@@ -517,10 +518,17 @@ priv fn trace_lock_parent(dest: u64, n: u64) -> i32 {
     }
     let fd = trace_open(parent, std.os.O_RDONLY | std.os.O_CLOEXEC)
     if fd < 0 { return -1 }
+    // LOCK_EX | LOCK_NB (6 on macOS and Linux) with bounded retries avoids deadlocking if an
+    // outer wrapper (e.g. `flock dir ./app`) holds the directory lock for our lifetime.
+    let tries = 0u64
     loop {
-        let rc = provide { TraceSys } { TraceSys.flock_fd(fd, 2i32) }
+        let rc = provide { TraceSys } { TraceSys.flock_fd(fd, 6i32) }
         if rc == 0 { return fd }
-        if rt_posix_errno(0) != std.os.EINTR { break }
+        let err = rt_posix_errno(0)
+        if err == std.os.EINTR { continue }
+        if err != std.os.EAGAIN || tries >= 64 { break }
+        spin_loop_hint()
+        tries += 1
     }
     let _ = provide { TraceSys } { TraceSys.close(fd) }
     -1
@@ -908,21 +916,6 @@ priv fn trace_live_detach(g: u64) -> bool {
     true
 }
 
-// The watchdog can briefly pin our registration. Never wait for a different generation.
-@cold
-@overflow(wrap)
-priv fn trace_pin_retry(t: u64, base: u64) -> bool {
-    let spins = 0u64
-    loop {
-        let cur = trace_load(t + TT_REG_GEN)
-        if cur == base && trace_claim(t + TT_REG_GEN, base, base | 1) { return true }
-        if cur != base && cur != (base | 1) { return false }
-        if spins == 4096 { return false }
-        spin_loop_hint()
-        spins += 1
-    }
-}
-
 /// Claim only our registration. The sequentially consistent CAS and root load pair with
 /// the stop's root CAS and quiescence scan. Either the writer sees the stop or the scan sees it.
 /// `ROOT_TRACE_STATE == g` invariantly implies `TG_OFF == 0` because `trace_configure_held`
@@ -934,9 +927,7 @@ priv fn trace_writer_enter(g: u64, t: u64) -> bool {
     let reg = tls_get(TLS_TRACE_GEN)
     if reg == 0 { return false }
     let base = reg << 1
-    if !trace_claim(t + TT_REG_GEN, base, base | 1) {
-        if !trace_pin_retry(t, base) { return false }
-    }
+    if !trace_claim(t + TT_REG_GEN, base, base | 1) { return false }
     if std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .SeqCst) == g
         && std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == g
         && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Relaxed) == 1
@@ -2129,8 +2120,8 @@ pub fn rt_trace_watchdog_freezes() -> u64 {
     std.rt.atomic_load_at<u64>(g + TG_WD_FREEZES, .Relaxed)
 }
 
-/// Sample the watched thread and publish the freeze record while the caller holds the
-/// `TT_REG_GEN` pin. A recycled registration therefore cannot serve these samples.
+/// Sample the watched thread and publish the freeze record while the caller holds
+/// `TG_REGISTRY`. A recycled registration therefore cannot serve these samples.
 priv fn trace_watchdog_sample(g: u64, t: u64, wt: u64, wt_reg: u64, hb: u64, now: u64, site: u32) -> (bool, u64) {
     // Still the same registration, still awake: the pin is the only guarantee that holds
     // across the samples below.
@@ -2218,15 +2209,16 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     // The main thread may have resumed during the debugger query or thread registration.
     if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
         || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
+    // Hold TG_REGISTRY across sampling so the watched slot cannot retire or be recycled
+    // without touching the watched thread's TT_REG_GEN fast-path writer word.
+    if !trace_lock_bounded(g + TG_REGISTRY) { return false }
     let wt_reg = trace_load(wt + TT_REG_GEN) >> 1
-    if wt_reg == 0 { return false }
-    // Pin the registration so the retired slot cannot serve the stack samples below; a racing
-    // re-registration loses the CAS and skips this poll instead of sampling a foreign ring.
-    let reg_word = wt_reg << 1
-    if !trace_claim(wt + TT_REG_GEN, reg_word, reg_word | 1) { return false }
-    let (claimed, prev) = trace_watchdog_sample(g, t, wt, wt_reg, hb, now, site)
-    // Release the pin before the flush so no early return below can leak it.
-    trace_store(wt + TT_REG_GEN, reg_word)
+    let (claimed, prev) = if wt_reg != 0 {
+        trace_watchdog_sample(g, t, wt, wt_reg, hb, now, site)
+    } else {
+        (false, 0u64)
+    }
+    trace_store(g + TG_REGISTRY, 0)
     if !claimed { return false }
     let saved = trace_flush_locked(g, TRACE_HEADER_FLAG_HITCH)
     trace_finish_dump(g, now, prev, saved)
