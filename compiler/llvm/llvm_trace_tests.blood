@@ -23,6 +23,34 @@ test "trace emitter identity is opt-in and idempotent" {
     assert hash_hex(unit_input_key(u, base), 64) != key
 }
 
+test "trace drops effect promises on hooked definitions, cross-unit declarations and callers" {
+    let w = three_fn_wire(7, false)
+    let leaf = fixture_unit_input(w, 2, StepCount.Off, false)?
+    leaf.function.blocks[0].loop_origin = .Some(0u32)
+    leaf.function.inline_never = true
+    let sym = unit_sym_text(leaf.self_sym.fn_sym)
+    let plain = csa_def_line(emit_fn_unit(leaf)?, "define ", "$sym(")
+    assert plain.contains("memory(none)")
+    leaf.trace_instrument = true
+    let hooked = csa_def_line(emit_fn_unit(leaf)?, "define ", "$sym(")
+    assert hooked.contains("instrument-function-entry-inlined")
+
+    let caller = fixture_unit_input(w, 1, StepCount.Off, false)?
+    let caller_sym = unit_sym_text(caller.self_sym.fn_sym)
+    let decl = csa_def_line(emit_fn_unit(caller)?, "declare ", "$sym(")
+    assert decl.contains("memory(none)") && decl.contains("willreturn")
+    caller.trace_instrument = true
+    let ir = emit_fn_unit(caller)?
+    let traced_decl = csa_def_line(ir, "declare ", "$sym(")
+    let caller_def = csa_def_line(ir, "define ", "$caller_sym(")
+    assert traced_decl.len() > 0 && caller_def.len() > 0
+    for line in [hooked, traced_decl, caller_def] {
+        for attr in ["memory(", "nofree", "nosync", "willreturn", "mustprogress"] {
+            assert !line.contains(attr)
+        }
+    }
+}
+
 test "trace skips small leaves, runtime symbols, cold, signal-safe, fork and imported definitions" {
     let w = three_fn_wire(7, false)
     let small = fixture_unit_input(w, 2, StepCount.Off, false)?
@@ -137,7 +165,7 @@ test "Windows and WebAssembly omit trace attributes, descriptors and runtime hoo
     }
 }
 
-test "trace runtime retains guarded hooks and registers the native catalog once" {
+test "trace runtime retains guarded hooks and registers the native catalog per trace state" {
     for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
         let rt = RtInput { target: target.clone(), arena_capacity_bytes: 0, unchecked_bounds: false }
         assert !unit_rt_ir(rt)?.contains("__cyg_profile_func_")
@@ -156,19 +184,24 @@ test "trace runtime retains guarded hooks and registers the native catalog once"
         assert leave.contains("and i64 %state, 7")
         assert leave.contains("%idle = icmp eq i64 %tag, 0")
         assert leave.contains("icmp eq i64 %tag, 0\n  br i1 %idle, label %check_cat, label %done")
-        assert leave.contains("load atomic i8, ptr @__blood_trace_cat_done acquire, align 1")
-        assert leave.contains("icmp eq i8 %seen, 2")
-        assert !enter.contains("icmp uge i64 %state, 4096")
+        assert ir.contains("@__blood_trace_cat_state = internal global i64 0, align 8")
+        assert leave.contains("load atomic i64, ptr @__blood_trace_cat_state acquire, align 8")
+        assert leave.contains("%ready = icmp eq i64 %seen, %state\n  br i1 %ready, label %trace, label %done")
         assert enter.contains("icmp eq i64 %state, 1\n  br i1 %off, label %done, label %check_tag")
         assert enter.contains("and i64 %state, 7\n  %busy = icmp eq i64 %tag, 2")
-        assert enter.contains("load atomic i8, ptr @__blood_trace_cat_done acquire, align 1")
-        assert enter.contains("icmp eq i8 %seen, 2\n  br i1 %ready, label %enter")
-        assert enter.contains("cmpxchg ptr @__blood_trace_cat_done, i8 0, i8 1 acq_rel acquire")
+        assert enter.contains("load atomic i64, ptr @__blood_trace_cat_state acquire, align 8")
+        assert enter.contains("%is_ptr = icmp uge i64 %state, 4096\n  %same = icmp eq i64 %seen, %state")
+        assert enter.contains("%ready = and i1 %is_ptr, %same\n  br i1 %ready, label %enter, label %check_claim")
+        assert enter.contains("icmp eq i64 %seen, 1\n  br i1 %claimed, label %done, label %claim")
+        assert enter.contains("cmpxchg ptr @__blood_trace_cat_state, i64 %seen, i64 1 acq_rel acquire, align 8")
         assert ir.contains("declare hidden i32 @blood_rt_trace_register_catalog(i64, i64)")
         assert enter.contains("call i32 @blood_rt_trace_register_catalog(i64 %start, i64 %end)")
-        assert enter.contains("icmp eq i32 %status, 1\n  br i1 %registered, label %publish, label %retry")
-        assert enter.contains("retry:\n  store atomic i8 0, ptr @__blood_trace_cat_done release, align 1")
-        assert enter.contains("publish:\n  store atomic i8 2, ptr @__blood_trace_cat_done release, align 1")
+        assert enter.contains("%after = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) acquire, align 8")
+        assert enter.contains("%ok_status = icmp eq i32 %status, 1\n  %ok_ptr = icmp uge i64 %after, 4096")
+        assert enter.contains("%after_tag = and i64 %after, 7\n  %ok_tag = icmp eq i64 %after_tag, 0")
+        assert enter.contains("%valid = and i1 %ok_ptr, %ok_tag\n  %ok = and i1 %ok_status, %valid\n  br i1 %ok, label %publish, label %retry")
+        assert enter.contains("retry:\n  store atomic i64 0, ptr @__blood_trace_cat_state release, align 8\n  ret void")
+        assert enter.contains("publish:\n  store atomic i64 %after, ptr @__blood_trace_cat_state release, align 8")
         if target == "aarch64-apple-darwin" {
             assert ir.contains("@\"\\01section$$start$$__DATA$$__blood_trace\" = external global i8")
             assert ir.contains("@\"\\01section$$end$$__DATA$$__blood_trace\" = external global i8")
@@ -193,4 +226,10 @@ test "trace tether is inserted after leading phi and alloca lines and at byte 0 
     assert insert_trace_tether("  %a = alloca i32\n", "@.trace_d_demo") == "  %a = alloca i32\n$tether"
     assert insert_trace_tether("", "@.trace_d_demo") == ""
     assert insert_trace_tether("}\n", "@.trace_d_demo") == "}\n"
+}
+
+test "trace instrumentation and runtime hook symbols are reserved from user exports" {
+    assert blood.is_internal_export_hook("__cyg_profile_func_enter")
+    assert blood.is_internal_export_hook("__cyg_profile_func_exit")
+    assert blood.is_internal_export_hook("blood_trace_generation")
 }
