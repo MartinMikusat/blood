@@ -11,6 +11,7 @@ The optional async-batched OTLP/HTTP exporter (Protobuf for logs and metrics; Pr
 - `File` / `File.Config` / `File.Control` — append-mode JSONL file sink with rotation, `create_parent_dir`, `File.dropped()`, and `File.clear()`
 - `Filter`, `Filter.Spec`, `Filter.Rule`, `Filter.By` — minimum-level and prefix filtering layers plus `Filter.Spec.with_rule` / `Filter.Spec.from_env`
 - `With` — prepends static contextual fields to inner events and spans
+- `TraceBridge` — mirrors `std.Log` spans and events at or above `min_event_level` into zero-`needs` `std.perf.trace`, caching the eviction counter site per capture generation and skipping trace recording while capture is off
 - `Record.Kind`, `OwnedRecord`, `OwnedField`, `OwnedValue` — owned record model
 - `SpanTracker`, `SpanTracker.Meta`, `SpanTracker.Active`, `SpanTracker.Preflight`, `SpanTracker.IdGenerator` - active-span tracking (1024-span cap) and process-unique ID generation for `std.Log` sinks
 

@@ -2,6 +2,8 @@
 #import "BloodApp.h"
 #import "../mac/ui_abi.h"
 #import <QuartzCore/CAMetalLayer.h>
+#import <mach/mach_time.h>
+#import <math.h>
 
 // HostEvent on the wire: points in sixteenths, time in monotonic ns.
 enum { Tick = 1, Resize, Move, Down, Up, Scroll, Key };
@@ -115,7 +117,6 @@ uint64_t blood_ui_present_frame(uint64_t h, const QuadInst *q, uint64_t nq, cons
     uint64_t us = ui_metal_render_frame(s.renderer, q, (uint32_t)nq, tri, (uint32_t)nt, icons, (uint32_t)ni,
         runs, (uint32_t)nr, bytes, nb, lines, (uint32_t)nl, images, (uint32_t)nm, clips, (uint32_t)nc,
         0, (sync_tx ? UI_METAL_FRAME_SYNC : 0u) | (offscreen ? UI_METAL_FRAME_OFFSCREEN : 0u));
-    if (sync_tx) ui_metal_trace_sync_tx(s.renderer, 8u, false, 0uLL);
     s.retry = ui_metal_dropped_frames(s.renderer) != dropped;
     return us;
 }
@@ -199,6 +200,78 @@ uint64_t blood_ui_set_ime_cursor(uint64_t h, const UiImeCursor *cursor, uint64_t
 
 static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
 
+// mach_absolute_time ns, the same monotonic domain shell_mac.m converts
+// CADisplayLink targetTimestamp into (CACurrentMediaTime seconds).
+static uint64_t ios_mono_ns(void) {
+    static uint64_t numer = 1u;
+    static uint64_t denom = 1u;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        mach_timebase_info_data_t tb = { 0, 0 };
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0u && tb.denom != 0u) {
+            numer = (uint64_t)tb.numer;
+            denom = (uint64_t)tb.denom;
+        }
+    });
+    return (uint64_t)(((__uint128_t)mach_absolute_time() * numer) / denom);
+}
+
+// Clean targetTimestamp -> host uptime ns, matching shell_display_link_ns in
+// shell_mac.m: 0 when non-finite, non-positive, behind now, or >100ms ahead
+// (stale/post-sleep/mock timestamps), so the renderer keeps its last deadline.
+static uint64_t ios_display_link_target_ns(double target_s, uint64_t now_ns) {
+    if (!isfinite(target_s) || target_s <= 0.0) return 0uLL;
+    double target_ns_d = target_s * 1e9;
+    if (!isfinite(target_ns_d) || target_ns_d <= 0.0 || target_ns_d >= 0x1p63) return 0uLL;
+    uint64_t target_ns = (uint64_t)llround(target_ns_d);
+    if (target_ns < now_ns || target_ns - now_ns > 100000000uLL) return 0uLL;
+    return target_ns;
+}
+
+// Link cadence for ProMotion parity: measured step first, then duration, then
+// screen maximumFramesPerSecond. `duration` and `maximumFramesPerSecond` report
+// the display's maximum rate (120 Hz) even when a ProMotion link actually ticks
+// at 60 Hz (Low Power Mode, or no CADisableMinimumFrameDurationOnPhone), so the
+// observed targetTimestamp step is the only honest per-tick cadence.
+static uint64_t ios_link_refresh_period_ns(CADisplayLink *link, UIScreen *screen) {
+    if (link) {
+        double step = link.targetTimestamp - link.timestamp;
+        if (isfinite(step) && step > 0.001 && step < 0.1)
+            return ui_clamp_refresh_period_ns((uint64_t)llround(step * 1e9));
+        double duration = link.duration;
+        if (isfinite(duration) && duration > 0.0) {
+            double period_d = duration * 1e9;
+            if (isfinite(period_d) && period_d > 0.0 && period_d < 0x1p63)
+                return ui_clamp_refresh_period_ns((uint64_t)llround(period_d));
+        }
+    }
+    double fps = screen ? (double)screen.maximumFramesPerSecond : 0.0;
+    if (isfinite(fps) && fps > 0.0 && fps < 1e9) {
+        double period_d = 1e9 / fps;
+        if (isfinite(period_d) && period_d > 0.0 && period_d < 0x1p63)
+            return ui_clamp_refresh_period_ns((uint64_t)llround(period_d));
+    }
+    return 0uLL;
+}
+
+// Forward this link's timing to the renderer: a paused link contributes no
+// target (0 = unknown) but still publishes its cadence. No-op without a renderer.
+static void ios_sync_display_timing(UiMetal *renderer, CADisplayLink *link, UIScreen *screen) {
+    if (!renderer) return;
+    uint64_t target_ns = (link && !link.paused) ? ios_display_link_target_ns(link.targetTimestamp, ios_mono_ns()) : 0uLL;
+    ui_metal_set_display_timing(renderer, target_ns, 0);
+    uint64_t period_ns = ios_link_refresh_period_ns(link, screen);
+    if (period_ns != 0uLL) {
+        ui_metal_set_refresh_period_ns(renderer, period_ns);
+        ui_trace_set_refresh_period_ns(period_ns);
+    }
+}
+
+// Drop the last pre-pause target so the first frame after idle is not read as late.
+static void ios_clear_display_timing(UiMetal *renderer) {
+    if (renderer) ui_metal_set_display_timing(renderer, 0uLL, 0);
+}
+
 @implementation BloodSurface
 + (Class)layerClass { return CAMetalLayer.class; }
 - (BOOL)canBecomeFirstResponder { return YES; }
@@ -225,6 +298,7 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     [super didMoveToWindow];
     [_link invalidate];
     _link = nil;
+    ios_clear_display_timing(_renderer);
     if (!self.window) { [self suspend:nil]; return; }
     _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
     _link.paused = YES;
@@ -244,6 +318,7 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     _dragging = NO;
     _suspended = YES;
     _link.paused = YES;
+    ios_clear_display_timing(_renderer);
 }
 
 - (void)resume:(NSNotification *)notification {
@@ -275,11 +350,13 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
     }
     _size = size;
     _scale = scale;
+    ios_sync_display_timing(_renderer, _link, self.window.screen);
     [self send:Resize mods:0 a:fixed(size.width) b:fixed(size.height) text:nil];
 }
 
 - (void)tick:(CADisplayLink *)link {
-    (void)link;
+    ios_sync_display_timing(_renderer, link, self.window.screen);
+
     [self send:_retry ? Resize : Tick mods:0 a:fixed(_size.width) b:fixed(_size.height) text:nil];
 }
 
@@ -357,8 +434,9 @@ static int32_t fixed(CGFloat x) { return (int32_t)lrint(x * 16); }
                                         UIAccessibilityIsReduceMotionEnabled(), text.bytes, text.length);
     if ([active objectForKey:key] == self) [active removeObjectForKey:key];
     _inFlight = NO;
-    if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; return NO; }
+    if (blood_last_trap_code()) { NSLog(@"Blood frame failed: %s", blood_last_trap_msg()); _link.paused = YES; ios_clear_display_timing(_renderer); return NO; }
     _link.paused = !_retry && !(requests & WantsFrame);
+    if (_link.paused) ios_clear_display_timing(_renderer);
     if (kind == Down && _finger) _controlDrag = (requests & Dragging) != 0;
     else if (!_finger) _controlDrag = NO;
     if (requests & Snapshot) {

@@ -26,6 +26,7 @@
 #include <float.h>
 #include <math.h>
 #include <objc/runtime.h>
+#import <os/signpost.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -35,6 +36,259 @@
 #include <dispatch/dispatch.h>
 #include "ui_abi.h"
 #include "../ui_clips.h"
+
+// Weak hidden default no-ops so standalone ObjC tests and binaries that do not link
+// `std/rt/trace_ring.blood` link cleanly; strong `@c_fn("blood_trace_*")` definitions
+// from `std/rt/trace_ring.blood` override these automatically at link time.
+__attribute__((weak, visibility("hidden")))
+uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) {
+    (void)name_ptr; (void)name_len; (void)cat_ptr; (void)cat_len; return 0u;
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_next_flow_id(void) { return 0uLL; }
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+    (void)site_id; (void)flow_id; (void)arg0; (void)arg1; (void)flags; return 0uLL;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)site_id; (void)start_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)site_id; (void)kind; (void)ts_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_generation(void) { return 0uLL; }
+// Display refresh cadence for frame deadlines. The weak pair shares one store so the
+// budget works even when std/rt/trace_ring.blood is not linked; its strong pair wins otherwise.
+static _Atomic uint64_t g_ui_refresh_period_ns = 16666667uLL;
+__attribute__((weak, visibility("hidden")))
+void blood_trace_set_refresh_period_ns(uint64_t ns) {
+    if (ns != 0uLL) atomic_store_explicit(&g_ui_refresh_period_ns, ns, memory_order_relaxed);
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_refresh_period_ns(void) {
+    uint64_t ns = atomic_load_explicit(&g_ui_refresh_period_ns, memory_order_relaxed);
+    return ns != 0uLL ? ns : 16666667uLL;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+// Generation-checked forms for GPU, present, and CPU submission callbacks: the runtime drops the
+// record unless `expected_gen` is still the active, non-zero capture generation.
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event_at_gen(uint64_t expected_gen, uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)kind; (void)ts_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_interval_gen(uint64_t expected_gen, uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+uint32_t blood_trace_intern_gen(uint64_t expected_gen, uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) {
+    (void)expected_gen; (void)name_ptr; (void)name_len; (void)cat_ptr; (void)cat_len; return 0u;
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_next_flow_id_gen(uint64_t expected_gen) { (void)expected_gen; return 0uLL; }
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_begin_gen(uint64_t expected_gen, uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+    (void)expected_gen; (void)site_id; (void)flow_id; (void)arg0; (void)arg1; (void)flags; return 0uLL;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_end_gen(uint64_t expected_gen, uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)start_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event_gen(uint64_t expected_gen, uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+// Site IDs are valid for one capture generation, keyed by the full 64-bit generation (never
+// folded: two generations in one process, e.g. PID 100 captures 100 and 101, must not collide).
+// The writer publishes gen=0, then id, then gen under the per-slot spinlock; readers bracket the
+// id load with two acquire gen loads, so a racing rewrite is detected and never torn. A zero
+// `trace_gen` means tracing is off and does no string or intern work.
+typedef struct {
+    _Atomic uint64_t gen;
+    _Atomic uint32_t id;
+    _Atomic uint32_t lock;
+} UiTraceSiteSlot;
+// The ID when `slot` holds `trace_gen`, else 0. The acquire load of `id` keeps the re-check after
+// it, and pairs with the writer's release store: seeing a newer ID implies seeing `gen` change.
+static inline uint32_t ui_trace_site_load(UiTraceSiteSlot *slot, uint64_t trace_gen) {
+    if (atomic_load_explicit(&slot->gen, memory_order_acquire) != trace_gen) return 0u;
+    uint32_t id = atomic_load_explicit(&slot->id, memory_order_acquire);
+    return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen ? id : 0u;
+}
+// The lock is taken before interning and held across the re-check and the publish, so a racing
+// writer cannot interleave a second intern/write between this thread's check and its store (ABA):
+// whoever loses the lock re-reads the winner's ID under the lock instead of overwriting it.
+static inline bool ui_trace_site_is_cached_miss(UiTraceSiteSlot *slot, uint64_t trace_gen) {
+    if (atomic_load_explicit(&slot->gen, memory_order_acquire) != trace_gen) return false;
+    if (atomic_load_explicit(&slot->id, memory_order_acquire) != 0u) return false;
+    return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen;
+}
+static inline uint32_t ui_trace_site_cached(UiTraceSiteSlot *slot, uint64_t trace_gen, const char *name, const char *cat) {
+    if (trace_gen == 0uLL) return 0u;
+    uint32_t id = ui_trace_site_load(slot, trace_gen);
+    if (id != 0u) return id;
+    if (ui_trace_site_is_cached_miss(slot, trace_gen)) return 0u;
+    while (atomic_exchange_explicit(&slot->lock, 1u, memory_order_acquire) != 0u) {
+        while (atomic_load_explicit(&slot->lock, memory_order_relaxed) != 0u) {}
+    }
+    id = ui_trace_site_load(slot, trace_gen);
+    if (id != 0u || ui_trace_site_is_cached_miss(slot, trace_gen)) {
+        atomic_store_explicit(&slot->lock, 0u, memory_order_release);
+        return id;
+    }
+    if (name) {
+        id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
+                                    (uint64_t)(uintptr_t)(cat ? cat : ""), cat ? (uint64_t)strlen(cat) : 0uLL);
+        // Publish even a zero ID: (gen, 0) is a cached miss, so a full table or weak stub
+        // is not re-interned (and does not inflate dropped_sites) every frame.
+        atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
+        atomic_store_explicit(&slot->id, id, memory_order_release);
+        atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
+    }
+    atomic_store_explicit(&slot->lock, 0u, memory_order_release);
+    return id;
+}
+
+// The environment is fixed at first render. DYNAMIC_TRACING stays inactive until Instruments attaches.
+static os_log_t ui_signpost_log_if_enabled(void) {
+    static dispatch_once_t once;
+    static os_log_t log;
+    dispatch_once(&once, ^{
+        const char *v = getenv("BLOOD_TRACE_SIGNPOST");
+        if (v != NULL && strcmp(v, "1") == 0) {
+            log = os_log_create("org.blood.ui", OS_LOG_CATEGORY_DYNAMIC_TRACING);
+        }
+    });
+    return log;
+}
+
+static inline os_log_t ui_signpost_active_log(void) {
+    os_log_t log = ui_signpost_log_if_enabled();
+    return log != NULL && os_signpost_enabled(log) ? log : NULL;
+}
+
+// Points of Interest lane: hitches and dropped frames only, so they stand out in Instruments.
+static os_log_t ui_signpost_poi_log_if_enabled(void) {
+    static dispatch_once_t once;
+    static os_log_t log;
+    dispatch_once(&once, ^{
+        const char *v = getenv("BLOOD_TRACE_SIGNPOST");
+        if (v != NULL && strcmp(v, "1") == 0) {
+            log = os_log_create("org.blood.ui", OS_LOG_CATEGORY_POINTS_OF_INTEREST);
+        }
+    });
+    return log;
+}
+
+static inline os_log_t ui_signpost_poi_active_log(void) {
+    os_log_t log = ui_signpost_poi_log_if_enabled();
+    return log != NULL && os_signpost_enabled(log) ? log : NULL;
+}
+
+static inline uint64_t ui_trace_refresh_budget_ns(void) {
+    uint64_t budget_ns = blood_trace_refresh_period_ns();
+    if (budget_ns == 0uLL) budget_ns = 16666667uLL;
+    if (budget_ns < 1000000uLL) budget_ns = 1000000uLL;
+    if (budget_ns > 100000000uLL) budget_ns = 100000000uLL;
+    return budget_ns;
+}
+
+// Per-window budget: period_ns == 0 (no shell timing pushed yet) falls back to the
+// process-wide cadence; a 120 Hz window and a 60 Hz external window never clobber
+// each other's deadline through the shared global.
+static inline uint64_t ui_trace_budget_ns_for_period(uint64_t period_ns) {
+    if (period_ns == 0uLL) return ui_trace_refresh_budget_ns();
+    if (period_ns < 1000000uLL) period_ns = 1000000uLL;
+    if (period_ns > 100000000uLL) period_ns = 100000000uLL;
+    return period_ns;
+}
+// Frame budget stashed by ui_metal_render_frame (the only ui_trace_frame_end/drop
+// caller, on this thread) so every drop/end site uses this window's period.
+static _Thread_local uint64_t ui_trace_frame_budget_tls = 0uLL;
+
+// mach_absolute_time nanoseconds for hitch duration; the trace start stamp uses the same domain.
+static inline uint64_t ui_trace_now_ns(void) {
+    static dispatch_once_t once;
+    static uint64_t numer = 1u;
+    static uint64_t denom = 1u;
+    dispatch_once(&once, ^{
+        mach_timebase_info_data_t tb;
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0u && tb.denom != 0u) {
+            numer = tb.numer;
+            denom = tb.denom;
+        }
+    });
+    return (uint64_t)(((__uint128_t)mach_absolute_time() * numer) / denom);
+}
+
+static inline int ui_signpost_id_reserved(os_signpost_id_t sid) {
+    return sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID || sid == OS_SIGNPOST_ID_EXCLUSIVE;
+}
+
+static inline os_signpost_id_t ui_signpost_id(os_log_t log, uint64_t flow_id) {
+    os_signpost_id_t sid = (os_signpost_id_t)flow_id;
+    if (ui_signpost_id_reserved(sid)) {
+        sid = os_signpost_id_generate(log);
+    }
+    if (ui_signpost_id_reserved(sid)) {
+        // Fallback in high-bit namespace outside all reserved constants and low monotonic flow_ids.
+        static _Atomic uint64_t g_signpost_seq = 0uLL;
+        uint64_t seq = atomic_fetch_add_explicit(&g_signpost_seq, 1uLL, memory_order_relaxed);
+        sid = (os_signpost_id_t)(0x8000000000000000uLL | (seq & 0x0000FFFFFFFFFFFFuLL));
+    }
+    return sid;
+}
+
+static inline void ui_trace_frame_end(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
+                                      uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    uint64_t budget_ns = ui_trace_frame_budget_tls != 0uLL ? ui_trace_frame_budget_tls : ui_trace_refresh_budget_ns();
+    if (sp) os_signpost_interval_end(sp, spid, "ui.metal.frame", "frame=%llu sub=%llu",
+                                     (unsigned long long)frame, (unsigned long long)sub);
+    os_log_t poi = ui_signpost_poi_active_log();
+    if (poi != NULL && start != 0uLL) {
+        uint64_t now_ns = ui_trace_now_ns();
+        if (now_ns > start && now_ns - start > budget_ns) {
+            os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi, flow) : spid;
+            os_signpost_event_emit(poi, poi_id, "ui.metal.hitch", "dur_ns=%llu budget_ns=%llu frame=%llu",
+                                   (unsigned long long)(now_ns - start), (unsigned long long)budget_ns,
+                                   (unsigned long long)frame);
+        }
+    }
+    if (expected_gen != 0uLL && site != 0u) {
+        blood_trace_end_gen(expected_gen, site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, budget_ns);
+    }
+}
+
+// Close a frame the CPU dropped before present (permit or drawable timeout, allocation or
+// encode failure), then close the deadline span exactly as the committed path does. Only for
+// pre-commit exits: BLOOD_TRACE_REC_FLOW_START is emitted at frame start, so the DROPPED
+// FLOW_END here closes that flow cleanly instead of leaving it open in the profiler.
+// A committed frame's FLOW_END belongs solely to its presented/completed handler.
+static inline void ui_trace_frame_drop(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
+                                      uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    if (expected_gen != 0uLL && site != 0u && flow != 0uLL) {
+        blood_trace_event_gen(expected_gen, site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, flow, sub, frame, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
+    }
+    ui_trace_frame_end(expected_gen, site, start, flow, frame, sub, sp, spid);
+}
+
+static inline void ui_trace_encode_end(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
+                                       uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    if (sp) os_signpost_interval_end(sp, spid, "ui.metal.encode_commit");
+    if (expected_gen != 0uLL && site != 0u) {
+        blood_trace_end_gen(expected_gen, site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+    }
+}
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
 #include "shaders_msl.h"
@@ -204,10 +458,32 @@ enum {
 @interface UiMetalAsyncState : NSObject {
 @public
     _Atomic uint32_t fail_bits;
+    // Per-ring-slot exactly-once claim for the offscreen FLOW_END: reset to 0 by the
+    // committing frame (which holds that slot's inflight permit, returned only by the
+    // previous handler after it claimed), then claimed with atomic_exchange by whichever of
+    // addCompletedHandler: or the waiting caller's timeout branch fires first. Lives here,
+    // not on UiMetal/a slot, because the block retains this object but never m: a destroy
+    // that times out draining permits may free m while a late handler still runs.
+    _Atomic uint32_t offscreen_flow_closed[RING_COUNT];
+    // Packed (display_target_ns, occluded) mirror so late presented/fallback handlers can
+    // re-read current occlusion after UiMetal itself may have been freed.
+    _Atomic uint64_t display_packed;
 }
 @end
 
 @implementation UiMetalAsyncState
+@end
+
+// Per-submission exactly-once FLOW_END claim shared by the completed handler, the presented
+// handler, and the unpresented fallback. Retained by each block; state 0=open, 1=claimed.
+@interface UiFlowClaim : NSObject {
+@public
+    _Atomic uint32_t state;
+    _Atomic uint32_t cb_failed;
+}
+@end
+
+@implementation UiFlowClaim
 @end
 
 typedef struct {
@@ -348,65 +624,6 @@ typedef struct {
     UiLayerBands base_bands, ov_bands;
 } InstanceSlot;
 
-#define UI_METAL_TRACE_CAP              256u
-#define UI_METAL_TRACE_DEFAULT_INTERVAL 120u
-
-enum {
-    TRACE_PH_PRESENT = 0,
-    TRACE_PH_PERMIT,
-    TRACE_PH_UPLOAD,
-    TRACE_PH_ICON,
-    TRACE_PH_GLYPH,
-    TRACE_PH_DRAWABLE,
-    TRACE_PH_OV_DRAWABLE,
-    TRACE_PH_ENCODE,
-    TRACE_PH_SCHED,
-    TRACE_PH_OFFSCREEN,
-    TRACE_PH_COUNT,
-};
-
-enum {
-    TRACE_W_HIT = 0,
-    TRACE_W_MISS,
-    TRACE_W_BYPASS_97_192,
-    TRACE_W_BYPASS_193_PLUS,
-    TRACE_W_BYPASS_FAMILY,
-    TRACE_W_COUNT,
-};
-
-typedef struct {
-    uint32_t base_cand, ov_cand, base_runs, ov_runs;
-    uint32_t line_builds, frame_builds;
-} UiMetalTraceFrameCur;
-
-typedef struct {
-    uint32_t ph[TRACE_PH_COUNT];
-    uint32_t emitted_glyphs;
-} UiMetalTraceFrame;
-
-typedef struct {
-    uint32_t n;
-    uint32_t drops;
-    uint32_t ph[TRACE_PH_COUNT][UI_METAL_TRACE_CAP];
-    uint64_t base_cand, ov_cand, base_runs, ov_runs;
-    uint64_t emitted_glyphs, line_builds, frame_builds;
-    uint64_t sync_tx, sync_flush;
-    uint32_t sync_flush_n;
-    uint32_t sync_us[UI_METAL_TRACE_CAP];
-    uint64_t sync_reasons[5]; // resize, next, pre_show, caller, overlay
-} UiMetalTraceBucket;
-
-typedef struct {
-    bool                 enabled;
-    uint32_t             interval;
-    uint64_t             win_id;
-    uint64_t             seq;
-    UiMetalTraceFrameCur cur;
-    UiMetalTraceBucket   bucket[2]; // 0 = live (offscreen=0), 1 = offscreen (offscreen=1)
-    atomic_uint_fast64_t width[TRACE_W_COUNT];
-} UiMetalTrace;
-
-static atomic_uint_fast64_t g_trace_win_seq = 0;
 
 // Shelf packer that also reclaims the empty top-right rectangle opened above completed rows on
 // each power-of-two atlas doubling (at most 3: 256 -> 512 -> 1024 -> 2048).
@@ -545,6 +762,13 @@ struct UiMetal {
     // allocation. Storage failures discard the frame, never an overlay suffix.
     uint64_t                   dropped_frames;
     uint64_t                   dropped_quads;
+    // Shell-pushed display timing (main thread writes, render/GPU callbacks read): latest
+    // CADisplayLink target timestamp in mach ns (0 = unknown) packed with the occlusion bit.
+    _Atomic uint64_t           display_packed;
+    // This window's own refresh period (0 = unknown, fall back to the global cadence),
+    // pushed by the shell alongside ui_trace_set_refresh_period_ns so mixed-refresh
+    // multi-window setups keep per-window frame deadlines.
+    _Atomic uint64_t           refresh_period_ns;
     // Glyphs reset only on face/scale changes; icons also reset on atlas exhaustion.
     // Atomic so concurrent replace_face / eviction cannot race or lose a reset.
     _Atomic uint32_t           atlas_reset_bits;
@@ -681,7 +905,6 @@ struct UiMetal {
     uint32_t                   txb_color_raster_h;
     uint8_t                    icon_raster_buf[128 * 128 * 4];
     mach_timebase_info_data_t  tb;
-    UiMetalTrace               trace;
 };
 
 static inline uint64_t now_ns(const UiMetal *m) {
@@ -693,181 +916,8 @@ static inline uint64_t now_ns(const UiMetal *m) {
     return (uint64_t)(((__uint128_t)t * (__uint128_t)numer) / (__uint128_t)denom);
 }
 
-static inline uint64_t trace_ns_diff(uint64_t t1, uint64_t t0) { return t1 >= t0 ? (t1 - t0) : 0uLL; }
-static inline uint32_t trace_ns_to_us(uint64_t ns) {
-    uint64_t us = ns / 1000uLL;
-    return us > UINT32_MAX ? UINT32_MAX : (uint32_t)us;
-}
-static inline void trace_width_inc(UiMetal *m, uint32_t slot) {
-    atomic_fetch_add_explicit(&m->trace.width[slot], 1uLL, memory_order_relaxed);
-}
 
-// Opt-in via BLOOD_UI_METAL_TRACE=1 (interval 120) or <N> (clamped to UI_METAL_TRACE_CAP).
-static void trace_init(UiMetalTrace *t) {
-    const char *v = getenv("BLOOD_UI_METAL_TRACE");
-    if (!v || v[0] < '0' || v[0] > '9') return;
-    char *end = NULL;
-    unsigned long n = strtoul(v, &end, 10);
-    if (end == v || (end && *end != '\0') || n == 0uL) return;
-    t->enabled = true;
-    t->interval = n == 1uL ? UI_METAL_TRACE_DEFAULT_INTERVAL
-        : (n > UI_METAL_TRACE_CAP ? UI_METAL_TRACE_CAP : (uint32_t)n);
-    t->win_id = (uint64_t)atomic_fetch_add_explicit(&g_trace_win_seq, 1uLL, memory_order_relaxed) + 1uLL;
-    for (uint32_t i = 0u; i < TRACE_W_COUNT; i++) atomic_init(&t->width[i], 0uLL);
-}
 
-static void trace_percentiles(const uint32_t *vals, uint32_t n, uint32_t out[4]) {
-    if (n == 0u) { out[0] = out[1] = out[2] = out[3] = 0u; return; }
-    uint32_t tmp[UI_METAL_TRACE_CAP];
-    if (n > UI_METAL_TRACE_CAP) n = UI_METAL_TRACE_CAP;
-    memcpy(tmp, vals, (size_t)n * sizeof(uint32_t));
-    for (uint32_t i = 1u; i < n; i++) {
-        uint32_t v = tmp[i], j = i;
-        while (j > 0u && tmp[j - 1u] > v) { tmp[j] = tmp[j - 1u]; j--; }
-        tmp[j] = v;
-    }
-    out[0] = tmp[(uint32_t)(((uint64_t)n * 50uLL + 99uLL) / 100uLL - 1uLL)];
-    out[1] = tmp[(uint32_t)(((uint64_t)n * 95uLL + 99uLL) / 100uLL - 1uLL)];
-    out[2] = tmp[(uint32_t)(((uint64_t)n * 99uLL + 99uLL) / 100uLL - 1uLL)];
-    out[3] = tmp[n - 1u];
-}
-
-static void trace_flush_bucket(UiMetal *m, uint32_t bi, bool drain_width) {
-    UiMetalTrace *t = &m->trace;
-    UiMetalTraceBucket *b = &t->bucket[bi];
-    // Width-cache lookups happen renderer-wide during layout (outside live/offscreen frames),
-    // so only the renderer's primary bucket (or explicit destroy drain) claims and prints them.
-    const uint32_t primary_bi = m->headless ? 1u : 0u;
-    const bool emit_width = drain_width || (bi == primary_bi && (b->n > 0u || b->sync_tx > 0u));
-    uint64_t w[TRACE_W_COUNT] = { 0 };
-    bool any_w = false;
-    if (emit_width) {
-        for (uint32_t i = 0u; i < TRACE_W_COUNT; i++) {
-            w[i] = (uint64_t)atomic_exchange_explicit(&t->width[i], 0uLL, memory_order_relaxed);
-            if (w[i] != 0u) any_w = true;
-        }
-    }
-    if (b->n == 0u && b->sync_tx == 0u && !any_w) return;
-    uint32_t p[TRACE_PH_COUNT][4], sp[4];
-    for (uint32_t k = 0u; k < TRACE_PH_COUNT; k++) trace_percentiles(b->ph[k], b->n, p[k]);
-    trace_percentiles(b->sync_us, b->sync_flush_n, sp);
-    t->seq++;
-    char width_buf[256];
-    if (emit_width) {
-        snprintf(width_buf, sizeof(width_buf),
-            " width_hit=%llu width_miss=%llu width_bypass_len_97_192=%llu "
-            "width_bypass_len_193_plus=%llu width_bypass_family=%llu",
-            (unsigned long long)w[TRACE_W_HIT], (unsigned long long)w[TRACE_W_MISS],
-            (unsigned long long)w[TRACE_W_BYPASS_97_192], (unsigned long long)w[TRACE_W_BYPASS_193_PLUS],
-            (unsigned long long)w[TRACE_W_BYPASS_FAMILY]);
-    } else {
-        width_buf[0] = '\0';
-    }
-    char line[2048];
-    int len = snprintf(
-        line, sizeof(line),
-        "ui metal trace: win=%llu seq=%llu offscreen=%u n=%u drops=%u "
-        "present_us=%u/%u/%u/%u permit_us=%u/%u/%u/%u upload_us=%u/%u/%u/%u "
-        "icon_us=%u/%u/%u/%u glyph_us=%u/%u/%u/%u drawable_us=%u/%u/%u/%u "
-        "ov_drawable_us=%u/%u/%u/%u encode_commit_us=%u/%u/%u/%u sched_us=%u/%u/%u/%u "
-        "offscreen_us=%u/%u/%u/%u base_cand=%llu overlay_cand=%llu "
-        "base_runs=%llu overlay_runs=%llu emitted_glyphs=%llu "
-        "line_builds=%llu frame_builds=%llu "
-        "sync_tx=%llu sync_flush=%llu sync_reasons=%llu/%llu/%llu/%llu/%llu "
-        "sync_tx_us=%u/%u/%u/%u%s\n",
-        (unsigned long long)t->win_id, (unsigned long long)t->seq, bi, b->n, b->drops,
-        p[TRACE_PH_PRESENT][0], p[TRACE_PH_PRESENT][1], p[TRACE_PH_PRESENT][2], p[TRACE_PH_PRESENT][3],
-        p[TRACE_PH_PERMIT][0], p[TRACE_PH_PERMIT][1], p[TRACE_PH_PERMIT][2], p[TRACE_PH_PERMIT][3],
-        p[TRACE_PH_UPLOAD][0], p[TRACE_PH_UPLOAD][1], p[TRACE_PH_UPLOAD][2], p[TRACE_PH_UPLOAD][3],
-        p[TRACE_PH_ICON][0], p[TRACE_PH_ICON][1], p[TRACE_PH_ICON][2], p[TRACE_PH_ICON][3],
-        p[TRACE_PH_GLYPH][0], p[TRACE_PH_GLYPH][1], p[TRACE_PH_GLYPH][2], p[TRACE_PH_GLYPH][3],
-        p[TRACE_PH_DRAWABLE][0], p[TRACE_PH_DRAWABLE][1], p[TRACE_PH_DRAWABLE][2], p[TRACE_PH_DRAWABLE][3],
-        p[TRACE_PH_OV_DRAWABLE][0], p[TRACE_PH_OV_DRAWABLE][1], p[TRACE_PH_OV_DRAWABLE][2], p[TRACE_PH_OV_DRAWABLE][3],
-        p[TRACE_PH_ENCODE][0], p[TRACE_PH_ENCODE][1], p[TRACE_PH_ENCODE][2], p[TRACE_PH_ENCODE][3],
-        p[TRACE_PH_SCHED][0], p[TRACE_PH_SCHED][1], p[TRACE_PH_SCHED][2], p[TRACE_PH_SCHED][3],
-        p[TRACE_PH_OFFSCREEN][0], p[TRACE_PH_OFFSCREEN][1], p[TRACE_PH_OFFSCREEN][2], p[TRACE_PH_OFFSCREEN][3],
-        (unsigned long long)b->base_cand, (unsigned long long)b->ov_cand,
-        (unsigned long long)b->base_runs, (unsigned long long)b->ov_runs,
-        (unsigned long long)b->emitted_glyphs,
-        (unsigned long long)b->line_builds, (unsigned long long)b->frame_builds,
-        (unsigned long long)b->sync_tx, (unsigned long long)b->sync_flush,
-        (unsigned long long)b->sync_reasons[0], (unsigned long long)b->sync_reasons[1],
-        (unsigned long long)b->sync_reasons[2], (unsigned long long)b->sync_reasons[3],
-        (unsigned long long)b->sync_reasons[4],
-        sp[0], sp[1], sp[2], sp[3],
-        width_buf
-    );
-    if (len > 0) {
-        size_t nwrite = (size_t)len < sizeof(line) ? (size_t)len : sizeof(line) - 1u;
-        (void)fwrite(line, 1u, nwrite, stderr);
-        (void)fflush(stderr);
-    }
-    b->n = 0u;
-    b->drops = 0u;
-    b->base_cand = b->ov_cand = b->base_runs = b->ov_runs = 0uLL;
-    b->emitted_glyphs = b->line_builds = b->frame_builds = 0uLL;
-    b->sync_tx = b->sync_flush = 0uLL;
-    b->sync_flush_n = 0u;
-    memset(b->sync_reasons, 0, sizeof(b->sync_reasons));
-}
-
-static void trace_record_frame(UiMetal *m, bool use_offscreen, bool dropped, bool sync_tx,
-                               const UiMetalTraceFrame *f) {
-    UiMetalTrace *t = &m->trace;
-    uint32_t bi = use_offscreen ? 1u : 0u;
-    UiMetalTraceBucket *b = &t->bucket[bi];
-    // If a prior sync_tx frame deferred its flush at interval/cap and the caller omitted the
-    // finalizer, close that batch before recording the next frame so no sample is dropped.
-    if (b->n >= t->interval || b->n >= UI_METAL_TRACE_CAP) {
-        trace_flush_bucket(m, bi, false);
-    }
-    for (uint32_t k = 0u; k < TRACE_PH_COUNT; k++) b->ph[k][b->n] = f->ph[k];
-    b->n++;
-    if (dropped) b->drops++;
-    b->base_cand += t->cur.base_cand;
-    b->ov_cand += t->cur.ov_cand;
-    b->base_runs += t->cur.base_runs;
-    b->ov_runs += t->cur.ov_runs;
-    b->emitted_glyphs += f->emitted_glyphs;
-    b->line_builds += t->cur.line_builds;
-    b->frame_builds += t->cur.frame_builds;
-    // Defer interval flush on sync_tx (even at interval == UI_METAL_TRACE_CAP) when the bucket
-    // matches ui_metal_trace_sync_tx so its finalizer records the tx in the same batch and flushes.
-    const bool defer_sync = sync_tx && bi == (m->headless ? 1u : 0u);
-    if (b->n >= t->interval && !defer_sync) {
-        trace_flush_bucket(m, bi, false);
-    }
-}
-
-static void trace_finish_drop(UiMetal *m, bool use_offscreen, bool sync_tx,
-                              uint64_t t_start, uint64_t phase_t0, uint64_t phase_accum,
-                              uint32_t phase_ix, uint32_t emitted_glyphs,
-                              UiMetalTraceFrame *f) {
-    uint64_t te = now_ns(m);
-    f->ph[phase_ix] = trace_ns_to_us(phase_accum + trace_ns_diff(te, phase_t0));
-    f->ph[TRACE_PH_PRESENT] = trace_ns_to_us(trace_ns_diff(te, t_start));
-    f->emitted_glyphs = emitted_glyphs;
-    trace_record_frame(m, use_offscreen, true, sync_tx, f);
-}
-
-bool ui_metal_trace_enabled(const UiMetal *m) { return m && m->trace.enabled; }
-
-void ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns) {
-    if (!m || !__builtin_expect(m->trace.enabled, 0)) return;
-    uint32_t bi = m->headless ? 1u : 0u;
-    UiMetalTraceBucket *b = &m->trace.bucket[bi];
-    b->sync_tx++;
-    for (uint32_t i = 0u; i < 5u; i++) {
-        if (reason_mask & (1u << i)) b->sync_reasons[i]++;
-    }
-    if (flushed) {
-        b->sync_flush++;
-        if (b->sync_flush_n < UI_METAL_TRACE_CAP) {
-            b->sync_us[b->sync_flush_n++] = trace_ns_to_us(flush_ns);
-        }
-    }
-    if (b->n >= m->trace.interval) trace_flush_bucket(m, bi, false);
-}
 
 static inline float srgb_to_lin(uint8_t c) {
     float s = (float)c / 255.0f;
@@ -1806,8 +1856,6 @@ bool ui_metal_measure_text_cached(UiMetal *m, const uint8_t *text, uint64_t text
     WidthLookup found = width_lookup(m, text, (uint32_t)text_len, size_milli, face);
     if (found.hit) *width = found.entry->width_pt;
     os_unfair_lock_unlock(&m->width_mu);
-    // Count only hits here: misses and length bypasses fall through to ui_metal_measure_text.
-    if (found.hit && __builtin_expect(m->trace.enabled, 0)) trace_width_inc(m, TRACE_W_HIT);
     return found.hit;
 }
 
@@ -1831,14 +1879,7 @@ float ui_metal_measure_text(
         float hit_pt = found.hit ? found.entry->width_pt : 0.0f;
         gen = m->width_gen;
         os_unfair_lock_unlock(&m->width_mu);
-        if (found.hit) {
-            if (__builtin_expect(m->trace.enabled, 0)) trace_width_inc(m, TRACE_W_HIT);
-            return hit_pt;
-        }
-        if (__builtin_expect(m->trace.enabled, 0)) trace_width_inc(m, TRACE_W_MISS);
-    } else if (__builtin_expect(m->trace.enabled, 0)) {
-        trace_width_inc(m, custom_family ? TRACE_W_BYPASS_FAMILY
-            : (text_len <= 192u ? TRACE_W_BYPASS_97_192 : TRACE_W_BYPASS_193_PLUS));
+        if (found.hit) return hit_pt;
     }
 
     CTFontRef font = NULL;
@@ -2292,6 +2333,7 @@ static bool atlas_wake_schedule(UiMetal *m, uint64_t delay_ns) {
 }
 
 #ifdef UI_METAL_TEST
+bool ui_metal_test_signpost_configured(void) { return ui_signpost_log_if_enabled() != NULL; }
 uint64_t ui_metal_test_device_id(UiMetal *m) { return m->device.registryID; }
 uint64_t ui_metal_test_instance_grows(UiMetal *m) { return m->instance_grows; }
 bool ui_metal_test_used_metallib(UiMetal *m) { return m->used_metallib; }
@@ -3642,7 +3684,6 @@ static bool cp_glyph_lookup(
         if (!owned_line) {
             cache_entry = false;
         } else {
-            if (__builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
             m->cp_ctline_builds++;
 #endif
@@ -3923,7 +3964,6 @@ static CTLineRef copy_label(UiMetal *m, CTFontRef font, const TextRun *run,
     CFDictionaryRef attrs = font_attrs_for_ctfont(m, font);
     CFAttributedStringRef astr = attrs ? CFAttributedStringCreate(NULL, str, attrs) : NULL;
     CTLineRef line = astr ? CTLineCreateWithAttributedString(astr) : NULL;
-    if (line && __builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
     if (line) m->label_builds++;
 #endif
@@ -3966,7 +4006,6 @@ static CTLineRef copy_truncated(UiMetal *m, Label *slot, CTLineRef line, CTFontR
     if (eas) CFRelease(eas);
     if (ell_s) CFRelease(ell_s);
     if (!trunc) return NULL;
-    if (__builtin_expect(m->trace.enabled, 0)) m->trace.cur.line_builds++;
 #ifdef UI_METAL_TEST
     m->label_trunc_builds++;
 #endif
@@ -4130,9 +4169,6 @@ static bool shape_runs_to_glyphs(
         bool is_ov = (tr->align & 0x80u) != 0;
         if (is_ov != want_overlay) continue;
         if (want_band >= 0 && (int32_t)ui_run_band(tr) != want_band) continue;
-        if (__builtin_expect(m->trace.enabled, 0)) {
-            if (want_overlay) m->trace.cur.ov_cand++; else m->trace.cur.base_cand++;
-        }
         // size_milli == 0 encodes a non-positive/NaN/Inf point size: draw zero pixels.
         if (tr->size_milli == 0u) continue;
         if (!text_bytes || tr->byte_len == 0 || (uint64_t)tr->byte_off + (uint64_t)tr->byte_len > text_len) continue;
@@ -4290,9 +4326,6 @@ static bool shape_runs_to_glyphs(
             if (!(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
                   want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) continue;
         }
-        if (__builtin_expect(m->trace.enabled, 0)) {
-            if (want_overlay) m->trace.cur.ov_runs++; else m->trace.cur.base_runs++;
-        }
         bool ok = true;
         if (wrapped) {
             const uint8_t *run_text = text_bytes + tr->byte_off;
@@ -4374,10 +4407,6 @@ static bool shape_runs_to_glyphs(
                     frame = p2 ? CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), p2, NULL) : NULL;
                     if (p2) CGPathRelease(p2);
                 }
-                if (frame && __builtin_expect(m->trace.enabled, 0)) {
-                    m->trace.cur.line_builds++;
-                    m->trace.cur.frame_builds++;
-                }
                 if (frame) txb_frame_cache_store(m, run_text, run_len, tr->size_milli, tr->face, by_lines, width_milli, height_milli, frame);
                 if (fs) CFRelease(fs);
                 CFRelease(astr);
@@ -4425,10 +4454,6 @@ static bool shape_runs_to_glyphs(
                             }
                             if (!vis || !(want_clip.rect[2] > 0.0f && want_clip.rect[3] > 0.0f &&
                                           want_clip.rect[2] < 1e9f && want_clip.rect[3] < 1e9f)) {
-                                if (__builtin_expect(m->trace.enabled, 0)) {
-                                    if (want_overlay) m->trace.cur.ov_runs--;
-                                    else m->trace.cur.base_runs--;
-                                }
                                 stop = true;
                                 break;
                             }
@@ -4521,9 +4546,6 @@ static bool shape_runs_to_glyphs(
             if (base_slot == MAX_CLIPS) {
                 // Fail closed when this run needs a clip slot and the clip table is full.
                 *out_glyph_count = g_start;
-                if (__builtin_expect(m->trace.enabled, 0)) {
-                    if (want_overlay) m->trace.cur.ov_runs--; else m->trace.cur.base_runs--;
-                }
                 continue;
             }
             uint32_t final_clip = base_slot | feather_bits | (pol << 30);
@@ -5006,6 +5028,25 @@ void ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx) {
 }
 
 // Must not be called from inside the hook itself: the render thread holds post_pass_mu around it.
+void ui_metal_set_display_timing(UiMetal *m, uint64_t target_ns, uint8_t occluded) {
+    if (!m) return;
+    uint64_t packed = ui_display_packed(target_ns, occluded != 0u);
+    atomic_store_explicit(&m->display_packed, packed, memory_order_relaxed);
+    if (m->async_state) atomic_store_explicit(&m->async_state->display_packed, packed, memory_order_relaxed);
+}
+
+// Per-window refresh cadence (0 = unknown, budgets fall back to the global period).
+// Main thread writes, render thread reads; clamped to the same 1ms..100ms window
+// as ui_trace_refresh_budget_ns.
+void ui_metal_set_refresh_period_ns(UiMetal *m, uint64_t period_ns) {
+    if (!m) return;
+    if (period_ns != 0uLL) {
+        if (period_ns < 1000000uLL) period_ns = 1000000uLL;
+        if (period_ns > 100000000uLL) period_ns = 100000000uLL;
+    }
+    atomic_store_explicit(&m->refresh_period_ns, period_ns, memory_order_relaxed);
+}
+
 void ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx) {
     if (!m) return;
     pthread_mutex_lock(&m->post_pass_mu);
@@ -6020,7 +6061,6 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
         m->tb.numer = 1;
         m->tb.denom = 1;
     }
-    trace_init(&m->trace);
     m->width_pt = width_pt;
     m->height_pt = height_pt;
     m->scale = (isfinite(scale) && scale > 0.0f) ? scale : 2.0f;
@@ -6064,6 +6104,9 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     m->async_state = [UiMetalAsyncState new];
     if (!m->async_state) { ui_metal_destroy(m); return NULL; }
     atomic_init(&m->async_state->fail_bits, 0u);
+    for (uint32_t i = 0; i < RING_COUNT; i++) atomic_init(&m->async_state->offscreen_flow_closed[i], 0u);
+    atomic_init(&m->async_state->display_packed, 0uLL);
+    atomic_init(&m->refresh_period_ns, 0uLL);
     char init_diag[512] = { 0 };
     if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
@@ -6752,13 +6795,47 @@ uint64_t ui_metal_render_frame(
         m->frame_offscreen = use_offscreen;
         m->frame_atlas_reset = false;
         m->frame_direct_upload = false;
-        const bool tracing = __builtin_expect(m->trace.enabled, 0);
-        UiMetalTraceFrame tf = { 0 };
-        uint64_t t_tr0 = 0uLL, t_tr_p = 0uLL, t_tr_up = 0uLL, t_tr_ic = 0uLL, t_tr_dr = 0uLL;
-        if (tracing) {
-            t_tr0 = now_ns(m);
-            memset(&m->trace.cur, 0, sizeof(m->trace.cur));
-        }
+        static UiTraceSiteSlot site_frame;
+        static UiTraceSiteSlot site_inflight;
+        static UiTraceSiteSlot site_next;
+        static UiTraceSiteSlot site_encode;
+        static UiTraceSiteSlot site_gpu;
+        static UiTraceSiteSlot site_present;
+        static _Atomic uint64_t counter_frame = 0uLL;
+        static _Atomic uint64_t counter_sub = 0uLL;
+        uint64_t trace_gen = blood_trace_generation();
+        uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.metal.frame", "ui.metal");
+        uint32_t site_inflight_id = ui_trace_site_cached(&site_inflight, trace_gen, "ui.metal.inflight_wait", "ui.metal");
+        uint32_t site_next_id = ui_trace_site_cached(&site_next, trace_gen, "ui.metal.next_drawable", "ui.metal");
+        uint32_t site_encode_id = ui_trace_site_cached(&site_encode, trace_gen, "ui.metal.encode_commit", "ui.metal");
+        uint32_t site_gpu_id = ui_trace_site_cached(&site_gpu, trace_gen, "ui.metal.gpu_exec", "ui.metal");
+        uint32_t site_present_id = ui_trace_site_cached(&site_present, trace_gen, "ui.metal.present", "ui.metal");
+        uint64_t flow_id = trace_gen != 0uLL ? blood_trace_next_flow_id_gen(trace_gen) : 0uLL;
+        uint64_t frame_id = atomic_fetch_add_explicit(&counter_frame, 1uLL, memory_order_relaxed) + 1uLL;
+        uint64_t submission_id = atomic_fetch_add_explicit(&counter_sub, 1uLL, memory_order_relaxed) + 1uLL;
+        // This window's refresh period drives every deadline below (tls for the
+        // frame_end/drop helpers, frame_budget_ns for the presented handler).
+        uint64_t frame_budget_ns = ui_trace_budget_ns_for_period(atomic_load_explicit(&m->refresh_period_ns, memory_order_relaxed));
+        ui_trace_frame_budget_tls = frame_budget_ns;
+        // The static logs outlive both callbacks. Avoid retaining them per submission.
+        __unsafe_unretained os_log_t sp = ui_signpost_active_log();
+        __unsafe_unretained os_log_t poi_log = ui_signpost_poi_active_log();
+        // Independent CPU start for signpost/POI-only sessions: with
+        // BLOOD_TRACE_SIGNPOST=1 alone (trace_gen == 0) blood_trace_begin_gen never
+        // stamps frame_start_ns, so capture ui_trace_now_ns() whenever a signpost
+        // lane is live or CPU hitch signposts could never fire.
+        uint64_t frame_start_ns = (trace_gen != 0uLL && site_frame_id != 0u)
+            ? blood_trace_begin_gen(trace_gen, site_frame_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE)
+            : ((sp != NULL || poi_log != NULL) ? ui_trace_now_ns() : 0uLL);
+        if (trace_gen != 0uLL && site_frame_id != 0u && flow_id != 0uLL) blood_trace_event_gen(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_START, flow_id, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        os_signpost_id_t spid = sp ? ui_signpost_id(sp, flow_id) : OS_SIGNPOST_ID_NULL;
+        // Each sub-interval gets its own signpost ID: ending one under the frame ID would
+        // prematurely close the enclosing ui.metal.frame interval in Instruments.
+        os_signpost_id_t spid_inflight = sp ? os_signpost_id_generate(sp) : OS_SIGNPOST_ID_NULL;
+        os_signpost_id_t spid_next = sp ? os_signpost_id_generate(sp) : OS_SIGNPOST_ID_NULL;
+        os_signpost_id_t spid_encode = sp ? os_signpost_id_generate(sp) : OS_SIGNPOST_ID_NULL;
+        if (sp) os_signpost_interval_begin(sp, spid, "ui.metal.frame", "frame=%llu sub=%llu",
+                                           (unsigned long long)frame_id, (unsigned long long)submission_id);
         // Recover from any failed async icon-atlas growth or overlay clear before taking a permit,
         // so resetting an unpopulated atlas can drain all RING_COUNT permits without deadlocking.
         uint32_t async_fail = consume_async_failures(m);
@@ -6784,7 +6861,7 @@ uint64_t ui_metal_render_frame(
             for (uint32_t i = 0; i < held; i++) dispatch_semaphore_signal(m->inflight);
             if (held < RING_COUNT) {
                 m->dropped_frames++;
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_PERMIT, 0u, &tf);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 finish_onscreen_drop(m, use_offscreen);
                 recover_icon_grow_drain_timeout(m, async_fail, use_offscreen);
                 return 0;
@@ -6840,16 +6917,18 @@ uint64_t ui_metal_render_frame(
         // Three frames may be in flight; the fourth upload waits here for one to finish, but only
         // for FRAME_WAIT_NS: a GPU that has not completed a frame since then must not wedge the
         // render thread, so the frame is dropped and counted instead.
-        if (dispatch_semaphore_wait(m->inflight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS)) != 0) {
+        uint64_t inflight_start_ns = (trace_gen != 0uLL && site_inflight_id != 0u)
+            ? blood_trace_begin_gen(trace_gen, site_inflight_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE) : 0uLL;
+        if (sp) os_signpost_interval_begin(sp, spid_inflight, "ui.metal.inflight_wait");
+        int inflight_rc = dispatch_semaphore_wait(m->inflight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS));
+        if (sp) os_signpost_interval_end(sp, spid_inflight, "ui.metal.inflight_wait");
+        if (trace_gen != 0uLL && site_inflight_id != 0u) blood_trace_end_gen(trace_gen, site_inflight_id, inflight_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        if (inflight_rc != 0) {
             m->dropped_frames++;
-            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr0, 0uLL, TRACE_PH_PERMIT, 0u, &tf);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             finish_onscreen_drop(m, use_offscreen);
             wake_for_frame_atlas_reset(m);
             return 0;
-        }
-        if (tracing) {
-            t_tr_p = now_ns(m);
-            tf.ph[TRACE_PH_PERMIT] = trace_ns_to_us(trace_ns_diff(t_tr_p, t_tr0));
         }
         // The slot advances only after this frame's command buffer is committed: a frame that bails
         // out below hands its permit back, so its slot is free again, while advancing here wrapped a
@@ -6872,10 +6951,9 @@ uint64_t ui_metal_render_frame(
             (runs && run_count && !ensure_glyph_atlas(m))) {
             fprintf(stderr, "ui metal: could not allocate frame storage\n");
             m->dropped_quads += quad_count;
-            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_UPLOAD, 0u, &tf);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
-        if (tracing) { uint64_t t = now_ns(m); t_tr_up += trace_ns_diff(t, t_tr_p); t_tr_p = t; }
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
             (void)ensure_icon_atlas(m);
         }
@@ -6900,7 +6978,6 @@ uint64_t ui_metal_render_frame(
         m->glyph_budget_active = !use_offscreen && !sync_transaction && !no_glyph_budget && can_wake;
 #endif
         flush_ready_icons(m);
-        if (tracing) { uint64_t t = now_ns(m); t_tr_ic += trace_ns_diff(t, t_tr_p); t_tr_p = t; }
 
         QuadInst *qdst = slot->quads.items;
         TriInst *tdst = slot->tris.items;
@@ -7087,7 +7164,6 @@ uint64_t ui_metal_render_frame(
             memset(m->clip_dedup, 0, sizeof(m->clip_dedup));
             m->clip_dedup_gen = 1u;
         }
-        if (tracing) { uint64_t t = now_ns(m); t_tr_up += trace_ns_diff(t, t_tr_p); t_tr_p = t; }
         m->capturing_offscreen = offscreen_only;
         uint32_t icon_uv_size = m->icon_atlas_size;
         if (base_max_band == 0u) {
@@ -7127,17 +7203,11 @@ uint64_t ui_metal_render_frame(
         }
         m->capturing_offscreen = false;
         uint32_t ov_ic_count = ic_n - ov_ic_start;
-        if (tracing) {
-            uint64_t t = now_ns(m);
-            t_tr_ic += trace_ns_diff(t, t_tr_p);
-            tf.ph[TRACE_PH_ICON] = trace_ns_to_us(t_tr_ic);
-            t_tr_p = t;
-        }
 
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
         } else {
@@ -7146,7 +7216,7 @@ uint64_t ui_metal_render_frame(
                 if (ui_band_mask_has(base_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                    if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
+                    ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                     return drop_frame(m);
                 }
                 slot->base_bands.glyphs.start[b] = s;
@@ -7158,7 +7228,7 @@ uint64_t ui_metal_render_frame(
         if (ov_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
         } else {
@@ -7167,7 +7237,7 @@ uint64_t ui_metal_render_frame(
                 if (ui_band_mask_has(ov_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                    if (tracing) { tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up); trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_p, 0uLL, TRACE_PH_GLYPH, gn, &tf); }
+                    ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                     return drop_frame(m);
                 }
                 slot->ov_bands.glyphs.start[b] = s;
@@ -7179,18 +7249,7 @@ uint64_t ui_metal_render_frame(
 #ifdef UI_METAL_TEST
         m->last_clip_count = cn;
 #endif
-        if (tracing) {
-            uint64_t t = now_ns(m);
-            tf.ph[TRACE_PH_GLYPH] = trace_ns_to_us(trace_ns_diff(t, t_tr_p));
-            t_tr_p = t;
-        }
-
-        // Measure pure Metal encode + submit latency (matches ui target <= 50 us).
         uint64_t t_sub0 = now_ns(m);
-        if (tracing) {
-            t_tr_up += trace_ns_diff(t_sub0, t_tr_p);
-            tf.ph[TRACE_PH_UPLOAD] = trace_ns_to_us(t_tr_up);
-        }
         id<CAMetalDrawable> drawable = nil;
         id<CAMetalDrawable> ov_drawable = nil;
         id<MTLTexture> target_tex = nil;
@@ -7199,15 +7258,20 @@ uint64_t ui_metal_render_frame(
         bool has_overlay = (ov_q_count | ov_t_count | ov_ic_count | ov_g_count | ov_s_count | ov_i_count) != 0u;
         if (use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
+            uint64_t next_start_ns = (trace_gen != 0uLL && site_next_id != 0u)
+                ? blood_trace_begin_gen(trace_gen, site_next_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE) : 0uLL;
+            if (sp) os_signpost_interval_begin(sp, spid_next, "ui.metal.next_drawable");
             drawable = [m->layer nextDrawable];
+            if (sp) os_signpost_interval_end(sp, spid_next, "ui.metal.next_drawable");
+            if (trace_gen != 0uLL && site_next_id != 0u) blood_trace_end_gen(trace_gen, site_next_id, next_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
             if (!drawable) {
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_sub0, 0uLL, TRACE_PH_DRAWABLE, gn, &tf);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             target_tex = drawable.texture;
@@ -7217,9 +7281,7 @@ uint64_t ui_metal_render_frame(
                 // Never fall back to the base layer underneath sibling NSViews when nextDrawable returns nil.
                 if (has_overlay || m->overlay_dirty) {
                     m->overlay_layer.presentsWithTransaction = sync_transaction ? YES : NO;
-                    uint64_t t_ov0 = tracing ? now_ns(m) : 0uLL;
                     ov_drawable = [m->overlay_layer nextDrawable];
-                    if (tracing) tf.ph[TRACE_PH_OV_DRAWABLE] = trace_ns_to_us(trace_ns_diff(now_ns(m), t_ov0));
                     if (ov_drawable) {
                         m->overlay_allocated = true;
                         overlay_tex = ov_drawable.texture;
@@ -7231,18 +7293,14 @@ uint64_t ui_metal_render_frame(
                 }
             }
         }
-        if (tracing) {
-            t_tr_dr = now_ns(m);
-            tf.ph[TRACE_PH_DRAWABLE] = trace_ns_to_us(trace_ns_diff(t_tr_dr, t_sub0));
-        }
-
         FrameUniforms u = { { (float)m->width_pt, (float)m->height_pt }, m->scale, m->frame_ix++ };
-
+        uint64_t encode_start_ns = (trace_gen != 0uLL && site_encode_id != 0u)
+            ? blood_trace_begin_gen(trace_gen, site_encode_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE) : 0uLL;
+        if (sp) os_signpost_interval_begin(sp, spid_encode, "ui.metal.encode_commit");
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (!cb) {
-            // Nothing will run this frame, so no completion handler will ever fire: return the
-            // permit here or the fourth frame waits forever on a semaphore nothing signals.
-            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+            ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         bool atlas_cleared = false;
@@ -7254,7 +7312,8 @@ uint64_t ui_metal_render_frame(
             cpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+                ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             [cenc endEncoding];
@@ -7269,7 +7328,8 @@ uint64_t ui_metal_render_frame(
             cpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+                ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             [cenc endEncoding];
@@ -7282,7 +7342,8 @@ uint64_t ui_metal_render_frame(
 #endif
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) {
-                if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+                ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
+                ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             blit_atlas_prev(blit, m->atlas_prev, m->atlas_tex);
@@ -7362,7 +7423,8 @@ uint64_t ui_metal_render_frame(
         m->encode_pending = true;
         if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             m->encode_pending = false;
-            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+            ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         // Holding an inflight permit guarantees one unused group. Don't
@@ -7377,7 +7439,8 @@ uint64_t ui_metal_render_frame(
         }
         if (!gpu_done) {
             m->encode_pending = false;
-            if (tracing) trace_finish_drop(m, use_offscreen, sync_transaction, t_tr0, t_tr_dr, 0uLL, TRACE_PH_ENCODE, gn, &tf);
+            ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
+            ui_trace_frame_drop(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         // This command buffer commits below, and its icon + glyph blits (and any atlas copy) with it.
@@ -7432,10 +7495,35 @@ uint64_t ui_metal_render_frame(
         dispatch_semaphore_t done_sem = use_offscreen ? dispatch_semaphore_create(0) : nil;
         dispatch_group_t slot_done = m->slot_done[ri];
         UiMetalAsyncState *astate = m->async_state;
+        bool has_presented_cb = false;
+#if !TARGET_OS_SIMULATOR
+        // POI-only Instruments sessions (trace_gen == 0, sp/poi live) still get
+        // presented lateness/dropped-frame signposts; flow_claim below stays
+        // gated to a real trace flow so those frames allocate no claim object.
+        has_presented_cb = !use_offscreen && drawable && (trace_gen != 0uLL || sp != NULL || poi_log != NULL) && [drawable respondsToSelector:@selector(addPresentedHandler:)];
+#endif
+        bool end_flow_on_gpu = (flow_id != 0uLL) && !has_presented_cb;
+        uint32_t trace_site_gpu = site_gpu_id;
+        uint32_t trace_site_frame = site_frame_id;
+        uint32_t trace_site_encode = site_encode_id;
+        uint64_t trace_flow_id = flow_id;
+        uint64_t trace_submission_id = submission_id;
+        uint64_t trace_frame_id = frame_id;
+        uint32_t trace_ri = ri;
+        uint32_t trace_present_close_site = site_present_id != 0u ? site_present_id : (site_frame_id != 0u ? site_frame_id : site_encode_id);
+        (void)trace_present_close_site;
+        UiFlowClaim *flow_claim = nil;
+#if !TARGET_OS_SIMULATOR
+        if (has_presented_cb && trace_gen != 0uLL && trace_flow_id != 0uLL) flow_claim = [UiFlowClaim new];
+#endif
+        // Arm the exactly-once FLOW_END claim for this ring slot before the handler can fire;
+        // the previous frame on this slot returned its permit only after claiming its own.
+        if (astate) atomic_store_explicit(&astate->offscreen_flow_closed[ri], 0u, memory_order_relaxed);
         dispatch_group_enter(slot_done);
         m->encode_pending = false;
         [cb addCompletedHandler:^(id<MTLCommandBuffer> _Nonnull done) {
             if (done.status != MTLCommandBufferStatusCompleted) {
+                if (flow_claim) atomic_store_explicit(&flow_claim->cb_failed, 1u, memory_order_release);
                 if (cb_flags != 0u && astate) {
                     atomic_fetch_or_explicit(&astate->fail_bits, cb_flags, memory_order_release);
                 }
@@ -7443,19 +7531,152 @@ uint64_t ui_metal_render_frame(
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
             }
+            // A late callback's site and flow IDs mean nothing to a newer capture, so the runtime
+            // checks `trace_gen` as it publishes. A separate check here could race with a restart.
+            uint64_t end_ts_ns = 0uLL;
+            if (done.status == MTLCommandBufferStatusCompleted) {
+                CFTimeInterval gs = done.GPUStartTime;
+                CFTimeInterval ge = done.GPUEndTime;
+                CFTimeInterval ke = done.kernelEndTime;
+                if (gs > 0.0 && ge >= gs) {
+                    uint64_t gs_ns = (uint64_t)(gs * 1e9);
+                    uint64_t dur_ns = (uint64_t)((ge - gs) * 1e9);
+                    uint64_t queue_delay_ns = (ke > 0.0 && gs > ke) ? (uint64_t)((gs - ke) * 1e9) : 0uLL;
+                    end_ts_ns = gs_ns + dur_ns;
+                    if (trace_gen != 0uLL) {
+                        blood_trace_interval_gen(trace_gen, trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, queue_delay_ns);
+                    }
+                    if (sp) os_signpost_event_emit(sp, spid, "ui.metal.gpu_exec", "gpu_ns=%llu queue_ns=%llu sub=%llu frame=%llu",
+                                                   (unsigned long long)dur_ns, (unsigned long long)queue_delay_ns,
+                                                   (unsigned long long)trace_submission_id,
+                                                   (unsigned long long)trace_frame_id);
+                }
+            }
+            if (end_flow_on_gpu && trace_gen != 0uLL) {
+                // Sole FLOW_END owner alongside the offscreen timeout branch, which claims the
+                // same flag when this handler has not fired within FRAME_WAIT_NS. A failed
+                // command buffer closes the flow as DROPPED, not clean. Fall back to the frame
+                // or encode site when the gpu site was exhausted, and only claim the flag when
+                // a usable close site exists so that claim is never consumed by an unusable
+                // site (leaving the caller to close the flow instead).
+                uint32_t close_site = trace_site_gpu != 0u ? trace_site_gpu : (trace_site_frame != 0u ? trace_site_frame : trace_site_encode);
+                bool claim = false;
+                uint32_t target = (done.status == MTLCommandBufferStatusCompleted) ? 1u : 2u;
+                if (close_site != 0u) {
+                    if (astate == nil) {
+                        claim = true;
+                    } else {
+                        // 3-state claim: 0=open, 1=closed clean, 2=closed dropped. Only the
+                        // CAS winner emits FLOW_END, so a dropped close here is not re-emitted
+                        // as a second dropped event by the waiting offscreen caller.
+                        uint32_t expected = 0u;
+                        claim = atomic_compare_exchange_strong_explicit(&astate->offscreen_flow_closed[trace_ri], &expected, target, memory_order_acq_rel, memory_order_acquire);
+                    }
+                }
+                if (claim) {
+                    uint8_t end_flags = target == 1u
+                        ? (uint8_t)BLOOD_TRACE_FLAG_GPU
+                        : (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED);
+                    blood_trace_event_at_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns != 0uLL ? end_ts_ns : ui_trace_now_ns(), trace_flow_id, trace_submission_id, trace_frame_id, end_flags, 0uLL);
+                }
+            }
+            if (flow_claim && done.status != MTLCommandBufferStatusCompleted && trace_gen != 0uLL && trace_present_close_site != 0u && trace_flow_id != 0uLL) {
+                // Presented path: a failed buffer closes DROPPED here if this handler claims
+                // first; otherwise the presented handler reads cb_failed when it claims.
+                uint32_t expected = 0u;
+                if (atomic_compare_exchange_strong_explicit(&flow_claim->state, &expected, 1u, memory_order_acq_rel, memory_order_acquire)) {
+                    blood_trace_event_at_gen(trace_gen, trace_present_close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns != 0uLL ? end_ts_ns : ui_trace_now_ns(), trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED), 0uLL);
+                }
+            }
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
             if (done_sem) dispatch_semaphore_signal(done_sem);
             dispatch_semaphore_signal(sem);
         }];
 
+        if (trace_gen != 0uLL && site_encode_id != 0u) blood_trace_event_gen(trace_gen, site_encode_id, (uint8_t)BLOOD_TRACE_REC_FLOW_STEP, flow_id, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+#if !TARGET_OS_SIMULATOR
+        if (has_presented_cb) {
+            uint32_t trace_site_present = site_present_id;
+            uint32_t trace_pframe_site = site_frame_id;
+            uint32_t trace_pencode_site = site_encode_id;
+            uint32_t present_close_site = trace_site_present != 0u ? trace_site_present : (trace_pframe_site != 0u ? trace_pframe_site : trace_pencode_site);
+            uint64_t trace_pflow_id = flow_id;
+            uint64_t trace_psubmission_id = submission_id;
+            uint64_t trace_pframe_id = frame_id;
+            // Capture timing before submit: presentedTime <= 0 on an occluded window is
+            // expected, not a drop; lateness is measured against this target timestamp.
+            uint64_t trace_packed = atomic_load_explicit(&m->display_packed, memory_order_relaxed);
+            uint64_t trace_target_ns = ui_display_target_ns(trace_packed);
+            uint64_t submit_now_ns = ui_trace_now_ns();
+            if (trace_target_ns != 0uLL && submit_now_ns > trace_target_ns && (submit_now_ns - trace_target_ns) > 500000000uLL) {
+                trace_target_ns = 0uLL;
+            }
+            uint64_t trace_budget_ns = ui_trace_budget_ns_for_period(atomic_load_explicit(&m->refresh_period_ns, memory_order_relaxed));
+            [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull presented) {
+                CFTimeInterval pt = presented.presentedTime;
+                uint64_t pt_ns = 0uLL;
+                uint64_t lateness_ns = 0uLL;
+                if (pt > 0.0) {
+                    pt_ns = (uint64_t)(pt * 1e9);
+                    lateness_ns = (trace_target_ns != 0uLL && pt_ns > trace_target_ns) ? (pt_ns - trace_target_ns) : 0uLL;
+                    if (sp) os_signpost_event_emit(sp, spid, "ui.metal.present", "presented_ns=%llu sub=%llu frame=%llu",
+                                                   (unsigned long long)pt_ns, (unsigned long long)trace_psubmission_id,
+                                                   (unsigned long long)trace_pframe_id);
+                    if (poi_log != NULL && lateness_ns > trace_budget_ns) {
+                        os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi_log, trace_pflow_id) : spid;
+                        os_signpost_event_emit(poi_log, poi_id, "ui.metal.present_late", "lateness_ns=%llu budget_ns=%llu sub=%llu frame=%llu",
+                                               (unsigned long long)lateness_ns, (unsigned long long)trace_budget_ns,
+                                               (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
+                    }
+                } else if (poi_log != NULL && !ui_display_occluded(astate ? atomic_load_explicit(&astate->display_packed, memory_order_relaxed) : trace_packed)) {
+                    os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi_log, trace_pflow_id) : spid;
+                    os_signpost_event_emit(poi_log, poi_id, "ui.metal.dropped_frame", "sub=%llu frame=%llu",
+                                           (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
+                }
+                // Re-read current occlusion at present time (via the async-state mirror, safe
+                // after UiMetal may be freed): becoming occluded since submit is not a drop.
+                bool occluded_now = ui_display_occluded(astate ? atomic_load_explicit(&astate->display_packed, memory_order_relaxed) : trace_packed);
+                bool cb_failed = flow_claim && atomic_load_explicit(&flow_claim->cb_failed, memory_order_acquire) != 0u;
+                bool claim_close = true;
+                if (flow_claim) {
+                    uint32_t expected = 0u;
+                    claim_close = atomic_compare_exchange_strong_explicit(&flow_claim->state, &expected, 1u, memory_order_acq_rel, memory_order_acquire);
+                }
+                if (claim_close && trace_pflow_id != 0uLL && trace_gen != 0uLL && present_close_site != 0u) {
+                    uint8_t end_flags = (cb_failed || (pt <= 0.0 && !occluded_now))
+                        ? (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED)
+                        : (uint8_t)BLOOD_TRACE_FLAG_GPU;
+                    uint64_t end_ts = (pt > 0.0 && pt_ns != 0uLL) ? pt_ns : ui_trace_now_ns();
+                    // arg0=sub, arg1=frame unchanged; lateness rides arg_meta.
+                    blood_trace_event_at_gen(trace_gen, present_close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts, trace_pflow_id, trace_psubmission_id, trace_pframe_id, end_flags, pt > 0.0 ? lateness_ns : 0uLL);
+                }
+            }];
+            if (flow_claim && trace_gen != 0uLL && present_close_site != 0u) {
+                // Unpresented fallback: a drawable never presented (window closed, minimized,
+                // or released) leaves no presented callback, so claim here and close DROPPED
+                // (clean only if currently occluded). The CAS prevents any double-close.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS), dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    uint32_t expected = 0u;
+                    if (atomic_compare_exchange_strong_explicit(&flow_claim->state, &expected, 1u, memory_order_acq_rel, memory_order_acquire)) {
+                        bool occluded_now = ui_display_occluded(astate ? atomic_load_explicit(&astate->display_packed, memory_order_relaxed) : trace_packed);
+                        bool cb_failed = atomic_load_explicit(&flow_claim->cb_failed, memory_order_acquire) != 0u;
+                        uint8_t end_flags = (cb_failed || !occluded_now)
+                            ? (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED)
+                            : (uint8_t)BLOOD_TRACE_FLAG_GPU;
+                        blood_trace_event_at_gen(trace_gen, present_close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, ui_trace_now_ns(), trace_pflow_id, trace_psubmission_id, trace_pframe_id, end_flags, 0uLL);
+                    }
+                });
+            }
+        }
+#else
+        (void)site_present_id;
+#endif
         if (!use_offscreen) {
             release_windowed_offscreen(m, false);
             if (sync_transaction) {
                 [cb commit];
-                uint64_t t_sc0 = tracing ? now_ns(m) : 0uLL;
                 [cb waitUntilScheduled];
-                if (tracing) tf.ph[TRACE_PH_SCHED] = trace_ns_to_us(trace_ns_diff(now_ns(m), t_sc0));
                 [drawable present];
                 if (ov_drawable) [ov_drawable present];
             } else {
@@ -7466,10 +7687,10 @@ uint64_t ui_metal_render_frame(
         } else {
             [cb commit];
         }
+        ui_trace_encode_end(trace_gen, site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid_encode);
         if (ov_drawable) m->overlay_dirty = has_overlay;
         m->ring_ix = (ri + 1) % RING_COUNT;
         uint64_t t_sub1 = now_ns(m);
-        if (tracing) tf.ph[TRACE_PH_ENCODE] = trace_ns_to_us(trace_ns_diff(t_sub1, t_tr_dr));
         if (use_offscreen) {
             bool completed = false;
             if (done_sem) {
@@ -7483,13 +7704,28 @@ uint64_t ui_metal_render_frame(
                 completed = cb.status == MTLCommandBufferStatusCompleted;
             }
             atomic_store(&m->offscreen_fresh, completed);
-            if (tracing) {
-                uint64_t te = now_ns(m);
-                tf.ph[TRACE_PH_OFFSCREEN] = trace_ns_to_us(trace_ns_diff(te, t_sub1));
-                tf.ph[TRACE_PH_PRESENT] = trace_ns_to_us(trace_ns_diff(te, t_tr0));
-                tf.emitted_glyphs = gn;
-                trace_record_frame(m, true, !completed, sync_transaction, &tf);
+            if (!completed) {
+                // FLOW_START was emitted at frame start, so this branch may close the flow
+                // itself -- but exactly once, via the 3-state CAS (0=open, 1=clean, 2=dropped):
+                // winning 0->2 emits the DROPPED FLOW_END; losing to 1 (handler closed clean
+                // just before the timeout) emits a dropped INSTANT; losing to 2 means the
+                // handler already emitted the dropped FLOW_END, so emit nothing. Only claim
+                // when a usable close site exists (gpu, falling back to frame then encode).
+                uint32_t close_site = site_gpu_id != 0u ? site_gpu_id : (site_frame_id != 0u ? site_frame_id : site_encode_id);
+                if (astate != nil && trace_gen != 0uLL && close_site != 0u && flow_id != 0uLL) {
+                    uint32_t expected = 0u;
+                    if (atomic_compare_exchange_strong_explicit(&astate->offscreen_flow_closed[ri], &expected, 2u, memory_order_acq_rel, memory_order_acquire)) {
+                        blood_trace_event_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, flow_id, submission_id, frame_id, (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED), 0uLL);
+                    } else if (expected == 1u) {
+                        // Completion handler closed clean just before this timeout fired:
+                        // the flow is already closed, so record the drop as an INSTANT.
+                        // expected == 2u means the handler already emitted the dropped
+                        // FLOW_END; emitting another event would double-count the drop.
+                        blood_trace_event_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
+                    }
+                }
             }
+            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             // The completion handler still owns the in-flight permit. A caller
             // timing a headless frame must not count a timeout as a receipt.
             if (!completed) m->dropped_frames++;
@@ -7513,10 +7749,8 @@ uint64_t ui_metal_render_frame(
 #ifdef UI_METAL_TEST
         m->last_emitted_glyphs = gn;
 #endif
-        if (tracing && !use_offscreen) {
-            tf.ph[TRACE_PH_PRESENT] = trace_ns_to_us(trace_ns_diff(t_sub1, t_tr0));
-            tf.emitted_glyphs = gn;
-            trace_record_frame(m, false, false, sync_transaction, &tf);
+        if (!use_offscreen) {
+            ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
         }
         return (t_sub1 - t_sub0) / 1000uLL;
     }
@@ -7764,11 +7998,6 @@ void ui_metal_destroy(UiMetal *m) {
         if (held < RING_COUNT) {
             fprintf(stderr, "ui metal: destroy timed out with %u GPU frame(s) still in flight\n", RING_COUNT - held);
         }
-    }
-    if (__builtin_expect(m->trace.enabled, 0)) {
-        trace_flush_bucket(m, 0u, false);
-        trace_flush_bucket(m, 1u, false);
-        trace_flush_bucket(m, m->headless ? 1u : 0u, true);
     }
     // Every permit is back, so no frame is on the GPU and no completion handler can take the
     // post-pass lock: only now is destroying it safe.

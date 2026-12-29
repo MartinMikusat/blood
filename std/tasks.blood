@@ -2575,6 +2575,100 @@ priv fn par_join_check(frame: ScopeFrame, started: ScopeCell, mask: u64) needs {
     task_box_check(cell_load(started, std.sync.Ordering.Acquire) == mask)
 }
 
+@inline
+priv fn par_trace_start(name: str) -> (u64, u32) {
+    let gen = std.rt.rt_trace_generation()
+    if gen == 0u64 { return (0u64, 0u32) }
+    (gen, std.rt.rt_trace_intern_site_gen(gen, name, "tasks"))
+}
+
+@inline
+priv fn par_trace_fork(gen: u64, site: u32, idx: u64, count: u64) -> u64 {
+    let fid = std.rt.rt_trace_next_flow_id_gen(gen)
+    if fid != 0u64 {
+        std.rt.rt_trace_manual_event_gen(gen, site, std.rt.TRACE_REC_FLOW_START, fid, idx, count, std.rt.TRACE_FLAG_NONE, 0u64)
+    }
+    fid
+}
+
+// Seal missing claims before closing their flows, even if a layer returned early.
+priv fn par_trace_seal(started_at: u64, gen: u64, site: u32, flows_at: u64, runs: u64) -> u64 {
+    let claimed = std.rt.atomic_fetch_or_at<u64>(started_at, std.rt.par_worker_mask(runs), std.sync.Ordering.AcqRel)
+    for r in 0..runs {
+        if (claimed & (1u64 << r)) != 0u64 { continue }
+        let flow = std.rt.atomic_load_at<u64>(flows_at + r * 8u64, std.sync.Ordering.Relaxed)
+        if flow != 0u64 {
+            std.rt.rt_trace_manual_event_gen(gen, site, std.rt.TRACE_REC_FLOW_END, flow, r, 0u64, std.rt.TRACE_FLAG_NONE, 0u64)
+        }
+    }
+    claimed
+}
+
+// Seal missing claims before closing their flows, even if a layer returned early.
+// Return the original mask so the join checks still see every dropped submission.
+priv fn par_trace_drain(frame: ScopeFrame, started: ScopeCell, gen: u64, site: u32, flows: ParCounts64, runs: u64) -> (bool, u64) needs { Tasks } {
+    let quiet = par_scope_exit_quiet(frame)
+    let want = std.rt.par_worker_mask(runs)
+    if cell_load(started, std.sync.Ordering.Acquire) == want { return (quiet, want) }
+    let claimed = par_trace_seal(cell_addr(started), gen, site, par_counts_addr(flows), runs)
+    (quiet, claimed)
+}
+
+@inline
+priv fn par_trace_worker_begin(gen: u64, site: u32, flow: u64, idx: u64, count: u64) -> u64 {
+    if flow == 0u64 { return 0u64 }
+    std.rt.rt_trace_manual_begin_gen(gen, site, flow, idx, count, std.rt.TRACE_FLAG_NONE)
+}
+
+@inline
+priv fn par_trace_worker_end(gen: u64, site: u32, start: u64, flow: u64, idx: u64, count: u64) {
+    if start != 0u64 {
+        std.rt.rt_trace_manual_end_gen(gen, site, start, flow, idx, count, std.rt.TRACE_FLAG_NONE, 0u64)
+    }
+    if flow != 0u64 {
+        std.rt.rt_trace_manual_event_gen(gen, site, std.rt.TRACE_REC_FLOW_END, flow, idx, count, std.rt.TRACE_FLAG_NONE, 0u64)
+    }
+}
+
+@inline
+priv fn par_trace_worker(gen: u64, site: u32, flow: u64, idx: u64, count: u64, body: |ScopeCell| -> ()) {
+    // Static splits record the assigned chunk item count (arg1); dynamic workers update progress to completed items.
+    let progress = ScopeCell { cell: count }
+    let progress_at = cell_addr(progress)
+    let start_cell = ScopeCell { cell: 0u64 }
+    let start_at = cell_addr(start_cell)
+    // Recoverable host traps skip defers. Unlink the fallback before normal completion.
+    let node = par_cleanup_blank()
+    let addr = par_cleanup_addr(node)
+    let env = 0u64
+    let pushed = false
+    if flow != 0u64 && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+        let (code, raw_env, pay) = job_parts(|| -> () {
+            let completed = std.rt.atomic_load_at<u64>(progress_at, std.sync.Ordering.Relaxed)
+            let start = std.rt.atomic_load_at<u64>(start_at, std.sync.Ordering.Relaxed)
+            par_trace_worker_end(gen, site, start, flow, idx, completed)
+        })
+        if code != 0u64 {
+            env = if pay == 0u64 { 0u64 } else { raw_env }
+            std.rt.unwind_cleanup_push(addr, code, env)
+            pushed = true
+        }
+    }
+    defer {
+        if pushed {
+            std.rt.unwind_cleanup_pop(addr)
+            let _ = std.u64.black_box(par_cleanup_addr(node))
+            let _ = std.u64.black_box(env)
+        }
+        if flow != 0u64 {
+            par_trace_worker_end(gen, site, cell_load(start_cell, std.sync.Ordering.Relaxed), flow, idx, cell_load(progress, std.sync.Ordering.Relaxed))
+        }
+    }
+    let start = par_trace_worker_begin(gen, site, flow, idx, count)
+    cell_store(start_cell, start, std.sync.Ordering.Relaxed)
+    body(progress)
+}
+
 /// `f` over every item, results in `items` order, the items split into one run per thread
 /// (`Tasks.width()`), the calling thread running its share: one heap block (the result) and no
 /// other allocation. Each result is written straight into its slot, and a `Tasks` layer that drops
@@ -2643,27 +2737,83 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..runs {
-        let lo = par_split(n, runs, r)
-        let run = items[lo..par_split(n, runs, r + 1u64)]
-        let dst = base + lo * size
-        let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            // Publish last: restoring context and unlinking the local hub still borrow the dispatch.
-            defer { let _ = cell_claim_bit_at(done_at, bit) }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let sz = std.mem.size_of<U>()
-            for i in 0..run.len {
-                std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
-                if inited_at != 0u64 { std.rt.atomic_store_at<u64>(inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+    let (trace_gen, trace_site) = par_trace_start("tasks.par_map")
+    let (quiet, trace_started) = if trace_site == 0u32 {
+        for r in 0..runs {
+            let lo = par_split(n, runs, r)
+            let run = items[lo..par_split(n, runs, r + 1u64)]
+            let dst = base + lo * size
+            let bit = 1u64 << r
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                // Publish last: restoring context and unlinking the local hub still borrow the dispatch.
+                defer { let _ = cell_claim_bit_at(done_at, bit) }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                let sz = std.mem.size_of<U>()
+                for i in 0..run.len {
+                    std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
+                    if inited_at != 0u64 { std.rt.atomic_store_at<u64>(inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+                }
+            }))
+        }
+        (par_scope_exit_quiet(frame), 0u64)
+    } else {
+        let trace_flows = ParCounts64 { raw: [0u64; 64] }
+        let flows_at = par_counts_addr(trace_flows)
+        let trace_node = par_cleanup_blank()
+        let trace_at = par_cleanup_addr(trace_node)
+        let trace_env = 0u64
+        let armed = false
+        if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+            let (code, raw_env, pay) = job_parts(|| -> () {
+                let _ = par_trace_seal(started_at, trace_gen, trace_site, flows_at, runs)
+            })
+            if code != 0u64 {
+                trace_env = if pay == 0u64 { 0u64 } else { raw_env }
+                std.rt.unwind_cleanup_push(trace_at, code, trace_env)
+                armed = true
             }
-        }))
+        }
+        for r in 0..runs {
+            let lo = par_split(n, runs, r)
+            let run = items[lo..par_split(n, runs, r + 1u64)]
+            let dst = base + lo * size
+            let bit = 1u64 << r
+            let trace_flow = par_trace_fork(trace_gen, trace_site, r, run.len())
+            std.rt.atomic_store_at<u64>(flows_at + r * 8u64, trace_flow, std.sync.Ordering.Relaxed)
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                // Publish last: restoring context and unlinking the local hub still borrow the dispatch.
+                defer { let _ = cell_claim_bit_at(done_at, bit) }
+                // Static split: arg1 records the assigned run item count; progress is unused.
+                par_trace_worker(trace_gen, trace_site, trace_flow, r, run.len(), |_progress: ScopeCell| -> () {
+                    let local = Tasks.scope_enter(dispatch, .None)
+                    defer par_scope_exit(local)
+                    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                    let sz = std.mem.size_of<U>()
+                    for i in 0..run.len {
+                        std.rt.cell_store_at<U>(dst + i * sz, move f(run[i]))
+                        if inited_at != 0u64 { std.rt.atomic_store_at<u64>(inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+                    }
+                })
+            }))
+        }
+        // Keep the cleanup armed across `par_trace_drain`: a trap inside a custom `Tasks` layer's
+        // `scope_exit` still seals and closes every unclaimed flow, and `par_trace_seal` is
+        // idempotent through `fetch_or`, so the cleanup's retry cannot double-close them.
+        let drained = par_trace_drain(frame, state.started.c, trace_gen, trace_site, trace_flows, runs)
+        if armed {
+            std.rt.unwind_cleanup_pop(trace_at)
+            let _ = std.u64.black_box(par_cleanup_addr(trace_node))
+            let _ = std.u64.black_box(trace_env)
+            let _ = std.u64.black_box(flows_at)
+        }
+        drained
     }
-    let quiet = par_scope_exit_quiet(frame)
     if !quiet {
         if tracked {
             cell_store(base_cell, 0u64, std.sync.Ordering.Release)
@@ -2677,8 +2827,10 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
     let want = std.rt.par_worker_mask(runs)
     let done_mask = cell_load(state.done.c, std.sync.Ordering.Acquire)
     if done_mask != want {
-        let missing = want & (done_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
-        let prev_started = cell_or(state.started.c, missing, std.sync.Ordering.AcqRel)
+        let prev_started = if trace_site == 0u32 {
+            let missing = want & (done_mask ^ 0xFFFF_FFFF_FFFF_FFFFu64)
+            cell_or(state.started.c, missing, std.sync.Ordering.AcqRel)
+        } else { trace_started }
         if prev_started == done_mask {
             if tracked {
                 cell_store(base_cell, 0u64, std.sync.Ordering.Release)
@@ -2733,19 +2885,68 @@ pub fn par_for<T>(items: [T], f: |T| -> () from {}) needs { Tasks } {
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..runs {
-        let run = items[par_split(n, runs, r)..par_split(n, runs, r + 1u64)]
-        let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            for i in 0..run.len() { f(run[i]) }
-        }))
+    let (trace_gen, trace_site) = par_trace_start("tasks.par_for")
+    if trace_site == 0u32 {
+        for r in 0..runs {
+            let run = items[par_split(n, runs, r)..par_split(n, runs, r + 1u64)]
+            let bit = 1u64 << r
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                for i in 0..run.len() { f(run[i]) }
+            }))
+        }
+        par_join_check(frame, started, std.rt.par_worker_mask(runs))
+    } else {
+        let trace_flows = ParCounts64 { raw: [0u64; 64] }
+        let flows_at = par_counts_addr(trace_flows)
+        let trace_node = par_cleanup_blank()
+        let trace_at = par_cleanup_addr(trace_node)
+        let trace_env = 0u64
+        let armed = false
+        if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+            let (code, raw_env, pay) = job_parts(|| -> () {
+                let _ = par_trace_seal(started_at, trace_gen, trace_site, flows_at, runs)
+            })
+            if code != 0u64 {
+                trace_env = if pay == 0u64 { 0u64 } else { raw_env }
+                std.rt.unwind_cleanup_push(trace_at, code, trace_env)
+                armed = true
+            }
+        }
+        for r in 0..runs {
+            let run = items[par_split(n, runs, r)..par_split(n, runs, r + 1u64)]
+            let bit = 1u64 << r
+            let trace_flow = par_trace_fork(trace_gen, trace_site, r, run.len())
+            std.rt.atomic_store_at<u64>(flows_at + r * 8u64, trace_flow, std.sync.Ordering.Relaxed)
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                // Static split: arg1 records the assigned run item count; progress is unused.
+                par_trace_worker(trace_gen, trace_site, trace_flow, r, run.len(), |_progress: ScopeCell| -> () {
+                    let local = Tasks.scope_enter(dispatch, .None)
+                    defer par_scope_exit(local)
+                    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                    for i in 0..run.len() { f(run[i]) }
+                })
+            }))
+        }
+        // Keep the cleanup armed across `par_trace_drain` so a trap in a custom `Tasks` layer's
+        // `scope_exit` still seals and closes every unclaimed flow (`par_trace_seal` is idempotent
+        // through `fetch_or`, so the cleanup never double-closes one).
+        let drained = par_trace_drain(frame, started, trace_gen, trace_site, trace_flows, runs)
+        if armed {
+            std.rt.unwind_cleanup_pop(trace_at)
+            let _ = std.u64.black_box(par_cleanup_addr(trace_node))
+            let _ = std.u64.black_box(trace_env)
+            let _ = std.u64.black_box(flows_at)
+        }
+        let (quiet, claimed) = drained
+        task_box_check(quiet && claimed == std.rt.par_worker_mask(runs))
     }
-    par_join_check(frame, started, std.rt.par_worker_mask(runs))
 }
 
 /// Runs `f(i)` exactly once for every worker index `i` in `0..workers`, split into
@@ -2995,28 +3196,89 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..workers {
-        let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            loop {
-                let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
-                if chunk_idx >= num_chunks { break }
-                let lo = chunk_idx * chunk_len
-                let rem = n - lo
-                let step = if rem < chunk_len { rem } else { chunk_len }
-                let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
-                let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
-                let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
-                f(chunk_idx, mut chunk)
+    let (trace_gen, trace_site) = par_trace_start("tasks.par_for_chunks")
+    if trace_site == 0u32 {
+        for r in 0..workers {
+            let bit = 1u64 << r
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                loop {
+                    let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
+                    if chunk_idx >= num_chunks { break }
+                    let lo = chunk_idx * chunk_len
+                    let rem = n - lo
+                    let step = if rem < chunk_len { rem } else { chunk_len }
+                    let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+                    let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
+                    let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                    f(chunk_idx, mut chunk)
+                }
+            }))
+        }
+        par_join_check(frame, started, std.rt.par_worker_mask(workers))
+    } else {
+        let trace_flows = ParCounts64 { raw: [0u64; 64] }
+        let flows_at = par_counts_addr(trace_flows)
+        let trace_node = par_cleanup_blank()
+        let trace_at = par_cleanup_addr(trace_node)
+        let trace_env = 0u64
+        let armed = false
+        if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+            let (code, raw_env, pay) = job_parts(|| -> () {
+                let _ = par_trace_seal(started_at, trace_gen, trace_site, flows_at, workers)
+            })
+            if code != 0u64 {
+                trace_env = if pay == 0u64 { 0u64 } else { raw_env }
+                std.rt.unwind_cleanup_push(trace_at, code, trace_env)
+                armed = true
             }
-        }))
+        }
+        for r in 0..workers {
+            let bit = 1u64 << r
+            let trace_flow = par_trace_fork(trace_gen, trace_site, r, 0u64)
+            std.rt.atomic_store_at<u64>(flows_at + r * 8u64, trace_flow, std.sync.Ordering.Relaxed)
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                // Dynamic worker: arg1 is 0; progress tracks completed items across stolen chunks.
+                par_trace_worker(trace_gen, trace_site, trace_flow, r, 0u64, |progress: ScopeCell| -> () {
+                    let local = Tasks.scope_enter(dispatch, .None)
+                    defer par_scope_exit(local)
+                    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                    let processed: u64 = 0u64
+                    loop {
+                        let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
+                        if chunk_idx >= num_chunks { break }
+                        let lo = chunk_idx * chunk_len
+                        let rem = n - lo
+                        let step = if rem < chunk_len { rem } else { chunk_len }
+                        let base_slice: [T] = std.rt.cell_load_at<[T]>(whole_addr)
+                        let sub = std.rt.SlicePin<T> { slice: base_slice[lo..lo + step] }
+                        let chunk: [T] = std.rt.rt_slice_mut_at<T>(std.rt.slice_pin_addr<T>(sub))
+                        f(chunk_idx, mut chunk)
+                        processed += step
+                        cell_store(progress, processed, std.sync.Ordering.Relaxed)
+                    }
+                })
+            }))
+        }
+        // Keep the cleanup armed across `par_trace_drain` so a trap in a custom `Tasks` layer's
+        // `scope_exit` still seals and closes every unclaimed flow (`par_trace_seal` is idempotent
+        // through `fetch_or`, so the cleanup never double-closes one).
+        let drained = par_trace_drain(frame, started, trace_gen, trace_site, trace_flows, workers)
+        if armed {
+            std.rt.unwind_cleanup_pop(trace_at)
+            let _ = std.u64.black_box(par_cleanup_addr(trace_node))
+            let _ = std.u64.black_box(trace_env)
+            let _ = std.u64.black_box(flows_at)
+        }
+        let (quiet, claimed) = drained
+        task_box_check(quiet && claimed == std.rt.par_worker_mask(workers))
     }
-    par_join_check(frame, started, std.rt.par_worker_mask(workers))
     let _ = whole.slice.len
     let _ = cell_load(next, std.sync.Ordering.Relaxed)
 }
@@ -3144,38 +3406,108 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
     let frame = Tasks.scope_enter(parent, .None)
     frame.on_exit = .Drain
     let dispatch = Tasks.token(frame)
-    for r in 0..workers {
-        let bit = 1u64 << r
-        task_forget(Tasks.fork(frame, || -> () {
-            if !cell_claim_bit_at(started_at, bit) { return }
-            defer { let _ = std.rt.atomic_fetch_sub_at<u64>(pending_at, bit, std.sync.Ordering.AcqRel) }
-            let local = Tasks.scope_enter(dispatch, .None)
-            defer par_scope_exit(local)
-            let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
-            defer { let _ = Tasks.scope_context(.Some(displaced)) }
-            let sz = std.mem.size_of<U>()
-            loop {
-                let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
-                if chunk_idx >= num_chunks { break }
-                let lo = chunk_idx * chunk_len
-                let rem = n - lo
-                let step = if rem < chunk_len { rem } else { chunk_len }
-                if cur_chunk_at != 0u64 {
-                    std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, 0u64, std.sync.Ordering.Relaxed)
-                    std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, chunk_idx, std.sync.Ordering.Release)
+    let (trace_gen, trace_site) = par_trace_start("tasks.par_map_dynamic")
+    let quiet = if trace_site == 0u32 {
+        for r in 0..workers {
+            let bit = 1u64 << r
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                defer { let _ = std.rt.atomic_fetch_sub_at<u64>(pending_at, bit, std.sync.Ordering.AcqRel) }
+                let local = Tasks.scope_enter(dispatch, .None)
+                defer par_scope_exit(local)
+                let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                let sz = std.mem.size_of<U>()
+                loop {
+                    let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
+                    if chunk_idx >= num_chunks { break }
+                    let lo = chunk_idx * chunk_len
+                    let rem = n - lo
+                    let step = if rem < chunk_len { rem } else { chunk_len }
+                    if cur_chunk_at != 0u64 {
+                        std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, 0u64, std.sync.Ordering.Relaxed)
+                        std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, chunk_idx, std.sync.Ordering.Release)
+                    }
+                    for i in 0..step {
+                        std.rt.cell_store_at<U>(base + (lo + i) * sz, move f(items[lo + i]))
+                        if cur_inited_at != 0u64 { std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+                    }
+                    let word_addr = done_bits + (chunk_idx >> 6u64) * 8u64
+                    let _ = std.rt.atomic_fetch_or_at<u64>(word_addr, 1u64 << (chunk_idx & 63u64), std.sync.Ordering.Release)
+                    if cur_chunk_at != 0u64 { std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release) }
+                    let _ = std.rt.atomic_fetch_add_at<u64>(done_count_addr, 1u64, std.sync.Ordering.AcqRel)
                 }
-                for i in 0..step {
-                    std.rt.cell_store_at<U>(base + (lo + i) * sz, move f(items[lo + i]))
-                    if cur_inited_at != 0u64 { std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
-                }
-                let word_addr = done_bits + (chunk_idx >> 6u64) * 8u64
-                let _ = std.rt.atomic_fetch_or_at<u64>(word_addr, 1u64 << (chunk_idx & 63u64), std.sync.Ordering.Release)
-                if cur_chunk_at != 0u64 { std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release) }
-                let _ = std.rt.atomic_fetch_add_at<u64>(done_count_addr, 1u64, std.sync.Ordering.AcqRel)
+            }))
+        }
+        par_scope_exit_quiet(frame)
+    } else {
+        let trace_flows = ParCounts64 { raw: [0u64; 64] }
+        let flows_at = par_counts_addr(trace_flows)
+        let trace_node = par_cleanup_blank()
+        let trace_at = par_cleanup_addr(trace_node)
+        let trace_env = 0u64
+        let armed = false
+        if std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
+            let (code, raw_env, pay) = job_parts(|| -> () {
+                let _ = par_trace_seal(started_at, trace_gen, trace_site, flows_at, workers)
+            })
+            if code != 0u64 {
+                trace_env = if pay == 0u64 { 0u64 } else { raw_env }
+                std.rt.unwind_cleanup_push(trace_at, code, trace_env)
+                armed = true
             }
-        }))
+        }
+        for r in 0..workers {
+            let bit = 1u64 << r
+            let trace_flow = par_trace_fork(trace_gen, trace_site, r, 0u64)
+            std.rt.atomic_store_at<u64>(flows_at + r * 8u64, trace_flow, std.sync.Ordering.Relaxed)
+            task_forget(Tasks.fork(frame, || -> () {
+                if !cell_claim_bit_at(started_at, bit) { return }
+                defer { let _ = std.rt.atomic_fetch_sub_at<u64>(pending_at, bit, std.sync.Ordering.AcqRel) }
+                par_trace_worker(trace_gen, trace_site, trace_flow, r, 0u64, |progress: ScopeCell| -> () {
+                    let local = Tasks.scope_enter(dispatch, .None)
+                    defer par_scope_exit(local)
+                    let displaced = Tasks.scope_context(.Some(Tasks.token(local)))
+                    defer { let _ = Tasks.scope_context(.Some(displaced)) }
+                    let sz = std.mem.size_of<U>()
+                    let processed: u64 = 0u64
+                    loop {
+                        let chunk_idx = std.rt.atomic_fetch_add_at<u64>(next_addr, 1u64, std.sync.Ordering.AcqRel)
+                        if chunk_idx >= num_chunks { break }
+                        let lo = chunk_idx * chunk_len
+                        let rem = n - lo
+                        let step = if rem < chunk_len { rem } else { chunk_len }
+                        if cur_chunk_at != 0u64 {
+                            std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, 0u64, std.sync.Ordering.Relaxed)
+                            std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, chunk_idx, std.sync.Ordering.Release)
+                        }
+                        for i in 0..step {
+                            std.rt.cell_store_at<U>(base + (lo + i) * sz, move f(items[lo + i]))
+                            if cur_inited_at != 0u64 { std.rt.atomic_store_at<u64>(cur_inited_at + r * 8u64, i + 1u64, std.sync.Ordering.Release) }
+                        }
+                        let word_addr = done_bits + (chunk_idx >> 6u64) * 8u64
+                        let _ = std.rt.atomic_fetch_or_at<u64>(word_addr, 1u64 << (chunk_idx & 63u64), std.sync.Ordering.Release)
+                        if cur_chunk_at != 0u64 { std.rt.atomic_store_at<u64>(cur_chunk_at + r * 8u64, 0xFFFF_FFFF_FFFF_FFFFu64, std.sync.Ordering.Release) }
+                        let _ = std.rt.atomic_fetch_add_at<u64>(done_count_addr, 1u64, std.sync.Ordering.AcqRel)
+                        processed += step
+                        cell_store(progress, processed, std.sync.Ordering.Relaxed)
+                    }
+                })
+            }))
+        }
+        // Keep the cleanup armed across `par_trace_drain` so a trap in a custom `Tasks` layer's
+        // `scope_exit` still seals and closes every unclaimed flow (`par_trace_seal` is idempotent
+        // through `fetch_or`, so the cleanup never double-closes one).
+        let drained = par_trace_drain(frame, started.c, trace_gen, trace_site, trace_flows, workers)
+        if armed {
+            std.rt.unwind_cleanup_pop(trace_at)
+            let _ = std.u64.black_box(par_cleanup_addr(trace_node))
+            let _ = std.u64.black_box(trace_env)
+            let _ = std.u64.black_box(flows_at)
+        }
+        let (retired, _) = drained
+        retired
     }
-    let quiet = par_scope_exit_quiet(frame)
     if !quiet {
         if tracked {
             cell_store(base_cell, 0u64, std.sync.Ordering.Release)

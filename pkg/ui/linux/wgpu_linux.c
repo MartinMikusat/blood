@@ -42,6 +42,157 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #include "shaders_wgsl.h"
 #include "../ui_clips.h"
 
+// Weak hidden default no-ops so binaries that do not link `std/rt/trace_ring.blood` link cleanly;
+// strong `@c_fn("blood_trace_*")` definitions from `std/rt/trace_ring.blood` override these
+// automatically at link time. Site IDs resolve to 0 while tracing is off, so every span below
+// is a guarded no-op with no allocation.
+#ifndef BLOOD_TRACE_REC_INSTANT
+#define BLOOD_TRACE_REC_INSTANT    3u
+#endif
+#define BLOOD_TRACE_REC_FLOW_START 4u
+#define BLOOD_TRACE_REC_FLOW_END   6u
+#define BLOOD_TRACE_FLAG_NONE      0u
+#define BLOOD_TRACE_FLAG_DEADLINE  1u
+#ifndef BLOOD_TRACE_FLAG_DROPPED
+#define BLOOD_TRACE_FLAG_DROPPED 16u
+#endif
+// Generation-checked hooks: the runtime drops the record (or returns 0) unless `expected_gen` is
+// still the active, non-zero capture generation.
+__attribute__((weak, visibility("hidden")))
+uint32_t blood_trace_intern_gen(uint64_t expected_gen, uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) {
+    (void)expected_gen; (void)name_ptr; (void)name_len; (void)cat_ptr; (void)cat_len; return 0u;
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_next_flow_id_gen(uint64_t expected_gen) { (void)expected_gen; return 0uLL; }
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_begin_gen(uint64_t expected_gen, uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+    (void)expected_gen; (void)site_id; (void)flow_id; (void)arg0; (void)arg1; (void)flags; return 0uLL;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_end_gen(uint64_t expected_gen, uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)start_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event_gen(uint64_t expected_gen, uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_generation(void) { return 0uLL; }
+// The display's refresh period in nanoseconds, the deadline each frame's `ui.gpu.frame` span is
+// measured against. `std/rt/trace_ring.blood` overrides this at link time with the live display
+// value; this default is one 60 Hz period.
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_refresh_period_ns(void) { return 16666667uLL; }
+// Setter beside the getter: Wayland pushes the shown output's real cadence here (the runtime's
+// strong definition in std/rt/trace_ring.blood, when linked, records it as the live period).
+__attribute__((weak, visibility("hidden")))
+void blood_trace_set_refresh_period_ns(uint64_t period_ns) { (void)period_ns; }
+// Clamp the reported period so a bogus or unset value cannot produce a meaningless budget:
+// [1 ms, 100 ms], with a zero period falling back to the 60 Hz default.
+#define UI_TRACE_REFRESH_MIN_NS 1000000uLL
+#define UI_TRACE_REFRESH_MAX_NS 100000000uLL
+#define UI_TRACE_REFRESH_DEFAULT_NS 16666667uLL
+static inline uint64_t ui_trace_clamp_refresh_ns(uint64_t period) {
+    if (period < UI_TRACE_REFRESH_MIN_NS) return UI_TRACE_REFRESH_MIN_NS;
+    if (period > UI_TRACE_REFRESH_MAX_NS) return UI_TRACE_REFRESH_MAX_NS;
+    return period;
+}
+static inline uint64_t ui_trace_refresh_budget_ns(void) {
+    uint64_t period = blood_trace_refresh_period_ns();
+    if (period == 0uLL) period = UI_TRACE_REFRESH_DEFAULT_NS;
+    return ui_trace_clamp_refresh_ns(period);
+}
+// Global cadence push for callers with no renderer yet; 0 resets to the 60 Hz default
+// (the runtime setter clamps 0 to 1 ms, so never pass 0 through).
+void ui_trace_set_linux_refresh_period_ns(uint64_t period_ns) {
+    blood_trace_set_refresh_period_ns(period_ns == 0uLL ? UI_TRACE_REFRESH_DEFAULT_NS : ui_trace_clamp_refresh_ns(period_ns));
+}
+// Site IDs are valid for one capture, so each slot keeps the full 64-bit `(pid, seq)` generation
+// beside the ID: two captures, or a forked child, can never alias. `gen == 0` marks a slot empty
+// or mid-update, and `lock` serializes writers.
+typedef struct {
+    _Atomic uint64_t gen;
+    _Atomic uint32_t id;
+    _Atomic uint32_t lock;
+} UiTraceSiteSlot;
+// The ID when `slot` holds `trace_gen`, else 0. The acquire load of `id` keeps the re-check after
+// it, and pairs with the writer's release store: seeing a newer ID implies seeing `gen` change.
+static inline uint32_t ui_trace_site_load(UiTraceSiteSlot *slot, uint64_t trace_gen) {
+    if (atomic_load_explicit(&slot->gen, memory_order_acquire) != trace_gen) return 0u;
+    uint32_t id = atomic_load_explicit(&slot->id, memory_order_acquire);
+    return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen ? id : 0u;
+}
+// A zero `trace_gen` means tracing is off and does no string or intern work.
+static inline bool ui_trace_site_is_cached_miss(UiTraceSiteSlot *slot, uint64_t trace_gen) {
+    if (atomic_load_explicit(&slot->gen, memory_order_acquire) != trace_gen) return false;
+    if (atomic_load_explicit(&slot->id, memory_order_acquire) != 0u) return false;
+    return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen;
+}
+static inline uint32_t ui_trace_site_cached(UiTraceSiteSlot *slot, uint64_t trace_gen, const char *name, const char *cat) {
+    if (trace_gen == 0uLL) return 0u;
+    uint32_t id = ui_trace_site_load(slot, trace_gen);
+    if (id != 0u) return id;
+    if (ui_trace_site_is_cached_miss(slot, trace_gen)) return 0u;
+    while (atomic_exchange_explicit(&slot->lock, 1u, memory_order_acquire) != 0u) {
+        while (atomic_load_explicit(&slot->lock, memory_order_relaxed) != 0u) {}
+    }
+    id = ui_trace_site_load(slot, trace_gen);
+    if (id != 0u || ui_trace_site_is_cached_miss(slot, trace_gen)) {
+        atomic_store_explicit(&slot->lock, 0u, memory_order_release);
+        return id;
+    }
+    {
+        id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
+                                    (uint64_t)(uintptr_t)(cat ? cat : ""), cat ? (uint64_t)strlen(cat) : 0uLL);
+        // Publish even a zero ID: (gen, 0) is a cached miss, so a full table or weak stub
+        // is not re-interned (and does not inflate dropped_sites) every frame.
+        atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
+        atomic_store_explicit(&slot->id, id, memory_order_release);
+        atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
+    }
+    atomic_store_explicit(&slot->lock, 0u, memory_order_release);
+    return id;
+}
+static inline uint64_t ui_trace_begin(uint64_t trace_gen, uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+    return trace_gen != 0uLL && site_id != 0u ? blood_trace_begin_gen(trace_gen, site_id, flow_id, arg0, arg1, flags) : 0uLL;
+}
+static inline void ui_trace_end(uint64_t trace_gen, uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    if (trace_gen != 0uLL && site_id != 0u && start_ns != 0uLL) blood_trace_end_gen(trace_gen, site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta);
+}
+static inline void ui_trace_event(uint64_t trace_gen, uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    if (trace_gen != 0uLL && site_id != 0u && flow_id != 0uLL) blood_trace_event_gen(trace_gen, site_id, kind, flow_id, arg0, arg1, flags, arg_meta);
+}
+// Close the frame's flow. `dropped` marks a frame that should have reached the screen (or the
+// offscreen target) and did not; an occluded or outdated surface closes cleanly.
+static inline void ui_trace_flow_end(uint64_t trace_gen, uint32_t site_frame_id, uint64_t trace_flow_id, uint64_t trace_frame_id, bool dropped) {
+    ui_trace_event(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_flow_id, trace_frame_id, 0uLL,
+                   (uint8_t)(dropped ? BLOOD_TRACE_FLAG_DROPPED : BLOOD_TRACE_FLAG_NONE), 0uLL);
+}
+// Close the `ui.gpu.frame` deadline span with the live refresh budget; every return path of the
+// frame render below goes through this so begin/end and FLOW_START/FLOW_END always balance.
+static inline void ui_trace_gpu_frame_end(uint64_t trace_gen, uint32_t site_frame_id, uint64_t frame_start_ns, uint64_t trace_flow_id, uint64_t trace_frame_id, uint64_t budget_ns) {
+    if (frame_start_ns != 0uLL) {
+        ui_trace_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, budget_ns);
+    }
+}
+// Report a real render attempt that failed before acquire (device lost, a target that could
+// not be (re)created, or a staging allocation failure) as one dropped INSTANT. This runs
+// before BLOOD_TRACE_REC_FLOW_START is emitted, so a FLOW_END here (even with a freshly
+// allocated flow id) would orphan an open flow in the profiler: emit INSTANT with flow_id 0
+// (directly, bypassing ui_trace_event's flow_id != 0 guard) carrying the frame in arg0, and
+// allocate no flow id. No frame span exists yet to close. Harmless skips never reach it --
+// occluded/minimized surfaces and zero sizes are taken in acquire/configure itself (configure
+// clamps to at least 1x1) and close cleanly there, so they must not be counted as drops.
+// Post-FLOW_START exits below keep ui_trace_flow_end, where FLOW_START was already emitted.
+static inline void ui_trace_preacquire_drop(uint64_t trace_frame_id) {
+    uint64_t trace_gen = blood_trace_generation();
+    if (trace_gen == 0uLL) return;
+    static UiTraceSiteSlot site_frame;
+    uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.gpu.frame", "ui.gpu");
+    if (site_frame_id == 0u) return;
+    blood_trace_event_gen(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
+}
+
 // Instances each buffer starts with; reserve_instances grows it for a larger frame.
 #define INITIAL_QUADS   4096u
 #define INITIAL_TRIS    4096u
@@ -156,7 +307,26 @@ struct UiGpu {
     StrokeInst         *strokes;
     ImageInst          *imgs;
     uint32_t            icon_run_prefix;
+    // Shown output's refresh period for this renderer's ui.gpu.frame deadline; 0 = unset.
+    _Atomic uint64_t    refresh_period_ns;
 };
+
+// Store one renderer's display cadence (clamped to [1 ms, 100 ms]; 0 clears) and mirror it to
+// the global trace period, matching macOS's per-window cadence push. NULL only does the latter.
+void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns) {
+    uint64_t clamped = period_ns == 0uLL ? 0uLL : ui_trace_clamp_refresh_ns(period_ns);
+    if (g) atomic_store_explicit(&g->refresh_period_ns, clamped, memory_order_release);
+    // 0 clears only the per-renderer override; the global setter would clamp 0 to 1 ms.
+    blood_trace_set_refresh_period_ns(clamped == 0uLL ? UI_TRACE_REFRESH_DEFAULT_NS : clamped);
+}
+// This renderer's deadline budget: its stored cadence when set, else the global clamped period.
+uint64_t ui_wgpu_refresh_budget_ns(const UiGpu *g) {
+    if (g) {
+        uint64_t period = atomic_load_explicit(&g->refresh_period_ns, memory_order_acquire);
+        if (period != 0uLL) return ui_trace_clamp_refresh_ns(period);
+    }
+    return ui_trace_refresh_budget_ns();
+}
 
 static WGPUStringView sv(const char *s) {
     return (WGPUStringView){ .data = s, .length = s ? strlen(s) : 0 };
@@ -767,6 +937,7 @@ UiGpu *ui_gpu_create(const UiSurface *surf, uint32_t width_pt, uint32_t height_p
     g->headless = !surf || surf->kind == UI_SURFACE_HEADLESS;
     g->surface_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
     g->view_fmt = WGPUTextureFormat_BGRA8UnormSrgb;
+    atomic_init(&g->refresh_period_ns, 0uLL);
 
     g->instance = acquire_instance();
     if (!g->instance) { free(g); return NULL; }
@@ -1223,11 +1394,16 @@ static void release_unpresented_frame(UiGpu *g, WGPUTextureView view, WGPUTextur
 }
 
 // The view this frame draws into: the offscreen target, or the swapchain's next texture. Retries
-// once after reconfiguring when the swapchain reports Outdated or Lost.
-static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
+// once after reconfiguring when the swapchain reports Outdated or Lost. On NULL, *dropped tells a
+// real failure from a transient skip (Timeout, Occluded, or still Outdated after the retry).
+static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex, bool *dropped) {
     *frame_tex = NULL;
+    *dropped = true;
     if (is_device_lost(g)) return NULL;
-    if (g->headless) return g->target_view;
+    if (g->headless) {
+        *dropped = g->target_view == NULL;
+        return g->target_view;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
         if (is_device_lost(g)) return NULL;
         WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
@@ -1250,6 +1426,7 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
                 if (view) wgpuTextureViewRelease(view);
                 return NULL;
             }
+            *dropped = false;
             return view;
         }
         release_unpresented_frame(g, NULL, st.texture);
@@ -1257,8 +1434,13 @@ static WGPUTextureView acquire(UiGpu *g, WGPUTexture *frame_tex) {
         if (st.status == WGPUSurfaceGetCurrentTextureStatus_Outdated ||
             st.status == WGPUSurfaceGetCurrentTextureStatus_Lost) {
             g->surface_ok = false;
-            if (attempt == 0 && configure_targets(g)) continue;
+            if (attempt == 0) {
+                if (configure_targets(g)) continue;
+                return NULL;
+            }
         }
+        *dropped = st.status == WGPUSurfaceGetCurrentTextureStatus_Lost ||
+                   st.status == WGPUSurfaceGetCurrentTextureStatus_Error;
         return NULL;
     }
     return NULL;
@@ -1285,14 +1467,20 @@ uint64_t ui_gpu_render_scene(
     uint32_t ic_prefix = g->icon_run_prefix;
     g->icon_run_prefix = 0u;
     if (ic_prefix > run_count) ic_prefix = run_count;
-    if (!g->device || is_device_lost(g) || !configure_targets(g)) return 0;
+    if (!g->device || is_device_lost(g) || !configure_targets(g)) {
+        ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+        return 0;
+    }
     bool sidebar = isfinite(sidebar_w_pt) && sidebar_w_pt > 0.0f;
     uint32_t img_need = images ? image_count : 0u;
     reserve_frame(
         g, (quads ? (uint64_t)quad_count : 0u) + sidebar,
         tris ? tri_count : 0u, strokes ? stroke_count : 0u, img_need
     );
-    if (is_device_lost(g)) return 0;
+    if (is_device_lost(g)) {
+        ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+        return 0;
+    }
     bool fresh = ui_text_begin_frame(g->text);
 
     uint32_t base_mask[UI_BAND_MASK_WORDS] = { 0 };
@@ -1373,7 +1561,10 @@ uint64_t ui_gpu_render_scene(
     uint32_t tn = 0u, base_t = 0u, ov_t = 0u, base_t_max = 0u, ov_t_max = 0u;
     if (tris && tri_count > 0u) {
         if (!g->tris) g->tris = calloc(g->tri_cap, sizeof(TriInst));
-        if (!g->tris) return 0;
+        if (!g->tris) {
+            ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+            return 0;
+        }
         ui_partition_tris_banded(tris, tri_count, fb_cn, g->tris, g->tri_cap,
             &base_t, &base_t_max, prim_base_mask, &ov_t, &ov_t_max, prim_ov_mask);
         tn = base_t + ov_t;
@@ -1447,12 +1638,34 @@ uint64_t ui_gpu_render_scene(
         upload_cn = g->prev_clip_count;
     }
 
-    if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) return 0;
+    if (is_device_lost(g) || (!g->headless && probe_device_lost(g))) {
+        ui_trace_preacquire_drop((uint64_t)g->frame_ix);
+        return 0;
+    }
     uint64_t t0 = now_ns();
 
+    static UiTraceSiteSlot site_acquire;
+    static UiTraceSiteSlot site_prepare;
+    static UiTraceSiteSlot site_present;
+    static UiTraceSiteSlot site_frame;
+    uint64_t trace_gen = blood_trace_generation();
+    uint32_t site_acquire_id = ui_trace_site_cached(&site_acquire, trace_gen, "ui.gpu.acquire", "ui.gpu");
+    uint32_t site_prepare_id = ui_trace_site_cached(&site_prepare, trace_gen, "ui.gpu.prepare", "ui.gpu");
+    uint32_t site_present_id = ui_trace_site_cached(&site_present, trace_gen, "ui.gpu.present", "ui.gpu");
+    uint32_t site_frame_id = ui_trace_site_cached(&site_frame, trace_gen, "ui.gpu.frame", "ui.gpu");
+    uint64_t trace_flow_id = trace_gen != 0uLL ? blood_trace_next_flow_id_gen(trace_gen) : 0uLL;
+    uint64_t trace_frame_id = (uint64_t)g->frame_ix;
+    uint64_t frame_start_ns = ui_trace_begin(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE);
+    // Acquire, prepare and present are CPU-timed calls, so none of them carries BLOOD_TRACE_FLAG_GPU.
+    uint64_t acquire_start_ns = ui_trace_begin(trace_gen, site_acquire_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE);
+    ui_trace_event(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_START, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
     WGPUTexture frame_tex = NULL;
-    WGPUTextureView view = acquire(g, &frame_tex);
+    bool acquire_dropped = false;
+    WGPUTextureView view = acquire(g, &frame_tex, &acquire_dropped);
+    ui_trace_end(trace_gen, site_acquire_id, acquire_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
     if (!view) {
+        ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, acquire_dropped);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, NULL, frame_tex);
         return 0;
     }
@@ -1483,14 +1696,20 @@ uint64_t ui_gpu_render_scene(
     if (upload_cn) wgpuQueueWriteBuffer(g->queue, g->clip_buf, 0, g->clips, (size_t)upload_cn * sizeof(ClipRect));
     pop_scopes(g, &failed);
     if (failed) {
+        ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         mark_device_lost(g);
         return 0;
     }
     g->prev_clip_count = cn;
 
+    uint64_t prepare_start_ns = ui_trace_begin(trace_gen, site_prepare_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE);
     WGPUCommandEncoder enc = create_encoder_checked(g);
     if (!enc) {
+        ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+        ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1507,6 +1726,9 @@ uint64_t ui_gpu_render_scene(
     if (is_device_lost(g)) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
+        ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+        ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1528,6 +1750,9 @@ uint64_t ui_gpu_render_scene(
     if (!rp) {
         wgpuCommandEncoderRelease(enc);
         pop_scopes(g, &failed);
+        ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+        ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
@@ -1558,11 +1783,16 @@ uint64_t ui_gpu_render_scene(
     pop_scopes(g, &failed);
     if (!cb || failed || is_device_lost(g)) {
         if (cb) wgpuCommandBufferRelease(cb);
+        ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, true);
+        ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
         release_unpresented_frame(g, view, frame_tex);
         return 0;
     }
     wgpuQueueSubmit(g->queue, 1, &cb);
+    ui_trace_end(trace_gen, site_prepare_id, prepare_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
     wgpuCommandBufferRelease(cb);
+    uint64_t present_start_ns = ui_trace_begin(trace_gen, site_present_id, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE);
     bool presented = true;
     if (!g->headless) {
         if (is_device_lost(g)) {
@@ -1583,6 +1813,10 @@ uint64_t ui_gpu_render_scene(
             }
         }
     }
+    // A lost device also means the submit failed, which a headless frame has no present to report.
+    ui_trace_flow_end(trace_gen, site_frame_id, trace_flow_id, trace_frame_id, !presented || is_device_lost(g));
+    ui_trace_end(trace_gen, site_present_id, present_start_ns, trace_flow_id, trace_frame_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+    ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g));
     uint64_t t1 = now_ns();
     if (!is_device_lost(g)) wgpuDevicePoll(g->device, g->headless, NULL);
     return present_elapsed_us(presented, t0, t1);
@@ -2044,6 +2278,10 @@ uint32_t ui_gpu_max_dim(const UiGpu *g) {
 }
 
 void ui_gpu_enable_transparency(UiGpu *g) { (void)g; }
+
+void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns) { (void)g; (void)period_ns; }
+
+void ui_trace_set_linux_refresh_period_ns(uint64_t period_ns) { (void)period_ns; }
 
 void ui_gpu_set_theme(UiGpu *g, bool light) { (void)g; (void)light; }
 

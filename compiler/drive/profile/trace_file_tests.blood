@@ -1,0 +1,2172 @@
+/// In-memory `.btr` v1 builder + decoder/analyzer/CLI tests for `blood profile --trace-file`.
+namespace blood.drive;
+
+priv fn trace_t_section(mut buf: std.bytes.Bytes, kind: u32, payload: Vec<u8>) {
+    buf.push_u32_le(kind)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(payload.len())
+    buf.push_bytes(payload.view_of())
+}
+
+priv fn trace_t_manual_rec(seq: u64, start_ns: u64, dur_ns: u64, site_id: u32, flags: u8, kind: u8, depth: u16, flow_id: u64, arg0: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64u64)
+    b.push_u64_le(seq)
+    b.push_u64_le(start_ns)
+    b.push_u64_le(dur_ns)
+    b.push_u32_le(site_id)
+    b.push_byte(flags)
+    b.push_byte(kind)
+    b.push_u16_le(depth)
+    b.push_u64_le(flow_id)
+    b.push_u64_le(arg0)
+    b.push_u64_le(0u64)
+    b.push_u64_le(0u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// Keep the v1 region offsets and stride, with two entries per ring to force wrap.
+priv fn trace_t_mapped() -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled(3_145_728u64, 0u8)
+    let catalog = 135_168u64
+    let thread = 659_456u64
+    b.put_u64_le(0u64, 0x4d525442u64)
+    b.put_u32_le(8u64, 1u32)
+    b.put_u32_le(12u64, 4u32)
+    b.put_u64_le(16u64, 1u64)
+    b.put_u64_le(24u64, 1_000_000_000u64)
+    b.put_u64_le(32u64, 1000u64)
+    b.put_u64_le(40u64, 2000u64)
+    b.put_u64_le(48u64, 4242u64)
+    b.put_u64_le(72u64, 1_048_576u64)
+    b.put_u64_le(80u64, 16u64)
+    b.put_u64_le(88u64, 2u64)
+    b.put_u64_le(96u64, 2u64)
+    b.put_u64_le(104u64, 1u64)
+    b.put_u64_le(112u64, 50u64)
+    b.put_u64_le(120u64, 1u64)
+    b.put_u64_le(128u64, 2u64)
+    b.put_u64_le(136u64, 3u64)
+    b.put_u64_le(152u64, 4u64)
+    b.put_u64_le(160u64, 5u64)
+    b.put_u64_le(168u64, 4096u64)
+    b.put_u64_le(176u64, catalog)
+    b.put_u64_le(184u64, 524_288u64)
+    b.put_u64_le(192u64, thread)
+    b.put_u64_le(200u64, 135_168u64)
+
+    // The unpublished first slot has invalid lengths and must be ignored.
+    b.put_u16_le(4108u64, 255u16)
+    let site = 4224u64
+    b.put_u64_le(site, 1u64)
+    b.put_u32_le(site + 8u64, 2u32)
+    b.put_u16_le(site + 12u64, 6u16)
+    b.put_u16_le(site + 14u64, 5u16)
+    let name = std.bytes.of_str("hot_fn")
+    let cat = std.bytes.of_str("stage")
+    for i in 0..name.len() { b[site + 16u64 + i] = name[i] }
+    for i in 0..cat.len() { b[site + 80u64 + i] = cat[i] }
+
+    for i in 0..16u64 {
+        b[56u64 + i] = i.to_u8()
+        b[catalog + i] = i.to_u8()
+    }
+    b.put_u64_le(catalog + 16u64, 1u64)
+    b.put_u32_le(catalog + 24u64, 4660u32)
+    b.put_u32_le(catalog + 28u64, 42u32)
+    b.put_u16_le(catalog + 32u64, 7u16)
+    b.put_u16_le(catalog + 34u64, 7u16)
+    let names = std.bytes.of_str("auto_fna.blood")
+    for i in 0..names.len() { b[catalog + 36u64 + i] = names[i] }
+
+    b.put_u64_le(thread, 111u64)
+    b.put_u64_le(thread + 8u64, 1u64)
+    b.put_u64_le(thread + 16u64, 3u64)
+    b.put_u64_le(thread + 24u64, 2u64)
+    b.put_u64_le(thread + 32u64, 6u64)
+    b.put_u64_le(thread + 40u64, 7u64)
+    // Sequence 1 wrapped out, 2 has a torn commit, 3 occupies index zero.
+    let manual = thread + 4096u64
+    let rec = trace_t_manual_rec(3u64, 1000u64, 5000u64, 2u32, TRACE_FLAG_HITCH, TRACE_REC_MANUAL_SPAN, 1u16, 77u64, 42u64)
+    for i in 0..rec.len() { b[manual + i] = rec[i] }
+    b.put_u64_le(manual + 72u64, 999u64)
+    let ring = manual + 128u64
+    b.put_u64_le(ring, 1u64)
+    b.put_u64_le(ring + 8u64, 1500u64)
+    b.put_u64_le(ring + 16u64, 2000u64)
+    b.put_u32_le(ring + 24u64, 4660u32)
+    b[ring + 29u64] = TRACE_REC_AUTO_SPAN
+    b.put_u16_le(ring + 30u64, 2u16)
+    b.put_u64_le(ring + 32u64, 4u64)
+    b
+}
+
+test "profile trace-file: mapped rings recover committed spans and account for stale and newer slots" {
+    let .Ok(d) = decode_trace_file(trace_t_mapped()) else { assert false; return }
+    assert d.header.pid == 4242u64 && d.header.text_load_addr == 1_048_576u64
+    assert d.manual_sites.len() == 1u64 && d.manual_sites[0u64].site_id == 2u32
+    assert d.manual_sites[0u64].name == "hot_fn" && d.manual_sites[0u64].cat == "stage"
+    assert d.auto_catalog.len() == 1u64 && d.auto_catalog[0u64].fn_rel == 4660u32
+    assert d.auto_catalog[0u64].name == "auto_fn" && d.auto_catalog[0u64].file == "a.blood" && d.auto_catalog[0u64].line == 42u32
+    assert d.threads.len() == 1u64
+    let t = d.threads[0u64]
+    assert t.tid == 111u64 && t.flags == 1u64 && t.manual_records == 1u64 && t.auto_records == 1u64
+    assert t.overwritten == 2u64 && t.incomplete == 1u64 && t.suppressed == 6u64 && t.shadow_overflows == 7u64
+    assert d.loss == TraceLoss { suppressed: 8u64, overwritten: 5u64, incomplete: 1u64, shadow_overflows: 11u64, dropped_sites: 5u64 }
+    assert d.manual_records.len() == 1u64 && d.auto_records.len() == 1u64
+    for m in d.manual_records.view_of() {
+        assert m.seq == 3u64 && m.tid == 111u64 && m.site_id == 2u32 && m.kind == TRACE_REC_MANUAL_SPAN
+        assert m.flags == TRACE_FLAG_HITCH && m.depth == 1u16 && m.flow_id == 77u64 && m.arg0 == 42u64
+        assert m.start_ns == 1000u64 && m.dur_ns == 5000u64 && !m.auto
+    }
+    for a in d.auto_records.view_of() {
+        assert a.auto && a.seq == 1u64 && a.tid == 111u64 && a.site_id == 4660u32 && a.kind == TRACE_REC_AUTO_SPAN
+        assert a.start_ns == 1500u64 && a.dur_ns == 2000u64 && a.depth == 2u16
+    }
+    let tty = render_trace_text(d, "", 15u64)
+    assert tty.contains("format=btrm") && !tty.contains("sections=0")
+    assert tty.contains("hot_fn") && tty.contains("auto_fn") && tty.contains("hitches:")
+    let js = render_trace_json(d, "", 15u64)
+    assert js.contains("hot_fn") && js.contains("auto_fn") && js.contains("\"incomplete\":1")
+    let perfetto = (try trace_perfetto_bytes(d).to_str()).ok() ?? ""
+    assert perfetto.contains("\"traceEvents\":[") && perfetto.contains("hot_fn") && perfetto.contains("auto_fn")
+    assert render_trace_folded(d, "").contains("111;auto_fn 2")
+    let report = trace_compare(d, d, "", 15u64)
+    assert report.rows.len() == 2u64
+    for row in report.rows.view_of() { assert row.delta_total_ns == 0i64 && row.delta_p95_ns == 0i64 }
+}
+
+test "profile trace-file: mapped captures still require a second read after all threads retire" {
+    let first = trace_t_mapped()
+    first.put_u64_le(659_456u64 + 8u64, 0u64)
+    assert btrm_is_magic(first.view_of())
+    assert !btrm_is_magic(first.view_of()[0..7])
+    let second = trace_t_mapped()
+    second.put_u64_le(659_456u64, 222u64)
+    let .Ok(d) = decode_trace_file_live(first.view_of(), second.view_of()) else { assert false; return }
+    assert d.manual_records.is_empty() && d.auto_records.is_empty()
+}
+
+test "profile trace-file: recycled live thread slots lose both rings even when payloads match" {
+    let first = trace_t_mapped()
+    let second = first.clone()
+    second.put_u64_le(659_456u64, 222u64)
+    let .Ok(d) = decode_trace_file_live(first.view_of(), second.view_of()) else { assert false; return }
+    assert d.manual_records.is_empty() && d.auto_records.is_empty()
+    assert d.threads.len() == 1u64
+    let t = d.threads[0]
+    assert t.tid == 111u64 && t.manual_records == 0u64 && t.auto_records == 0u64
+    assert t.overwritten == 5u64 && t.incomplete == 0u64
+    assert t.suppressed == 0u64 && t.shadow_overflows == 0u64
+    assert d.loss == TraceLoss { suppressed: 2u64, overwritten: 8u64, incomplete: 0u64, shadow_overflows: 4u64, dropped_sites: 5u64 }
+}
+
+test "profile trace-file: live reads reject changed payloads even with the original sequence" {
+    let first = trace_t_mapped()
+    let second = first.clone()
+    let manual = 659_456u64 + 4096u64
+    second[manual + 63u64] = 1u8
+    let .Ok(d) = decode_trace_file_live(first.view_of(), second.view_of()) else { assert false; return }
+    assert d.manual_records.len() == 0u64 && d.threads[0u64].manual_records == 0u64
+    assert d.auto_records.len() == 1u64 && d.auto_records[0u64].seq == 1u64
+    assert d.loss.overwritten == 6u64 && d.threads[0u64].overwritten == 3u64
+    assert d.loss.incomplete == 1u64
+
+    second[manual + 63u64] = 0u8
+    second[manual + 128u64 + 31u64] = 1u8
+    let .Ok(a) = decode_trace_file_live(first.view_of(), second.view_of()) else { assert false; return }
+    assert a.auto_records.len() == 0u64 && a.manual_records.len() == 1u64
+    assert a.loss.overwritten == 6u64 && a.loss.incomplete == 1u64
+}
+
+test "profile trace-file: live reads accept flag and load address changes but reject a different image" {
+    let first = trace_t_mapped()
+    let second = first.clone()
+    second.put_u32_le(12u64, 4u32 | 2u32)
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Ok(_)
+    second.put_u64_le(72u64, 2_097_152u64)
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Ok(_)
+    // Match the catalog to each header so we test cross-read BadSection instead of ImageIdMismatch.
+    let catalog = std.bytes.load_u64_le(second.view_of(), 176u64)
+    second[56u64] = 1u8
+    second[catalog] = 1u8
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Err(.BadSection { .. })
+    second[56u64] = first[56u64]
+    second[catalog] = first[catalog]
+    second[64u64] = first[64u64] ^ 1u8
+    second[catalog + 8u64] = first[64u64] ^ 1u8
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Err(.BadSection { .. })
+}
+
+test "profile trace-file: live reads reject a different mapped layout" {
+    let first = trace_t_mapped()
+    let second = first.clone()
+    second.put_u64_le(88u64, 4u64)
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Err(.BadSection { .. })
+}
+
+test "profile trace-file: live reads reject an auto catalog rewritten between reads" {
+    let first = trace_t_mapped()
+    let second = first.clone()
+    let catalog = 135_168u64
+    // A registration landing between reads renames the catalog entry in snap2 only.
+    second[catalog + 36u64] = 98u8
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Err(.BadSection { kind: TRACE_SEC_AUTO_CATALOG, offset: 135_168u64 })
+    second[catalog + 36u64] = first[catalog + 36u64]
+    second.put_u64_le(112u64, 51u64)
+    assert decode_trace_file_live(first.view_of(), second.view_of()) is .Err(.BadSection { kind: TRACE_SEC_AUTO_CATALOG, offset: 135_168u64 })
+}
+
+test "profile trace-file: truncated live catalog is visible in text and JSON" {
+    let raw = trace_t_mapped()
+    raw.put_u32_le(12u64, 4u32 | 8u32)
+    let .Ok(d) = decode_trace_file(raw) else { assert false; return }
+    assert render_trace_text(d, "", 15u64).contains("NOTE: auto catalog truncated at 512 KiB live cap; some auto spans may show raw fn_<id>")
+    assert render_trace_json(d, "", 15u64).contains("\"header\":{\"pid\":4242,\"flags\":12,\"catalog_truncated\":true")
+}
+
+test "profile trace-file: mapped header, site and catalog corruption return typed errors" {
+    let b = trace_t_mapped()
+    let short: Vec<u8> = [b[i] for i in 0..4095u64]
+    match decode_trace_file(short) {
+        .Err(.Truncated { need, .. }) => assert need == 4096u64
+        _ => assert false
+    }
+    b[8u64] = 2u8
+    match decode_trace_file(b) {
+        .Err(.BadVersion { version: 2u32 }) => {}
+        _ => assert false
+    }
+    b[8u64] = 1u8
+    b[88u64] = 3u8
+    match decode_trace_file(b) {
+        .Err(.BadSection { offset: 88u64, .. }) => {}
+        _ => assert false
+    }
+    b[88u64] = 2u8
+    b[4240u64] = 255u8
+    match decode_trace_file(b) {
+        .Err(.BadUtf8 { offset: 4240u64 }) => {}
+        _ => assert false
+    }
+    b[4240u64] = 104u8
+    b[135_183u64] = 0u8
+    match decode_trace_file(b) {
+        .Err(.ImageIdMismatch) => {}
+        _ => assert false
+    }
+    b[135_183u64] = 15u8
+    b.put_u64_le(135_184u64, 4_294_967_297u64)
+    match decode_trace_file(b) {
+        .Err(.CountOverflow { count: 4_294_967_297u64, .. }) => {}
+        _ => assert false
+    }
+}
+
+test "profile trace-file: mapped offsets and high-water marks cannot wrap" {
+    let b = trace_t_mapped()
+    for off in [112u64, 168u64, 176u64, 184u64, 192u64, 200u64] {
+        let saved = std.bytes.load_u64_le(b.view_of(), off)
+        b.put_u64_le(off, std.u64.MAX)
+        assert decode_trace_file(b) is Result.Err
+        b.put_u64_le(off, saved)
+    }
+    b.put_u64_le(659_472u64, std.u64.MAX)
+    b.put_u64_le(144u64, 9u64)
+    let .Ok(d) = decode_trace_file(b) else { assert false; return }
+    assert d.loss.overwritten == std.u64.MAX && d.loss.incomplete == 11u64
+    assert d.manual_records.len() == 0u64 && d.auto_records.len() == 1u64
+}
+
+priv fn trace_t_build(catalog_first_image_byte: u8) -> Vec<u8> {
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    buf.push_str("BTR1")
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_byte(0u8)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(7u32)
+    buf.push_u32_le(1u32)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(1_000_000_000u64)
+    buf.push_u64_le(1000u64)
+    buf.push_u64_le(2000u64)
+    buf.push_u64_le(4242u64)
+    for i in 0..16u64 { buf.push_byte(i.to_u8()) }
+    buf.push_u64_le(1_048_576u64)
+    buf.push_u32_le(6u32)
+    buf.push_u32_le(96u32)
+    buf.push_u64_le(0u64)
+
+    let sites = std.bytes.Bytes.new()
+    sites.push_u32_le(2u32)
+    sites.push_u32_le(0u32)
+    sites.push_u32_le(7u32)
+    sites.push_u16_le(6u16)
+    sites.push_u16_le(5u16)
+    sites.push_str("hot_fn")
+    sites.push_str("stage")
+    sites.push_u32_le(9u32)
+    sites.push_u16_le(7u16)
+    sites.push_u16_le(2u16)
+    sites.push_str("wait_fn")
+    sites.push_str("io")
+    trace_t_section(mut buf, TRACE_SEC_MANUAL_SITES, std.bytes.Bytes.into_vec(move sites))
+
+    let cat = std.bytes.Bytes.new()
+    cat.push_byte(catalog_first_image_byte)
+    for i in 1..16u64 { cat.push_byte(i.to_u8()) }
+    cat.push_u32_le(1u32)
+    cat.push_u32_le(0u32)
+    cat.push_u32_le(4660u32)
+    cat.push_u32_le(42u32)
+    cat.push_u16_le(7u16)
+    cat.push_u16_le(7u16)
+    cat.push_str("auto_fn")
+    cat.push_str("a.blood")
+    trace_t_section(mut buf, TRACE_SEC_AUTO_CATALOG, std.bytes.Bytes.into_vec(move cat))
+
+    let threads = std.bytes.Bytes.new()
+    threads.push_u32_le(1u32)
+    threads.push_u32_le(0u32)
+    threads.push_u64_le(111u64)
+    threads.push_u64_le(1u64)
+    threads.push_u64_le(7u64)
+    threads.push_u64_le(1u64)
+    threads.push_u64_le(1u64)
+    threads.push_u64_le(2u64)
+    threads.push_u64_le(3u64)
+    threads.push_u64_le(4u64)
+    trace_t_section(mut buf, TRACE_SEC_THREADS, std.bytes.Bytes.into_vec(move threads))
+
+    let manual = std.bytes.Bytes.new()
+    manual.push_u64_le(111u64)
+    manual.push_u64_le(7u64)
+    manual.push_bytes(trace_t_manual_rec(1u64, 1000u64, 5000u64, 7u32, 0u8, TRACE_REC_MANUAL_SPAN, 0u16, 0u64, 0u64).view_of())
+    manual.push_bytes(trace_t_manual_rec(2u64, 1500u64, 2500u64, 7u32, TRACE_FLAG_HITCH, TRACE_REC_MANUAL_SPAN, 1u16, 0u64, 0u64).view_of())
+    manual.push_bytes(trace_t_manual_rec(3u64, 7000u64, 0u64, 9u32, 0u8, TRACE_REC_INSTANT, 0u16, 0u64, 0u64).view_of())
+    manual.push_bytes(trace_t_manual_rec(4u64, 8000u64, 0u64, 9u32, 0u8, TRACE_REC_FLOW_START, 0u16, 77u64, 0u64).view_of())
+    manual.push_bytes(trace_t_manual_rec(5u64, 9000u64, 0u64, 9u32, 0u8, TRACE_REC_FLOW_STEP, 1u16, 77u64, 0u64).view_of())
+    manual.push_bytes(trace_t_manual_rec(6u64, 9500u64, 0u64, 9u32, 0u8, TRACE_REC_FLOW_END, 0u16, 77u64, 0u64).view_of())
+    manual.push_bytes(trace_t_manual_rec(7u64, 10000u64, 0u64, 9u32, 0u8, TRACE_REC_COUNTER, 0u16, 0u64, 42u64).view_of())
+    trace_t_section(mut buf, TRACE_SEC_MANUAL_RECORDS, std.bytes.Bytes.into_vec(move manual))
+
+    let auto = std.bytes.Bytes.new()
+    auto.push_u64_le(111u64)
+    auto.push_u64_le(1u64)
+    auto.push_u64_le(8u64)
+    auto.push_u64_le(2000u64)
+    auto.push_u64_le(1_234_567u64)
+    auto.push_u32_le(4660u32)
+    auto.push_byte(0u8)
+    auto.push_byte(TRACE_REC_AUTO_SPAN)
+    auto.push_u16_le(0u16)
+    trace_t_section(mut buf, TRACE_SEC_AUTO_RECORDS, std.bytes.Bytes.into_vec(move auto))
+
+    let loss = std.bytes.Bytes.new()
+    loss.push_u64_le(1u64)
+    loss.push_u64_le(2u64)
+    loss.push_u64_le(3u64)
+    loss.push_u64_le(4u64)
+    loss.push_u64_le(5u64)
+    trace_t_section(mut buf, TRACE_SEC_LOSS_SUMMARY, std.bytes.Bytes.into_vec(move loss))
+
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+test "profile trace-file: round-trip decode of all 6 section kinds" {
+    let data = trace_t_build(0u8)
+    let .Ok(decoded) = decode_trace_file(data) else { assert false; return }
+    assert decoded.header.pid == 4242u64 && decoded.header.clock_domain == 1u32 && decoded.header.section_count == 6u32
+    assert decoded.header.image_id.len() == 16u64 && decoded.header.image_id[0u64] == 0u8 && decoded.header.image_id[15u64] == 15u8
+    assert decoded.manual_sites.len() == 2u64 && decoded.manual_sites[0u64].name == "hot_fn" && decoded.manual_sites[0u64].cat == "stage"
+    assert decoded.manual_sites[1u64].name == "wait_fn" && decoded.manual_sites[1u64].site_id == 9u32
+    assert decoded.auto_catalog.len() == 1u64 && decoded.auto_catalog[0u64].name == "auto_fn" && decoded.auto_catalog[0u64].file == "a.blood" && decoded.auto_catalog[0u64].line == 42u32 && decoded.auto_catalog[0u64].fn_rel == 4660u32
+    assert decoded.threads.len() == 1u64 && decoded.threads[0u64].tid == 111u64 && decoded.threads[0u64].manual_records == 7u64
+    assert decoded.manual_records.len() == 7u64 && decoded.auto_records.len() == 1u64
+    assert decoded.manual_records[1u64].flags == TRACE_FLAG_HITCH && decoded.manual_records[1u64].depth == 1u16
+    assert decoded.manual_records[5u64].flow_id == 77u64 && decoded.manual_records[5u64].kind == TRACE_REC_FLOW_END
+    assert decoded.auto_records[0u64].auto && decoded.auto_records[0u64].site_id == 4660u32 && decoded.auto_records[0u64].dur_ns == 1_234_567u64
+    assert decoded.loss.suppressed == 1u64 && decoded.loss.overwritten == 2u64 && decoded.loss.incomplete == 3u64 && decoded.loss.shadow_overflows == 4u64 && decoded.loss.dropped_sites == 5u64
+    assert trace_loss_total(decoded.loss) == 15u64
+}
+
+test "profile trace-file: catalog image_id mismatch and truncated/corrupt buffers are rejected, never trap" {
+    let mismatched = trace_t_build(9u8)
+    match decode_trace_file(mismatched) {
+        .Err(.ImageIdMismatch) => {}
+        _ => assert false
+    }
+    let good = trace_t_build(0u8)
+    let truncated: Vec<u8> = [good[i] for i in 0..good.len() - 10u64]
+    assert decode_trace_file(truncated) is Result.Err
+    assert decode_trace_file([]) is Result.Err
+    assert decode_trace_file([1u8, 2u8, 3u8]) is Result.Err
+    let bad_magic = good.clone()
+    bad_magic[0u64] = 88u8
+    match decode_trace_file(bad_magic) {
+        .Err(.BadMagic) => {}
+        _ => assert false
+    }
+    let bad_version = good.clone()
+    bad_version[8u64] = 2u8
+    match decode_trace_file(bad_version) {
+        .Err(.BadVersion { version: 2u32 }) => {}
+        _ => assert false
+    }
+}
+
+test "profile trace-file: aggregation, hitches, explicit flows vs inferred overlaps" {
+    let .Ok(decoded) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    let stats = trace_aggregate(decoded, "")
+    assert stats.len() == 3u64
+    assert stats[0u64].name == "auto_fn" && stats[0u64].total_ns == 1_234_567u64 && stats[0u64].count == 1u64
+    let hot_seen: bool = false
+    for st in stats.view_of() {
+        if st.name == "hot_fn" {
+            hot_seen = true
+            assert st.count == 2u64 && st.total_ns == 7500u64 && st.max_ns == 5000u64 && st.min_ns == 2500u64 && st.hitch_count == 1u64
+        }
+    }
+    assert hot_seen
+    let filtered = trace_aggregate(decoded, "wait")
+    assert filtered.len() == 1u64 && filtered[0u64].name == "wait_fn" && filtered[0u64].count == 2u64
+
+    let hitches = trace_hitches(decoded, "")
+    assert hitches.len() == 1u64 && hitches[0u64].name == "hot_fn" && hitches[0u64].dur_ns == 2500u64 && hitches[0u64].depth == 1u16
+
+    let flows = trace_flows(decoded)
+    assert flows.len() == 1u64 && flows[0u64].flow_id == 77u64 && flows[0u64].steps == 3u64 && flows[0u64].closed && flows[0u64].end_ns == Option.Some(9500u64)
+
+    let overlaps = trace_overlaps(decoded)
+    let overlap_seen: bool = false
+    for o in overlaps.view_of() {
+        if o.a == "hot_fn" && o.b == "hot_fn" && o.overlap_ns == 2500u64 && o.tid == 111u64 { overlap_seen = true }
+    }
+    assert overlap_seen
+}
+
+test "profile trace-file: TTY, JSON schema_version 1, Perfetto fractional/flow, and folded outputs" {
+    let .Ok(decoded) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+
+    let tty = render_trace_text(decoded, "", 15u64)
+    assert tty.contains("pid=4242") && tty.contains("LOSS:") && tty.contains("suppressed=1") && tty.contains("dropped_sites=5")
+    assert tty.contains("hot_fn") && tty.contains("total_ns=7500") && tty.contains("hitches:")
+
+    let js = render_trace_json(decoded, "", 15u64)
+    assert js.contains("\"schema_version\":1")
+    assert js.contains("\"header\":{") && js.contains("\"pid\":4242")
+    assert js.contains("\"loss\":{\"suppressed\":1") && js.contains("\"dropped_sites\":5") && js.contains("\"total\":15")
+    assert js.contains("\"top_spans\":[") && js.contains("\"name\":\"auto_fn\",\"cat\":\"a.blood\",\"count\":1,\"total_ns\":1234567")
+    assert js.contains("\"hitches\":[") && js.contains("\"explicit_flows\":[{\"flow_id\":77")
+    assert js.contains("\"inferred_overlaps\":[") && js.contains("\"overlap_ns\":2500")
+
+    let perfetto = (try trace_perfetto_bytes(decoded).to_str()).ok() ?? "{}"
+    assert perfetto.contains("\"traceEvents\":[")
+    assert perfetto.contains("\"ph\":\"M\"") && perfetto.contains("thread_111")
+    assert perfetto.contains("\"ph\":\"X\"") && perfetto.contains("\"name\":\"hot_fn\"")
+    assert perfetto.contains("\"ph\":\"i\"")
+    assert perfetto.contains("\"ph\":\"C\"") && perfetto.contains("\"value\":42")
+    assert perfetto.contains("\"ph\":\"s\"") && perfetto.contains("\"ph\":\"t\"") && perfetto.contains("\"ph\":\"f\"")
+    assert perfetto.contains("\"id\":77") && perfetto.contains("\"bp\":\"e\"")
+    assert perfetto.contains("\"dur\":1234.567")
+    assert perfetto.contains("\"source\":\"btr\"")
+
+    let folded = render_trace_folded(decoded, "")
+    assert folded.contains("111;hot_fn 2") && folded.contains("111;hot_fn;hot_fn 2")
+    assert folded.contains("111;auto_fn 1234") && !folded.contains("wait_fn")
+}
+
+test "profile trace-file: safe-ICF aliases keep the first lexical source in either catalog order" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.auto_catalog = [
+        TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "app.beta", file: "b.blood" },
+        TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "app.alpha", file: "a.blood" },
+    ]
+    for _i in 0..2u64 {
+        let catalog = trace_catalog_lookup(data)
+        let .Some(hit) = catalog.get_view(4660u32) else { assert false; return }
+        assert hit.name == "app.alpha / app.beta" && hit.file == "a.blood / b.blood" && hit.line == 17u32
+        let stats = trace_aggregate(data, "app.beta")
+        assert stats.len() == 1u64 && stats[0u64].name == "app.alpha / app.beta" && stats[0u64].cat == "a.blood / b.blood"
+        data.auto_catalog.swap(0u64, 1u64)
+    }
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "app.beta", file: "b.blood" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 4660u32, line: 1u32, name: "app.zeta", file: "z.blood" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 4660u32, line: 2u32, name: "app.gamma", file: "g.blood" })
+    let folded = trace_aggregate(data, "app.")
+    assert folded[0u64].name == "app.alpha / app.beta / app.gamma (+1)"
+    assert folded[0u64].cat == "a.blood / b.blood / g.blood (+1)"
+}
+
+test "profile trace-file: safe-ICF aliases fold distinct files and keep a shared file single" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.auto_catalog = [
+        TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "beta", file: "b.blood" },
+        TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "alpha", file: "a.blood" },
+    ]
+    let catalog = trace_catalog_lookup(data)
+    let .Some(hit) = catalog.get_view(4660u32) else { assert false; return }
+    assert hit.name == "alpha / beta" && hit.file == "a.blood / b.blood" && hit.line == 17u32
+    let stats = trace_aggregate(data, "beta")
+    assert stats.len() == 1u64 && stats[0u64].name == "alpha / beta" && stats[0u64].cat == "a.blood / b.blood"
+    data.auto_catalog = [
+        TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "beta", file: "a.blood" },
+        TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "alpha", file: "a.blood" },
+    ]
+    let same_catalog = trace_catalog_lookup(data)
+    let .Some(same_hit) = same_catalog.get_view(4660u32) else { assert false; return }
+    assert same_hit.name == "alpha / beta" && same_hit.file == "a.blood" && same_hit.line == 17u32
+}
+
+priv fn trace_t_span(site_id: u32, tid: u64, start_ns: u64, dur_ns: u64, auto: bool) -> TraceRecord {
+    TraceRecord {
+        seq: start_ns, start_ns, dur_ns, site_id, tid, auto, flags: 0u8,
+        kind: if auto { TRACE_REC_AUTO_SPAN } else { TRACE_REC_MANUAL_SPAN },
+        depth: 0u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64,
+    }
+}
+
+priv fn trace_t_hitch_data() -> TraceFileData {
+    TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [TraceSite { site_id: 11u32, name: "frame", cat: "ui" }],
+        auto_catalog: [], threads: [], manual_records: [], auto_records: [],
+        loss: TraceLoss { suppressed: 0u64, overwritten: 0u64, incomplete: 0u64, shadow_overflows: 0u64, dropped_sites: 0u64 },
+    }
+}
+
+priv fn trace_t_hitch_rec(start_ns: u64, dur_ns: u64, deadline_ns: u64) -> TraceRecord {
+    let r = trace_t_span(11u32, 111u64, start_ns, dur_ns, false)
+    r.flags = TRACE_FLAG_HITCH
+    r.arg_meta = deadline_ns
+    move r
+}
+
+priv fn trace_t_freeze(at: u64, active: u64) -> TraceRecord {
+    let r = trace_t_hitch_rec(at, 0u64, 750u64)
+    r.site_id = 12u32
+    r.kind = TRACE_REC_INSTANT
+    r.arg0 = 500u64
+    r.arg1 = active
+    move r
+}
+
+test "profile trace-file: nested manual spans charge only direct self time and omit flow markers" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "outer", cat: "ui" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "inner", cat: "ui" })
+    data.manual_records.push(trace_t_span(13u32, 11u64, 2_000_000u64, 6_000_000u64, false))
+    data.manual_records.push(trace_t_flow(1u64, 11u32, TRACE_REC_FLOW_START, 3_000_000u64))
+    data.manual_records.push(trace_t_span(12u32, 11u64, 1_000_000u64, 10_000_000u64, false))
+    let stats = trace_aggregate(data, "")
+    assert stats[0].name == "outer" && stats[0].self_ns == 4_000_000u64
+    assert stats[1].name == "inner" && stats[1].self_ns == 6_000_000u64
+    assert render_trace_folded(data, "") == "11;outer 4000\n11;outer;inner 6000\n"
+}
+
+test "profile trace-file: corrupt instant duration never contributes time or parents a nested span" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "instant_fn", cat: "ui" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "nested_fn", cat: "ui" })
+    let inst = trace_t_span(12u32, 11u64, 1000u64, 5000u64, false)
+    inst.kind = TRACE_REC_INSTANT
+    data.manual_records.push(move inst)
+    data.manual_records.push(trace_t_span(13u32, 11u64, 1500u64, 2000u64, false))
+    let (parents, self_ns) = trace_manual_tree(data.manual_records)
+    assert parents[1u64] is Option.None
+    assert self_ns[0u64] == 0u64 && self_ns[1u64] == 2000u64
+    let stats = trace_aggregate(data, "")
+    assert stats.len() == 2u64
+    let instant_seen = false
+    for st in stats.view_of() {
+        if st.name == "instant_fn" {
+            instant_seen = true
+            assert st.total_ns == 0u64 && st.self_ns == 0u64 && st.count == 1u64
+        }
+    }
+    assert instant_seen
+}
+
+test "profile trace-file: crossing manual children subtract their union once" {
+    let records: Vec<TraceRecord> = [
+        trace_t_span(12u32, 11u64, 10u64, 30u64, false),
+        trace_t_span(13u32, 11u64, 20u64, 30u64, false),
+        trace_t_span(11u32, 11u64, 0u64, 100u64, false),
+    ]
+    let (parents, self_ns) = trace_manual_tree(records)
+    assert (parents[0] ?? 0u64) == 2u64 && (parents[1] ?? 0u64) == 2u64
+    assert self_ns[2] == 60u64
+}
+
+test "profile trace-file: a saturated manual start never attaches to an earlier parent" {
+    let records: Vec<TraceRecord> = [
+        trace_t_span(11u32, 11u64, 0u64, 100u64, false),
+        trace_t_span(12u32, 11u64, std.u64.MAX, 10u64, false),
+        trace_t_span(13u32, 11u64, std.u64.MAX, 0u64, false),
+    ]
+    let (parents, self_ns) = trace_manual_tree(records)
+    assert parents[0] is .None && parents[1] is .None && parents[2] is .None
+    assert self_ns[0] == 100u64 && self_ns[1] == 10u64 && self_ns[2] == 0u64
+}
+
+test "profile trace-file: equal manual boundaries nest in reverse completion order" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].name = "outer"
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "inner", cat: "ui" })
+    let inner = trace_t_span(12u32, 11u64, 100u64, 50u64, false)
+    let outer = trace_t_span(11u32, 11u64, 100u64, 50u64, false)
+    inner.seq = 1u64
+    outer.seq = 2u64
+    data.manual_records = [move inner, move outer]
+    let (parents, self_ns) = trace_manual_tree(data.manual_records)
+    assert (parents[0] ?? 0u64) == 1u64 && parents[1] is .None
+    assert self_ns[1] == 0u64 && self_ns[0] == 50u64
+    assert render_trace_folded(data, "").contains("11;outer;inner ")
+}
+
+test "profile trace-file: Perfetto preserves sub-microsecond wall time and GPU queue delay" {
+    let data = trace_t_hitch_data()
+    let gpu = trace_t_span(11u32, 111u64, 1750u64, 500u64, false)
+    gpu.kind = TRACE_REC_ASYNC_INTERVAL
+    gpu.flags = TRACE_FLAG_GPU
+    gpu.arg_meta = 125u64
+    data.manual_records.push(move gpu)
+    let json = (try trace_perfetto_bytes(data).to_str()).ok() ?? ""
+    assert json.contains("\"wall_ns\":500,")
+    assert json.contains("\"gpu_queue_delay_ns\":125}")
+}
+
+test "profile trace-file: Perfetto emits dropped_frame and present_lateness_ns" {
+    let data = trace_t_hitch_data()
+    let dropped = trace_t_span(11u32, 111u64, 1000u64, 0u64, false)
+    dropped.kind = TRACE_REC_FLOW_END
+    dropped.flags = 24u8
+    let late = trace_t_span(11u32, 111u64, 2000u64, 0u64, false)
+    late.kind = TRACE_REC_FLOW_END
+    late.flags = TRACE_FLAG_GPU
+    late.arg_meta = 1_500_000u64
+    data.manual_records.push(move dropped)
+    data.manual_records.push(move late)
+    let json = (try trace_perfetto_bytes(data).to_str()).ok() ?? ""
+    assert json.contains("\"flags\":24,\"depth\":0,\"dropped_frame\":true,\"gpu\":true}")
+    assert json.contains("\"present_lateness_ns\":1500000}")
+}
+
+test "profile trace-file: Perfetto wall time excludes metadata at zero" {
+    let data = trace_t_hitch_data()
+    data.manual_records.push(trace_t_span(11u32, 111u64, 9_000_000_000u64, 10_000_000u64, false))
+    let json = (try trace_perfetto_bytes(data).to_str()).ok() ?? ""
+    assert json.contains("\"wall_ns\":10000000,")
+}
+
+test "profile trace-file: only hitch instants decode and compare as watchdog freezes" {
+    let base = trace_t_hitch_data()
+    base.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    let instant = trace_t_freeze(1000u64, 11u64)
+    instant.flags = 0u8
+    base.manual_records.push(move instant)
+    let json = (try trace_perfetto_bytes(base).to_str()).ok() ?? ""
+    assert json.contains("\"name\":\"watchdog.freeze\"") && !json.contains("\"stall_ns\"")
+    let rows = render_trace_ndjson(base)
+    assert rows.contains("\"name\":\"watchdog.freeze\"") && rows.contains("\"active_name\":\"\"")
+    let cand = base.clone()
+    cand.manual_records.push(trace_t_freeze(2000u64, 11u64))
+    let report = trace_compare(base, cand, "frame", 0u64)
+    assert render_trace_compare_text(report, "base", "cand").contains("watchdog freezes: base=0 cand=1 delta=+1")
+    assert render_trace_compare_json(report, "base", "cand").contains("\"watchdog_freezes\":{\"base\":0,\"cand\":1,\"delta\":1}")
+}
+
+test "profile trace-file: watchdog resolves manual and auto spans without completed spans" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 0x120u32, name: "compile_unit", file: "unit.blood", line: 42u32 })
+    data.manual_records = [
+        trace_t_freeze(1000u64, 11u64),
+        trace_t_freeze(2000u64, 0x8000_0000_0000_0120u64),
+    ]
+    let text = render_trace_text(data, "", 15u64)
+    assert text.contains("WATCHDOG FREEZES:\n")
+    assert text.contains("stall_ns=500 active=frame in_flight_ns=750")
+    assert text.contains("stall_ns=500 active=compile_unit (unit.blood:42) in_flight_ns=750")
+    let json = render_trace_json(data, "watchdog.freeze", 15u64)
+    assert json.contains("\"watchdog_freezes\":[{\"ts_ns\":1000,\"tid\":111,\"stall_ns\":500,\"in_flight_ns\":750")
+    assert json.contains("\"active_name\":\"frame\",\"active_source\":\"ui\",\"active_line\":0,\"active_auto\":false")
+    assert json.contains("\"active_name\":\"compile_unit\",\"active_source\":\"unit.blood\",\"active_line\":42,\"active_auto\":true")
+    let filtered = render_trace_text(data, "compile", 15u64)
+    assert filtered.contains("active=compile_unit") && !filtered.contains("active=frame")
+    assert !render_trace_text(data, "missing", 15u64).contains("WATCHDOG FREEZES:")
+    data.manual_records = [
+        trace_t_freeze(1000u64, 0u64),
+        trace_t_freeze(2000u64, 99u64),
+        trace_t_freeze(3000u64, 0x8000_0000_0000_00abu64),
+    ]
+    let freezes = trace_watchdog_freezes(data)
+    assert freezes.len() == 3u64
+    assert freezes[0].active_name == "<idle>" && !freezes[0].active_auto
+    assert freezes[1].active_name == "<site:99>"
+    assert freezes[2].active_name == "<auto:0xab>" && freezes[2].active_auto
+}
+
+test "profile trace-file: crash and hitch_dump header flags appear in text and JSON" {
+    assert TRACE_HEADER_FLAG_CRASH == 1u32 && TRACE_HEADER_FLAG_HITCH == 2u32
+    let clean = trace_t_hitch_data()
+    let clean_text = render_trace_text(clean, "", 15u64)
+    assert !clean_text.contains("crash=true") && !clean_text.contains("hitch_dump=true")
+    let clean_json = render_trace_json(clean, "", 15u64)
+    assert clean_json.contains("\"crash\":false,\"hitch_dump\":false")
+    let flagged = trace_t_hitch_data()
+    flagged.header.flags = TRACE_HEADER_FLAG_CRASH | TRACE_HEADER_FLAG_HITCH
+    let flagged_text = render_trace_text(flagged, "", 15u64)
+    assert flagged_text.contains(" crash=true hitch_dump=true\n")
+    let flagged_json = render_trace_json(flagged, "", 15u64)
+    assert flagged_json.contains("\"crash\":true,\"hitch_dump\":true")
+    let crash_only = trace_t_hitch_data()
+    crash_only.header.flags = TRACE_HEADER_FLAG_CRASH
+    assert render_trace_text(crash_only, "", 15u64).contains(" crash=true\n")
+    assert render_trace_json(crash_only, "", 15u64).contains("\"crash\":true,\"hitch_dump\":false")
+}
+
+test "profile trace-file: per-thread summary sorts by span time and carries loss fields" {
+    let data = trace_t_hitch_data()
+    data.threads = [
+        TraceThreadInfo { tid: 11u64, flags: 0u64, manual_records: 0u64, auto_records: 0u64, suppressed: 3u64, overwritten: 2u64, incomplete: 1u64, shadow_overflows: 4u64 },
+        TraceThreadInfo { tid: 22u64, flags: 0u64, manual_records: 0u64, auto_records: 0u64, suppressed: 0u64, overwritten: 5u64, incomplete: 0u64, shadow_overflows: 0u64 },
+    ]
+    let h11 = trace_t_span(11u32, 11u64, 1000u64, 2000u64, false)
+    h11.flags = TRACE_FLAG_HITCH
+    let h22 = trace_t_span(11u32, 22u64, 2000u64, 9000u64, false)
+    h22.flags = TRACE_FLAG_HITCH
+    let inst33 = trace_t_span(11u32, 33u64, 5000u64, 7777u64, false)
+    inst33.kind = TRACE_REC_INSTANT
+    data.manual_records = [
+        trace_t_span(11u32, 11u64, 0u64, 1000u64, false),
+        move h11,
+        move h22,
+        trace_t_span(11u32, 33u64, 4000u64, 100u64, false),
+        move inst33,
+    ]
+    data.auto_records = [
+        trace_t_span(11u32, 11u64, 3000u64, 500u64, true),
+        trace_t_span(11u32, 22u64, 12000u64, 1000u64, true),
+    ]
+    let text = render_trace_text(data, "", 15u64)
+    assert text.contains("threads:\n  tid=22 manual=1 auto=1 total_ns=10000 hitches=1 overwritten=5\n  tid=11 manual=2 auto=1 total_ns=3500 hitches=1 suppressed=3 overwritten=2\n  tid=33 manual=2 auto=0 total_ns=100 hitches=0\n")
+    let json = render_trace_json(data, "", 15u64)
+    assert json.contains("\"threads\":[{\"tid\":22,\"manual_records\":1,\"auto_records\":1,\"total_span_ns\":10000,\"hitch_count\":1,\"suppressed\":0,\"overwritten\":5,\"incomplete\":0,\"shadow_overflows\":0},{\"tid\":11,\"manual_records\":2,\"auto_records\":1,\"total_span_ns\":3500,\"hitch_count\":1,\"suppressed\":3,\"overwritten\":2,\"incomplete\":1,\"shadow_overflows\":4},{\"tid\":33,\"manual_records\":2,\"auto_records\":0,\"total_span_ns\":100,\"hitch_count\":0,\"suppressed\":0,\"overwritten\":0,\"incomplete\":0,\"shadow_overflows\":0}]")
+    let limited = render_trace_json(data, "", 1u64)
+    assert limited.contains("\"threads\":[{\"tid\":22,") && !limited.contains("\"tid\":11,\"manual_records\"")
+    let summaries = trace_thread_summaries(data)
+    assert summaries.len() == 3u64 && summaries[0].tid == 22u64 && summaries[1].tid == 11u64 && summaries[2].tid == 33u64
+    assert summaries[1].manual_records == 2u64 && summaries[1].auto_records == 1u64 && summaries[1].total_span_ns == 3500u64 && summaries[1].hitch_count == 1u64
+    assert summaries[1].suppressed == 3u64 && summaries[1].overwritten == 2u64 && summaries[1].incomplete == 1u64 && summaries[1].shadow_overflows == 4u64
+}
+
+test "profile trace-file: manual auto category stays separate from automatic spans" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].cat = "auto"
+    data.manual_records.push(trace_t_span(11u32, 111u64, 100u64, 200u64, false))
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 14u32, line: 1u32, name: "run", file: "worker.blood" })
+    data.auto_records.push(trace_t_span(14u32, 111u64, 400u64, 100u64, true))
+    let categories = trace_category_stats(trace_aggregate(data, ""))
+    assert categories.len() == 2u64
+    assert categories[0].cat == "auto" && !categories[0].is_auto && categories[0].self_ns == 200u64
+    assert categories[1].cat == "auto" && categories[1].is_auto && categories[1].self_ns == 100u64
+    let filtered = trace_category_stats(trace_aggregate(data, "frame"))
+    assert filtered.len() == 1u64 && filtered[0].cat == "auto" && !filtered[0].is_auto
+}
+
+test "profile trace-file: TTY disambiguates manual auto category from automatic spans" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].cat = "auto"
+    data.manual_records.push(trace_t_span(11u32, 111u64, 100u64, 200u64, false))
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 14u32, line: 1u32, name: "run", file: "worker.blood" })
+    data.auto_records.push(trace_t_span(14u32, 111u64, 400u64, 100u64, true))
+    let text = render_trace_text(data, "", 15u64)
+    assert text.contains("categories:\n  manual:auto self_ns=200 total_ns=200 count=1\n  auto self_ns=100 total_ns=100 count=1\n")
+    let json = render_trace_json(data, "", 15u64)
+    assert json.contains("{\"cat\":\"auto\",\"auto\":false,\"count\":1,\"total_ns\":200,\"self_ns\":200,\"hitch_count\":0}")
+    assert json.contains("{\"cat\":\"auto\",\"auto\":true,\"count\":1,\"total_ns\":100,\"self_ns\":100,\"hitch_count\":0}")
+}
+
+test "profile trace-file: dropped manual frames appear in NDJSON rows and TTY/JSON summaries" {
+    let data = trace_t_hitch_data()
+    let dropped = trace_t_span(11u32, 111u64, 1000u64, 500u64, false)
+    dropped.flags = TRACE_FLAG_DROPPED
+    data.manual_records.push(move dropped)
+    data.manual_records.push(trace_t_span(11u32, 111u64, 3000u64, 500u64, false))
+    let auto_dropped = trace_t_span(14u32, 111u64, 2000u64, 500u64, true)
+    auto_dropped.flags = TRACE_FLAG_DROPPED
+    assert !trace_is_dropped_frame(auto_dropped)
+    let manual_dropped = trace_t_span(11u32, 111u64, 1000u64, 500u64, false)
+    manual_dropped.flags = TRACE_FLAG_DROPPED
+    assert trace_is_dropped_frame(manual_dropped)
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 14u32, line: 1u32, name: "run", file: "worker.blood" })
+    data.auto_records.push(move auto_dropped)
+    let rows = render_trace_ndjson(data, "")
+    assert rows.contains("\"name\":\"frame\",\"ts_ns\":1000,\"dur_ns\":500,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":true,")
+    assert rows.contains("\"name\":\"run\",\"ts_ns\":2000,\"dur_ns\":500,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,")
+    assert rows.contains("\"name\":\"frame\",\"ts_ns\":3000,\"dur_ns\":500,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,")
+    assert render_trace_text(data, "", 15u64).contains(" dropped_frames=1\n")
+    assert render_trace_json(data, "", 15u64).contains("\"dropped_frames\":1,")
+    let clean = trace_t_hitch_data()
+    clean.manual_records.push(trace_t_span(11u32, 111u64, 1000u64, 500u64, false))
+    assert !render_trace_text(clean, "", 15u64).contains("dropped_frames")
+    assert render_trace_json(clean, "", 15u64).contains("\"dropped_frames\":0,")
+}
+
+test "profile trace-file: crossing manual spans resolve parents and self time at scale" {
+    let n = 500u64
+    let records: Vec<TraceRecord> = []
+    records.push(trace_t_span(11u32, 11u64, 0u64, 4u64 * n, false))
+    for i in 0..n {
+        records.push(trace_t_span(11u32, 11u64, 1u64 + i, 2u64 * n, false))
+    }
+    let (parents, self_ns) = trace_manual_tree(records)
+    assert parents[0u64] is .None
+    let ok = true
+    for i in 1..(n + 1u64) {
+        if parents[i] is .Some(p) {
+            if p != 0u64 { ok = false }
+        } else {
+            ok = false
+        }
+        if self_ns[i] != 2u64 * n { ok = false }
+    }
+    assert ok
+    assert self_ns[0u64] == 501u64
+}
+
+test "profile trace-file: folded filter matches ancestors deeper than 256 frames" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].name = "target_root"
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "mid", cat: "ui" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "leaf", cat: "ui" })
+    let depth = 300u64
+    for d in 0..depth {
+        let site: u32 = if d == 0u64 { 11u32 } else if d + 1u64 == depth { 13u32 } else { 12u32 }
+        data.manual_records.push(trace_t_span(site, 11u64, d, 1_000_000u64 - 2u64 * d, false))
+    }
+    let folded = render_trace_folded(data, "target_root")
+    assert folded.contains(";leaf 999")
+}
+
+test "profile trace-file: deep folded stacks match every node and cap display at 256 frames" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].name = "target_root"
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "mid", cat: "ui" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "leaf", cat: "ui" })
+    let depth = 350u64
+    for d in 0..depth {
+        let site: u32 = if d == 0u64 { 11u32 } else if d + 1u64 == depth { 13u32 } else { 12u32 }
+        data.manual_records.push(trace_t_span(site, 11u64, d, 1_000_000u64 - 2u64 * d, false))
+    }
+    let unfiltered = render_trace_folded(data, "")
+    assert unfiltered.contains(";leaf 999\n") && unfiltered.contains("11;target_root 0\n")
+    let root_filtered = render_trace_folded(data, "target_root")
+    assert root_filtered == unfiltered
+    assert root_filtered.contains(";leaf 999\n")
+    let leaf_line = ""
+    for line in root_filtered.split("\n") {
+        if line.contains("leaf") { leaf_line = line.clone() }
+    }
+    assert leaf_line != "" && !leaf_line.contains("target_root") && leaf_line.ends_with(";leaf 999")
+    assert leaf_line.split(";").len() == 257u64
+    assert render_trace_folded(data, "no_such_frame") == ""
+}
+
+test "profile trace-file: categories combine sites and rank by self time before limiting" {
+    let data = trace_t_hitch_data()
+    data.manual_sites[0].cat = "ui.metal"
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "work", cat: "tasks" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "wait", cat: "tasks" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 14u32, line: 1u32, name: "run", file: "worker.blood" })
+    let work = trace_t_span(12u32, 111u64, 200u64, 600u64, false)
+    work.flags = TRACE_FLAG_HITCH
+    data.manual_records = [
+        trace_t_span(11u32, 111u64, 100u64, 1000u64, false),
+        move work,
+        trace_t_span(13u32, 111u64, 1200u64, 50u64, false),
+    ]
+    data.auto_records.push(trace_t_span(14u32, 111u64, 1300u64, 800u64, true))
+    let text = render_trace_text(data, "", 15u64)
+    assert text.contains("categories:\n  auto self_ns=800 total_ns=800 count=1\n  tasks self_ns=650 total_ns=650 count=2 hitches=1\n  ui.metal self_ns=400 total_ns=1000 count=1\ntop spans (total_ns):")
+    let json = render_trace_json(data, "", 15u64)
+    assert json.contains("\"categories\":[{\"cat\":\"auto\",\"auto\":true,\"count\":1,\"total_ns\":800,\"self_ns\":800,\"hitch_count\":0},{\"cat\":\"tasks\",\"auto\":false,\"count\":2,\"total_ns\":650,\"self_ns\":650,\"hitch_count\":1},{\"cat\":\"ui.metal\",\"auto\":false,\"count\":1,\"total_ns\":1000,\"self_ns\":400,\"hitch_count\":0}]")
+    assert render_trace_text(data, "", 1u64).contains("categories:\n  auto self_ns=800 total_ns=800 count=1\ntop spans (total_ns):")
+    assert render_trace_json(data, "", 1u64).contains("\"categories\":[{\"cat\":\"auto\",\"auto\":true,\"count\":1,\"total_ns\":800,\"self_ns\":800,\"hitch_count\":0}]")
+    assert !render_trace_text(data, "frame", 15u64).contains("categories:")
+}
+
+test "profile trace-file: Perfetto preserves watchdog arguments, GPU flags and auto locations" {
+    let data = trace_t_hitch_data()
+    data.header.flags = TRACE_HEADER_FLAG_CRASH
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 11u32, name: "draw", file: "draw.blood", line: 17u32 })
+    let gpu = trace_t_span(11u32, 111u64, 2000u64, 500u64, false)
+    gpu.flags = TRACE_FLAG_GPU
+    gpu.arg0 = 123u64
+    data.manual_records.push(trace_t_freeze(1000u64, 11u64))
+    data.manual_records.push(trace_t_freeze(1500u64, std.rt.TRACE_WATCHDOG_AUTO_BIT | 11u64))
+    data.manual_records.push(move gpu)
+    data.auto_records.push(trace_t_span(11u32, 111u64, 3000u64, 500u64, true))
+    let json = (try trace_perfetto_bytes(data).to_str()).ok() ?? ""
+    assert json.contains("\"name\":\"process_name\",\"cat\":\"__metadata\",\"ph\":\"M\"")
+    assert json.contains("\"tid\":0,\"args\":{\"name\":\"blood_pid_1\"}")
+    assert json.contains("\"crash\":true,\"hitch_dump\":false")
+    assert json.contains("\"hitch_summary\":{\"warnings\":2,\"criticals\":2,\"total_excess_ns\":1000")
+    assert json.contains("\"stall_ns\":500,\"in_flight_ns\":750,\"active_name\":\"frame\"}")
+    assert json.contains("\"stall_ns\":500,\"in_flight_ns\":750,\"active_name\":\"draw\",\"active_file\":\"draw.blood\",\"active_line\":17}")
+    assert json.contains("\"arg0\":500,\"arg1\":11,\"arg_meta\":750,\"hitch\":true")
+    assert json.contains("\"arg0\":123,\"gpu\":true")
+    assert json.contains("\"file\":\"draw.blood\",\"line\":17")
+}
+
+test "profile trace-file: hitch summary computes the WWDC sliding-window ratio, tiers, and severity" {
+    assert trace_hitch_severity(0u64) == "good"
+    assert trace_hitch_severity(4_999_999u64) == "good"
+    assert trace_hitch_severity(5_000_000u64) == "warning"
+    assert trace_hitch_severity(9_999_999u64) == "warning"
+    assert trace_hitch_severity(10_000_000u64) == "critical"
+    assert format_ms_per_s(0u64) == "0.00 ms/s"
+    assert format_ms_per_s(12_340_000u64) == "12.34 ms/s"
+    assert format_ms_per_s(5_000_000u64) == "5.00 ms/s"
+
+    let empty = trace_t_hitch_data()
+    let zero = trace_hitch_summary(empty)
+    assert zero.warnings == 0u64 && zero.criticals == 0u64
+    assert zero.total_excess_ns == 0u64 && zero.peak_ratio_ns_per_s == 0u64 && zero.severity == "good"
+
+    let clustered = trace_t_hitch_data()
+    clustered.manual_records = [
+        trace_t_hitch_rec(0u64, 20_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(100_000_000u64, 20_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(200_000_000u64, 20_000_000u64, 16_000_000u64),
+    ]
+    let s = trace_hitch_summary(clustered, "")
+    assert s.warnings == 3u64 && s.criticals == 0u64
+    assert s.total_excess_ns == 12_000_000u64 && s.peak_ratio_ns_per_s == 12_000_000u64
+    assert s.severity == "critical"
+    assert trace_hitch_summary(clustered, "frame").warnings == 3u64
+    assert trace_hitch_summary(clustered, "nomatch").warnings == 0u64
+
+    let spaced = trace_t_hitch_data()
+    spaced.manual_records = [
+        trace_t_hitch_rec(0u64, 25_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(1_000_000_000u64, 25_000_000u64, 16_000_000u64),
+    ]
+    let sp = trace_hitch_summary(spaced, "")
+    assert sp.warnings == 2u64 && sp.criticals == 0u64
+    assert sp.total_excess_ns == 18_000_000u64 && sp.peak_ratio_ns_per_s == 9_000_000u64
+    assert sp.severity == "warning"
+
+    let tier2 = trace_t_hitch_data()
+    tier2.manual_records = [trace_t_hitch_rec(0u64, 120_000_000u64, 16_000_000u64)]
+    let t2 = trace_hitch_summary(tier2, "")
+    assert t2.warnings == 1u64 && t2.criticals == 1u64
+    assert t2.total_excess_ns == 104_000_000u64 && t2.peak_ratio_ns_per_s == 104_000_000u64
+
+    // A hitch at or under its deadline is a warning with zero excess (no underflow).
+    let under = trace_t_hitch_data()
+    under.manual_records = [trace_t_hitch_rec(0u64, 10_000_000u64, 16_000_000u64)]
+    let u = trace_hitch_summary(under, "")
+    assert u.warnings == 1u64 && u.total_excess_ns == 0u64 && u.peak_ratio_ns_per_s == 0u64 && u.severity == "good"
+}
+
+test "profile trace-file: hitch summary surfaces in TTY, JSON, and compare outputs" {
+    let base = trace_t_hitch_data()
+    base.manual_records = [
+        trace_t_hitch_rec(0u64, 20_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(100_000_000u64, 20_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(200_000_000u64, 20_000_000u64, 16_000_000u64),
+    ]
+    let tty = render_trace_text(base, "", 15u64)
+    assert tty.contains("HITCHES: warnings=3 criticals=0 peak_ratio=12.00 ms/s (critical) total_excess_ns=12000000\n")
+    let js = render_trace_json(base, "", 15u64)
+    assert js.contains("\"hitches\":[")
+    assert js.contains("\"hitch_summary\":{\"warnings\":3,\"criticals\":0,\"total_excess_ns\":12000000,\"peak_ratio_ns_per_s\":12000000,\"severity\":\"critical\"}")
+
+    let cand = trace_t_hitch_data()
+    cand.manual_records = [
+        trace_t_hitch_rec(0u64, 25_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(1_500_000_000u64, 25_000_000u64, 16_000_000u64),
+        trace_t_hitch_rec(2_000_000_000u64, 120_000_000u64, 16_000_000u64),
+    ]
+    let report = trace_compare(base, cand, "", 15u64)
+    assert report.base_hitches.warnings == 3u64 && report.cand_hitches.warnings == 3u64
+    assert report.base_hitches.peak_ratio_ns_per_s == 12_000_000u64 && report.cand_hitches.criticals == 1u64
+    assert report.base_hitches.severity == "critical" && report.cand_hitches.severity == "critical"
+    let cmp_tty = render_trace_compare_text(report, "base.btr", "cand.btr")
+    assert cmp_tty.contains("HITCHES: warnings=3 -> 3 criticals=0 -> 1 peak_ratio=12.00 ms/s -> 113.00 ms/s (critical -> critical) total_excess_ns=12000000 -> 122000000\n")
+    let cmp_js = render_trace_compare_json(report, "base.btr", "cand.btr")
+    assert cmp_js.contains("\"hitch_summary\":{\"base\":{\"warnings\":3,\"criticals\":0,\"total_excess_ns\":12000000,\"peak_ratio_ns_per_s\":12000000,\"severity\":\"critical\"},\"cand\":{\"warnings\":3,\"criticals\":1,\"total_excess_ns\":122000000,\"peak_ratio_ns_per_s\":113000000,\"severity\":\"critical\"}}")
+
+    let empty = trace_t_hitch_data()
+    let zero_tty = render_trace_text(empty, "", 15u64)
+    assert !zero_tty.contains("HITCHES:")
+    let zero_cmp = render_trace_compare_text(trace_compare(empty, empty, "", 15u64), "base.btr", "cand.btr")
+    assert !zero_cmp.contains("HITCHES:")
+}
+
+test "profile trace-file: BTR1 auto sections restart sequences independently on the same thread" {
+    let header: Vec<u8> = Vec.filled(96u64, 0u8)
+    header.put_u64_le(0u64, 0x31525442u64)
+    header.put_u32_le(8u64, 1u32)
+    header.put_u32_le(80u64, 2u32)
+    header.put_u32_le(84u64, TRACE_HEADER_BYTES)
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(header.view_of())
+    // Auto records share the first 32 bytes of the manual layout.
+    let child = trace_t_manual_rec(1u64, 10u64, 20u64, 2u32, 0u8, TRACE_REC_AUTO_SPAN, 1u16, 0u64, 0u64)
+    let parent = trace_t_manual_rec(2u64, 0u64, 100u64, 1u32, 0u8, TRACE_REC_AUTO_SPAN, 0u16, 0u64, 0u64)
+    let other = trace_t_manual_rec(1u64, 40u64, 30u64, 3u32, 0u8, TRACE_REC_AUTO_SPAN, 1u16, 0u64, 0u64)
+    let first = std.bytes.Bytes.new()
+    first.push_u64_le(111u64)
+    first.push_u64_le(2u64)
+    first.push_bytes(child.view_of()[0..32])
+    first.push_bytes(parent.view_of()[0..32])
+    trace_t_section(mut buf, TRACE_SEC_AUTO_RECORDS, std.bytes.Bytes.into_vec(move first))
+    let second = std.bytes.Bytes.new()
+    second.push_u64_le(111u64)
+    second.push_u64_le(1u64)
+    second.push_bytes(other.view_of()[0..32])
+    trace_t_section(mut buf, TRACE_SEC_AUTO_RECORDS, std.bytes.Bytes.into_vec(move second))
+    let .Ok(d) = decode_trace_file(std.bytes.Bytes.into_vec(move buf)) else { assert false; return }
+    let times = trace_auto_self_ns(d.auto_records)
+    assert times.len() == 3u64
+    assert times[0] == 20u64 && times[1] == 80u64 && times[2] == 30u64
+}
+
+priv fn trace_t_nested_capture(tid: u64, scale: u64) -> TraceFileData {
+    let data = trace_t_same_name_capture()
+    data.auto_catalog = [
+        TraceAutoFn { fn_rel: 1u32, line: 1u32, name: "main", file: "a.blood" },
+        TraceAutoFn { fn_rel: 2u32, line: 2u32, name: "mid", file: "a.blood" },
+        TraceAutoFn { fn_rel: 3u32, line: 3u32, name: "leaf", file: "a.blood" },
+    ]
+    let root = trace_t_span(1u32, tid, 0u64, 1000u64 * scale, true)
+    root.seq = 3u64
+    let mid = trace_t_span(2u32, tid, 100u64 * scale, 700u64 * scale, true)
+    mid.seq = 2u64
+    mid.depth = 1u16
+    let leaf = trace_t_span(3u32, tid, 150u64 * scale, 600u64 * scale, true)
+    leaf.seq = 1u64
+    leaf.depth = 2u16
+    data.auto_records = [leaf, mid, root]
+    move data
+}
+
+test "profile trace-file: a missing frame attaches the grandchild to its enclosing grandparent" {
+    let data = trace_t_same_name_capture()
+    data.auto_catalog = [
+        TraceAutoFn { fn_rel: 1u32, line: 1u32, name: "grandparent", file: "a.blood" },
+        TraceAutoFn { fn_rel: 2u32, line: 2u32, name: "grandchild", file: "a.blood" },
+    ]
+    let grandparent = trace_t_span(1u32, 42u64, 0u64, 1000u64, true)
+    grandparent.seq = 2u64
+    let grandchild = trace_t_span(2u32, 42u64, 200u64, 300u64, true)
+    grandchild.seq = 1u64
+    grandchild.depth = 2u16
+    data.auto_records = [grandchild, grandparent]
+    let (parents, self_ns) = trace_auto_tree(data.auto_records)
+    assert parents[0] == Option.Some(1u64)
+    assert self_ns[0] == 300u64 && self_ns[1] == 700u64
+    assert render_trace_folded(data, "").contains("42;grandparent;grandchild ")
+}
+
+test "profile trace-file: folded auto stacks partition wall time and match ancestors" {
+    let data = trace_t_nested_capture(42u64, 10u64)
+    // The three exclusive weights exhaust the root's 10 us.
+    assert render_trace_folded(data, "") == "42;main 3\n42;main;mid 1\n42;main;mid;leaf 6\n"
+    assert render_trace_folded(data, "mid") == "42;main;mid 1\n42;main;mid;leaf 6\n"
+    data.auto_catalog[1].name = "mid;line\nbreak\r / alias"
+    assert render_trace_folded(data, "mid;") == "42;main;mid_line_break_ / alias 1\n42;main;mid_line_break_ / alias;leaf 6\n"
+}
+
+test "profile trace-file: exclusive time subtracts direct children before filtering" {
+    let data = trace_t_nested_capture(111u64, 1u64)
+    let stats = trace_aggregate(data, "")
+    assert stats.len() == 3u64
+    assert stats[0].name == "main" && stats[0].self_ns == 300u64
+    assert stats[1].name == "mid" && stats[1].self_ns == 100u64
+    assert stats[2].name == "leaf" && stats[2].self_ns == 600u64
+    let filtered = trace_aggregate(data, "main")
+    assert filtered.len() == 1u64 && filtered[0].self_ns == 300u64
+    let tty = render_trace_text(data, "", 1u64)
+    assert tty.contains("top spans (total_ns):\n  main count=1 total_ns=1000 self_ns=300")
+    assert tty.contains("top self-time (self_ns):\n  leaf self_ns=600 total_ns=600 count=1\n")
+    let js = render_trace_json(data, "", 1u64)
+    assert js.contains("\"top_spans\":[{\"name\":\"main\"") && js.contains("\"self_ns\":300")
+    assert js.contains("\"top_self\":[{\"name\":\"leaf\"") && js.contains("\"self_ns\":600")
+    data.loss.overwritten = 1u64
+    assert render_trace_text(data, "", 1u64).contains("top self-time (self_ns, measured window):")
+    let cand = data.clone()
+    cand.auto_records[1].dur_ns = 750u64
+    let report = trace_compare(data, cand, "main", 1u64)
+    assert report.rows[0].base_self_ns == 300u64
+    assert report.rows[0].cand_self_ns == 250u64
+    assert report.rows[0].delta_self_ns == -50i64
+    assert render_trace_compare_json(report, "base", "cand").contains("\"base_self_ns\":300,\"cand_self_ns\":250,\"delta_self_ns\":-50")
+}
+
+priv fn trace_t_flow(id: u64, site: u32, kind: u8, at: u64) -> TraceRecord {
+    let rec = trace_t_span(site, site.to_u64(), at, 0u64, false)
+    rec.kind = kind
+    rec.flow_id = id
+    rec
+}
+
+test "profile trace-file: compare reports closed flow latency regressions in text and JSON" {
+    let base = trace_t_same_name_capture()
+    base.auto_records.clear()
+    base.manual_sites = [TraceSite { site_id: 1u32, name: "ui.input", cat: "ui" }]
+    base.manual_records = [
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_START, 1000u64),
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_END, 3000u64),
+    ]
+    let cand = base.clone()
+    cand.manual_records[1] = trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_END, 10000u64)
+    let report = trace_compare(base, cand, "ui.", 1u64)
+    assert report.flow_rows.len() == 1u64
+    let row = report.flow_rows[0]
+    assert row.name == "ui.input" && row.base_closed == 1u64 && row.cand_closed == 1u64
+    assert row.base_p95_ns == 2000u64 && row.cand_p95_ns == 9000u64
+    assert row.delta_p95_ns == 7000i64 && row.delta_max_ns == 7000i64
+    let tty = render_trace_compare_text(report, "base", "cand")
+    assert tty.contains("flow latencies (p95):\n") && tty.contains("closed (base -> cand)")
+    assert tty.contains("ui.input") && tty.contains("+7000") && tty.contains("1 -> 1\n")
+    let js = render_trace_compare_json(report, "base", "cand")
+    assert js.contains("],\"flows\":[{\"name\":\"ui.input\",\"base_count\":1,\"cand_count\":1,\"base_closed\":1,\"cand_closed\":1,\"base_p95_ns\":2000,\"cand_p95_ns\":9000,\"delta_p95_ns\":7000,\"base_max_ns\":2000,\"cand_max_ns\":9000,\"delta_max_ns\":7000}]}")
+    assert trace_compare(base, cand, "other", 0u64).flow_rows.is_empty()
+}
+
+test "profile trace-file: missing flow starts leave steps and ends out of latency samples" {
+    let data = trace_t_same_name_capture()
+    data.manual_sites = [TraceSite { site_id: 1u32, name: "work", cat: "stage" }]
+    data.manual_records = [
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_END, 90u64),
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_STEP, 50u64),
+        trace_t_flow(2u64, 1u32, TRACE_REC_FLOW_END, 100u64),
+    ]
+    let flows = trace_flows(data)
+    assert flows.len() == 2u64 && flows[0].start_ns == 50u64 && flows[1].start_ns == 100u64
+    assert flows[0].closed && flows[1].closed
+    let stats = trace_flow_stats(data)
+    assert stats.len() == 1u64 && stats[0].count == 2u64
+    assert stats[0].open == 2u64 && stats[0].closed == 0u64
+    assert stats[0].p50_ns == 0u64 && stats[0].p95_ns == 0u64 && stats[0].p99_ns == 0u64 && stats[0].max_ns == 0u64
+}
+
+test "profile trace-file: earliest explicit start sets name and latency in either decode order" {
+    let data = trace_t_same_name_capture()
+    data.manual_sites = [
+        TraceSite { site_id: 1u32, name: "submit", cat: "work" },
+        TraceSite { site_id: 2u32, name: "later", cat: "work" },
+    ]
+    data.manual_records = [
+        trace_t_flow(1u64, 2u32, TRACE_REC_MANUAL_SPAN, 10u64),
+        trace_t_flow(1u64, 2u32, TRACE_REC_FLOW_START, 80u64),
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_START, 50u64),
+        trace_t_flow(1u64, 2u32, TRACE_REC_FLOW_END, 100u64),
+        trace_t_flow(2u64, 1u32, TRACE_REC_FLOW_START, 50u64),
+        trace_t_flow(2u64, 2u32, TRACE_REC_FLOW_START, 80u64),
+        trace_t_flow(2u64, 2u32, TRACE_REC_MANUAL_SPAN, 10u64),
+        trace_t_flow(2u64, 2u32, TRACE_REC_FLOW_END, 100u64),
+    ]
+    let flows = trace_flows(data)
+    assert flows.len() == 2u64
+    assert flows[0].name == "submit" && flows[0].start_ns == 50u64
+    assert flows[1].name == "submit" && flows[1].start_ns == 50u64
+    let stats = trace_flow_stats(data)
+    assert stats.len() == 1u64 && stats[0].name == "submit" && stats[0].closed == 2u64
+    assert stats[0].p50_ns == 50u64 && stats[0].max_ns == 50u64
+}
+
+test "profile trace-file: flow latency uses origin names and the latest end across threads" {
+    let data = trace_t_same_name_capture()
+    data.auto_records.clear()
+    data.manual_sites = [
+        TraceSite { site_id: 1u32, name: "submit", cat: "work" },
+        TraceSite { site_id: 2u32, name: "finish", cat: "work" },
+    ]
+    for id in 1u64..=100u64 {
+        data.manual_records.push(trace_t_flow(id, 2u32, TRACE_REC_FLOW_END, 1101u64 - id))
+        data.manual_records.push(trace_t_flow(id, 1u32, TRACE_REC_FLOW_START, 1000u64))
+    }
+    data.manual_records.push(trace_t_flow(1u64, 2u32, TRACE_REC_FLOW_END, 1001u64))
+    data.manual_records.push(trace_t_flow(101u64, 1u32, TRACE_REC_FLOW_START, 1200u64))
+    data.manual_records.push(trace_t_flow(102u64, 2u32, TRACE_REC_FLOW_START, 1200u64))
+    let stats = trace_flow_stats(data)
+    assert stats.len() == 2u64 && stats[0].name == "submit"
+    assert stats[0].count == 101u64 && stats[0].closed == 100u64 && stats[0].open == 1u64
+    assert stats[0].p50_ns == 50u64 && stats[0].p95_ns == 95u64
+    assert stats[0].p99_ns == 99u64 && stats[0].max_ns == 100u64
+    assert stats[1].name == "finish" && stats[1].open == 1u64 && stats[1].closed == 0u64
+    assert stats[1].p50_ns == 0u64 && stats[1].p95_ns == 0u64 && stats[1].p99_ns == 0u64 && stats[1].max_ns == 0u64
+    assert trace_flow_stats(data, "sub").len() == 1u64
+    let tty = render_trace_text(data, "", 1u64)
+    assert tty.contains("flow latencies (start -> end):\n  submit count=101 closed=100 open=1 p50_ns=50 p95_ns=95 p99_ns=99 max_ns=100\n")
+    let js = render_trace_json(data, "", 1u64)
+    assert js.contains("\"flow_stats\":[{\"name\":\"submit\",\"count\":101,\"closed\":100,\"open\":1,\"p50_ns\":50,\"p95_ns\":95,\"p99_ns\":99,\"max_ns\":100}]")
+}
+
+test "profile trace-file: flow markers do not pollute span stats on a shared site" {
+    let data = trace_t_same_name_capture()
+    data.auto_records.clear()
+    data.manual_sites = [TraceSite { site_id: 1u32, name: "tasks.par_map", cat: "tasks" }]
+    data.manual_records = [
+        trace_t_span(1u32, 111u64, 0u64, 5_000_000u64, false),
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_START, 10_000_000u64),
+        trace_t_flow(1u64, 1u32, TRACE_REC_FLOW_END, 15_000_000u64),
+    ]
+    let stats = trace_aggregate(data, "")
+    assert stats.len() == 1u64 && stats[0u64].name == "tasks.par_map"
+    assert stats[0u64].count == 1u64 && stats[0u64].total_ns == 5_000_000u64
+    assert stats[0u64].min_ns == 5_000_000u64 && stats[0u64].p50_ns == 5_000_000u64 && stats[0u64].max_ns == 5_000_000u64
+    let flows = trace_flow_stats(data)
+    assert flows.len() == 1u64 && flows[0u64].name == "tasks.par_map"
+    assert flows[0u64].count == 1u64 && flows[0u64].closed == 1u64 && flows[0u64].open == 0u64
+    assert flows[0u64].p50_ns == 5_000_000u64 && flows[0u64].max_ns == 5_000_000u64
+}
+
+test "profile trace-file: duplicate thread entries merge into one summary with summed loss" {
+    let data = trace_t_hitch_data()
+    data.threads = [
+        TraceThreadInfo { tid: 11u64, flags: 0u64, manual_records: 0u64, auto_records: 0u64, suppressed: 3u64, overwritten: 2u64, incomplete: 1u64, shadow_overflows: 4u64 },
+        TraceThreadInfo { tid: 11u64, flags: 0u64, manual_records: 0u64, auto_records: 0u64, suppressed: 4u64, overwritten: 5u64, incomplete: 6u64, shadow_overflows: 7u64 },
+    ]
+    data.manual_records = [trace_t_span(11u32, 11u64, 0u64, 1000u64, false)]
+    let summaries = trace_thread_summaries(data)
+    assert summaries.len() == 1u64 && summaries[0].tid == 11u64
+    assert summaries[0].manual_records == 1u64 && summaries[0].total_span_ns == 1000u64
+    assert summaries[0].suppressed == 7u64 && summaries[0].overwritten == 7u64
+    assert summaries[0].incomplete == 7u64 && summaries[0].shadow_overflows == 11u64
+    let json = render_trace_json(data, "", 15u64)
+    assert json.contains("\"threads\":[{\"tid\":11,\"manual_records\":1,\"auto_records\":0,\"total_span_ns\":1000,\"hitch_count\":0,\"suppressed\":7,\"overwritten\":7,\"incomplete\":7,\"shadow_overflows\":11}]")
+}
+
+test "profile trace-file: floor percentiles for one, five and a hundred unsorted samples" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.manual_records.clear()
+    data.auto_records.clear()
+    for n in [1u64, 5u64, 100u64] {
+        data.manual_records.clear()
+        for i in 0..n {
+            let rank = n - i
+            let dur = if rank == 100u64 { 9999u64 } else if rank == 99u64 { 999u64 } else { rank }
+            data.manual_records.push(trace_t_span(7u32, 111u64, i * 10000u64, dur, false))
+        }
+        let stats = trace_aggregate(data, "")
+        assert stats.len() == 1u64 && stats[0u64].count == n
+        let p50 = if n == 1u64 { 1u64 } else if n == 5u64 { 3u64 } else { 50u64 }
+        let p95 = if n == 1u64 { 1u64 } else if n == 5u64 { 4u64 } else { 95u64 }
+        let p99 = if n == 100u64 { 999u64 } else { p95 }
+        assert stats[0u64].p50_ns == p50 && stats[0u64].p95_ns == p95 && stats[0u64].p99_ns == p99
+        let js = render_trace_json(data, "", 1u64)
+        assert js.contains("\"p50_ns\":$p50,\"p95_ns\":$p95,\"p99_ns\":$p99,")
+        let tty = render_trace_text(data, "", 1u64)
+        assert tty.contains("p50_ns=$p50 p95_ns=$p95 p99_ns=$p99 ")
+    }
+}
+
+test "profile trace-file: a late same-flow span survives until a different flow overlaps" {
+    let data = trace_t_hitch_data()
+    for i in 0..1025u64 {
+        let span = trace_t_span(11u32, 111u64, i, 1100u64, false)
+        span.flow_id = 7u64
+        data.manual_records.push(move span)
+    }
+    data.manual_records.push(trace_t_span(11u32, 111u64, 2123u64, 10u64, false))
+    let overlaps = trace_overlaps(data)
+    assert overlaps.len() == 1u64
+    assert overlaps[0].overlap_ns == 1u64
+}
+
+test "profile trace-file: deadline culprits include only positive same-thread manual and auto overlaps" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.manual_sites.push(TraceSite { site_id: 11u32, name: "frame", cat: "ui" })
+    let frame = trace_t_span(11u32, 111u64, 10_000_000u64, 120_000_000u64, false)
+    frame.flags = TRACE_FLAG_DEADLINE | TRACE_FLAG_HITCH
+    data.manual_records = [
+        frame,
+        trace_t_span(9u32, 111u64, 95_000_000u64, 25_000_000u64, false),
+        trace_t_span(7u32, 111u64, 0u64, 10_000_000u64, false),
+        trace_t_span(7u32, 222u64, 10_000_000u64, 120_000_000u64, false),
+    ]
+    data.auto_records = [trace_t_span(4660u32, 111u64, 12_000_000u64, 80_000_000u64, true)]
+    let hitches = trace_hitches(data, "frame")
+    assert hitches.len() == 1u64 && hitches[0u64].culprits.len() == 2u64
+    assert hitches[0u64].culprits[0u64].name == "auto_fn" && hitches[0u64].culprits[0u64].overlap_ns == 80_000_000u64
+    assert hitches[0u64].culprits[1u64].name == "wait_fn" && hitches[0u64].culprits[1u64].overlap_ns == 25_000_000u64
+    let js = render_trace_json(data, "frame", 1u64)
+    assert js.contains("\"culprits\":[{\"name\":\"auto_fn\",\"overlap_ns\":80000000},{\"name\":\"wait_fn\",\"overlap_ns\":25000000}]")
+    let tty = render_trace_text(data, "frame", 1u64)
+    assert tty.contains("depth=0 culprits: auto_fn (80.0ms), wait_fn (25.0ms)\n")
+}
+
+test "profile trace-file: NDJSON watchdog locations distinguish manual and auto frames" {
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 11u32, name: "draw", file: "draw.blood", line: 17u32 })
+    data.manual_records = [
+        trace_t_freeze(1000u64, 11u64),
+        trace_t_freeze(1500u64, std.rt.TRACE_WATCHDOG_AUTO_BIT | 11u64),
+    ]
+    let rows = render_trace_ndjson(data, "watchdog.freeze")
+    assert rows.contains("\"file\":\"\",\"line\":0,\"active_name\":\"frame\"}\n")
+    assert rows.contains("\"file\":\"draw.blood\",\"line\":17,\"active_name\":\"draw\"}\n")
+}
+
+test "profile trace-file: NDJSON export is sorted, uniform-schema, escaped, and filterable" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    let gpu = trace_t_span(9u32, 111u64, 11000u64, 3000u64, false)
+    gpu.kind = TRACE_REC_ASYNC_INTERVAL
+    gpu.flags = TRACE_FLAG_GPU | TRACE_FLAG_UNWOUND
+    gpu.flow_id = 77u64
+    gpu.arg0 = 1000u64
+    gpu.arg1 = 2500u64
+    gpu.arg_meta = 7u64
+    // Reverse record order: the export must sort by (ts_ns, tid, seq) itself.
+    data.manual_records = [gpu, data.manual_records[6], data.manual_records[5], data.manual_records[4], data.manual_records[3], data.manual_records[2], data.manual_records[1], data.manual_records[0]]
+    let want = "{\"ph\":\"X\",\"cat\":\"stage\",\"name\":\"hot_fn\",\"ts_ns\":1000,\"dur_ns\":5000,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"X\",\"cat\":\"stage\",\"name\":\"hot_fn\",\"ts_ns\":1500,\"dur_ns\":2500,\"tid\":111,\"depth\":1,\"flow_id\":0,\"hitch\":true,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"X\",\"cat\":\"\",\"name\":\"auto_fn\",\"ts_ns\":2000,\"dur_ns\":1234567,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"a.blood\",\"line\":42,\"active_name\":\"\"}\n{\"ph\":\"i\",\"cat\":\"io\",\"name\":\"wait_fn\",\"ts_ns\":7000,\"dur_ns\":0,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"s\",\"cat\":\"io\",\"name\":\"wait_fn\",\"ts_ns\":8000,\"dur_ns\":0,\"tid\":111,\"depth\":0,\"flow_id\":77,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"t\",\"cat\":\"io\",\"name\":\"wait_fn\",\"ts_ns\":9000,\"dur_ns\":0,\"tid\":111,\"depth\":1,\"flow_id\":77,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"f\",\"cat\":\"io\",\"name\":\"wait_fn\",\"ts_ns\":9500,\"dur_ns\":0,\"tid\":111,\"depth\":0,\"flow_id\":77,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":0,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"C\",\"cat\":\"io\",\"name\":\"wait_fn\",\"ts_ns\":10000,\"dur_ns\":0,\"tid\":111,\"depth\":0,\"flow_id\":0,\"hitch\":false,\"gpu\":false,\"unwound\":false,\"dropped_frame\":false,\"arg0\":42,\"arg1\":0,\"arg_meta\":0,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n{\"ph\":\"X\",\"cat\":\"io\",\"name\":\"wait_fn\",\"ts_ns\":11000,\"dur_ns\":3000,\"tid\":111,\"depth\":0,\"flow_id\":77,\"hitch\":false,\"gpu\":true,\"unwound\":true,\"dropped_frame\":false,\"arg0\":1000,\"arg1\":2500,\"arg_meta\":7,\"file\":\"\",\"line\":0,\"active_name\":\"\"}\n"
+    assert render_trace_ndjson(data, "") == want
+    assert render_trace_ndjson(data) == want
+    assert ((try trace_ndjson_bytes(data, "").to_str()).ok() ?? "") == want
+    let filtered = render_trace_ndjson(data, "wait")
+    assert filtered.contains("\"ph\":\"i\"") && filtered.contains("\"ph\":\"C\"") && filtered.contains("\"gpu\":true")
+    assert !filtered.contains("hot_fn") && !filtered.contains("auto_fn")
+
+    // Quotes, backslashes, and newlines in names stay escaped inside their JSON string.
+    let .Ok(esc) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    esc.manual_sites = [
+        TraceSite { site_id: 7u32, name: "ho\"t\\fn\nx", cat: "stage" },
+        TraceSite { site_id: 9u32, name: "wait_fn", cat: "io" },
+    ]
+    let esc_text = render_trace_ndjson(esc, "ho")
+    assert esc_text.contains("ho\\\"t") && esc_text.contains("\\\\fn") && esc_text.contains("\\nx")
+    assert !esc_text.contains("ho\"t")
+
+    let .Ok(empty) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    empty.manual_records = []
+    empty.auto_records = []
+    assert render_trace_ndjson(empty, "") == ""
+    assert trace_ndjson_bytes(empty, "").len() == 0u64
+}
+
+test "profile trace-file: CLI parsing, exports, and inspect-only refusals" {
+    let inv0 = parse_args(["profile", "--trace-file", "t.btr"], "st", blood.diag.RenderFormat.Tty)?
+    match inv0.cmd {
+        Command.Profile { req } => assert req.entry == "" && req.mode is ProfileMode.TraceFile { path: "t.btr", perfetto: Option.None, folded: Option.None, ndjson: Option.None }
+        _ => assert false
+    }
+    let inv1 = parse_args(["profile", "--trace-file", "t.btr", "--perfetto", "out.json", "--folded", "out.txt", "--ndjson", "out.ndjson", "--fn", "hot", "--limit", "3"], "st", blood.diag.RenderFormat.Tty)?
+    match inv1.cmd {
+        Command.Profile { req } => assert req.mode is ProfileMode.TraceFile { path: "t.btr", perfetto: Option.Some("out.json"), folded: Option.Some("out.txt"), ndjson: Option.Some("out.ndjson") } && req.filter == "hot" && req.limit == 3u64
+        _ => assert false
+    }
+    assert query_v2_validate(inv0) is QueryAdmission.Admitted
+    assert verb_help("profile").contains("--trace-file PATH")
+    assert verb_help("profile").contains("--perfetto PATH")
+    assert verb_help("profile").contains("--ndjson PATH")
+
+    let bad_argvs: Vec<Vec<str>> = [
+        ["profile", "app.main", "--trace-file=t.btr"],
+        ["profile", "--trace-file", ""],
+        ["profile", "--trace-file", "   "],
+        ["profile", "--trace-file", "t.btr", "--release"],
+        ["profile", "--trace-file", "t.btr", "--", "arg1"],
+        ["profile", "--trace-file", "t.btr", "--"],
+        ["profile", "--trace-file", "t.btr", "--sample"],
+        ["profile", "--trace-file", "t.btr", "--static"],
+        ["profile", "--trace-file", "t.btr", "--alloc"],
+        ["profile", "--trace-file", "t.btr", "--runs", "2"],
+        ["profile", "--trace-file", "t.btr", "--save", "base"],
+        ["profile", "--trace-file", "t.btr", "--profdata", "a.profdata"],
+        ["profile", "--perfetto", "out.json"],
+        ["profile", "--trace-file", "t.btr", "--perfetto", ""],
+        ["profile", "--ndjson", "out.ndjson"],
+        ["profile", "--trace-file", "t.btr", "--ndjson", ""],
+        ["profile", "--bin", "./a", "--trace-file", "t.btr"],
+    ]
+    for argv in bad_argvs {
+        assert (try parse_args(argv, "st", blood.diag.RenderFormat.Tty)) is Result.Err
+    }
+
+    // Programmatic validation mirrors the CLI refusals.
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr" } }, 0u8, "") is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr", perfetto: Option.Some("p.json"), folded: Option.Some("f.txt") } }, 0u8, "") is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr", ndjson: Option.Some("o.ndjson") } }, 0u8, "") is Option.None
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr", ndjson: Option.Some("") } }, 0u8, "") is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr", ndjson: Option.Some("  ") } }, 0u8, "") is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "" } }, 0u8, "") is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr" }, release_only: true }, 0u8, "") is Option.Some
+    assert prof_sample_validate_req_for(ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: "t.btr" }, args: ["x"] }, 0u8, "") is Option.Some
+    assert trace_file_path_error("t.btr") is Option.None
+    assert trace_file_path_error("") is Option.Some
+}
+
+test "profile trace-file: watch reports attach, stays quiet, then names each new event" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.header.pid = 77u64
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    data.manual_sites.push(TraceSite { site_id: 13u32, name: "layout", cat: "ui" })
+    let (s1, attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    assert s1.attached && s1.pid == 77u64
+    assert (attach ?? "") == "watching pid=77 (.btrm) records=0 hitches=0 freezes=0 dropped_frames=0 ratio=0.00 ms/s (good)"
+
+    // Ordinary spans alone are not news.
+    data.manual_records.push(trace_t_span(13u32, 111u64, 1_010_000_000u64, 40_000_000u64, false))
+    let (s2, idle) = trace_watch_step(s1, data, "", tty)
+    assert idle is Option.None && s2.seen_records == 1u64
+
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s3, hitch) = trace_watch_step(s2, data, "", tty)
+    let hitch_line = hitch ?? ""
+    assert hitch_line.starts_with("update pid=77 records=2 hitches=1 freezes=0 dropped_frames=0 ratio=50.00 ms/s (critical)")
+    assert hitch_line.contains(" hitch=frame dur=60.0ms culprit=layout") && !hitch_line.contains("\n")
+
+    data.manual_records.push(trace_t_freeze(3_000_000_000u64, 11u64))
+    let (s4, freeze) = trace_watch_step(s3, data, "", tty)
+    let freeze_line = freeze ?? ""
+    assert freeze_line.contains("freezes=1") && freeze_line.contains(" freeze=frame stall=") && !freeze_line.contains(" hitch=")
+
+    let drop = trace_t_span(11u32, 111u64, 4_000_000_000u64, 1000u64, false)
+    drop.flags = TRACE_FLAG_DROPPED
+    data.manual_records.push(move drop)
+    let (s5, dropped) = trace_watch_step(s4, data, "", tty)
+    assert (dropped ?? "").contains("dropped_frames=1") && s5.seen_dropped_frames == 1u64
+
+    data.header.flags = TRACE_HEADER_FLAG_CRASH
+    let (s6, crash) = trace_watch_step(s5, data, "", tty)
+    assert (crash ?? "").contains(" crash=true")
+    let (_s7, quiet) = trace_watch_step(s6, data, "", tty)
+    assert quiet is Option.None
+}
+
+test "profile trace-file: watch survives ring eviction and reattaches on a new pid" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s1, _attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    // The ring replaced the old hitch with a new one, so the count did not grow.
+    data.manual_records = [trace_t_hitch_rec(5_000_000_000u64, 70_000_000u64, 10_000_000u64)]
+    let (s2, newer) = trace_watch_step(s1, data, "", tty)
+    assert (newer ?? "").contains("hitch=frame dur=70.0ms")
+    data.manual_records = []
+    let (s3, evicted) = trace_watch_step(s2, data, "", tty)
+    assert evicted is Option.None && s3.seen_hitches == 1u64
+    data.header.pid = 99u64
+    let (s4, restart) = trace_watch_step(s3, data, "", tty)
+    assert (restart ?? "").starts_with("watching pid=99 ") && s4.seen_hitches == 0u64
+}
+
+test "profile trace-file: watch reports a new hitch after a freeze is evicted, exactly once" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 12u32, name: "watchdog.freeze", cat: "watchdog" })
+    let (s0, _attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s1, first) = trace_watch_step(s0, data, "", tty)
+    assert first is Option.Some && s1.seen_hitch_spans == 1u64
+    data.manual_records.push(trace_t_freeze(3_000_000_000u64, 11u64))
+    let (s2, freeze) = trace_watch_step(s1, data, "", tty)
+    assert (freeze ?? "").contains(" freeze=frame") && s2.seen_hitch_spans == 1u64 && s2.seen_freezes == 1u64
+    data.manual_records = [trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64)]
+    let (s3, evicted) = trace_watch_step(s2, data, "", tty)
+    assert evicted is Option.None
+    data.manual_records.push(trace_t_hitch_rec(5_000_000_000u64, 70_000_000u64, 10_000_000u64))
+    let (s4, second) = trace_watch_step(s3, data, "", tty)
+    let line = second ?? ""
+    assert line.contains("hitch=frame dur=70.0ms") && !line.contains(" freeze=") && s4.seen_hitch_spans == 2u64
+    let (_s5, quiet) = trace_watch_step(s4, data, "", tty)
+    assert quiet is Option.None
+}
+
+priv fn trace_t_drop(seq: u64, tid: u64, start_ns: u64) -> TraceRecord {
+    let r = trace_t_span(11u32, tid, start_ns, 1000u64, false)
+    r.seq = seq
+    r.flags = TRACE_FLAG_DROPPED
+    move r
+}
+
+test "profile trace-file: watch finds late out-of-order dropped frames by per-ring sequence" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.manual_records = [trace_t_drop(8u64, 111u64, 4_000_000_000u64), trace_t_drop(9u64, 111u64, 5_000_000_000u64)]
+    let (s1, _attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    // Neither the count nor the newest timestamp grows. Only the sequence does.
+    data.manual_records = [trace_t_drop(10u64, 111u64, 2_000_000_000u64)]
+    let (s2, late) = trace_watch_step(s1, data, "", tty)
+    assert (late ?? "").contains("dropped_frames=1") && s2.seen_dropped_frames == 2u64
+    let (s3, quiet) = trace_watch_step(s2, data, "", tty)
+    assert quiet is Option.None
+    // Another thread's ring starts its own sequence.
+    data.manual_records = [trace_t_drop(1u64, 222u64, 1_000_000_000u64)]
+    let (s4, other) = trace_watch_step(s3, data, "", tty)
+    assert other is Option.Some
+    let (_s5, idle) = trace_watch_step(s4, data, "", tty)
+    assert idle is Option.None
+}
+
+test "profile trace-file: watch applies the name filter to dropped frames" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    let (s1, _attach) = trace_watch_step(TraceWatchState {}, data, "layout", tty)
+    data.manual_records.push(trace_t_drop(1u64, 111u64, 4_000_000_000u64))
+    let (s2, filtered) = trace_watch_step(s1, data, "layout", tty)
+    assert filtered is Option.None && s2.seen_dropped_frames == 0u64
+    let (s3, _attach2) = trace_watch_step(TraceWatchState {}, data, "frame", tty)
+    assert s3.seen_dropped_frames == 1u64
+}
+
+test "profile trace-file: a zero-section BTR1 snapshot is not a mapped capture" {
+    let header: Vec<u8> = Vec.filled(96u64, 0u8)
+    header.put_u64_le(0u64, 0x31525442u64)
+    header.put_u32_le(8u64, 1u32)
+    header.put_u32_le(84u64, TRACE_HEADER_BYTES)
+    match decode_trace_file(header) {
+        .Ok(data) => { assert data.header.section_count == 0u32 && !data.header.is_btrm }
+        .Err(_) => { assert false }
+    }
+}
+
+test "profile trace-file: watch JSON emits attach and update events" {
+    let js = blood.diag.RenderFormat.Json
+    let data = trace_t_hitch_data()
+    let (s1, attach) = trace_watch_step(TraceWatchState {}, data, "", js)
+    assert (attach ?? "") == "{\"event\":\"attach\",\"pid\":1,\"records\":0,\"hitches\":0,\"freezes\":0,\"dropped_frames\":0,\"peak_ratio_ns_per_s\":0,\"severity\":\"good\"}"
+    data.manual_records.push(trace_t_hitch_rec(1_000_000_000u64, 60_000_000u64, 10_000_000u64))
+    let (s2, update) = trace_watch_step(s1, data, "", js)
+    assert (update ?? "") == "{\"event\":\"update\",\"pid\":1,\"records\":1,\"hitches\":1,\"freezes\":0,\"dropped_frames\":0,\"peak_ratio_ns_per_s\":50000000,\"severity\":\"critical\",\"hitch\":{\"name\":\"frame\",\"tid\":111,\"dur_ns\":60000000}}"
+    let (_s3, idle) = trace_watch_step(s2, data, "", js)
+    assert idle is Option.None
+}
+
+test "profile trace-file: watch liveness never probes process groups" {
+    assert !trace_pid_alive(0u64) && !trace_pid_alive(0x8000_0000u64) && !trace_pid_alive(std.u64.MAX)
+    if std.os.target_os() < 2u8 { assert trace_pid_alive(std.os.current_pid().to_u64()) }
+}
+
+test "profile trace-file: watch zombie byte scan tolerates non-UTF-8 process names" {
+    let zombie: Vec<u8> = [0x4eu8, 0x61u8, 0x6du8, 0x65u8, 0x3au8, 0x09u8, 0xffu8, 0xfeu8, 0x0au8, 0x53u8, 0x74u8, 0x61u8, 0x74u8, 0x65u8, 0x3au8, 0x09u8, 0x5au8, 0x20u8]
+    let running: Vec<u8> = [0x4eu8, 0x61u8, 0x6du8, 0x65u8, 0x3au8, 0x09u8, 0xffu8, 0x0au8, 0x53u8, 0x74u8, 0x61u8, 0x74u8, 0x65u8, 0x3au8, 0x09u8, 0x53u8, 0x20u8]
+    assert trace_proc_status_is_zombie(zombie.view_of())
+    assert !trace_proc_status_is_zombie(running.view_of())
+    assert !trace_proc_status_is_zombie(b"")
+}
+
+test "profile trace-file: watch keeps non-watchdog deadline spans named watchdog.freeze" {
+    let tty = blood.diag.RenderFormat.Tty
+    let data = trace_t_hitch_data()
+    data.manual_sites.push(TraceSite { site_id: 19u32, name: "watchdog.freeze", cat: "app" })
+    let (s0, _attach) = trace_watch_step(TraceWatchState {}, data, "", tty)
+    let span = trace_t_hitch_rec(2_000_000_000u64, 55_000_000u64, 10_000_000u64)
+    span.site_id = 19u32
+    data.manual_records.push(span)
+    let (s1, update) = trace_watch_step(s0, data, "", tty)
+    let line = update ?? ""
+    assert line.contains("hitch=watchdog.freeze dur=55.0ms") && !line.contains(" freeze=") && s1.seen_hitch_spans == 1u64
+}
+
+test "profile trace-file: watch on a static .btr finishes at once with summary and exports" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watch_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let btr_path = "$root/static.btr"
+        let ndjson_path = "$root/static.ndjson"
+        std.sys.Fs.write(btr_path, trace_t_build(0u8))?
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: btr_path.clone(), ndjson: .Some(ndjson_path.clone()), watch: true },
+        }
+        let watched = profile_trace_file_standalone(req, blood.diag.RenderFormat.Tty)
+        let once_req = ProfileRequest { entry: "", mode: ProfileMode.TraceFile { path: btr_path } }
+        let once = profile_trace_file_standalone(once_req, blood.diag.RenderFormat.Tty)
+        let rows: Option<str> = try std.sys.Fs.read_text(ndjson_path)
+        assert watched.code == 0u8 && watched.text == once.text && watched.text.contains("trace: pid=4242")
+        assert (rows ?? "").contains("hot_fn")
+    }
+}
+
+test "profile trace-file: standalone rejects overlapping exports before reading inputs" {
+    provide { std.sys.Host } {
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: "missing.btr", perfetto: .Some("out"), folded: .Some("./out/") },
+        }
+        let result = profile_trace_file_standalone(req, blood.diag.RenderFormat.Json)
+        assert result.code != 0u8 && result.text.contains("invalid_request") && result.text.contains("--folded")
+    }
+}
+
+test "profile trace-file: Perfetto default spans stay fractional-free and flow-free" {
+    let spans: Vec<blood.drive_core.TimelineSpan> = [blood.drive_core.TimelineSpan { name: "plain", cat: "stage", ph: blood.drive_core.TracePhase.Complete, ts_us: 10u64, dur_us: 5u64, tid: 1u64 }]
+    let bytes = blood.drive_core.render_perfetto_events(spans, 7u64, 100u64, Option.None)
+    let text = (try bytes.to_str()).ok() ?? ""
+    assert text.contains("\"ts\":10,\"dur\":5")
+    assert !text.contains("\"id\":")
+    assert blood.drive_core.TracePhase.FlowStart.code() == "s" && blood.drive_core.TracePhase.FlowStep.code() == "t" && blood.drive_core.TracePhase.FlowEnd.code() == "f"
+}
+
+test "profile trace-file: end-to-end runtime writer to CLI decoder round-trip" {
+    defer std.rt.rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_e2e_")?
+        let root = std.r#test.TempDir.path(td)
+        let btr_path = "$root/live.btr"
+        let perf_path = "$root/live.perfetto.json"
+        let fold_path = "$root/live.folded"
+        let ndjson_path = "$root/live.ndjson"
+        assert std.rt.rt_trace_test_enable(btr_path, 10_000_000_000u64)
+        let fid = std.perf.trace.next_flow_id()
+        assert fid > 0u64
+        std.perf.trace.flow_start("input.dispatch", "ui", fid)
+        let sp = std.perf.trace.Span.begin_flow("frame.draw", "ui", fid)
+        std.perf.trace.counter("frame.quads", "ui", 42u64)
+        std.perf.trace.interval("metal.gpu", "gpu", 1000u64, 2500u64, fid, 1u64, 2u64, true)
+        std.perf.trace.flow_end("metal.present", "gpu", fid)
+        std.perf.trace.Span.end(move sp)
+        // Trigger auto duration suppression to verify loss reporting end-to-end.
+        std.rt.rt_trace_auto_enter(0x40000u64)
+        std.rt.rt_trace_auto_exit(0x40000u64)
+        assert std.perf.trace.flush()
+
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: btr_path, perfetto: .Some(perf_path.clone()), folded: .Some(fold_path.clone()), ndjson: .Some(ndjson_path.clone()) },
+            limit: 10u64,
+        }
+        let tty = profile_trace_file_standalone(req, blood.diag.RenderFormat.Tty)
+        let js = profile_trace_file_standalone(req, blood.diag.RenderFormat.Json)
+        let perf_opt: Option<str> = try std.sys.Fs.read_text(perf_path)
+        let fold_opt: Option<str> = try std.sys.Fs.read_text(fold_path)
+        let ndjson_opt: Option<str> = try std.sys.Fs.read_text(ndjson_path)
+        std.r#test.TempDir.close(move td)?
+        assert tty.code == 0u8
+        assert tty.text.contains("LOSS: suppressed=")
+        assert tty.text.contains("frame.draw")
+        assert tty.text.contains("metal.gpu")
+        assert js.code == 0u8
+        assert js.text.contains("\"schema_version\":1")
+        assert js.text.contains("\"explicit_flows\":[")
+        assert js.text.contains("\"flow_id\":$fid")
+        assert js.text.contains("\"closed\":true")
+        let .Some(perf_text) = perf_opt else { assert false; return }
+        assert perf_text.contains("\"traceEvents\":[")
+        assert perf_text.contains("\"name\":\"frame.draw\"")
+        assert perf_text.contains("\"args\":{\"value\":42}")
+        assert perf_text.contains("\"ph\":\"s\"")
+        assert perf_text.contains("\"ph\":\"f\"")
+        assert perf_text.contains("\"bp\":\"e\"")
+        let .Some(fold_text) = fold_opt else { assert false; return }
+        assert fold_text.contains("metal.gpu 2\n")
+        let .Some(ndjson_text) = ndjson_opt else { assert false; return }
+        assert ndjson_text.contains("\"name\":\"frame.draw\"") && ndjson_text.contains("\"ph\":\"X\"")
+        assert ndjson_text.contains("\"name\":\"metal.gpu\"") && ndjson_text.contains("\"gpu\":true")
+        assert ndjson_text.contains("\"ph\":\"s\"") && ndjson_text.contains("\"ph\":\"f\"") && ndjson_text.contains("\"ph\":\"C\"")
+        assert ndjson_text.contains("\"flow_id\":$fid")
+    }
+}
+
+test "profile trace-file: intra-section name_len overrun and trailing bytes are rejected" {
+    let good = trace_t_build(0u8)
+    // First manual-sites entry: header 96 + section header 16 + count/reserved 8 = 120; name_len at +4.
+    let overrun = good.clone()
+    overrun[124u64] = 255u8
+    overrun[125u64] = 255u8
+    assert decode_trace_file(overrun) is Result.Err
+    let trailed = good.clone()
+    trailed.push(0u8)
+    assert decode_trace_file(trailed) is Result.Err
+}
+
+test "profile trace-file: truncated section payload is Truncated, matching pkg/otel btr_bridge" {
+    let good = trace_t_build(0u8)
+    let hdr: Vec<u8> = [good[i] for i in 0..96u64]
+    hdr[80u64] = 1u8
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(hdr.view_of())
+    buf.push_u32_le(TRACE_SEC_MANUAL_SITES)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(100u64)
+    for _i in 0..8u64 { buf.push_byte(0u8) }
+    match decode_trace_file(std.bytes.Bytes.into_vec(move buf)) {
+        .Err(.Truncated { what, offset, need, have }) => {
+            assert what == "section payload" && offset == 112u64 && need == 100u64 && have == 8u64
+        }
+        _ => assert false
+    }
+}
+
+test "profile trace-file: SEC_LOSS_SUMMARY payload other than 40 bytes is rejected" {
+    let good = trace_t_build(0u8)
+    let hdr: Vec<u8> = [good[i] for i in 0..96u64]
+    hdr[80u64] = 1u8
+    let buf = std.bytes.Bytes.new()
+    buf.push_bytes(hdr.view_of())
+    let loss = std.bytes.Bytes.new()
+    loss.push_u64_le(1u64)
+    loss.push_u64_le(2u64)
+    loss.push_u64_le(3u64)
+    loss.push_u64_le(4u64)
+    trace_t_section(mut buf, TRACE_SEC_LOSS_SUMMARY, std.bytes.Bytes.into_vec(move loss))
+    assert decode_trace_file(std.bytes.Bytes.into_vec(move buf)) is Result.Err
+}
+
+test "profile trace-file: near-u64::MAX timestamps do not trap in Perfetto or folded output" {
+    let rec = TraceRecord { seq: 1u64, start_ns: std.u64.MAX, dur_ns: std.u64.MAX, site_id: 7u32, flags: 0u8, kind: TRACE_REC_MANUAL_SPAN, depth: 0u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid: 1u64, auto: false }
+    let data = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [TraceSite { site_id: 7u32, name: "hot_fn", cat: "stage" }],
+        auto_catalog: [], threads: [], manual_records: [rec], auto_records: [], loss: TraceLoss {},
+    }
+    let perfetto = (try trace_perfetto_bytes(data).to_str()).ok() ?? "{}"
+    assert perfetto.contains("hot_fn")
+    let folded = render_trace_folded(data, "")
+    assert folded.contains("1;hot_fn")
+}
+
+test "profile trace-file: malformed extra_meta_json still produces valid Perfetto JSON" {
+    let spans: Vec<blood.drive_core.TimelineSpan> = [blood.drive_core.TimelineSpan { name: "plain", cat: "stage", ph: blood.drive_core.TracePhase.Complete, ts_us: 10u64, dur_us: 5u64, tid: 1u64, ts_ns_sub: 1500u32 }]
+    let bytes = blood.drive_core.render_perfetto_events(spans, 7u64, 100u64, .Some("{not json"))
+    let text = (try bytes.to_str()).ok() ?? "{}"
+    assert text.contains("\"extra\":\"{not json\"")
+    assert text.contains("\"ts\":10.500") && !text.contains(".1500")
+    let parsed: Option<std.json.Value> = try {
+        Option<std.json.Value>.Some(std.json.decode<std.json.Value>(text)?)
+    } catch {
+        std.json.Bad { .. } => Option<std.json.Value>.None
+    }
+    assert parsed is Option.Some
+}
+
+priv fn trace_t_compare(limit: u64) -> TraceCompareReport {
+    let base_records: Vec<TraceRecord> = []
+    for i in 0..5u64 {
+        let r = trace_t_span(7u32, 111u64, i * 10000u64, (i + 1u64) * 1000u64, false)
+        if i == 0u64 { r.flags = TRACE_FLAG_HITCH }
+        base_records.push(r)
+        base_records.push(trace_t_span(8u32, 111u64, i * 10000u64, 5000u64, false))
+    }
+    base_records.push(trace_t_span(9u32, 111u64, 0u64, 9000u64, false))
+    let base = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [
+            TraceSite { site_id: 7u32, name: "hot_fn", cat: "stage" },
+            TraceSite { site_id: 8u32, name: "fast_fn", cat: "stage" },
+            TraceSite { site_id: 9u32, name: "old_fn", cat: "stage" },
+        ],
+        auto_catalog: [], threads: [], manual_records: base_records, auto_records: [],
+        loss: TraceLoss { suppressed: 1u64, overwritten: 2u64, incomplete: 3u64, shadow_overflows: 4u64, dropped_sites: 5u64 },
+    }
+    let cand_records: Vec<TraceRecord> = []
+    for i in 0..5u64 {
+        let r = trace_t_span(7u32, 111u64, i * 10000u64, (i + 2u64) * 1000u64, false)
+        if i < 2u64 { r.flags = TRACE_FLAG_HITCH }
+        cand_records.push(r)
+        cand_records.push(trace_t_span(8u32, 111u64, i * 10000u64, 1000u64, false))
+    }
+    cand_records.push(trace_t_span(10u32, 111u64, 0u64, 7000u64, false))
+    let cand = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [
+            TraceSite { site_id: 7u32, name: "hot_fn", cat: "stage" },
+            TraceSite { site_id: 8u32, name: "fast_fn", cat: "stage" },
+            TraceSite { site_id: 10u32, name: "new_fn", cat: "stage" },
+        ],
+        auto_catalog: [], threads: [], manual_records: cand_records, auto_records: [],
+        loss: TraceLoss { suppressed: 1u64, overwritten: 1u64, incomplete: 0u64, shadow_overflows: 0u64, dropped_sites: 0u64 },
+    }
+    trace_compare(base, cand, "", limit)
+}
+
+test "profile trace-file: compare shows the number of spans omitted by the limit" {
+    let report = trace_t_compare(2u64)
+    assert report.total_sites == 4u64 && report.rows.len() == 2u64
+    let tty = render_trace_compare_text(report, "base.btr", "cand.btr")
+    assert tty.contains("spans (showing 2 of 4 sites):\n")
+    let js = render_trace_compare_json(report, "base.btr", "cand.btr")
+    assert js.contains("\"total_sites\":4,\"shown_sites\":2,\"spans\":[")
+    let unlimited = trace_t_compare(0u64)
+    assert unlimited.rows.len() == 4u64
+    assert render_trace_compare_text(unlimited, "base.btr", "cand.btr").contains("spans:\n")
+}
+
+test "profile trace-file: compare reports regressions, improvements, new/removed spans, and hitch deltas in TTY and JSON" {
+    let report = trace_t_compare(15u64)
+    assert report.rows.len() == 4u64
+    assert report.rows[0u64].name == "fast_fn" && report.rows[1u64].name == "old_fn" && report.rows[2u64].name == "new_fn" && report.rows[3u64].name == "hot_fn"
+    assert report.base_hitch_total == 1u64 && report.cand_hitch_total == 2u64
+    assert report.base_loss_total == 15u64 && report.cand_loss_total == 2u64
+    assert report.rows[0u64].base_count == 5u64 && report.rows[0u64].cand_count == 5u64
+    assert report.rows[0u64].base_total_ns == 25000u64 && report.rows[0u64].cand_total_ns == 5000u64 && report.rows[0u64].delta_total_ns == -20000i64
+    assert report.rows[0u64].base_p95_ns == 5000u64 && report.rows[0u64].cand_p95_ns == 1000u64 && report.rows[0u64].delta_p95_ns == -4000i64
+    assert report.rows[0u64].delta_max_ns == -4000i64
+    assert report.rows[1u64].base_count == 1u64 && report.rows[1u64].cand_count == 0u64 && report.rows[1u64].base_total_ns == 9000u64 && report.rows[1u64].cand_total_ns == 0u64 && report.rows[1u64].delta_total_ns == -9000i64
+    assert report.rows[2u64].base_count == 0u64 && report.rows[2u64].cand_count == 1u64 && report.rows[2u64].base_total_ns == 0u64 && report.rows[2u64].cand_total_ns == 7000u64 && report.rows[2u64].delta_total_ns == 7000i64
+    assert report.rows[3u64].base_count == 5u64 && report.rows[3u64].cand_count == 5u64
+    assert report.rows[3u64].base_total_ns == 15000u64 && report.rows[3u64].cand_total_ns == 20000u64 && report.rows[3u64].delta_total_ns == 5000i64
+    assert report.rows[3u64].base_p95_ns == 4000u64 && report.rows[3u64].cand_p95_ns == 5000u64 && report.rows[3u64].delta_p95_ns == 1000i64
+    assert report.rows[3u64].base_max_ns == 5000u64 && report.rows[3u64].cand_max_ns == 6000u64 && report.rows[3u64].delta_max_ns == 1000i64
+    assert report.rows[3u64].base_hitches == 1u64 && report.rows[3u64].cand_hitches == 2u64
+
+    let tty = render_trace_compare_text(report, "base.btr", "cand.btr")
+    assert tty.contains("trace compare: baseline=base.btr candidate=cand.btr")
+    assert tty.contains("hitches: base=1 cand=2 delta=+1")
+    assert tty.contains("loss: base=15 cand=2 delta=-13")
+    assert tty.contains("hitches (base -> cand)")
+    assert tty.contains("fast_fn") && tty.contains("-20000")
+    assert tty.contains("old_fn") && tty.contains("-9000")
+    assert tty.contains("new_fn") && tty.contains("+7000")
+    assert tty.contains("hot_fn") && tty.contains("+5000") && tty.contains("1 -> 2")
+
+    let js = render_trace_compare_json(report, "base.btr", "cand.btr")
+    assert js.contains("\"schema_version\":1") && js.contains("\"mode\":\"trace_compare\"")
+    assert js.contains("\"baseline\":\"base.btr\",\"candidate\":\"cand.btr\"")
+    assert js.contains("\"hitches\":{\"baseline\":1,\"candidate\":2,\"delta\":1}")
+    assert js.contains("\"loss\":{\"baseline\":15,\"candidate\":2,\"delta\":-13}")
+    assert js.contains("\"dropped_frames\":{\"baseline\":0,\"candidate\":0,\"delta\":0}")
+    assert !tty.contains("dropped_frames:")
+    assert js.contains("],\"flows\":[]}")
+    assert js.contains("{\"name\":\"fast_fn\",\"cat\":\"stage\",\"base_count\":5,\"cand_count\":5,\"base_total_ns\":25000,\"cand_total_ns\":5000,\"delta_total_ns\":-20000,\"base_self_ns\":15000,\"cand_self_ns\":5000,\"delta_self_ns\":-10000,\"base_p95_ns\":5000,\"cand_p95_ns\":1000,\"delta_p95_ns\":-4000,\"base_max_ns\":5000,\"cand_max_ns\":1000,\"delta_max_ns\":-4000,\"base_hitches\":0,\"cand_hitches\":0}")
+    assert js.contains("{\"name\":\"old_fn\",\"cat\":\"stage\",\"base_count\":1,\"cand_count\":0,\"base_total_ns\":9000,\"cand_total_ns\":0,\"delta_total_ns\":-9000,\"base_self_ns\":4000,\"cand_self_ns\":0,\"delta_self_ns\":-4000,\"base_p95_ns\":9000,\"cand_p95_ns\":0,\"delta_p95_ns\":-9000,\"base_max_ns\":9000,\"cand_max_ns\":0,\"delta_max_ns\":-9000,\"base_hitches\":0,\"cand_hitches\":0}")
+    assert js.contains("{\"name\":\"new_fn\",\"cat\":\"stage\",\"base_count\":0,\"cand_count\":1,\"base_total_ns\":0,\"cand_total_ns\":7000,\"delta_total_ns\":7000,\"base_self_ns\":0,\"cand_self_ns\":5000,\"delta_self_ns\":5000,\"base_p95_ns\":0,\"cand_p95_ns\":7000,\"delta_p95_ns\":7000,\"base_max_ns\":0,\"cand_max_ns\":7000,\"delta_max_ns\":7000,\"base_hitches\":0,\"cand_hitches\":0}")
+    assert js.contains("{\"name\":\"hot_fn\",\"cat\":\"stage\",\"base_count\":5,\"cand_count\":5,\"base_total_ns\":15000,\"cand_total_ns\":20000,\"delta_total_ns\":5000,\"base_self_ns\":10000,\"cand_self_ns\":15000,\"delta_self_ns\":5000,\"base_p95_ns\":4000,\"cand_p95_ns\":5000,\"delta_p95_ns\":1000,\"base_max_ns\":5000,\"cand_max_ns\":6000,\"delta_max_ns\":1000,\"base_hitches\":1,\"cand_hitches\":2}")
+}
+
+test "profile trace-file: compare reports loss and dropped-frame deltas in TTY and JSON" {
+    let base = trace_t_hitch_data()
+    base.loss.suppressed = 3u64
+    let base_dropped = trace_t_span(11u32, 111u64, 1000u64, 500u64, false)
+    base_dropped.flags = TRACE_FLAG_DROPPED
+    base.manual_records.push(move base_dropped)
+    let base_auto = trace_t_span(14u32, 111u64, 2000u64, 500u64, true)
+    base_auto.flags = TRACE_FLAG_DROPPED
+    base.auto_records.push(move base_auto)
+    let cand = trace_t_hitch_data()
+    cand.loss.suppressed = 1u64
+    for i in 0..2u64 {
+        let dropped = trace_t_span(11u32, 111u64, 3000u64 + i * 1000u64, 500u64, false)
+        dropped.flags = TRACE_FLAG_DROPPED
+        cand.manual_records.push(move dropped)
+    }
+    let report = trace_compare(base, cand, "", 15u64)
+    assert report.baseline_dropped_frames == 1u64 && report.candidate_dropped_frames == 2u64 && report.dropped_frames_delta == 1i64
+    assert report.base_loss_total == 3u64 && report.cand_loss_total == 1u64
+    let tty = render_trace_compare_text(report, "base.btr", "cand.btr")
+    assert tty.contains("loss: base=3 cand=1 delta=-2\n")
+    assert tty.contains("dropped_frames: base=1 cand=2 delta=+1\n")
+    let js = render_trace_compare_json(report, "base.btr", "cand.btr")
+    assert js.contains("\"loss\":{\"baseline\":3,\"candidate\":1,\"delta\":-2}")
+    assert js.contains("\"dropped_frames\":{\"baseline\":1,\"candidate\":2,\"delta\":1}")
+}
+
+test "profile trace-file: compare pairs an auto span across a safe-ICF folded file list" {
+    let base = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [],
+        auto_catalog: [TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "foo", file: "a.blood" }],
+        threads: [], manual_records: [],
+        auto_records: [
+            trace_t_span(4660u32, 111u64, 0u64, 1000u64, true),
+            trace_t_span(4660u32, 111u64, 10000u64, 3000u64, true),
+        ],
+        loss: TraceLoss {},
+    }
+    let cand = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [],
+        auto_catalog: [
+            TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "foo", file: "a.blood" },
+            TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "foo", file: "b.blood" },
+        ],
+        threads: [], manual_records: [],
+        auto_records: [
+            trace_t_span(4660u32, 111u64, 0u64, 2000u64, true),
+            trace_t_span(4660u32, 111u64, 10000u64, 6000u64, true),
+        ],
+        loss: TraceLoss {},
+    }
+    let report = trace_compare(base, cand, "", 15u64)
+    assert report.total_sites == 1u64 && report.rows.len() == 1u64
+    assert report.rows[0u64].name == "foo" && report.rows[0u64].cat == "a.blood"
+    assert report.rows[0u64].base_count == 2u64 && report.rows[0u64].cand_count == 2u64
+    assert report.rows[0u64].base_total_ns == 4000u64 && report.rows[0u64].cand_total_ns == 8000u64 && report.rows[0u64].delta_total_ns == 4000i64
+    assert report.rows[0u64].base_p95_ns == 1000u64 && report.rows[0u64].cand_p95_ns == 2000u64 && report.rows[0u64].delta_p95_ns == 1000i64
+    assert report.rows[0u64].base_max_ns == 3000u64 && report.rows[0u64].cand_max_ns == 6000u64 && report.rows[0u64].delta_max_ns == 3000i64
+}
+
+priv fn trace_t_same_name_capture() -> TraceFileData {
+    TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [],
+        auto_catalog: [
+            TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "foo", file: "a.blood" },
+            TraceAutoFn { fn_rel: 4661u32, line: 42u32, name: "foo", file: "b.blood" },
+        ],
+        threads: [], manual_records: [],
+        auto_records: [
+            trace_t_span(4660u32, 111u64, 0u64, 1000u64, true),
+            trace_t_span(4661u32, 111u64, 10000u64, 3000u64, true),
+        ],
+        loss: TraceLoss {},
+    }
+}
+
+test "profile trace-file: compare merges same-name auto spans across files without overwriting" {
+    let single = trace_aggregate(trace_t_same_name_capture(), "")
+    assert single.len() == 2u64
+    let report = trace_compare(trace_t_same_name_capture(), trace_t_same_name_capture(), "", 15u64)
+    assert report.total_sites == 1u64 && report.rows.len() == 1u64
+    assert report.rows[0u64].name == "foo" && report.rows[0u64].cat == "a.blood / b.blood"
+    assert report.rows[0u64].base_count == 2u64 && report.rows[0u64].cand_count == 2u64
+    assert report.rows[0u64].base_total_ns == 4000u64 && report.rows[0u64].cand_total_ns == 4000u64 && report.rows[0u64].delta_total_ns == 0i64
+    assert report.rows[0u64].base_p95_ns == 1000u64 && report.rows[0u64].cand_p95_ns == 1000u64 && report.rows[0u64].delta_p95_ns == 0i64
+    assert report.rows[0u64].base_max_ns == 3000u64 && report.rows[0u64].cand_max_ns == 3000u64 && report.rows[0u64].delta_max_ns == 0i64
+}
+
+test "profile trace-file: standalone --compare writes side outputs and reports baseline read/decode errors" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_cmp_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let base_path = "$root/base.btr"
+        let cand_path = "$root/cand.btr"
+        let perf_path = "$root/cand.perfetto.json"
+        let fold_path = "$root/cand.folded"
+        let bad_path = "$root/bad.btr"
+        std.sys.Fs.write(base_path, trace_t_build(0u8))?
+        std.sys.Fs.write(cand_path, trace_t_build(0u8))?
+        std.sys.Fs.write(bad_path, [1u8, 2u8, 3u8])?
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: cand_path.clone(), perfetto: .Some(perf_path.clone()), folded: .Some(fold_path.clone()) },
+            compare: .Some(base_path.clone()),
+            limit: 15u64,
+        }
+        let tty = profile_trace_file_standalone(req, blood.diag.RenderFormat.Tty)
+        let js = profile_trace_file_standalone(req, blood.diag.RenderFormat.Json)
+        let perf_opt: Option<str> = try std.sys.Fs.read_text(perf_path)
+        let fold_opt: Option<str> = try std.sys.Fs.read_text(fold_path)
+        assert tty.code == 0u8 && tty.text.contains("trace compare: baseline=$base_path candidate=$cand_path")
+        assert tty.text.contains("hitches: base=1 cand=1 delta=+0")
+        assert js.code == 0u8 && js.text.contains("\"schema_version\":1") && js.text.contains("\"mode\":\"trace_compare\"")
+        assert js.text.contains("\"baseline\":\"$base_path\",\"candidate\":\"$cand_path\"")
+        let .Some(perf_text) = perf_opt else { assert false; return }
+        assert perf_text.contains("\"traceEvents\":[")
+        let .Some(fold_text) = fold_opt else { assert false; return }
+        assert fold_text.contains("hot_fn")
+        let bad_req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: cand_path.clone() },
+            compare: .Some(bad_path),
+        }
+        let bad = profile_trace_file_standalone(bad_req, blood.diag.RenderFormat.Tty)
+        assert bad.code != 0u8 && bad.text.contains("baseline")
+        let missing_req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: cand_path },
+            compare: .Some("$root/missing.btr"),
+        }
+        let missing = profile_trace_file_standalone(missing_req, blood.diag.RenderFormat.Json)
+        assert missing.code != 0u8 && missing.text.contains("not_found")
+    }
+}
+
+test "profile trace-file: missing auto catalog flagged in TTY and JSON, Perfetto metadata carries loss" {
+    let rec = TraceRecord { seq: 1u64, start_ns: 1000u64, dur_ns: 2000u64, site_id: 4660u32, flags: 0u8, kind: TRACE_REC_AUTO_SPAN, depth: 0u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid: 1u64, auto: true }
+    let data = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [], auto_catalog: [], threads: [], manual_records: [], auto_records: [rec],
+        loss: TraceLoss { suppressed: 1u64, overwritten: 2u64, incomplete: 3u64, shadow_overflows: 4u64, dropped_sites: 5u64 },
+    }
+    let tty = render_trace_text(data, "", 15u64)
+    assert tty.contains("WARNING: auto records present without auto catalog; function names unresolved")
+    let js = render_trace_json(data, "", 15u64)
+    assert js.contains("\"missing_auto_catalog\":true")
+    let perfetto = (try trace_perfetto_bytes(data).to_str()).ok() ?? "{}"
+    assert perfetto.contains("\"loss\":{\"suppressed\":1")
+    assert perfetto.contains("\"dropped_sites\":5")
+}
+
+test "profile trace-file: Perfetto treats dropped_frame as manual-only like NDJSON and TTY" {
+    let auto_dropped = trace_t_span(4660u32, 111u64, 1000u64, 1500u64, true)
+    auto_dropped.flags = TRACE_FLAG_DROPPED
+    let auto_data = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [], auto_catalog: [], threads: [], manual_records: [], auto_records: [auto_dropped],
+        loss: TraceLoss {},
+    }
+    // Bit 16 on an auto record is still reported as a raw flag, never as a dropped frame.
+    let perfetto_auto = (try trace_perfetto_bytes(auto_data).to_str()).ok() ?? "{}"
+    assert perfetto_auto.contains("\"flags\":16") && !perfetto_auto.contains("dropped_frame")
+    let ndjson_auto = (try trace_ndjson_bytes(auto_data).to_str()).ok() ?? ""
+    assert ndjson_auto.contains("\"dropped_frame\":false")
+
+    let manual_dropped = trace_t_span(11u32, 111u64, 1000u64, 1500u64, false)
+    manual_dropped.flags = TRACE_FLAG_DROPPED
+    let manual_data = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [TraceSite { site_id: 11u32, name: "dropped_fn", cat: "stage" }], auto_catalog: [], threads: [],
+        manual_records: [manual_dropped], auto_records: [],
+        loss: TraceLoss {},
+    }
+    let perfetto_manual = (try trace_perfetto_bytes(manual_data).to_str()).ok() ?? "{}"
+    assert perfetto_manual.contains("\"dropped_frame\":true")
+    assert render_trace_text(manual_data, "", 15u64).contains("dropped_frames=1")
+}
+
+test "profile trace-file: live runtime .btr and .btrm captures flow through TTY, JSON, Perfetto, folded, and --compare" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_live_e2e_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let btr_path = "$root/live.btr"
+        let btrm_path = "$root/live.btrm"
+        let perf_path = "$root/live.perfetto.json"
+        let fold_path = "$root/live.folded"
+
+        // Capture 1: a flushed, stopped `.btr` snapshot.
+        assert std.perf.trace.start_to_path(btr_path, 0)
+        let sp = std.perf.trace.Span.begin("e2e.step", "app")
+        let acc: u64 = 0u64
+        for i in 0..64u64 { acc = std.u64.black_box(acc + i + 1u64) }
+        assert acc > 0u64
+        std.perf.trace.Span.end(move sp)
+        let fid = std.perf.trace.next_flow_id()
+        assert fid > 0u64
+        std.perf.trace.flow_start("e2e.flow", "app", fid)
+        std.perf.trace.flow_end("e2e.flow", "app", fid)
+        let hitch = std.perf.trace.Span.begin_deadline("e2e.hitch", "ui", 1u64)
+        for i in 0..64u64 { acc = std.u64.black_box(acc + i + 1u64) }
+        assert acc > 0u64
+        std.perf.trace.Span.end(move hitch)
+        assert std.perf.trace.flush()
+        std.perf.trace.stop()
+
+        // Capture 2: a live `.btrm` capture, read back without flush or stop so the
+        // decoder must take the live path in this same process.
+        assert std.perf.trace.start_to_path(btrm_path, 0)
+        defer std.perf.trace.stop()
+        let live_sp = std.perf.trace.Span.begin("e2e.step", "app")
+        let live_acc: u64 = 0u64
+        for i in 0..64u64 { live_acc = std.u64.black_box(live_acc + i + 1u64) }
+        assert live_acc > 0u64
+        std.perf.trace.Span.end(move live_sp)
+        let live_fid = std.perf.trace.next_flow_id()
+        assert live_fid > 0u64
+        std.perf.trace.flow_start("e2e.flow", "app", live_fid)
+        std.perf.trace.flow_end("e2e.flow", "app", live_fid)
+
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: btrm_path.clone(), perfetto: .Some(perf_path.clone()), folded: .Some(fold_path.clone()) },
+            limit: 15u64,
+        }
+        let tty = profile_trace_file_standalone(req, blood.diag.RenderFormat.Tty)
+        let js = profile_trace_file_standalone(req, blood.diag.RenderFormat.Json)
+        let perf_opt: Option<str> = try std.sys.Fs.read_text(perf_path)
+        let fold_opt: Option<str> = try std.sys.Fs.read_text(fold_path)
+        assert tty.code == 0u8 && tty.text.contains("format=btrm") && tty.text.contains("e2e.step")
+        assert js.code == 0u8 && js.text.contains("\"schema_version\":1") && js.text.contains("\"e2e.step\"")
+        let .Some(perf_text) = perf_opt else { assert false; return }
+        let parsed: Option<std.json.Doc> = try {
+            Option<std.json.Doc>.Some(std.json.Doc.parse(perf_text)?)
+        } catch {
+            std.json.Bad { .. } => Option<std.json.Doc>.None
+        }
+        assert parsed is Option.Some
+        assert perf_text.contains("\"traceEvents\"") && perf_text.contains("e2e.step")
+        assert perf_text.contains("\"ph\":\"s\"") && perf_text.contains("\"ph\":\"f\"") && perf_text.contains("\"bp\":\"e\"")
+        let .Some(fold_text) = fold_opt else { assert false; return }
+        assert fold_text.contains("e2e.step")
+
+        let cmp_req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: btrm_path },
+            compare: .Some(btr_path),
+            limit: 15u64,
+        }
+        let cmp_tty = profile_trace_file_standalone(cmp_req, blood.diag.RenderFormat.Tty)
+        let cmp_js = profile_trace_file_standalone(cmp_req, blood.diag.RenderFormat.Json)
+        assert cmp_tty.code == 0u8 && cmp_tty.text.contains("trace compare:") && cmp_tty.text.contains("e2e.step")
+        assert cmp_js.code == 0u8 && cmp_js.text.contains("\"mode\":\"trace_compare\"")
+        assert cmp_js.text.contains("\"total_sites\"") && cmp_js.text.contains("\"shown_sites\"")
+    }
+}
+
+// Leaves are sorted by `(tid, start_ns)`, so the power-of-two node `[2, 4)` owns both
+// `tid1@2` and `tid2@3`. Its `hi = 4` exceeds `before = 3`, which skips the subtree
+// `spans[hi - 1].tid < q.tid` prune on the rightmost boundary, so the leaf case must
+// re-check the tid itself or a neighbor thread's leaf leaks into `hits`.
+test "profile trace-file: rightmost boundary node does not leak cross-thread hits" {
+    let manual_records: Vec<TraceRecord> = [
+        TraceRecord { seq: 1u64, start_ns: 0u64, dur_ns: 10u64, site_id: 7u32, flags: 0u8, kind: TRACE_REC_MANUAL_SPAN, depth: 1u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid: 1u64, auto: false },
+        TraceRecord { seq: 2u64, start_ns: 1u64, dur_ns: 10u64, site_id: 7u32, flags: 0u8, kind: TRACE_REC_MANUAL_SPAN, depth: 1u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid: 1u64, auto: false },
+        TraceRecord { seq: 3u64, start_ns: 2u64, dur_ns: 10u64, site_id: 7u32, flags: 0u8, kind: TRACE_REC_MANUAL_SPAN, depth: 1u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid: 1u64, auto: false },
+        TraceRecord { seq: 4u64, start_ns: 3u64, dur_ns: 10u64, site_id: 8u32, flags: TRACE_FLAG_HITCH, kind: TRACE_REC_MANUAL_SPAN, depth: 1u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64, tid: 2u64, auto: false },
+    ]
+    let data = TraceFileData {
+        header: TraceHeader { flags: 0u32, clock_domain: 1u32, clock_freq_hz: 1_000_000_000u64, anchor_mono_ns: 0u64, anchor_wall_ns: 0u64, pid: 1u64, image_id: [], text_load_addr: 0u64, section_count: 0u32 },
+        manual_sites: [
+            TraceSite { site_id: 7u32, name: "alpha_thread1", cat: "stage" },
+            TraceSite { site_id: 8u32, name: "beta_thread2", cat: "stage" },
+        ],
+        auto_catalog: [], threads: [], manual_records, auto_records: [], loss: TraceLoss {},
+    }
+    let overlaps = trace_overlaps(data)
+    assert overlaps.len() == 3u64
+    for o in overlaps.view_of() {
+        assert o.tid == 1u64 && o.a == "alpha_thread1" && o.b == "alpha_thread1"
+    }
+    let hitches = trace_hitches(data, "", 15u64)
+    assert hitches.len() == 1u64 && hitches[0u64].name == "beta_thread2" && hitches[0u64].tid == 2u64
+    assert hitches[0u64].culprits.is_empty()
+    let js = render_trace_json(data, "", 15u64)
+    assert js.contains("\"name\":\"beta_thread2\"") && !js.contains("\"culprits\":[{\"name\":\"alpha_thread1\"")
+}
+
+test "profile trace-file: fs export check rejects relative-vs-absolute aliases before reading" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let saved_cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-tr-alias")?
+        defer {
+            let _ = try { provide { PfPosixCwd } { PfPosixCwd.chdir(saved_cwd)? } }
+            std.os.remove_all(dir) ?? ()
+        }
+        std.sys.Fs.write("$dir/cap.btr", std.bytes.of_str("x"))?
+        provide { PfPosixCwd } { let _ = PfPosixCwd.chdir(dir)? }
+        let cwd = provide { std.sys.FsSys } { std.sys.cwd()? }
+        assert drive_paths_collide("cap.btr", "$cwd/cap.btr")
+        assert !drive_paths_collide("cap.btr", "$cwd/other.btr")
+        assert (trace_export_fs_error("cap.btr", .None, .Some("$cwd/cap.btr"), .None, .None) ?? "") == "--perfetto would overwrite --trace-file"
+        let req = ProfileRequest {
+            entry: "",
+            mode: ProfileMode.TraceFile { path: "cap.btr", perfetto: .Some("$cwd/cap.btr") },
+        }
+        let result = profile_trace_file_standalone(req, blood.diag.RenderFormat.Json)
+        assert result.code != 0u8 && result.text.contains("invalid_request") && result.text.contains("would overwrite")
+    }
+}
+
+test "profile trace-file: fs export check rejects symlinked-parent and case-folded aliases" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(blood.drive_core.host_temp_dir(), "blood-tr-sym")?
+        defer { std.os.remove_all(dir) ?? () }
+        let real = "$dir/real"
+        std.sys.Fs.make_dir_all(real)?
+        std.sys.Fs.write("$real/cap.btr", std.bytes.of_str("x"))?
+        std.os.symlink(real, "$dir/link")?
+        assert drive_paths_collide("$real/cap.btr", "$dir/link/cap.btr")
+        assert !drive_paths_collide("$real/cap.btr", "$dir/link/other.btr")
+        assert (trace_export_fs_error("$real/cap.btr", .None, .None, .Some("$dir/link/cap.btr"), .None) ?? "") == "--ndjson would overwrite --trace-file"
+        assert (trace_export_fs_error("$real/cap.btr", .None, .Some("$real/out.json"), .Some("$dir/link/out.json"), .None) ?? "") == "--ndjson would overwrite --perfetto"
+        let case_insensitive = std.os.target_os() == 1u8 || std.os.target_os() == 2u8
+        assert drive_paths_collide("$real/CAP.btr", "$real/cap.btr") == case_insensitive
+    }
+}

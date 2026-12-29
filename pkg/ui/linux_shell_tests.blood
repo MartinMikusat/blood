@@ -11912,3 +11912,165 @@ int main(void) {
         assert ran.stderr.contains("ui wgpu: no memory to upload a frame's images")
     }
 }
+
+test "Wayland output refresh drives the per-renderer trace cadence with clamped budgets" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let sh_h: str = std.sys.Fs.read_text("pkg/ui/linux/shell_linux.h")?
+        let gpu: str = std.sys.Fs.read_text("pkg/ui/linux/wgpu_linux.c")?
+        let wl: str = std.sys.Fs.read_text("pkg/ui/linux/wayland_linux.c")?
+
+        assert sh_h.contains("int32_t               out_refresh_mhz[MAX_OUTPUTS];")
+        assert sh_h.contains("void     ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns);")
+        assert sh_h.contains("void     ui_trace_set_linux_refresh_period_ns(uint64_t period_ns);")
+        assert gpu.contains("__attribute__((weak, visibility(\"hidden\")))\nvoid blood_trace_set_refresh_period_ns(uint64_t period_ns) { (void)period_ns; }")
+        assert gpu.contains("_Atomic uint64_t    refresh_period_ns;")
+        assert gpu.contains("atomic_init(&g->refresh_period_ns, 0uLL);")
+        assert gpu.contains("uint64_t ui_wgpu_refresh_budget_ns(const UiGpu *g) {")
+        assert gpu.contains("ui_trace_gpu_frame_end(trace_gen, site_frame_id, frame_start_ns, trace_flow_id, trace_frame_id, ui_wgpu_refresh_budget_ns(g))")
+        assert wl.contains("s->out_refresh_mhz[i] = refresh > 0 ? refresh : 0;")
+        assert wl.contains("s->out_refresh_mhz[i] = 0;")
+        assert wl.contains("ui_wgpu_set_refresh_period_ns(s->gpu, UI_TRACE_REFRESH_DEFAULT_NS)")
+        assert gpu.contains("period_ns == 0uLL ? UI_TRACE_REFRESH_DEFAULT_NS")
+        assert gpu.contains("clamped == 0uLL ? UI_TRACE_REFRESH_DEFAULT_NS : clamped")
+        assert !wl.contains("(void)refresh;")
+        assert wl.contains("1000000000000uLL / (uint64_t)mhz")
+        assert wl.contains("follow_output_scale(d); follow_output_refresh(d);")
+        assert wl.contains("s->gpu = ui_gpu_create(&sd, gw, gh, es);\n    if (!s->gpu) goto fail;\n    follow_output_refresh(s);")
+        let ol_ix = wl.find("static void output_left(LinuxShell *s, uint32_t out) {") ?? 0
+        let ol_end = wl.find("static void wl_surf_enter(") ?? 0
+        assert ol_ix > 0 && ol_end > ol_ix && wl[ol_ix..ol_end].contains("follow_output_refresh(s);")
+        let om_ix = wl.find("static void out_mode(void *d, struct wl_output *o, uint32_t flags, int32_t w, int32_t h, int32_t refresh) {") ?? 0
+        let om_end = wl.find("static void out_done(") ?? 0
+        assert om_ix > 0 && om_end > om_ix && wl[om_ix..om_end].contains("follow_output_refresh(s);")
+
+        let g_ix = gpu.find("uint64_t blood_trace_refresh_period_ns(void)") ?? 0
+        let g_end = gpu.find("// Site IDs are valid") ?? 0
+        let s_ix = gpu.find("void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns) {") ?? 0
+        let s_end = gpu.find("static WGPUStringView sv(") ?? 0
+        let f_ix = wl.find("static void follow_output_refresh(LinuxShell *s) {") ?? 0
+        let f_end = wl.find("static void out_mode(") ?? 0
+        let d_ix = wl.find("static void drop_output(LinuxShell *s, uint32_t i) {") ?? 0
+        let d_end = wl.find("// An unplugged output may be gone before the surface leaves it.") ?? 0
+        assert g_ix > 0 && g_end > g_ix && s_ix > 0 && s_end > s_ix && f_ix > 0 && f_end > f_ix && d_ix > 0 && d_end > d_ix && wl[d_ix..d_end].contains("s->out_refresh_mhz[i] = 0;")
+
+        let td = std.r#test.TempDir.with_prefix("ui_linux_refresh")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cpath: str = td.join("slice.c")?
+        let mpath: str = td.join("main.c")?
+        let bpath: str = td.join(bin_name("refresh"))?
+        let slice: str = "#include <stdatomic.h>\n#include <stdbool.h>\n#include <stdint.h>\ntypedef struct UiGpu { _Atomic uint64_t refresh_period_ns; } UiGpu;\n"
+        slice.push(gpu[g_ix..g_end])
+        slice.push(gpu[s_ix..s_end])
+        std.sys.write_text(cpath, slice)?
+        let msrc: str = r##"#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef struct UiGpu { _Atomic uint64_t refresh_period_ns; } UiGpu;
+struct wl_output { uint32_t version; };
+#define WL_OUTPUT_RELEASE_SINCE_VERSION 3u
+#define WL_OUTPUT_TRANSFORM_NORMAL 0
+static uint32_t wl_output_get_version(struct wl_output *o) { return o ? o->version : 0u; }
+static void wl_output_release(struct wl_output *o) { (void)o; }
+static void wl_output_destroy(struct wl_output *o) { (void)o; }
+typedef struct {
+    UiGpu   *gpu;
+    struct wl_output *wl_out[8];
+    uint32_t out_n;
+    int32_t  out_x[8];
+    int32_t  out_y[8];
+    uint32_t out_w_px[8];
+    uint32_t out_h_px[8];
+    int32_t  out_scale[8];
+    int32_t  out_transform[8];
+    uint32_t out_name[8];
+    int32_t  out_refresh_mhz[8];
+    bool     out_shows[8];
+    uint32_t active_out;
+    bool     has_active_out;
+} LinuxShell;
+static uint64_t follow_last;
+static uint32_t follow_calls;
+static void follow_recorder(UiGpu *g, uint64_t p) { (void)g; follow_last = p; follow_calls++; }
+"##
+        msrc.push("#define UI_TRACE_REFRESH_DEFAULT_NS 16666667uLL\n")
+        msrc.push("#define ui_wgpu_set_refresh_period_ns follow_recorder\n")
+        msrc.push(wl[f_ix..f_end])
+        msrc.push("#undef ui_wgpu_set_refresh_period_ns\n")
+        msrc.push(wl[d_ix..d_end])
+        msrc.push(r##"void ui_wgpu_set_refresh_period_ns(UiGpu *g, uint64_t period_ns);
+uint64_t ui_wgpu_refresh_budget_ns(const UiGpu *g);
+void ui_trace_set_linux_refresh_period_ns(uint64_t period_ns);
+static uint64_t set_last;
+static uint32_t set_calls;
+void blood_trace_set_refresh_period_ns(uint64_t p) { set_last = p; set_calls++; }
+int main(void) {
+    LinuxShell s = { 0 };
+    s.out_n = 2u;
+    s.out_shows[0] = true;
+    s.out_refresh_mhz[0] = 60000;
+    s.out_shows[1] = true;
+    s.out_refresh_mhz[1] = 120000;
+    follow_output_refresh(&s);
+    if (follow_calls != 1u || follow_last != 8333333uLL) return 10;
+    s.out_shows[1] = false;
+    s.out_refresh_mhz[0] = 144000;
+    follow_output_refresh(&s);
+    if (follow_calls != 2u || follow_last != 6944444uLL) return 11;
+    s.out_shows[0] = false;
+    s.active_out = 0u;
+    s.has_active_out = true;
+    follow_output_refresh(&s);
+    if (follow_calls != 3u || follow_last != 6944444uLL) return 12;
+    s.has_active_out = false;
+    follow_output_refresh(&s);
+    if (follow_calls != 3u) return 13;
+    s.out_shows[0] = true;
+    s.out_refresh_mhz[0] = 0;
+    follow_output_refresh(&s);
+    if (follow_calls != 4u || follow_last != 16666667uLL) return 16;
+    s.out_shows[0] = false;
+    s.out_refresh_mhz[1] = 0;
+    s.active_out = 1u;
+    s.has_active_out = true;
+    follow_output_refresh(&s);
+    if (follow_calls != 5u || follow_last != 16666667uLL) return 17;
+    s.has_active_out = false;
+    static struct wl_output dropped_out;
+    dropped_out.version = 3u;
+    s.wl_out[1] = &dropped_out;
+    s.out_refresh_mhz[1] = 144000;
+    s.out_x[1] = 1920;
+    drop_output(&s, 1u);
+    if (s.out_refresh_mhz[1] != 0 || s.wl_out[1] != NULL || s.out_x[1] != 0) return 18;
+    UiGpu g;
+    atomic_init(&g.refresh_period_ns, 0uLL);
+    if (ui_wgpu_refresh_budget_ns(&g) != 16666667uLL) return 1;
+    if (ui_wgpu_refresh_budget_ns(NULL) != 16666667uLL) return 2;
+    ui_wgpu_set_refresh_period_ns(&g, 8333333uLL);
+    if (atomic_load_explicit(&g.refresh_period_ns, memory_order_acquire) != 8333333uLL || set_last != 8333333uLL || set_calls != 1u) return 3;
+    if (ui_wgpu_refresh_budget_ns(&g) != 8333333uLL) return 4;
+    ui_wgpu_set_refresh_period_ns(&g, 1uLL);
+    if (atomic_load_explicit(&g.refresh_period_ns, memory_order_acquire) != 1000000uLL || set_last != 1000000uLL) return 5;
+    ui_wgpu_set_refresh_period_ns(&g, 500000000uLL);
+    if (atomic_load_explicit(&g.refresh_period_ns, memory_order_acquire) != 100000000uLL || set_last != 100000000uLL) return 6;
+    ui_wgpu_set_refresh_period_ns(NULL, 6944444uLL);
+    if (set_last != 6944444uLL || atomic_load_explicit(&g.refresh_period_ns, memory_order_acquire) != 100000000uLL) return 7;
+    ui_trace_set_linux_refresh_period_ns(2000000uLL);
+    if (set_last != 2000000uLL) return 8;
+    ui_trace_set_linux_refresh_period_ns(1uLL);
+    if (set_last != 1000000uLL) return 9;
+    ui_wgpu_set_refresh_period_ns(&g, 0uLL);
+    if (atomic_load_explicit(&g.refresh_period_ns, memory_order_acquire) != 0uLL || set_last != 16666667uLL) return 14;
+    if (ui_wgpu_refresh_budget_ns(&g) != 16666667uLL) return 15;
+    ui_trace_set_linux_refresh_period_ns(0uLL);
+    if (set_last != 16666667uLL) return 19;
+    return 0;
+}
+"##)
+        std.sys.write_text(mpath, msrc)?
+        let built = run([cc_bin(), "-std=c23", "-Wall", "-Wextra", "-Wshadow", "-Werror", cpath, mpath, "-o", bpath.clone()])?
+        assert built.status is std.sys.Exit.Code { code: 0 }
+        let ran = run([bpath])?
+        assert ran.status is std.sys.Exit.Code { code: 0 }
+    }
+}

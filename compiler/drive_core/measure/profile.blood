@@ -127,9 +127,12 @@ pub enum TracePhase {
     Metadata,
     Begin,
     End,
+    FlowStart,
+    FlowStep,
+    FlowEnd,
 }
 
-/// Single-character Chrome Trace phase code (`"X"`, `"i"`, `"C"`, `"M"`, `"B"`, `"E"`).
+/// Single-character Chrome Trace phase code (`"X"`, `"i"`, `"C"`, `"M"`, `"B"`, `"E"`, `"s"`, `"t"`, `"f"`).
 pub fn TracePhase.code(p: TracePhase) -> str {
     match p {
         TracePhase.Complete => "X"
@@ -138,6 +141,9 @@ pub fn TracePhase.code(p: TracePhase) -> str {
         TracePhase.Metadata => "M"
         TracePhase.Begin => "B"
         TracePhase.End => "E"
+        TracePhase.FlowStart => "s"
+        TracePhase.FlowStep => "t"
+        TracePhase.FlowEnd => "f"
     }
 }
 
@@ -153,6 +159,9 @@ pub struct TimelineSpan {
     rss_bytes: Option<u64> = Option<u64>.None
     args_json: str = ""
     open_seq: u64 = 0u64
+    ts_ns_sub: u32 = 0u32
+    dur_ns_sub: u32 = 0u32
+    flow_id: Option<u64> = Option.None
 }
 
 /// One stage's counters. `total_ns` and `max_ns` count every call; `hits`, `misses` and
@@ -623,7 +632,7 @@ pub struct HeapMark {
 /// A timing in progress: Off when the profile is off, so no clock is read. `mem` is the RSS read
 /// on entry when the profile samples memory; `heap` the heap counters when it tracks allocations.
 @derive(Copy)
-pub enum ProfileSpan { Off, Running { stage: ProfileStage, start_ns: u64, open_seq: u64 = 0u64, mem: Option<RssSample> = Option<RssSample>.None, heap: Option<HeapMark> = Option<HeapMark>.None, span_id: u64 = 0u64 } }
+pub enum ProfileSpan { Off, Running { stage: ProfileStage, start_ns: u64, open_seq: u64 = 0u64, mem: Option<RssSample> = Option<RssSample>.None, heap: Option<HeapMark> = Option<HeapMark>.None, span_id: u64 = 0u64, trace_gen: u64 = 0u64 } }
 
 /// Chrome Trace counter track plotting live RSS in MiB alongside the stage waterfall.
 pub const PROFILE_RSS_COUNTER: str = "RSS (MiB)"
@@ -1087,11 +1096,34 @@ priv fn keep_slowest(mut slow: Vec<SlowItem>, move item: SlowItem, k: u64) {
     slow.truncate(k)
 }
 
+/// Emits one compiler phase interval into `std.perf.trace` when the capture that opened the span
+/// is still active: `trace_gen` is the `generation()` read on open, so spans from a stopped or
+/// superseded capture (and synthetic spans, which leave it `0`) emit nothing.
+priv fn emit_trace_phase(stage: ProfileStage, start_ns: u64, dur_ns: u64, trace_gen: u64) {
+    if trace_gen != 0u64 && trace_gen == std.perf.trace.generation() {
+        std.perf.trace.interval(stage.name(), "blood.compiler", start_ns, dur_ns, 0u64, 0u64, 0u64, false)
+    }
+}
+
+/// Returns the runtime trace capture generation recorded when `span` opened, or `0` when
+/// `span` is `Off` or tracing was inactive.
+pub fn ProfileSpan.trace_generation(span: ProfileSpan) -> u64 {
+    match span {
+        ProfileSpan.Off => 0u64
+        ProfileSpan.Running { trace_gen, .. } => trace_gen
+    }
+}
+
 /// Opens a span on `stage` with a monotonic `open_seq` (when `p` records a `Timeline`); reads the
-/// clock only when `p` is on.
+/// clock only when `p` is on, or when runtime tracing is active so a plain (uninstrumented)
+/// compiler still emits compiler phase intervals into `std.perf.trace`.
 pub fn start_span(mut p: RunProfile, stage: ProfileStage) -> ProfileSpan {
-    if !is_on(p) { return ProfileSpan.Off }
-    let opened = start_span_mem_at(mut p, stage, clock_now_ns(), probe_rss(p))
+    if !is_on(p) {
+        let gen = std.perf.trace.generation()
+        if gen == 0u64 { return ProfileSpan.Off }
+        return ProfileSpan.Running { stage, start_ns: clock_now_ns(), trace_gen: gen }
+    }
+    let opened = start_span_mem_at(mut p, stage, clock_now_ns(), probe_rss(p), std.perf.trace.generation())
     span_with_heap(p, opened)
 }
 
@@ -1132,7 +1164,7 @@ priv fn heap_mark(p: RunProfile) -> Option<HeapMark> {
 priv fn span_with_heap(p: RunProfile, span: ProfileSpan) -> ProfileSpan {
     match span {
         ProfileSpan.Off => ProfileSpan.Off
-        ProfileSpan.Running { stage, start_ns, open_seq, mem, span_id, .. } => ProfileSpan.Running { stage, start_ns, open_seq, mem, heap: heap_mark(p), span_id }
+        ProfileSpan.Running { stage, start_ns, open_seq, mem, span_id, trace_gen, .. } => ProfileSpan.Running { stage, start_ns, open_seq, mem, heap: heap_mark(p), span_id, trace_gen }
     }
 }
 
@@ -1188,13 +1220,13 @@ priv fn alloc_open_seq(mut p: RunProfile) -> u64 {
 /// `start_span` at a given clock reading, carrying the RSS read on entry, if any, which a
 /// `Timeline` plots at once. Allocates a monotonic `open_seq` so equal-`ts_us`, equal-`dur_us`
 /// nested spans emit parent-before-child even when closed in LIFO order.
-priv fn start_span_mem_at(mut p: RunProfile, stage: ProfileStage, now_ns: u64, mem: Option<RssSample>) -> ProfileSpan {
+priv fn start_span_mem_at(mut p: RunProfile, stage: ProfileStage, now_ns: u64, mem: Option<RssSample>, trace_gen: u64 = 0u64) -> ProfileSpan {
     if !is_on(p) { return ProfileSpan.Off }
     if mem is Option.Some(enter) { record_counter_rss_at(mut p, now_ns, Option<u64>.Some(enter.rss_bytes)) }
     if p.next_span_id < std.u64.MAX { p.next_span_id += 1u64 }
     let span_id = p.next_span_id
     p.open_spans.push(OpenSpan { id: span_id, stage })
-    ProfileSpan.Running { stage, start_ns: now_ns, open_seq: alloc_open_seq(mut p), mem, span_id }
+    ProfileSpan.Running { stage, start_ns: now_ns, open_seq: alloc_open_seq(mut p), mem, span_id, trace_gen }
 }
 
 priv fn close_open_span(mut p: RunProfile, span_id: u64, ns: u64) -> (u64, bool) {
@@ -1230,7 +1262,18 @@ pub fn finish_span_excluding(mut p: RunProfile, span: ProfileSpan, nested_ns: u6
 }
 
 priv fn finish_span_impl(mut p: RunProfile, span: ProfileSpan, nested_ns: u64, excluded_call: bool) -> u64 {
-    if !is_on(p) { return 0 }
+    if !is_on(p) {
+        return match span {
+            ProfileSpan.Off => 0
+            ProfileSpan.Running { stage, start_ns, trace_gen, .. } => {
+                if trace_gen != 0u64 && trace_gen == std.perf.trace.generation() {
+                    let now = clock_now_ns()
+                    emit_trace_phase(stage, start_ns, profile_since_ns(start_ns, now), trace_gen)
+                }
+                0
+            }
+        }
+    }
     match span {
         ProfileSpan.Off => 0
         ProfileSpan.Running { mem, .. } => {
@@ -1244,7 +1287,8 @@ priv fn finish_span_impl(mut p: RunProfile, span: ProfileSpan, nested_ns: u64, e
 
 /// A stage the caller already timed on the command's monotonic clock. Keep both
 /// bounds so merging this profile also credits the stage's wall time.
-pub fn record_stage_between(mut p: RunProfile, stage: ProfileStage, start_ns: u64, end_ns: u64) {
+pub fn record_stage_between(mut p: RunProfile, stage: ProfileStage, start_ns: u64, end_ns: u64, trace_gen: u64 = 0u64) {
+    emit_trace_phase(stage, start_ns, profile_since_ns(start_ns, end_ns), trace_gen)
     let _ = finish_span_at(mut p, .Running { stage, start_ns }, end_ns)
 }
 
@@ -1264,12 +1308,24 @@ pub fn advance_excluding(mut p: RunProfile, mut span: ProfileSpan, next: Profile
 }
 
 priv fn advance_span_impl(mut p: RunProfile, mut span: ProfileSpan, next: ProfileStage, nested_ns: u64, excluded_call: bool) -> u64 {
-    if !is_on(p) { return 0 }
+    if !is_on(p) {
+        let gen = std.perf.trace.generation()
+        if gen == 0u64 {
+            span = ProfileSpan.Off
+            return 0
+        }
+        let now = clock_now_ns()
+        if span is ProfileSpan.Running { stage, start_ns, trace_gen, .. } {
+            emit_trace_phase(stage, start_ns, profile_since_ns(start_ns, now), trace_gen)
+        }
+        span = ProfileSpan.Running { stage: next, start_ns: now, trace_gen: gen }
+        return 0
+    }
     let now = clock_now_ns()
     record_span_heap(mut p, span)
     let mem = probe_rss(p)
     let elapsed = finish_span_mem_at(mut p, span, now, mem, nested_ns, excluded_call)
-    let opened = start_span_mem_at(mut p, next, now, mem)
+    let opened = start_span_mem_at(mut p, next, now, mem, std.perf.trace.generation())
     span = span_with_heap(p, opened)
     elapsed
 }
@@ -1371,8 +1427,9 @@ priv fn finish_span_mem_at(mut p: RunProfile, span: ProfileSpan, now_ns: u64, ex
     if !is_on(p) { return 0 }
     match span {
         ProfileSpan.Off => 0
-        ProfileSpan.Running { stage, start_ns, open_seq, mem, span_id, .. } => {
+        ProfileSpan.Running { stage, start_ns, open_seq, mem, span_id, trace_gen, .. } => {
             let ns: u64 = profile_since_ns(start_ns, now_ns)
+            emit_trace_phase(stage, start_ns, ns, trace_gen)
             let (child_ns, has_child) = close_open_span(mut p, span_id, ns)
             let total_charge = profile_since_ns(nested_ns, ns)
             let excl_charge = profile_since_ns(std.u64.saturating_add(nested_ns, child_ns), ns)

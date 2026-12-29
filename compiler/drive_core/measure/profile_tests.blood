@@ -696,6 +696,26 @@ test "profile: TracePhase codes and exhaustive equal-ts rank order match Chrome 
     assert pm < pe && pe < pb && pb < px && px < pi && pi < pc
 }
 
+test "profile: flow events bind to their enclosing slice with bp e on start, step and end" {
+    let p = pt_timeline_at("/tmp/flow.json", 2u64, 0u64)
+    p.spans.push(TimelineSpan { name: "flow_s", cat: "flow", ph: TracePhase.FlowStart, ts_us: 10u64, dur_us: 0u64, tid: 1u64, flow_id: Option<u64>.Some(42u64) })
+    p.spans.push(TimelineSpan { name: "flow_t", cat: "flow", ph: TracePhase.FlowStep, ts_us: 20u64, dur_us: 0u64, tid: 1u64, flow_id: Option<u64>.Some(42u64) })
+    p.spans.push(TimelineSpan { name: "flow_f", cat: "flow", ph: TracePhase.FlowEnd, ts_us: 30u64, dur_us: 0u64, tid: 1u64, flow_id: Option<u64>.Some(42u64) })
+    // A flow phase without an id, and an id on a non-flow phase, emit neither `id` nor `bp`.
+    p.spans.push(TimelineSpan { name: "flow_bare", cat: "flow", ph: TracePhase.FlowStep, ts_us: 40u64, dur_us: 0u64, tid: 1u64 })
+    p.spans.push(TimelineSpan { name: "slice_with_id", cat: "stage", ph: TracePhase.Complete, ts_us: 50u64, dur_us: 5u64, tid: 1u64, flow_id: Option<u64>.Some(42u64) })
+
+    let j = render_perfetto_json_with(p, 3u64, Option<u64>.None)?
+    assert pt_valid_json(j)
+    // All three flow phases bind backwards to the enclosing slice, never forwards (`"n"`).
+    assert j.contains("\"name\":\"flow_s\",\"cat\":\"flow\",\"ph\":\"s\",\"ts\":10,\"id\":42,\"bp\":\"e\",\"pid\":3,\"tid\":1}")
+    assert j.contains("\"name\":\"flow_t\",\"cat\":\"flow\",\"ph\":\"t\",\"ts\":20,\"id\":42,\"bp\":\"e\",\"pid\":3,\"tid\":1}")
+    assert j.contains("\"name\":\"flow_f\",\"cat\":\"flow\",\"ph\":\"f\",\"ts\":30,\"id\":42,\"bp\":\"e\",\"pid\":3,\"tid\":1}")
+    assert j.contains("\"name\":\"flow_bare\",\"cat\":\"flow\",\"ph\":\"t\",\"ts\":40,\"pid\":3,\"tid\":1}")
+    assert j.contains("\"name\":\"slice_with_id\",\"cat\":\"stage\",\"ph\":\"X\",\"ts\":50,\"dur\":5,\"pid\":3,\"tid\":1}")
+    assert !j.contains("\"bp\":\"n\"")
+}
+
 test "profile: format_profile_json includes peak_rss_bytes as u64 or null and leaves off mode minimal" {
     assert format_profile_json(RunProfile.off()) == "{\"profile\":1,\"mode\":\"off\"}"
     assert format_profile_json_with(RunProfile.off(), Option<u64>.Some(999u64)) == "{\"profile\":1,\"mode\":\"off\"}"
@@ -1752,4 +1772,121 @@ test "profile: fallback_full_stage sub-stages do not double-count against stage 
     assert pt_row(txt.split("\n"), "stage_bind").ends_with("    +512.0M    612.0M")
     let js = format_profile_json_with(nested_only, .None)
     assert js.contains("\"stage\":\"stage_bind\",\"calls\":1,\"total_ns\":1000000,\"exclusive_ns\":1000000,\"max_ns\":1000000,\"hits\":0,\"misses\":0,\"bytes\":0,\"nested\":true,\"rss_delta_bytes\":536870912,\"rss_peak_bytes\":641728512")
+}
+
+priv fn pt_bytes_contain(data: [u8], needle: str) -> bool {
+    let n = needle.len()
+    if n == 0u64 { return true }
+    if n > data.len() { return false }
+    let last = data.len() - n
+    let i: u64 = 0
+    while i <= last {
+        let j: u64 = 0
+        let hit: bool = true
+        while j < n {
+            if data[i + j] != needle.byte(j) { hit = false; break }
+            j += 1
+        }
+        if hit { return true }
+        i += 1
+    }
+    false
+}
+
+test "test_off_profile_emits_compiler_phase_spans_when_trace_active" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-phase-trace")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "phases.btr")
+        defer std.perf.trace.stop()
+        assert std.perf.trace.start_to_path(path, 0)
+        assert std.perf.trace.is_active()
+        let prof = RunProfile.off()
+        let sp = start_span(mut prof, .Parse)
+        assert sp is ProfileSpan.Running { .. }
+        let advanced = advance_span(mut prof, mut sp, .Check)
+        assert advanced == 0u64
+        let r = finish_span(mut prof, sp)
+        assert r == 0u64
+        assert prof.stats.len() == 0
+        assert std.perf.trace.flush()
+        std.perf.trace.stop()
+        assert !std.perf.trace.is_active()
+        let bytes = std.sys.Fs.read(path)?
+        let data = bytes.view_of()
+        assert pt_bytes_contain(data, "blood.compiler")
+        assert pt_bytes_contain(data, "parse")
+        assert pt_bytes_contain(data, "check")
+        assert start_span(mut prof, .Emit) is ProfileSpan.Off
+    }
+}
+
+test "profile: record_stage_between without a trace generation does not contaminate an active capture" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-record-stage-between")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        defer std.perf.trace.stop()
+        let path = std.path.join(dir.path(), "default.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        assert std.perf.trace.is_active()
+        assert std.perf.trace.generation() != 0u64
+        let prof = RunProfile.off()
+        record_stage_between(mut prof, .PublishCatalog, 10u64, 500u64)
+        assert std.perf.trace.flush()
+        std.perf.trace.stop()
+        let bytes = std.sys.Fs.read(path)?
+        assert !pt_bytes_contain(bytes.view_of(), "publish_catalog")
+
+        let path2 = std.path.join(dir.path(), "explicit.btr")
+        assert std.perf.trace.start_to_path(path2, 0)
+        assert std.perf.trace.generation() != 0u64
+        record_stage_between(mut prof, .PublishCatalog, 10u64, 500u64, std.perf.trace.generation())
+        assert std.perf.trace.flush()
+        std.perf.trace.stop()
+        let bytes2 = std.sys.Fs.read(path2)?
+        assert pt_bytes_contain(bytes2.view_of(), "publish_catalog")
+    }
+}
+
+test "profile: advance_span on an off profile turns the span off once tracing stops" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-advance-span-off")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        defer std.perf.trace.stop()
+        let path = std.path.join(dir.path(), "advance.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        assert std.perf.trace.is_active()
+        let prof = RunProfile.off()
+        let sp = start_span(mut prof, .Parse)
+        assert sp is ProfileSpan.Running { .. }
+        std.perf.trace.stop()
+        assert !std.perf.trace.is_active()
+        assert std.perf.trace.generation() == 0u64
+        assert advance_span(mut prof, mut sp, .Emit) == 0u64
+        assert sp is ProfileSpan.Off
+    }
+}
+
+test "profile: ProfileSpan.trace_generation carries the capture generation into record_stage_between" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        assert ProfileSpan.Off.trace_generation() == 0u64
+        let dir = std.r#test.TempDir.with_prefix("blood-trace-generation")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        defer std.perf.trace.stop()
+        let path = std.path.join(dir.path(), "clang.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        assert std.perf.trace.is_active()
+        assert std.perf.trace.generation() != 0u64
+        let prof = RunProfile.off()
+        let span = start_span(mut prof, .Clang)
+        assert span.trace_generation() == std.perf.trace.generation()
+        assert span.trace_generation() != 0u64
+        record_stage_between(mut prof, .Clang, 10u64, 500u64, span.trace_generation())
+        assert std.perf.trace.flush()
+        std.perf.trace.stop()
+        let bytes = std.sys.Fs.read(path)?
+        assert pt_bytes_contain(bytes.view_of(), "clang")
+        assert ProfileSpan.Off.trace_generation() == 0u64
+        assert start_span(mut prof, .Clang).trace_generation() == 0u64
+    }
 }

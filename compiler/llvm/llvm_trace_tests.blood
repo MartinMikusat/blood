@@ -1,0 +1,453 @@
+/// Selective inline tracing, catalog records and runtime hooks.
+namespace compiler;
+
+test "trace emitter identity is opt-in and idempotent" {
+    let base = test_emitter_id(42, "-O2")?
+    let off = unit_emitter_id_trace(base, false)
+    let on = unit_emitter_id_trace(base, true)
+    assert off.tool_flags == base.tool_flags
+    assert on.tool_flags == "-O2;trace=v10"
+    assert unit_emitter_id_trace(on, true).tool_flags == on.tool_flags
+    assert unit_emitter_id_trace(test_emitter_id(42, "")?, true).tool_flags == "trace=v10"
+    let u = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    u.function.blocks[0].loop_origin = .Some(0u32)
+    u.function.inline_never = true
+    let explicit = UnitInput { trace_instrument: false, ..u.clone() }
+    let ir = emit_fn_unit(u)?
+    assert emit_fn_unit(explicit)? == ir
+    assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_") && !ir.contains("@__blood_trace_enter")
+    let key = hash_hex(unit_input_key(u, base), 64)
+    assert hash_hex(unit_input_key(u, off), 64) == key
+    assert hash_hex(unit_input_key(u, on), 64) != key
+    u.trace_instrument = true
+    assert hash_hex(unit_input_key(u, base), 64) != key
+}
+
+test "trace drops effect promises on hooked definitions, cross-unit declarations and callers" {
+    let w = three_fn_wire(7, false)
+    let leaf = fixture_unit_input(w, 2, StepCount.Off, false)?
+    leaf.function.blocks[0].loop_origin = .Some(0u32)
+    leaf.function.inline_never = true
+    let sym = unit_sym_text(leaf.self_sym.fn_sym)
+    let plain = csa_def_line(emit_fn_unit(leaf)?, "define ", "$sym(")
+    assert plain.contains("memory(none)")
+    leaf.trace_instrument = true
+    let hooked = csa_def_line(emit_fn_unit(leaf)?, "define ", "$sym(")
+    assert hooked.len() > 0 && !hooked.contains("instrument-function-")
+
+    let caller = fixture_unit_input(w, 1, StepCount.Off, false)?
+    let caller_sym = unit_sym_text(caller.self_sym.fn_sym)
+    let decl = csa_def_line(emit_fn_unit(caller)?, "declare ", "$sym(")
+    assert decl.contains("memory(none)") && decl.contains("willreturn")
+    caller.trace_instrument = true
+    let ir = emit_fn_unit(caller)?
+    let traced_decl = csa_def_line(ir, "declare ", "$sym(")
+    let caller_def = csa_def_line(ir, "define ", "$caller_sym(")
+    assert traced_decl.len() > 0 && caller_def.len() > 0
+    // An imported available_externally copy at the loop floor must also drop effect promises.
+    let with_leaf = caller.clone()
+    let leaf_fn = test_leaf_ops(leaf.function, TRACE_MIN_LOOP_WEIGHT - 1u64)
+    leaf_fn.inline_never = false
+    leaf_fn.blocks[0].loop_origin = .Some(0u32)
+    leaf_fn.def = with_leaf.callees[0].def
+    let leaf_sym = unit_sym_text(with_leaf.callees[0].syms.fn_sym)
+    with_leaf.leaves = [UnitLeaf { sym: leaf_sym.clone(), function: leaf_fn }]
+    let leaf_ir = emit_fn_unit(with_leaf)?
+    let imported_def = csa_def_line(leaf_ir, "define available_externally ", "$leaf_sym(")
+    assert imported_def.len() > 0 && !imported_def.contains("instrument-function-")
+    for line in [hooked, traced_decl, caller_def, imported_def] {
+        for attr in ["memory(", "nofree", "nosync", "willreturn", "mustprogress"] {
+            assert !line.contains(attr)
+        }
+    }
+}
+
+test "trace preserves pure leaf effects on unhooked definitions and cross-unit declarations" {
+    let w = three_fn_wire(7, false)
+    let leaf = fixture_unit_input(w, 2, StepCount.Off, false)?
+    leaf.trace_instrument = true
+    let sym = unit_sym_text(leaf.self_sym.fn_sym)
+    let emitted = emit_fn_unit_tracked(leaf)?
+    let line = csa_def_line(emitted.ir, "define ", "$sym(")
+    assert line.contains("memory(none)") && line.contains("willreturn mustprogress")
+    let found = false
+    for row in emitted.rows {
+        if row.key == sym && row.def is .Fn { def } {
+            assert def.decl_attrs == "memory(none) willreturn mustprogress "
+            found = true
+        }
+    }
+    assert found
+
+    let caller = fixture_unit_input(w, 1, StepCount.Off, false)?
+    caller.trace_instrument = true
+    caller.callees[0].switch_arm_inline = body_switch_arm_inline(leaf.function)
+    assert caller.callees[0].switch_arm_inline
+    let decl = csa_def_line(emit_fn_unit(caller)?, "declare ", "$sym(")
+    assert decl.contains("memory(none)") && decl.contains("willreturn mustprogress")
+    caller.callees[0].switch_arm_inline = false
+    let unknown = csa_def_line(emit_fn_unit(caller)?, "declare ", "$sym(")
+    assert unknown.len() > 0 && !unknown.contains("memory(") && !unknown.contains("willreturn")
+}
+
+test "trace skips small leaves, runtime symbols, cold, signal-safe, fork and imported definitions" {
+    let w = three_fn_wire(7, false)
+    let small = fixture_unit_input(w, 2, StepCount.Off, false)?
+    small.trace_instrument = true
+    // The single block adds one to the operation count.
+    let boundary = test_leaf_ops(small.function, SWITCH_ARM_INLINE_MAX_WEIGHT - 1u64)
+    assert leaf_weight(boundary) == SWITCH_ARM_INLINE_MAX_WEIGHT
+    assert body_switch_arm_inline(boundary)
+    assert !trace_instrument_eligible(boundary, "@demo", .X86_64Linux)
+    boundary.inline_never = true
+    assert !trace_instrument_eligible(boundary, "@demo", .X86_64Linux)
+    let hinted = test_leaf_ops(small.function, SWITCH_ARM_INLINE_HINT_MAX_WEIGHT - 1u64)
+    hinted.inline_hint = true
+    assert body_switch_arm_inline(hinted)
+    assert !trace_instrument_eligible(hinted, "@demo", .X86_64Linux)
+    let straight = test_leaf_ops(small.function, TRACE_MIN_WEIGHT - 2u64)
+    assert leaf_weight(straight) == TRACE_MIN_WEIGHT - 1u64
+    assert !trace_instrument_eligible(straight, "@demo", .X86_64Linux)
+    let large = test_leaf_ops(small.function, TRACE_MIN_WEIGHT - 1u64)
+    assert leaf_weight(large) == TRACE_MIN_WEIGHT
+    assert trace_instrument_eligible(large, "@demo", .X86_64Linux)
+    large.inline_hint = true
+    assert !trace_instrument_eligible(large, "@demo", .X86_64Linux)
+    large.inline_hint = false
+    large.always_inline = true
+    assert !trace_instrument_eligible(large, "@demo", .X86_64Linux)
+    let tiny = small.function.clone()
+    tiny.blocks[0].loop_origin = .Some(0u32)
+    assert !trace_instrument_eligible(tiny, "@demo", .X86_64Linux)
+    tiny.inline_never = true
+    assert trace_instrument_eligible(tiny, "@demo", .X86_64Linux)
+    let below = test_leaf_ops(small.function, TRACE_MIN_LOOP_WEIGHT - 2u64)
+    below.blocks[0].loop_origin = .Some(0u32)
+    assert leaf_weight(below) == TRACE_MIN_LOOP_WEIGHT - 1u64
+    assert !trace_instrument_eligible(below, "@demo", .X86_64Linux)
+    let looped = small.clone()
+    looped.function = test_leaf_ops(small.function, TRACE_MIN_LOOP_WEIGHT - 1u64)
+    looped.function.blocks[0].loop_origin = .Some(0u32)
+    assert leaf_weight(looped.function) == TRACE_MIN_LOOP_WEIGHT
+    assert trace_instrument_eligible(looped.function, "@demo", .X86_64Linux)
+    for name in ["@blood$$std$$crypto$$work", "@blood$$std.crypto.work", "@blood$$std$$hash$$work", "@blood$$std.hash.work", "@blood$$std$$Redacted$$work", "@blood$$std.Redacted.work"] {
+        assert !trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+    for name in ["@blood$$std.crypto.aes", "@blood$$std$$hash$$blake3", "@blood$$std.Redacted.drop"] {
+        assert !trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+    for name in ["@blood$$std.hash_tests.run", "@blood$$mystd.crypto.work"] {
+        assert trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+    for name in ["@std.crypto.x", "blood$$std.hash.x", "@priv.blood$$std$$hash$$f", "@std$$hash$$work"] {
+        assert !trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+    for name in ["@Vecstd$$hash$$work", "@blood$$std.hash_tests.run", "@blood$$mystd.crypto.work"] {
+        assert trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+    let cold = looped.clone()
+    cold.function.cold = true
+    let signal = looped.clone()
+    signal.function.signal_safe = true
+    let forked = looped.clone()
+    forked.function.fork_role = .Sink
+    let runtime = looped.clone()
+    runtime.self_sym.fn_sym = unit_sym("@blood$$std.rt.worker")?
+    let caller = fixture_unit_input(w, 1, StepCount.Off, false)?
+    caller.trace_instrument = true
+    let leaf = looped.function.clone()
+    leaf.def = caller.callees[0].def
+    let sym = unit_sym_text(caller.callees[0].syms.fn_sym)
+    caller.leaves = [UnitLeaf { sym, function: leaf }]
+    for u in [small, cold, signal, forked, runtime, caller] {
+        let ir = emit_fn_unit(u)?
+        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_") && !ir.contains("@__blood_trace_enter")
+    }
+    for name in ["@blood$$std$$rt$$worker", "@blood$$std$$perf$$trace", "@blood$$std.perf.trace", "@blood_rt_worker", "@__blood_worker", "@blood_trace_log", "@blood_restore_hook", "@blood_term_exit", "@blood_sys_write", "@blood_run_job", "@blood_win_exit", "@blood_watch_poll", "@priv.std_rt.worker"] {
+        assert !trace_instrument_eligible(looped.function, name, .X86_64Linux)
+    }
+}
+
+test "trace counts mutually exclusive switch arms once and sequential blocks in full" {
+    let unit = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    let f = test_leaf_ops(unit.function, 1)
+    f.counted = .None
+    let arm = test_leaf_ops(unit.function, 6)
+    let cases: Vec<BirSwitchCase> = []
+    for i in 0..40u64 {
+        let id = (100u64 + i).to_u32()
+        cases.push(BirSwitchCase { case: i, block: id })
+        f.blocks.push(BirBlock { id, ..arm.blocks[0].clone() })
+    }
+    f.blocks[0].term = BirTerminator.Switch { discr: 0, discr_ty: BirScalar.U8, cases, default_bb: 100 }
+    assert leaf_weight(f) >= TRACE_MIN_WEIGHT
+    let (w_switch, loop_switch) = trace_path_info(f)
+    assert w_switch == 9 && !loop_switch
+    assert !trace_instrument_eligible(f, "@demo", .X86_64Linux)
+
+    f.blocks[1].term = BirTerminator.Jump { target: 100 }
+    let (w_self, loop_self) = trace_path_info(f)
+    assert loop_self
+    assert leaf_weight(f) >= TRACE_MIN_WEIGHT
+    assert w_self == 9
+    assert !trace_instrument_eligible(f, "@demo", .X86_64Linux)
+
+    for i in 0..40u64 {
+        f.blocks[i].term = BirTerminator.Jump { target: (100u64 + i).to_u32() }
+    }
+    let (w_chain, loop_chain) = trace_path_info(f)
+    assert w_chain == leaf_weight(f) && !loop_chain
+    assert w_chain >= TRACE_MIN_WEIGHT
+    assert trace_instrument_eligible(f, "@demo", .X86_64Linux)
+}
+
+test "trace hooks belong to definitions and each anchored catalog record holds four words" {
+    let base = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    base.function.blocks[0].loop_origin = .Some(0u32)
+    base.function.inline_never = true
+    base.source = .Some(UnitSource { file: "demo.blood", name: "demo.work", line: 37 })
+    base.trace_instrument = true
+    for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let u = UnitInput { target: target.clone(), ..base.clone() }
+        let ir = emit_fn_unit(u)?
+        let sym = unit_sym_text(u.self_sym.fn_sym)
+        let desc = "@.trace_d_${sym_ident(sym)}"
+        assert !ir.contains("instrument-function-")
+        assert !ir.contains("asm sideeffect")
+        assert std.text.count(ir, "@__blood_rt_root = external") == 1
+        assert ir.contains("declare hidden preserve_mostcc void @__blood_trace_enter(ptr, ptr) cold noinline")
+        assert ir.contains("declare hidden preserve_mostcc void @__blood_trace_exit(ptr) cold noinline")
+        let state_load = "load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 288) monotonic, align 8"
+        assert std.text.count(ir, state_load) == 2
+        assert ir.contains("%__tr_off = and i64 %__tr_s, 1")
+        assert ir.contains("%__tr_on = icmp eq i64 %__tr_off, 0")
+        assert ir.contains("!{!\"branch_weights\", i32 1, i32 100000}")
+        assert ir.contains("br i1 %__tr_on, label %__tr_en, label %__tr_body, !prof !")
+        assert ir.contains("call preserve_mostcc void @__blood_trace_enter(ptr $sym, ptr $desc)")
+        assert ir.contains("%__tr_es_0 = $state_load\n  %__tr_eoff_0 = and i64 %__tr_es_0, 1\n  %__tr_eon_0 = icmp eq i64 %__tr_eoff_0, 0\n  br i1 %__tr_eon_0, label %__tr_ex_0, label %__tr_ret_0, !prof !")
+        assert ir.contains("call preserve_mostcc void @__blood_trace_exit(ptr $sym)")
+        assert ir.contains("constant { i32, i32, i32, i32 } { i32 trunc (i64 sub (i64 ptrtoint (ptr $sym to i64), i64 ptrtoint (ptr $desc to i64)) to i32)")
+        assert ir.contains("demo.work\\00") && ir.contains("demo.blood\\00")
+        assert !ir.contains("!associated") && !ir.contains("no_dead_strip") && !ir.contains("live_support")
+        if target == "aarch64-apple-darwin" {
+            assert ir.contains("$desc = private constant")
+            assert ir.contains("i32 37 }, section \"__DATA,__blood_trace\", align 4")
+        } else {
+            assert ir.contains("$$.trace_d_${sym_ident(sym)} = comdat any\n$desc = linkonce hidden constant")
+            assert ir.contains("i32 37 }, section \"blood_trace\", comdat, align 4")
+        }
+        provide { std.os.Libc } {
+            ir_judge(ir_judge_cc(), "trace_body", "target triple = \"$target\"\n$ir")?
+        }
+    }
+}
+
+test "Windows and WebAssembly omit trace attributes, descriptors and runtime hooks" {
+    let base = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    base.function.blocks[0].loop_origin = .Some(0u32)
+    base.function.inline_never = true
+    base.trace_instrument = true
+    for target in ["x86_64-pc-windows-msvc", "wasm32-unknown-unknown", "wasm32-wasip1"] {
+        let u = UnitInput { target: target.clone(), ..base.clone() }
+        let ir = emit_fn_unit(u)?
+        assert !ir.contains("instrument-function-") && !ir.contains("@.trace_d_") && !ir.contains("@__blood_trace_enter")
+        let rt = RtInput { target: target.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, trace_instrument: true }
+        assert !unit_rt_ir(rt)?.contains("@__blood_trace_enter")
+    }
+}
+
+test "trace runtime retains guarded hooks and registers the native catalog per trace state" {
+    for target in ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"] {
+        let rt = RtInput { target: target.clone(), arena_capacity_bytes: 0, unchecked_bounds: false }
+        assert !unit_rt_ir(rt)?.contains("@__blood_trace_enter")
+        rt.trace_instrument = true
+        let ir = unit_rt_ir(rt)?
+        for hook in ["enter", "exit"] {
+            assert ir.contains("declare hidden void @blood_rt_trace_auto_$hook(i64, i64)")
+        }
+        assert ir.contains("@llvm.used = appending global [2 x ptr] [ptr @__blood_trace_enter, ptr @__blood_trace_exit], section \"llvm.metadata\"")
+        assert ir.contains("load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 288) monotonic, align 8")
+        let enter = extract_ir_fn(ir, "define hidden preserve_mostcc void @__blood_trace_enter(")
+        let leave = extract_ir_fn(ir, "define hidden preserve_mostcc void @__blood_trace_exit(")
+        assert enter.contains("@__blood_trace_enter(ptr %fn, ptr %desc) cold noinline #0")
+        assert leave.contains("@__blood_trace_exit(ptr %fn) cold noinline #0")
+        assert leave.contains("icmp uge i64 %state, 4096")
+        assert leave.contains("and i64 %state, 7")
+        assert leave.contains("%idle = icmp eq i64 %tag, 0\n  br i1 %idle, label %trace, label %done")
+        let arm64 = target.starts_with("aarch64-")
+        let tick = if arm64 { "%tick" } else { "0" }
+        let freq = if arm64 { "%freq" } else { "0" }
+        let cat_tick = if arm64 { "%cat_tick" } else { "0" }
+        if arm64 {
+            let read_tick = "  %tick = call i64 asm sideeffect \"mrs $$0, cntvct_el0\", \"=r\"()"
+            assert enter.contains("enter:\n$read_tick")
+            assert leave.contains("trace:\n$read_tick")
+            assert enter.contains("%freq = call i64 asm \"mrs $$0, cntfrq_el0\", \"=r\"()\n  %cat_tick = call i64 asm sideeffect \"mrs $$0, cntvct_el0\", \"=r\"()\n  %status = call")
+        } else {
+            assert !ir.contains("cntvct_el0") && !ir.contains("cntfrq_el0")
+        }
+        assert enter.contains("call void @blood_rt_trace_auto_enter(i64 %addr, i64 $tick)")
+        assert leave.contains("call void @blood_rt_trace_auto_exit(i64 %addr, i64 $tick)")
+        assert !leave.contains("@__blood_trace_cat_state")
+        assert ir.contains("@__blood_trace_cat_state = internal global i64 0, align 8")
+        assert !enter.contains("%off_bit")
+        assert enter.contains("%tag = and i64 %state, 7\n  %busy = icmp ne i64 %tag, 0\n  br i1 %busy, label %done, label %catalog")
+        assert enter.contains("load atomic i64, ptr @__blood_trace_cat_state monotonic, align 8")
+        assert enter.contains("%is_ptr = icmp uge i64 %state, 4096\n  %same = icmp eq i64 %seen, %state")
+        assert enter.contains("%ready = and i1 %is_ptr, %same\n  br i1 %ready, label %enter, label %check_claim")
+        assert enter.contains("%claim_val = or i64 %state, 1\n  %claimed = icmp eq i64 %seen, %claim_val\n  br i1 %claimed, label %claim_cont, label %claim\nclaim_cont:\n  br i1 %is_ptr, label %enter, label %done")
+        assert enter.contains("cmpxchg ptr @__blood_trace_cat_state, i64 %seen, i64 %claim_val acq_rel acquire, align 8")
+        assert enter.contains("br i1 %won, label %bounds, label %claim_cont\nbounds:\n")
+        assert !enter.contains("%claim_busy") && !enter.contains("%claim_lost")
+        assert ir.contains("declare hidden i32 @blood_rt_trace_register_catalog(i64, i64, i64, i64)")
+        assert enter.contains("call i32 @blood_rt_trace_register_catalog(i64 %start, i64 %end, i64 $freq, i64 $cat_tick)")
+        assert enter.contains("%after = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) acquire, align 8")
+        assert enter.contains("%ok_status = icmp eq i32 %status, 1\n  %ok_ptr = icmp uge i64 %after, 4096")
+        assert enter.contains("%after_tag = and i64 %after, 7\n  %ok_tag = icmp eq i64 %after_tag, 0")
+        assert enter.contains("%valid = and i1 %ok_ptr, %ok_tag\n  %ok_base = and i1 %ok_status, %valid\n  %same_state = icmp eq i64 %after, %state\n  %not_ptr = xor i1 %is_ptr, true\n  %match_state = or i1 %not_ptr, %same_state\n  %ok = and i1 %ok_base, %match_state\n  br i1 %ok, label %publish, label %retry")
+        assert enter.contains("retry:\n  %retry_res = cmpxchg ptr @__blood_trace_cat_state, i64 %claim_val, i64 0 acq_rel monotonic, align 8\n  ret void")
+        assert enter.contains("publish:\n  %pub_res = cmpxchg ptr @__blood_trace_cat_state, i64 %claim_val, i64 %after acq_rel monotonic, align 8")
+        if target == "aarch64-apple-darwin" {
+            assert ir.contains("@\"\\01section$$start$$__DATA$$__blood_trace\" = external global i8")
+            assert ir.contains("@\"\\01section$$end$$__DATA$$__blood_trace\" = external global i8")
+        } else {
+            for bound in ["@__start_blood_trace", "@__stop_blood_trace"] {
+                assert ir.contains("$bound = extern_weak hidden global i8")
+                assert enter.contains("icmp ne ptr $bound, null")
+                assert enter.contains("ptrtoint ptr $bound to i64")
+            }
+        }
+        provide { std.os.Libc } { ir_judge(ir_judge_cc(), "trace_runtime", ir)? }
+    }
+}
+
+test "trace splits entry after allocas and reloads state at each return" {
+    let prefix = "  %slot = alloca i32\n"
+    let body = "$prefix  br i1 %cond, label %join, label %other\nother:\n  ret i32 2\njoin:\n"
+    body.push("  %a = phi i32 [ 1, %entry_alloca ]\n  %b = phi i32 [ 0, %entry_alloca]\n  ret i32 %a\n}\n")
+    let traced = insert_trace_guards(body, "@demo", 2)
+    assert traced.starts_with("$prefix  %__tr_s = load atomic")
+    assert traced.contains("%a = phi i32 [ 1, %__tr_body ]")
+    assert traced.contains("%b = phi i32 [ 0, %__tr_body]")
+    assert std.text.count(traced, "br i1 %__tr_on") == 1
+    for i in 0..2u64 {
+        assert traced.contains("%__tr_es_$i = load atomic i64")
+        assert traced.contains("%__tr_eoff_$i = and i64 %__tr_es_$i, 1\n  %__tr_eon_$i = icmp eq i64 %__tr_eoff_$i, 0\n  br i1 %__tr_eon_$i, label %__tr_ex_$i, label %__tr_ret_$i")
+    }
+    assert std.text.count(traced, ", !prof !2") == 3
+    assert std.text.count(traced, "call preserve_mostcc void @__blood_trace_exit(ptr @demo)") == 2
+    assert traced.contains("__tr_ret_0:\n  ret i32 2\n")
+    assert traced.contains("__tr_ret_1:\n  ret i32 %a\n")
+    let direct = insert_trace_guards("  ret void\n}\n", "@demo", 2)
+    assert direct.contains("__tr_body:\n  %__tr_es_0 = load atomic i64")
+    assert direct.contains("br i1 %__tr_eon_0, label %__tr_ex_0")
+    assert direct.ends_with("__tr_ret_0:\n  ret void\n}\n")
+    for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let ir = "target triple = \"$target\"\n@__blood_rt_root = external global [1024 x i8], align 64\n"
+        ir.push("@.trace_d_demo = private constant i8 0\ndeclare hidden preserve_mostcc void @__blood_trace_enter(ptr, ptr) cold noinline\n")
+        ir.push("declare hidden preserve_mostcc void @__blood_trace_exit(ptr) cold noinline\n")
+        ir.push("define i32 @demo(i1 %cond) {\n$ENTRY_ANCHOR$traced!2 = !{!\"branch_weights\", i32 1, i32 100000}\n")
+        provide { std.os.Libc } { ir_judge(ir_judge_cc(), "trace_phi", ir)? }
+    }
+}
+
+test "trace entry scan stops at a commented label and an invoke terminator" {
+    assert ends_entry_block("bb1: ; preds = %entry")
+    assert ends_entry_block("bb1:")
+    assert ends_entry_block("  invoke void @x() to label %join unwind label %lpad")
+    assert ends_entry_block("  callbr void @x() to label %join [label %lpad]")
+    assert ends_entry_block("  catchswitch within none [label %pad] unwind to caller")
+    assert !ends_entry_block("  %slot = alloca i32")
+    // The alloca after the commented label belongs to that block, so it is not hoisted.
+    let traced = insert_trace_guards("  %slot = alloca i32\nbb1: ; preds = %entry\n  %late = alloca i32\n  ret void\n}\n", "@demo", 2)
+    assert traced.starts_with("  %slot = alloca i32\n  %__tr_s = load atomic")
+    assert traced.contains("\n__tr_body:\nbb1: ; preds = %entry\n  %late = alloca i32\n")
+    // An entry block ending in `invoke` hoists only the allocas before it.
+    let inv = insert_trace_guards("  %a = alloca i32\n  invoke void @x() to label %join unwind label %lpad\njoin:\n  %b = alloca i32\n  ret void\n}\n", "@demo", 2)
+    assert inv.starts_with("  %a = alloca i32\n  %__tr_s = load atomic")
+    assert inv.contains("\n__tr_body:\n  invoke void @x() to label %join unwind label %lpad\n")
+    assert inv.contains("join:\n  %b = alloca i32\n")
+}
+
+test "trace hoists static entry allocas above the guard and leaves other allocas in place" {
+    let vcell = "  %vcell_0 = alloca i64, align 8\n"
+    let full = "  %full_0 = alloca i1, align 1\n"
+    let slot = "  %slot_0 = alloca { i64, %T.pair }, align 8\n"
+    let areg = "  %areg_0 = alloca [2 x %T.pair], align 8\n"
+    let retbuf = "  %retbuf = alloca %T.pair, align 8\n"
+    let store_v = "  store i64 0, ptr %vcell_0, align 8\n"
+    let store_f = "  store i1 false, ptr %full_0, align 1\n"
+    let dynamic = "  %dyn = alloca i8, i64 %n, align 1\n  store i8 0, ptr %dyn, align 1\n"
+    let tail = "  br i1 %cond, label %later, label %join\nlater:\n  %late = alloca i32, align 4\n  store i32 7, ptr %late, align 4\n  br label %join\njoin:\n"
+    let body = "$vcell$store_v$full$store_f$slot$dynamic$areg$retbuf$tail"
+    body.push("  %r = phi i32 [ 1, %entry_alloca ], [ 2, %later ]\n  ret i32 %r\n}\n")
+    let traced = insert_trace_guards(body, "@demo", 2)
+    // Every static entry alloca, and nothing else, precedes the guard.
+    assert traced.starts_with("$vcell$full$slot$areg$retbuf  %__tr_s = load atomic")
+    // The rest of the entry block and the later blocks keep their order.
+    assert traced.contains("\n__tr_body:\n$store_v$store_f$dynamic$tail  %r = phi i32 [ 1, %__tr_body ], [ 2, %later ]\n")
+    assert std.text.count(traced, " = alloca ") == 7
+    assert std.text.count(traced, "  store ") == 4
+    // An entry block that returns directly still hoists, and guards its return.
+    let direct = insert_trace_guards("$store_v$vcell  ret void\n}\n", "@demo", 2)
+    assert direct.starts_with("$vcell  %__tr_s = load atomic")
+    assert direct.contains("\n__tr_body:\n$store_v  %__tr_es_0 = load atomic i64")
+    assert direct.ends_with("__tr_ret_0:\n  ret void\n}\n")
+    for target in ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"] {
+        let ir = "target triple = \"$target\"\n%T.pair = type { i64, i64 }\n@__blood_rt_root = external global [1024 x i8], align 64\n"
+        ir.push("@.trace_d_demo = private constant i8 0\ndeclare hidden preserve_mostcc void @__blood_trace_enter(ptr, ptr) cold noinline\n")
+        ir.push("declare hidden preserve_mostcc void @__blood_trace_exit(ptr) cold noinline\n")
+        ir.push("define i32 @demo(i1 %cond, i64 %n) {\n$ENTRY_ANCHOR$traced!2 = !{!\"branch_weights\", i32 1, i32 100000}\n")
+        provide { std.os.Libc } { ir_judge(ir_judge_cc(), "trace_alloca", ir)? }
+    }
+}
+
+test "trace instrumentation and runtime hook symbols are reserved from user exports" {
+    assert !blood.export_name_ok("__blood_trace_enter")
+    assert !blood.export_name_ok("__blood_trace_exit")
+    assert blood.is_internal_export_hook("blood_trace_generation")
+}
+
+test "trace ignores loop_origin on unreachable blocks" {
+    let unit = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    // 89 Const insts + block weight 1 = reachable weight 90: at the loop
+    // floor (80) but below the straight-line floor (160).
+    let f = test_leaf_ops(unit.function, 89)
+    f.inline_never = false
+    assert leaf_weight(f) == 90
+    f.blocks.push(BirBlock { id: 999, label: "", insts: [], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: .Some(0u32) })
+    assert leaf_weight(f) == 91
+    let (weight, has_loop) = trace_path_info(f)
+    assert weight == 90 && !has_loop
+    assert !trace_instrument_eligible(f, "@demo", .X86_64Linux)
+}
+
+test "trace runtime prelude IR is correct per cross-target" {
+    for (target, triple) in [
+        (LlvmTarget.Aarch64MacOs, "aarch64-apple-darwin"),
+        (LlvmTarget.Aarch64Linux, "aarch64-unknown-linux-gnu"),
+        (LlvmTarget.X86_64Linux, "x86_64-unknown-linux-gnu"),
+    ] {
+        let rt = RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false }
+        rt.trace_instrument = true
+        let ir = unit_rt_ir(rt)?
+        let enter = extract_ir_fn(ir, "define hidden preserve_mostcc void @__blood_trace_enter(")
+        if target == LlvmTarget.Aarch64MacOs {
+            assert ir.contains("mrs $$0, cntvct_el0")
+            assert ir.contains("mrs $$0, cntfrq_el0")
+            assert ir.contains("@\"\\01section$$start$$__DATA$$__blood_trace\" = external global i8")
+            assert ir.contains("@\"\\01section$$end$$__DATA$$__blood_trace\" = external global i8")
+        } else if target == LlvmTarget.Aarch64Linux {
+            assert ir.contains("mrs $$0, cntvct_el0")
+            assert ir.contains("mrs $$0, cntfrq_el0")
+            assert ir.contains("@__start_blood_trace = extern_weak hidden global i8")
+            assert ir.contains("@__stop_blood_trace = extern_weak hidden global i8")
+        } else {
+            assert !ir.contains("cntvct_el0") && !ir.contains("cntfrq_el0")
+            assert enter.contains("call void @blood_rt_trace_auto_enter(i64 %addr, i64 0)")
+            assert enter.contains("call i32 @blood_rt_trace_register_catalog(i64 %start, i64 %end, i64 0, i64 0)")
+            assert ir.contains("@__start_blood_trace = extern_weak hidden global i8")
+            assert ir.contains("@__stop_blood_trace = extern_weak hidden global i8")
+        }
+    }
+}

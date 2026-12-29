@@ -1,0 +1,131 @@
+/// Pure fixtures for the tracing CI gate.
+namespace bdev
+
+priv const TRACE_GATE_SAMPLE: str = """
+case                 | iters | ns/op | allocs
+manual_span_off      | 100 | 20 | 0
+manual_span_btr      | 100 | 90 | 0
+manual_span_btrm     | 100 | 91 | 0
+manual_deadline_ok   | 100 | 12 | 0
+manual_deadline_site | 100 | 13 | 0
+flow_start_end       | 100 | 70 | 0
+flow_site_start_end  | 100 | 71 | 0
+auto_hook_off        | 100 | 20 | 0
+auto_suppressed      | 100 | 150 | 0
+auto_published_btr   | 100 | 250 | 0
+auto_published_btrm  | 100 | 250 | 0
+btrm_open_us         | 5 | 15000 us/op median (15100 us/op avg) | 42
+btrm_open_us median_us=15000 avg_us=15100 median_ns=15000000 avg_ns=15100000 iters=5
+"""
+
+test "trace-gate: parses both table and summary and accepts inclusive ceilings" {
+    let .Ok(report) = ci_trace_parse_bench(TRACE_GATE_SAMPLE) else { assert false; return }
+    assert report.rows.len() == 11
+    assert report.rows[0].label == "manual_span_off"
+    assert report.rows[0].iters == 100 && report.rows[0].ns_op == 20
+    let .Some(stats) = report.btrm_open_us else { assert false; return }
+    assert stats.median_us == 15000 && stats.avg_us == 15100
+    assert stats.median_ns == 15000000 && stats.avg_ns == 15100000 && stats.iters == 5
+    assert ci_trace_check_report(report).len() == 0
+    assert ci_trace_render_report(report, [], false).contains("pass")
+}
+
+test "trace-gate: allocations fail even for cases without a latency limit" {
+    let text = TRACE_GATE_SAMPLE.replace("100 | 71 | 0", "100 | 71 | 1")
+    let .Ok(report) = ci_trace_parse_bench(text) else { assert false; return }
+    let errors = ci_trace_check_report(report)
+    assert errors.len() == 1 && errors[0].contains("flow_site_start_end")
+    assert errors[0].contains("allocs")
+}
+
+test "trace-gate: every latency ceiling rejects a one-unit regression" {
+    let text = TRACE_GATE_SAMPLE.replace("| 20 |", "| 21 |").replace("| 150 |", "| 151 |")
+    let slow = text.replace("| 250 |", "| 251 |").replace("median_us=15000", "median_us=15001")
+    let .Ok(report) = ci_trace_parse_bench(slow) else { assert false; return }
+    let errors = ci_trace_check_report(report)
+    assert errors.len() == 6
+    let summary = ci_trace_render_report(report, errors.view_of(), false)
+    for name in ["manual_span_off", "auto_hook_off", "auto_suppressed", "auto_published_btr:", "auto_published_btrm", "btrm_open_us"] {
+        assert summary.contains(name)
+    }
+}
+
+test "trace-gate: missing measurements cannot pass" {
+    let text = TRACE_GATE_SAMPLE.replace("manual_deadline_ok", "unknown").replace("btrm_open_us median_us", "unknown median_us")
+    let .Ok(report) = ci_trace_parse_bench(text) else { assert false; return }
+    let errors = ci_trace_check_report(report)
+    assert errors.len() == 2
+    assert errors[0].contains("manual_deadline_ok") && errors[1].contains("btrm_open_us")
+}
+
+test "trace-gate: rejects malformed numbers and duplicate measurements" {
+    assert ci_trace_parse_bench("manual_span_off | 10 | bad | 0") is .Err(_)
+    assert ci_trace_parse_bench("btrm_open_us median_us=bad") is .Err(_)
+    assert ci_trace_parse_bench("$TRACE_GATE_SAMPLE\nmanual_span_off | 10 | 1 | 0") is .Err(_)
+}
+
+test "trace-gate: parses flags and honors compiler precedence" {
+    assert ci_trace_parse_args([], "") is .Run { blood: "blood", json: false }
+    assert ci_trace_parse_args([], "env-bin") is .Run { blood: "env-bin", json: false }
+    assert ci_trace_parse_args(["--blood", "explicit", "--json"], "env-bin") is .Run { blood: "explicit", json: true }
+    assert ci_trace_parse_args(["--blood=bin"], "") is .Run { blood: "bin", json: false }
+    assert ci_trace_parse_args(["--help"], "") is .Help
+    assert ci_trace_parse_args(["-h"], "") is .Help
+    assert ci_trace_parse_args(["--blood"], "") is .Err { .. }
+    assert ci_trace_parse_args(["--blood="], "") is .Err { .. }
+    assert ci_trace_parse_args(["--blood", "--json"], "") is .Err { .. }
+    assert ci_trace_parse_args(["--unknown"], "") is .Err { .. }
+}
+
+test "trace-gate: JSON includes measurements and escapes violations" {
+    let .Ok(report) = ci_trace_parse_bench(TRACE_GATE_SAMPLE) else { assert false; return }
+    let pass = ci_trace_render_report(report, [], true)
+    assert ci_trace_parse_json(pass) is .Some(_)
+    assert pass.contains("\"status\":\"pass\"") && pass.contains("\"violations\":[]")
+    assert pass.contains("\"median_us\":15000") && pass.contains("\"manual_span_off\"")
+    let failed = ci_trace_render_report(report, ["bad \"capture\""], true)
+    assert ci_trace_parse_json(failed) is .Some(_)
+    assert failed.contains("\"status\":\"fail\"")
+    assert failed.contains("bad \\\"capture\\\"")
+    assert ci_trace_parse_json("{\"schema_version\":1} trailing") is .None
+    assert ci_trace_parse_json("{\"schema_version\":\"1\"}") is .None
+    assert ci_trace_parse_json("{\"nested\":{\"schema_version\":1}}") is .None
+}
+
+priv const TRACE_GATE_MAPPED: str = """
+{"schema_version":1,"header":{"manual_records":0,"auto_records":2},
+ "loss":{"suppressed":3,"overwritten":0,"incomplete":0,"shadow_overflows":0,"dropped_sites":0}}
+"""
+
+priv const TRACE_GATE_COMPARE: str = """
+{"schema_version":1,"spans":[{"base_count":0,"cand_count":1},{"base_count":2,"cand_count":3}]}
+"""
+
+test "trace-gate: accepts shared spans and ignores intentional suppression" {
+    assert ci_trace_check_roundtrip(TRACE_GATE_MAPPED, TRACE_GATE_COMPARE).len() == 0
+}
+
+test "trace-gate: requires decoded records and positive counts on the same span" {
+    let empty = TRACE_GATE_MAPPED.replace("\"auto_records\":2", "\"auto_records\":0")
+    assert ci_trace_check_roundtrip(empty, TRACE_GATE_COMPARE).len() == 1
+    let no_base = TRACE_GATE_COMPARE.replace("\"base_count\":2", "\"base_count\":0")
+    assert ci_trace_check_roundtrip(TRACE_GATE_MAPPED, no_base).len() == 1
+    let disjoint = TRACE_GATE_COMPARE.replace("\"cand_count\":3", "\"cand_count\":0")
+    assert ci_trace_check_roundtrip(TRACE_GATE_MAPPED, disjoint).len() == 1
+    assert ci_trace_check_roundtrip(TRACE_GATE_MAPPED, "{\"schema_version\":1,\"spans\":[]}").len() == 1
+}
+
+test "trace-gate: rejects each unrecoverable loss counter independently" {
+    for key in ["overwritten", "incomplete", "shadow_overflows", "dropped_sites"] {
+        let lossy = TRACE_GATE_MAPPED.replace("\"$key\":0", "\"$key\":1")
+        let errors = ci_trace_check_roundtrip(lossy, TRACE_GATE_COMPARE)
+        assert errors.len() == 1 && errors[0].contains(key)
+    }
+}
+
+test "trace-gate: rejects invalid JSON and unsupported schemas on either side" {
+    assert ci_trace_check_roundtrip("{", "[").len() == 2
+    let mapped = TRACE_GATE_MAPPED.replace("\"schema_version\":1", "\"schema_version\":2")
+    let comparison = TRACE_GATE_COMPARE.replace("\"schema_version\":1", "\"schema_version\":2")
+    assert ci_trace_check_roundtrip(mapped, comparison).len() == 2
+}

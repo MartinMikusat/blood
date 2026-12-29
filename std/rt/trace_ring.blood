@@ -1,0 +1,3230 @@
+/// Role: bounded per-thread flight recorder: little-endian BTR1 snapshots, or a live shared BTRM file.
+/// Wiring: runtime TLS, manual instrumentation, compiler hooks and process teardown.
+namespace std.rt;
+
+pub const TRACE_REC_AUTO_SPAN: u8 = 1u8;
+pub const TRACE_REC_MANUAL_SPAN: u8 = 2u8;
+pub const TRACE_REC_INSTANT: u8 = 3u8;
+pub const TRACE_REC_FLOW_START: u8 = 4u8;
+pub const TRACE_REC_FLOW_STEP: u8 = 5u8;
+pub const TRACE_REC_FLOW_END: u8 = 6u8;
+pub const TRACE_REC_ASYNC_INTERVAL: u8 = 7u8;
+pub const TRACE_REC_COUNTER: u8 = 8u8;
+pub const TRACE_FLAG_NONE: u8 = 0u8;
+pub const TRACE_FLAG_DEADLINE: u8 = 1u8;
+pub const TRACE_FLAG_HITCH: u8 = 2u8;
+pub const TRACE_FLAG_UNWOUND: u8 = 4u8;
+pub const TRACE_FLAG_GPU: u8 = 8u8;
+pub const TRACE_FLAG_DROPPED: u8 = 16u8
+/// In watchdog.freeze arg1, the low word names an auto function when this bit is set.
+pub const TRACE_WATCHDOG_AUTO_BIT: u64 = 0x8000_0000_0000_0000u64
+pub const TRACE_HEADER_FLAG_CRASH: u32 = 1u32;
+pub const TRACE_HEADER_FLAG_HITCH: u32 = 2u32;
+pub const TRACE_HEADER_FLAG_AUTO_CATALOG: u32 = 4u32;
+/// The auto catalog exceeded the live file's fixed region, so only its leading entries were kept.
+pub const TRACE_HEADER_FLAG_CATALOG_TRUNCATED: u32 = 8u32;
+pub const TRACE_CLOCK_UNKNOWN: u32 = 0u32;
+pub const TRACE_CLOCK_UPTIME_RAW: u32 = 1u32;
+pub const TRACE_CLOCK_MONOTONIC: u32 = 2u32;
+pub const TRACE_CLOCK_QPC: u32 = 3u32;
+
+// TraceGlobal. TG_SNAPSHOT and TG_IDS belong exclusively to the snapshot writer.
+priv const TG_MONO: u64 = 0
+priv const TG_WALL: u64 = 8
+priv const TG_PID: u64 = 16
+priv const TG_BASE: u64 = 24
+priv const TG_FLOW: u64 = 40
+priv const TG_DROPPED: u64 = 48
+priv const TG_BUSY: u64 = 56
+priv const TG_KEY: u64 = 64
+priv const TG_COUNT: u64 = 72
+priv const TG_CLOCK: u64 = 80
+priv const TG_IMAGE: u64 = 88
+priv const TG_FREQ: u64 = 104
+priv const TG_THREADS: u64 = 128
+priv const TG_RETIRED_OVERWRITTEN: u64 = 2176
+priv const TG_RETIRED_SUPPRESSED: u64 = 2184
+priv const TG_RETIRED_OVERFLOW: u64 = 2192
+priv const TG_DROPPED_THREADS: u64 = 2200
+priv const TG_REGISTRY: u64 = 2208
+priv const TG_LOSS: u64 = 2216
+priv const TG_HITCH_DUMP_NS: u64 = 2248
+priv const TG_HITCH_COOLDOWN_NS: u64 = 2256
+priv const TG_LAST_HITCH_DUMP_NS: u64 = 2264
+priv const TG_HITCH_WARNINGS: u64 = 2272
+priv const TG_HITCH_DUMPS: u64 = 2280
+// Last thread registration generation handed out. Never reset while the mapping lives.
+priv const TG_REG_SEQ: u64 = 2320
+// Capture generation marked by a crash handler that missed TG_BUSY, or zero.
+priv const TG_CRASH_PENDING: u64 = 2328
+// Mapping of the previous `.btrm` capture, kept for one more session so a hook that was already
+// publishing when the capture stopped still writes to mapped memory.
+priv const TG_LIVE_RETIRED: u64 = 2336
+// Crash handlers may still hold a mapping across multiple capture restarts.
+priv const TG_LIVE_PIN: u64 = 2344
+// Read-mostly words that recording loads, alone on 128-byte lines (the Apple Silicon line size) so
+// the counters and locks above never invalidate them. Keep `TG_HOT + 128` and up free of hot writes.
+priv const TG_HOT: u64 = 2560
+priv const TG_MIN: u64 = TG_HOT
+priv const TG_OFF: u64 = TG_HOT + 8
+// Auto-instrumentation catalog: one descriptor table plus the image base both the
+// auto records and the catalog entry offsets are relative to.
+priv const TG_TEXT_LOAD: u64 = TG_HOT + 16
+priv const TG_CATALOG_START: u64 = TG_HOT + 24
+priv const TG_CATALOG_END: u64 = TG_HOT + 32
+// Capture epoch: the mapping process's PID above a 32-bit capture count, so a forked child's
+// epochs differ from its parent's. Each `trace_configure` bumps it, and disabling keeps it.
+priv const TG_GEN: u64 = TG_HOT + 40
+// Shared `.btrm` mapping of the active capture, or `0` when it writes `.btr` snapshots.
+priv const TG_LIVE_BASE: u64 = TG_HOT + 48
+// Offset 2688 is reserved. The process root owns the refresh period.
+priv const TG_HITCH_RATIO_DUMP_NS: u64 = 2696
+priv const TG_TICK_FREQ: u64 = 2704
+priv const TG_TICK_BASE_NS: u64 = 2712
+priv const TG_TICK_BASE_TICKS: u64 = 2720
+priv const TG_MAX_RATE: u64 = 2728
+// Written only after a missed deadline, two lines or more past `TG_HOT`. `TG_HITCH_LOCK` is a
+// try-lock over the peak and the buckets, which are `{ epoch_100ms: u64, excess_ns: u64 }` pairs.
+priv const TG_HITCH_CRITICALS: u64 = 2816
+priv const TG_HITCH_RATIO_PEAK_NS: u64 = 2824
+priv const TG_HITCH_LOCK: u64 = 2832
+priv const TG_HITCH_BUCKETS: u64 = 2944
+priv const TG_WD_HEARTBEAT_NS: u64 = 3200
+priv const TG_WD_AWAKE: u64 = 3208
+priv const TG_WD_THREAD: u64 = 3216
+priv const TG_WD_FREEZES: u64 = 3224
+priv const TG_CAT_FILTER_LEN: u64 = 3328
+priv const TG_CAT_FILTER: u64 = 3336
+priv const CAT_FILTER_CAP: u64 = 256
+priv const HITCH_BUCKET_COUNT: u64 = 10
+priv const HITCH_BUCKET_NS: u64 = 100_000_000
+priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
+/// Excess hitch time per second that triggers a snapshot: 10 ms/s, Apple's "critical" ratio.
+priv const DEFAULT_HITCH_RATIO_DUMP_NS: u64 = 10_000_000
+/// One 60 Hz frame.
+priv const DEFAULT_REFRESH_PERIOD_NS: u64 = 16_666_667
+priv const MIN_REFRESH_PERIOD_NS: u64 = 1_000_000
+priv const MAX_REFRESH_PERIOD_NS: u64 = 100_000_000
+priv const TG_PATH: u64 = 4096
+priv const TG_SITES: u64 = 8192
+priv const MAX_MANUAL_SITES: u64 = 1024
+priv const TG_SNAPSHOT: u64 = TG_SITES + MAX_MANUAL_SITES * 128
+priv const TG_IDS: u64 = TG_SNAPSHOT + 256 * 8
+priv const TG_INDEX: u64 = TG_IDS + MAX_MANUAL_SITES * 8
+priv const TG_SPARES: u64 = TG_INDEX + MAX_MANUAL_SITES * 8
+priv const TG_BYTES: u64 = TG_SPARES + 256 * 8
+
+// TraceThread. The writer owns the two cursors. The flusher alone touches
+// the compact snapshot, so section sizes and loss counts describe the same read.
+priv const TT_OWNER: u64 = 0
+priv const TT_TID: u64 = 8
+// 0 retired, 1 live, 2 awaiting retirement under TG_REGISTRY.
+priv const TT_ALIVE: u64 = 16
+priv const TT_SUPPRESSED: u64 = 24
+priv const TT_OVERFLOW: u64 = 32
+priv const TT_MANUAL_HW: u64 = 40
+priv const TT_AUTO_HW: u64 = 48
+priv const TT_MANUAL_NEXT: u64 = 56
+priv const TT_AUTO_NEXT: u64 = 64
+// Bits 63..1 identify the registration. Bit 0 pins its rings for a writer.
+priv const TT_REG_GEN: u64 = 80
+priv const TT_MAX_RATE: u64 = 88
+priv const TT_RATE_WIN_NS: u64 = 96
+priv const TT_RATE_COUNT: u64 = 104
+priv const TT_STATS: u64 = 128
+// Where this thread records: its private rings, or its shared slot in a `.btrm` capture.
+// `trace_route` sets every pointer before the slot goes live, so recording never branches on mode.
+priv const TT_LIVE_SLOT: u64 = 192
+priv const TT_MANUAL_PTR: u64 = 200
+priv const TT_MANUAL_CAP: u64 = 208
+priv const TT_MANUAL_HW_PTR: u64 = 216
+priv const TT_AUTO_PTR: u64 = 224
+priv const TT_AUTO_CAP: u64 = 232
+priv const TT_AUTO_HW_PTR: u64 = 240
+priv const TT_OVERFLOW_PTR: u64 = 256
+// Minimum duration in thread counter units (nanoseconds when TT_TICK_FREQ is zero).
+// A capture sets its threshold before any thread registers in it.
+priv const TT_MIN_CACHE: u64 = 264
+priv const TT_ACTIVE_DEPTH: u64 = 288
+priv const TT_AUTO_DEPTH: u64 = 296
+priv const TT_ACTIVE_SEQ: u64 = 304
+priv const TT_TICK_FREQ: u64 = 312
+priv const TICK_TAG: u64 = 0x8000_0000_0000_0000u64
+// 16-entry manual active-span stack (`{ site_id: u64, start_ns: u64 }`), preserving outer spans
+// when nested inner spans close before the watchdog samples.
+priv const TT_MANUAL_STACK: u64 = 320
+priv const TT_MANUAL_STACK_CAP: u64 = 16
+priv const TT_STACK: u64 = 4096
+priv const TT_MANUAL: u64 = 8192
+priv const TT_AUTO: u64 = TT_MANUAL + 262144
+priv const TT_COPY: u64 = TT_AUTO + 262144
+priv const TT_BYTES: u64 = TT_COPY + 524288
+priv const TT_MANUAL_SLOTS: u64 = 4096
+priv const TT_AUTO_SLOTS: u64 = 8192
+
+// `.btrm` v1 file layout, shared with the external reader. The kernel owns the pages, so
+// every published record survives `SIGKILL` without a flush.
+priv const BTRM_MAGIC: u64 = 0x4d525442
+priv const BTRM_FILE_BYTES: u64 = 3_145_728
+priv const BTRM_MAX_THREADS: u64 = 16
+priv const BTRM_MANUAL_CAP: u64 = 1024
+priv const BTRM_AUTO_CAP: u64 = 2048
+// `version: u32` below `flags: u32`.
+priv const BTRM_VERSION: u64 = 8
+priv const BTRM_IMAGE: u64 = 56
+priv const BTRM_TEXT_LOAD: u64 = 72
+priv const BTRM_SITE_COUNT: u64 = 104
+priv const BTRM_CATALOG_BYTES: u64 = 112
+priv const BTRM_THREAD_COUNT: u64 = 120
+priv const BTRM_RETIRED_SUPPRESSED: u64 = 128
+priv const BTRM_RETIRED_OVERWRITTEN: u64 = 136
+priv const BTRM_DROPPED_THREADS: u64 = 144
+priv const BTRM_RETIRED_OVERFLOW: u64 = 152
+priv const BTRM_DROPPED_SITES: u64 = 160
+priv const BTRM_SITES_OFF: u64 = 4096
+priv const BTRM_CATALOG_OFF: u64 = BTRM_SITES_OFF + MAX_MANUAL_SITES * 128
+priv const BTRM_CATALOG_CAP: u64 = 524_288
+priv const BTRM_THREADS_OFF: u64 = BTRM_CATALOG_OFF + BTRM_CATALOG_CAP
+// Offsets within one thread slot.
+priv const BTRM_SLOT_TID: u64 = 0
+priv const BTRM_SLOT_ALIVE: u64 = 8
+priv const BTRM_SLOT_MANUAL_HW: u64 = 16
+priv const BTRM_SLOT_AUTO_HW: u64 = 24
+priv const BTRM_SLOT_SUPPRESSED: u64 = 32
+priv const BTRM_SLOT_OVERFLOW: u64 = 40
+priv const BTRM_SLOT_MANUAL: u64 = 4096
+priv const BTRM_SLOT_AUTO: u64 = BTRM_SLOT_MANUAL + BTRM_MANUAL_CAP * 64
+priv const BTRM_THREAD_STRIDE: u64 = BTRM_SLOT_AUTO + BTRM_AUTO_CAP * 32
+
+@inline(always)
+priv fn trace_load(p: u64) -> u64 { std.rt.atomic_load_at<u64>(p, .SeqCst) }
+
+@inline(always)
+priv fn trace_store(p: u64, v: u64) { std.rt.atomic_store_at<u64>(p, v, .SeqCst) }
+
+@inline(always)
+priv fn trace_claim(p: u64, old: u64, next: u64) -> bool {
+    std.rt.atomic_cas_at<u64>(p, old, next, .SeqCst, .SeqCst).1
+}
+
+@overflow(wrap)
+priv fn trace_inc(p: u64) -> u64 {
+    std.rt.atomic_fetch_add_at<u64>(p, 1, .SeqCst) + 1
+}
+
+// Only the owning thread increments these counters. Snapshots can read them concurrently.
+@inline(always)
+@overflow(wrap)
+priv fn trace_local_inc(addr: u64) {
+    let v = rt_load_u64(addr, 0) + 1
+    std.rt.atomic_store_at<u64>(addr, v, .Relaxed)
+}
+
+priv fn trace_map(bytes: u64) -> u64 {
+    if std.os.target_os() >= 2 { return 0 }
+    let p = provide { RtSys } {
+        RtSys.mmap(0, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+    }
+    if p == MAP_FAILED { 0 } else { p }
+}
+
+@target(os: "linux", os: "macos")
+priv shareable extern service TraceSys {
+    fn env(key: u64) -> u64 = "getenv"
+    fn open_path(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
+    fn rename_path(src: u64, dst: u64) -> i32 = "rename"
+    fn link_path(src: u64, dst: u64) -> i32 = "link"
+    fn flock_fd(fd: i32, op: i32) -> i32 = "flock"
+    fn nanosleep_ptr(req: u64, rem: u64) -> i32 = "nanosleep"
+    fn unlink_path(path: u64) -> i32 = "unlink"
+    fn close(fd: i32) -> i32 = "close"
+    fn read_fd(fd: i32, ptr: u64, len: u64) -> i64 = "read"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+    @target(os = "macos") fn sysctl_kinfo(mib: u64, namelen: u32, oldp: u64, oldlenp: u64, newp: u64, newlen: u64) -> i32 = "sysctl"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "ftruncate"
+    // Variadic in C: Darwin ARM64 passes the third argument on the stack.
+    @target(os = "macos") fn fcntl_ptr(fd: i32, cmd: i32, ...arg: u64) -> i32 = "fcntl"
+    @target(os = "linux") fn posix_fallocate(fd: i32, offset: i64, len: i64) -> i32 = "posix_fallocate"
+    @c_symbol("blood_rt_trace_exit") fn exit_cb() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_trace_tls_dtor") fn destructor() -> std.ffi.CFn<u64>
+    @c_symbol("blood_rt_trace_atfork_child") fn child() -> std.ffi.CFn<u64>
+}
+
+/// Open the NUL-terminated `path`, retrying `EINTR`. A negative result is a failure.
+priv fn trace_open(path: u64, mode: i32) -> i32 {
+    loop {
+        let fd = provide { TraceSys } { TraceSys.open_path(path, mode, 420u32) }
+        if fd >= 0 || rt_posix_errno(0) != std.os.EINTR { return fd }
+    }
+}
+
+/// Unlink the NUL-terminated `path`, retrying `EINTR`. Zero is success.
+priv fn trace_unlink(path: u64) -> i64 {
+    loop {
+        let rc = provide { TraceSys } { TraceSys.unlink_path(path) }
+        if rc == 0 || rt_posix_errno(0) != std.os.EINTR { return rc.to_i64() }
+    }
+}
+
+/// Rename `from` to `to` (both NUL-terminated), retrying `EINTR`. Zero is success.
+priv fn trace_rename(from: u64, to: u64) -> i64 {
+    loop {
+        let rc = provide { TraceSys } { TraceSys.rename_path(from, to) }
+        if rc == 0 || rt_posix_errno(0) != std.os.EINTR { return rc.to_i64() }
+    }
+}
+
+/// Write the NUL-terminated `<TG_PATH>.tmp.<pid>` into the 4096-byte buffer at `base`.
+priv fn trace_tmp_path(g: u64, base: u64) -> bool {
+    let n = prof_cstr_len_bounded(g + TG_PATH, 4096)
+    if n >= 4096 { return false }
+    rt_memcpy(base, 0, g + TG_PATH, 0, n)
+    let path = ProfWriter { fd: -1, base, cap: 4096, pos: n, total: n, ok: true }
+    prof_w_str(mut path, ".tmp.")
+    prof_w_u64(mut path, rt_load_u64(g, TG_PID))
+    prof_w_byte(mut path, 0)
+    path.ok
+}
+
+/// Little-endian `u32` at `base + off`, read as four `u8` loads so load-command
+/// boundaries never need a wider aligned load (there is no `rt_load_u32`).
+priv fn trace_read_u32_le(base: u64, off: u64) -> u64 {
+    rt_load_u8(base, off).to_u64()
+        | (rt_load_u8(base, off + 1).to_u64() << 8)
+        | (rt_load_u8(base, off + 2).to_u64() << 16)
+        | (rt_load_u8(base, off + 3).to_u64() << 24)
+}
+
+/// Extract the linked Mach-O `LC_UUID` build ID at `base` into `dst` (`lo` at
+/// `dst`, `hi` at `dst + 8`), returning `false` without touching `dst` when
+/// `base` is not a plausible `mach_header_64` or carries no non-zero `LC_UUID`.
+/// Pure and allocation-free: every read stays inside the `sizeofcmds` window.
+priv fn trace_read_macho_uuid(base: u64, dst: u64) -> bool {
+    if base < 4096 || (base & 3) != 0 || dst < 4096 { return false }
+    if trace_read_u32_le(base, 0) != 0xfeedfacf { return false }
+    let ncmds = trace_read_u32_le(base, 16)
+    let sizeofcmds = trace_read_u32_le(base, 20)
+    if ncmds == 0 || ncmds > 4096 || sizeofcmds < 24 || sizeofcmds > 1_048_576 { return false }
+    let limit = 32 + sizeofcmds
+    let off = 32u64
+    let i = 0u64
+    while i < ncmds {
+        if off + 8 > limit { return false }
+        let cmd = trace_read_u32_le(base, off)
+        let cmdsize = trace_read_u32_le(base, off + 4)
+        if cmdsize < 8 || cmdsize > limit - off { return false }
+        if cmd == 0x1b && cmdsize == 24 {
+            let lo = trace_read_u32_le(base + off, 8) | (trace_read_u32_le(base + off, 12) << 32)
+            let hi = trace_read_u32_le(base + off, 16) | (trace_read_u32_le(base + off, 20) << 32)
+            if lo == 0 && hi == 0 { return false }
+            rt_store_u64(dst, 0, lo)
+            rt_store_u64(dst, 8, hi)
+            return true
+        }
+        off = off + cmdsize
+        i = i + 1
+    }
+    false
+}
+
+// Require the entire note to lie in the file-backed part of one readable load.
+priv fn trace_elf_note_readable(headers: u64, stride: u64, count: u64, addr: u64, size: u64) -> bool {
+    if size > std.u64.MAX - addr { return false }
+    for i in 0..count {
+        let ph = headers + i * stride
+        if trace_read_u32_le(ph, 0) != 1u64 || (trace_read_u32_le(ph, 4) & 4u64) == 0u64 { continue }
+        let start = rt_load_u64(ph, 16)
+        let filesz = rt_load_u64(ph, 32)
+        if filesz <= std.u64.MAX - start && addr >= start && addr + size <= start + filesz {
+            return true
+        }
+    }
+    false
+}
+
+/// Extract the Linux ELF64 `NT_GNU_BUILD_ID` (`PT_NOTE`, type 3, name
+/// `"GNU\0"`) at `base` into `dst` (`lo` at `dst`, `hi` at `dst + 8`),
+/// returning `false` without touching `dst` when `base` is not a plausible
+/// ELF64 little-endian image or carries no non-zero build ID. Pure and
+/// allocation-free: every read stays inside the bounded program-header and
+/// note-segment windows.
+priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
+    if base < 4096 || (base & 7u64) != 0u64 || dst < 4096 { return false }
+    if trace_read_u32_le(base, 0) != 0x464c457f { return false }
+    if rt_load_u8(base, 4) != 2u8 || rt_load_u8(base, 5) != 1u8 { return false }
+    let e_phoff = rt_load_u64(base, 32)
+    if e_phoff < 64 || e_phoff > 65536 || (e_phoff & 7u64) != 0u64 { return false }
+    let e_phentsize = trace_read_u32_le(base, 54) & 0xffffu64
+    let e_phnum = trace_read_u32_le(base, 56) & 0xffffu64
+    if e_phentsize < 56 || e_phentsize > 128 || e_phnum < 1 || e_phnum > 128 { return false }
+    // The checks above cap the sum at 65536 + 128 * 128, so it cannot overflow.
+    if e_phoff + e_phnum * e_phentsize > 65536 { return false }
+    // The image base maps the page holding the lowest PT_LOAD. Ignore `p_align`: it can exceed
+    // the page size, and rounding down to it would land below the mapped header.
+    let first_load_vaddr = 0u64
+    let have_load = false
+    let i = 0u64
+    while i < e_phnum {
+        let ph = base + e_phoff + i * e_phentsize
+        if trace_read_u32_le(ph, 0) == 1u64 {
+            let p_vaddr = rt_load_u64(ph, 16)
+            let page = p_vaddr - (p_vaddr & 4095u64)
+            if !have_load || page < first_load_vaddr {
+                first_load_vaddr = page
+                have_load = true
+            }
+        }
+        i = i + 1
+    }
+    if !have_load { return false }
+    let j = 0u64
+    while j < e_phnum {
+        let ph = base + e_phoff + j * e_phentsize
+        if trace_read_u32_le(ph, 0) == 4u64 {
+            let p_vaddr = rt_load_u64(ph, 16)
+            let p_filesz = rt_load_u64(ph, 32)
+            if p_filesz >= 28 && p_filesz <= 65536 && p_vaddr >= first_load_vaddr
+                && p_vaddr - first_load_vaddr <= 268_435_456
+                && base <= std.u64.MAX - p_filesz - (p_vaddr - first_load_vaddr)
+                && trace_elf_note_readable(base + e_phoff, e_phentsize, e_phnum, p_vaddr, p_filesz) {
+                let note_base = base + (p_vaddr - first_load_vaddr)
+                let off = 0u64
+                while off + 12 <= p_filesz {
+                    let namesz = trace_read_u32_le(note_base, off)
+                    let descsz = trace_read_u32_le(note_base, off + 4)
+                    let ntype = trace_read_u32_le(note_base, off + 8)
+                    if namesz > 4096 || descsz > 4096 { break }
+                    let name_aligned = ((namesz + 3u64) / 4u64) * 4u64
+                    let desc_aligned = ((descsz + 3u64) / 4u64) * 4u64
+                    let step = 12u64 + name_aligned + desc_aligned
+                    if step == 0 || off + step > p_filesz { break }
+                    if ntype == 3u64 && namesz == 4u64 && descsz >= 16u64 {
+                        if trace_read_u32_le(note_base, off + 12) == 0x00554e47u64 {
+                            let desc_off = off + 12 + name_aligned
+                            let lo = trace_read_u32_le(note_base, desc_off) | (trace_read_u32_le(note_base, desc_off + 4) << 32)
+                            let hi = trace_read_u32_le(note_base, desc_off + 8) | (trace_read_u32_le(note_base, desc_off + 12) << 32)
+                            if (lo | hi) != 0u64 {
+                                rt_store_u64(dst, 0, lo)
+                                rt_store_u64(dst, 8, hi)
+                                return true
+                            }
+                        }
+                    }
+                    off = off + step
+                }
+            }
+        }
+        j = j + 1
+    }
+    false
+}
+
+/// Extract the linked image build ID at `base` into `dst`: Mach-O `LC_UUID`
+/// on macOS, ELF64 `NT_GNU_BUILD_ID` on Linux, nothing elsewhere.
+priv fn trace_read_image_id(base: u64, dst: u64) -> bool {
+    if std.os.target_os() == 1u8 { trace_read_macho_uuid(base, dst) }
+    else if std.os.linux() { trace_read_elf_build_id(base, dst) }
+    else { false }
+}
+
+priv fn trace_hooks(g: u64) -> bool {
+    if false {
+        blood_rt_trace_exit()
+        blood_rt_trace_crash_flush()
+        trace_tls_dtor(0)
+        trace_atfork_child()
+    }
+    let cb = provide { TraceSys } { TraceSys.exit_cb() }
+    let child = provide { TraceSys } { TraceSys.child() }
+    let dtor = provide { TraceSys } { TraceSys.destructor() }
+    if provide { LockdepAtforkSys } { LockdepAtforkSys.atfork(.None, .None, .Some(child)) } != 0 { return false }
+    if provide { RtProfAtExit } { RtProfAtExit.atexit(cb) } != 0 { return false }
+    if std.os.linux() {
+        let key = 0u32
+        if provide { LockdepPthreadLinux } { LockdepPthreadLinux.key_create(mut key, dtor) } != 0 { return false }
+        rt_store_u64(g, TG_KEY, key.to_u64() + 1)
+    } else {
+        let key = 0u64
+        if provide { LockdepPthreadMac } { LockdepPthreadMac.key_create(mut key, dtor) } != 0 { return false }
+        rt_store_u64(g, TG_KEY, key + 1)
+    }
+    let handle = if std.os.linux() { LINUX_RTLD_DEFAULT } else { DARWIN_RTLD_DEFAULT }
+    let fp = rt_dlsym_optional(handle, "dladdr")
+    if fp != 0 {
+        let info = ProfDlInfo { words: [0u64; 4] }
+        if provide { RtProfBacktrace } { RtProfBacktrace.call_dladdr(fp, cb, mut info) } != 0 {
+            rt_store_u64(g, TG_BASE, info.words[1])
+            // `words[1]` is `dli_fbase`, the image header the linker loaded.
+            let _ = trace_read_image_id(info.words[1], g + TG_IMAGE)
+        }
+    }
+    true
+}
+
+priv fn trace_bind(g: u64, t: u64) -> bool {
+    let k = rt_load_u64(g, TG_KEY)
+    if k == 0 { return false }
+    let value: std.Option<ThreadPtr> = if t == 0 { .None } else { .Some(thread_ptr(t)) }
+    if std.os.linux() {
+        provide { LockdepPthreadLinux } { LockdepPthreadLinux.setspecific((k - 1).to_u32(), value) } == 0
+    } else {
+        provide { LockdepPthreadMac } { LockdepPthreadMac.setspecific(k - 1, value) } == 0
+    }
+}
+
+// === Section: Live shared capture (trace_live_open) ===
+
+/// Whether the `n`-byte `path` selects the live shared format.
+priv fn trace_live_path(path: u64, n: u64) -> bool {
+    n >= 5 && rt_memcmp(path + n - 5, rt_slice_ptr(b".btrm"), 5) == 0
+}
+
+/// Whether the file at `path` is a live capture owned by a running process other than `our_pid`.
+priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
+    // `O_NONBLOCK` keeps a FIFO at the target path from blocking startup.
+    let fd = trace_open(path, std.os.O_RDONLY | std.os.O_NONBLOCK | std.os.O_CLOEXEC)
+    // Only ENOENT proves the destination is absent; EMFILE/EACCES must never unlink a live capture.
+    if fd < 0 { return rt_posix_errno(0) != std.os.ENOENT }
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    let want = 56u64
+    let got = 0u64
+    let read_err = false
+    while got < want {
+        let n = provide { TraceSys } { TraceSys.read_fd(fd, base + got, want - got) }
+        if n > 0 {
+            got = got + n.to_u64()
+        } else if n == 0 {
+            break
+        } else if rt_posix_errno(0) != std.os.EINTR {
+            read_err = true
+            break
+        }
+    }
+    let _ = provide { TraceSys } { TraceSys.close(fd) }
+    if read_err { return true }
+    if got < want || rt_load_u64(base, 0) != BTRM_MAGIC { return false }
+    let pid = rt_load_u64(base, 48)
+    // Zero and negative values would address process groups.
+    if pid == 0 || pid > 0x7fff_ffffu64 || pid == our_pid { return false }
+    provide { TraceSys } { TraceSys.kill(pid.to_i32(), 0) } == 0 || rt_posix_errno(0) == std.os.EPERM
+}
+
+// Serialize stale-file checks and replacement across captures in the same directory.
+// If the directory cannot be opened or locked, keep capture available without the lock.
+priv fn trace_lock_parent(dest: u64, n: u64) -> i32 {
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let parent = prof_out_buf_addr(buf)
+    let end = n
+    while end != 0 && rt_load_u8(dest, end - 1) != '/' { end -= 1 }
+    if end == 0 {
+        rt_store_u8(parent, 0, '.')
+    } else {
+        rt_memcpy(parent, 0, dest, 0, if end == 1 { 1 } else { end - 1 })
+    }
+    let fd = trace_open(parent, std.os.O_RDONLY | std.os.O_CLOEXEC)
+    if fd < 0 { return -1 }
+    // LOCK_EX | LOCK_NB (6 on macOS and Linux) with a 50 ms deadline and 1 ms sleep avoids
+    // deadlocking on an outer directory lock while still serializing cooperating starters.
+    rt_store_u64(parent, 0, 0)
+    rt_store_u64(parent, 8, 1_000_000)
+    let deadline = monotonic_ns() + 50_000_000u64
+    loop {
+        let rc = provide { TraceSys } { TraceSys.flock_fd(fd, 6i32) }
+        if rc == 0 { return fd }
+        let err = rt_posix_errno(0)
+        if err == std.os.EINTR { continue }
+        if err != std.os.EAGAIN || monotonic_ns() >= deadline { break }
+        let _ = provide { TraceSys } { TraceSys.nanosleep_ptr(parent, 0) }
+    }
+    let _ = provide { TraceSys } { TraceSys.close(fd) }
+    -1
+}
+
+// Publish a complete header before another process can inspect the winner's PID.
+priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
+    let dest = g + TG_PATH
+    let dir_fd = trace_lock_parent(dest, n)
+    defer {
+        if dir_fd >= 0 {
+            let _ = provide { TraceSys } { TraceSys.flock_fd(dir_fd, 8i32) }
+            let _ = provide { TraceSys } { TraceSys.close(dir_fd) }
+        }
+    }
+    let enotsup = if std.os.target() is .MacOs { 45i32 } else { 95i32 }
+    let enosys = if std.os.target() is .MacOs { 78i32 } else { 38i32 }
+    let redirected = false
+    let retries = 0u64
+    loop {
+        let rc = provide { TraceSys } { TraceSys.link_path(tmp_path, dest) }
+        if rc == 0 {
+            let _ = trace_unlink(tmp_path)
+            return true
+        }
+        let err = rt_posix_errno(0)
+        if err == std.os.EINTR { continue }
+        if err == std.os.EPERM || err == enotsup || err == enosys {
+            if (dir_fd >= 0 || redirected) && !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
+                return trace_rename(tmp_path, dest) == 0
+            }
+            if redirected || !trace_live_dest(g, n) { return false }
+            redirected = true
+            continue
+        }
+        if err == std.os.EEXIST {
+            // Never unlink the shared destination without the directory lock; redirect to the
+            // per-PID path instead (which only our own PID can name on a subsequent retry).
+            if (dir_fd >= 0 || redirected) && !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
+                if retries >= 4 { return false }
+                retries = retries + 1
+                let _ = trace_unlink(dest)
+                continue
+            }
+            if redirected || !trace_live_dest(g, n) { return false }
+            redirected = true
+            continue
+        }
+        return false
+    }
+}
+
+/// Rewrite the `n`-byte `<stem>.btrm` in `TG_PATH` to `<stem>.<pid>.btrm` when another live
+/// process owns it, such as a parent whose environment this process inherited. The new name
+/// is formatted in a stack scratch buffer first, so a path near 4096 bytes never leaves
+/// `TG_PATH` truncated or unterminated; it is copied back only when it fits whole.
+priv fn trace_live_dest(g: u64, n: u64) -> bool {
+    let pid = rt_load_u64(g, TG_PID)
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    rt_memcpy(base, 0, g + TG_PATH, 0, n - 5)
+    let path = ProfWriter { fd: -1, base, cap: 4096, pos: n - 5, total: n - 5, ok: true }
+    prof_w_byte(mut path, '.')
+    prof_w_u64(mut path, pid)
+    prof_w_str(mut path, ".btrm")
+    prof_w_byte(mut path, 0)
+    if !path.ok { return false }
+    let dest_len = path.pos - 1
+    rt_memcpy(g + TG_PATH, 0, base, 0, path.pos)
+    // One allocation-free line on stderr names the capture actually written.
+    let notice = ProfWriter { fd: -1, base, cap: 4096, pos: 0, total: 0, ok: true }
+    prof_w_str(mut notice, "blood: trace: live capture exists, writing ")
+    let i = 0u64
+    while i < dest_len && notice.ok {
+        prof_w_byte(mut notice, rt_load_u8(g + TG_PATH, i))
+        i = i + 1
+    }
+    prof_w_byte(mut notice, 10u8)
+    if notice.ok {
+        let off = 0u64
+        while off < notice.pos {
+            let m = rt_write_fd(2, base + off, notice.pos - off)
+            if m > 0 {
+                off = off + m.to_u64()
+            } else if m == 0 || rt_posix_errno(0) != std.os.EINTR {
+                break
+            }
+        }
+    }
+    true
+}
+
+/// Zeros for the fallback fill, also used as the aligned `fstore_t` request.
+@repr(C)
+priv struct TraceFillBuf { words: [u64; 2048] }
+
+@overflow(trap)
+priv fn trace_fill_buf_addr(b: TraceFillBuf) -> u64 = @intrinsic("atomic_addr");
+
+priv const TRACE_FILL_BYTES: u64 = 16_384
+priv const FSTORE_BYTES: u64 = 32
+priv const DARWIN_F_ALLOCATEALL: u64 = 4
+priv const DARWIN_F_PEOFPOSMODE: u64 = 3
+priv const DARWIN_EDQUOT: i32 = 69
+
+/// Back every byte of the file with a real block. A sparse file would raise `SIGBUS` on a full
+/// disk when a record first touches a hole, so the blocks are reserved before anything maps them.
+/// The kernel reserves them in one call where the file system can, and otherwise zeros are written.
+/// `fd` must be a new empty file with its cursor at the start.
+priv fn trace_live_fill(fd: i32) -> bool {
+    let buf = TraceFillBuf { words: [0u64; 2048] }
+    let base = trace_fill_buf_addr(buf)
+    if std.os.target() is .MacOs {
+        let rc = trace_live_reserve(fd, base)
+        if rc == 0 { return trace_live_extend(fd) }
+        if rc == std.os.ENOSPC || rc == DARWIN_EDQUOT { return false }
+        // The kernel may have written to the request, and the fallback needs zeros.
+        zero_bytes(base, FSTORE_BYTES)
+    } else if std.os.target() is .Linux {
+        loop {
+            // Returns the error code directly and leaves `errno` alone.
+            let rc = provide { TraceSys } {
+                TraceSys.posix_fallocate(fd, 0i64, BTRM_FILE_BYTES.to_i64())
+            }
+            if rc == 0 { return true }
+            if rc == std.os.ENOSPC { return false }
+            if rc != std.os.EINTR { break }
+        }
+    }
+    let off = 0u64
+    while off < BTRM_FILE_BYTES {
+        if !prof_write_all(fd, base, TRACE_FILL_BYTES) { return false }
+        off = off + TRACE_FILL_BYTES
+    }
+    true
+}
+
+/// Reserve the capture's blocks with Darwin `F_PREALLOCATE`, building the 32-byte `fstore_t`
+/// (`fst_flags: u32`, `fst_posmode: i32`, `fst_offset: i64`, `fst_length: i64`,
+/// `fst_bytesalloc: i64`) in the 8-byte-aligned memory at `req`. Returns `0` or the `errno`.
+priv fn trace_live_reserve(fd: i32, req: u64) -> i32 {
+    loop {
+        rt_store_u64(req, 0, DARWIN_F_ALLOCATEALL | (DARWIN_F_PEOFPOSMODE << 32))
+        rt_store_u64(req, 8, 0)
+        rt_store_u64(req, 16, BTRM_FILE_BYTES)
+        rt_store_u64(req, 24, 0)
+        let rc = provide { TraceSys } { TraceSys.fcntl_ptr(fd, std.os.F_PREALLOCATE, req) }
+        if rc >= 0 { return 0 }
+        let code = rt_posix_errno(std.os.EINVAL)
+        if code != std.os.EINTR { return code }
+    }
+}
+
+/// Extend the file over its reserved blocks, which then read as zeros. Retries `EINTR`.
+priv fn trace_live_extend(fd: i32) -> bool {
+    loop {
+        let rc = provide { TraceSys } { TraceSys.ftruncate(fd, BTRM_FILE_BYTES.to_i64()) }
+        if rc == 0 || rt_posix_errno(0) != std.os.EINTR { return rc == 0 }
+    }
+}
+
+/// Create, preallocate and map the temporary capture file at the NUL-terminated `path`.
+/// Returns `0` and leaves no file behind on failure.
+priv fn trace_live_open(path: u64) -> u64 {
+    // The name carries our PID, so an existing file is debris from a dead process.
+    let _ = trace_unlink(path)
+    let fd = trace_open(path, std.os.O_RDWR | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC)
+    if fd < 0 { return 0 }
+    let live = 0u64
+    if trace_live_fill(fd) {
+        let p = provide { RtSys } {
+            RtSys.mmap(0, BTRM_FILE_BYTES, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)
+        }
+        if p != MAP_FAILED { live = p }
+    }
+    let _ = provide { TraceSys } { TraceSys.close(fd) }
+    if live == 0 { let _ = trace_unlink(path) }
+    live
+}
+
+/// Drop a capture that never reached its final name.
+priv fn trace_live_discard(live: u64, path: u64) {
+    let _ = provide { RtSys } { RtSys.munmap(live, BTRM_FILE_BYTES) }
+    let _ = trace_unlink(path)
+}
+
+/// Atomically set header flag `bits`, keeping the version and every flag already set.
+/// Async-signal-safe.
+priv fn trace_live_or_flags(live: u64, bits: u32) {
+    let at = live + BTRM_VERSION
+    let mask = bits.to_u64() << 32
+    loop {
+        let old = trace_load(at)
+        if (old & mask) == mask || trace_claim(at, old, old | mask) { return () }
+        spin_loop_hint()
+    }
+}
+
+/// Fill the header of a zeroed mapping from the configured `g`. The magic goes last, so a
+/// reader never accepts a partial header.
+priv fn trace_live_init(g: u64, live: u64) {
+    rt_store_u64(live, BTRM_VERSION, 1)
+    rt_store_u64(live, 16, rt_load_u64(g, TG_CLOCK))
+    rt_store_u64(live, 24, 1_000_000_000)
+    rt_store_u64(live, 32, rt_load_u64(g, TG_MONO))
+    rt_store_u64(live, 40, rt_load_u64(g, TG_WALL))
+    rt_store_u64(live, 48, rt_load_u64(g, TG_PID))
+    rt_store_u64(live, BTRM_IMAGE, rt_load_u64(g, TG_IMAGE))
+    rt_store_u64(live, BTRM_IMAGE + 8, rt_load_u64(g, TG_IMAGE + 8))
+    std.rt.atomic_store_at<u64>(live + BTRM_TEXT_LOAD, rt_load_u64(g, TG_BASE), .Release)
+    rt_store_u64(live, 80, BTRM_MAX_THREADS)
+    rt_store_u64(live, 88, BTRM_MANUAL_CAP)
+    rt_store_u64(live, 96, BTRM_AUTO_CAP)
+    rt_store_u64(live, 168, BTRM_SITES_OFF)
+    rt_store_u64(live, 176, BTRM_CATALOG_OFF)
+    rt_store_u64(live, 184, BTRM_CATALOG_CAP)
+    rt_store_u64(live, 192, BTRM_THREADS_OFF)
+    rt_store_u64(live, 200, BTRM_THREAD_STRIDE)
+    trace_live_catalog(g, live)
+    std.rt.atomic_store_at<u64>(live, BTRM_MAGIC, .Release)
+}
+
+/// Raise the shared counter at `p` to `v`. Counters only grow within a capture, so a late
+/// mirror of an older value never moves one backwards.
+priv fn trace_live_raise(p: u64, v: u64) {
+    loop {
+        let old = trace_load(p)
+        if old >= v || trace_claim(p, old, v) { return () }
+        spin_loop_hint()
+    }
+}
+
+/// Mirror the process loss counters. Async-signal-safe: atomics on mapped memory only.
+priv fn trace_live_losses(g: u64, live: u64) {
+    trace_live_raise(live + BTRM_RETIRED_SUPPRESSED, trace_load(g + TG_RETIRED_SUPPRESSED))
+    trace_live_raise(live + BTRM_RETIRED_OVERWRITTEN, trace_load(g + TG_RETIRED_OVERWRITTEN))
+    trace_live_raise(live + BTRM_DROPPED_THREADS, trace_load(g + TG_DROPPED_THREADS))
+    trace_live_raise(live + BTRM_RETIRED_OVERFLOW, trace_load(g + TG_RETIRED_OVERFLOW))
+    trace_live_raise(live + BTRM_DROPPED_SITES, trace_load(g + TG_DROPPED))
+}
+
+// Publication pins the slot through writer admission or the watchdog's busy lock.
+// Retirement and snapshots hold the registry so the shared slot cannot change hands.
+priv fn trace_live_publish(t: u64, slot: u64) {
+    trace_live_raise(slot + BTRM_SLOT_SUPPRESSED, trace_load(t + TT_SUPPRESSED))
+}
+
+priv fn trace_live_sync(g: u64, live: u64) {
+    trace_live_losses(g, live)
+    let count = trace_load(g + TG_COUNT)
+    let i = 0u64
+    while i < count {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        if t != 0 {
+            if trace_load(t + TT_ALIVE) == 2 { trace_retire(t) }
+            else { trace_live_publish(t, live + BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE) }
+        }
+        i += 1
+    }
+}
+
+/// Count one loss at `g + at`, mirrored at `at_live` in a `.btrm` capture.
+priv fn trace_drop(g: u64, at: u64, at_live: u64) {
+    let v = trace_inc(g + at)
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 { trace_live_raise(live + at_live, v) }
+}
+
+/// Publish interned site `idx`, whose private entry is `p`. Only the thread that inserted the
+/// site calls this, holding `TG_REGISTRY`, so each shared entry has one writer.
+priv fn trace_live_site(live: u64, idx: u64, p: u64) {
+    let entry = live + BTRM_SITES_OFF + idx * 128
+    let lengths = rt_load_u64(p, 16)
+    let name_len = lengths & 65535
+    let cat_len = lengths >> 16
+    rt_store_u64(entry, 8, (idx + 1) | (lengths << 32))
+    if name_len != 0 { rt_memcpy(entry, 16, p + 24, 0, name_len) }
+    if cat_len != 0 { rt_memcpy(entry, 80, p + 88, 0, cat_len) }
+    std.rt.atomic_store_at<u64>(entry, 1, .Release)
+    let _ = trace_inc(live + BTRM_SITE_COUNT)
+}
+
+/// Write the registered auto catalog, if any, keeping as many whole entries as fit.
+/// The caller is the only catalog writer: it holds `TG_BUSY` or has not published `g` yet.
+priv fn trace_live_catalog(g: u64, live: u64) {
+    let start = std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire)
+    let end = std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire)
+    if start == 0 || end <= start { return () }
+    let cur_bytes = std.rt.atomic_load_at<u64>(live + BTRM_CATALOG_BYTES, .Acquire)
+    let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
+    let base = live + BTRM_CATALOG_OFF
+    let total = (end - start) / 16
+    let count = 0u64
+    let pos = 24u64
+    while count < total {
+        let entry = trace_desc_entry(start, count, text_base)
+        let next = pos + 12 + entry.name_len + entry.file_len
+        if next > BTRM_CATALOG_CAP { break }
+        // Registration can replace entries without changing their count or size.
+        // Keep the matching prefix published until the first actual change.
+        let line = entry.line.to_u64()
+        let head = entry.fn_rel.to_u64() | (line << 32)
+        let tail = line | (entry.name_len << 32) | (entry.file_len << 48)
+        if cur_bytes != 0 {
+            if next <= cur_bytes && rt_load_u64(base, pos) == head && rt_load_u64(base, pos + 4) == tail
+                && (entry.name_len == 0 || rt_memcmp(base + pos + 12, entry.name_ptr, entry.name_len) == 0)
+                && (entry.file_len == 0 || rt_memcmp(base + pos + 12 + entry.name_len, entry.file_ptr, entry.file_len) == 0) {
+                pos = next
+                count = count + 1
+                continue
+            }
+            std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+            cur_bytes = 0
+        }
+        // Two overlapping words cover exactly the 12-byte prefix.
+        rt_store_u64(base, pos, head)
+        rt_store_u64(base, pos + 4, tail)
+        if entry.name_len != 0 { rt_memcpy(base, pos + 12, entry.name_ptr, 0, entry.name_len) }
+        if entry.file_len != 0 {
+            rt_memcpy(base, pos + 12 + entry.name_len, entry.file_ptr, 0, entry.file_len)
+        }
+        pos = next
+        count = count + 1
+    }
+    if cur_bytes != pos || rt_load_u64(base, 16) != count || rt_memcmp(base, g + TG_IMAGE, 16) != 0
+        || trace_load(live + BTRM_TEXT_LOAD) != text_base {
+        if cur_bytes != 0 {
+            std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+        }
+        rt_store_u64(base, 0, rt_load_u64(g, TG_IMAGE))
+        rt_store_u64(base, 8, rt_load_u64(g, TG_IMAGE + 8))
+        rt_store_u64(base, 16, count)
+        std.rt.atomic_store_at<u64>(live + BTRM_TEXT_LOAD, text_base, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, pos, .Release)
+    }
+    let cut = if count < total { TRACE_HEADER_FLAG_CATALOG_TRUNCATED } else { 0u32 }
+    trace_live_or_flags(live, TRACE_HEADER_FLAG_AUTO_CATALOG | cut)
+}
+
+/// Point the recording cursors of `t` at shared slot `live`, or at its private rings for `0`.
+priv fn trace_route(t: u64, live: u64) {
+    let shared = live != 0
+    rt_store_u64(t, TT_LIVE_SLOT, live)
+    rt_store_u64(t, TT_MANUAL_PTR, if shared { live + BTRM_SLOT_MANUAL } else { t + TT_MANUAL })
+    rt_store_u64(t, TT_MANUAL_CAP, if shared { BTRM_MANUAL_CAP } else { TT_MANUAL_SLOTS })
+    rt_store_u64(t, TT_MANUAL_HW_PTR, if shared { live + BTRM_SLOT_MANUAL_HW } else { t + TT_MANUAL_HW })
+    rt_store_u64(t, TT_AUTO_PTR, if shared { live + BTRM_SLOT_AUTO } else { t + TT_AUTO })
+    rt_store_u64(t, TT_AUTO_CAP, if shared { BTRM_AUTO_CAP } else { TT_AUTO_SLOTS })
+    rt_store_u64(t, TT_AUTO_HW_PTR, if shared { live + BTRM_SLOT_AUTO_HW } else { t + TT_AUTO_HW })
+    rt_store_u64(t, TT_OVERFLOW_PTR, if shared { live + BTRM_SLOT_OVERFLOW } else { t + TT_OVERFLOW })
+}
+
+/// Retire `t`. The shared slot goes first: once `TT_ALIVE` clears, another thread may claim both.
+priv fn trace_retire(t: u64) {
+    let owner = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire)
+    let slot = rt_load_u64(t, TT_LIVE_SLOT)
+    // A forked child inherits the parent's shared pages but must not write to them.
+    let same_mapping = owner >= 4096 && trace_mapping(trace_load(root_at(ROOT_TRACE_STATE))) == owner
+    if slot != 0 && same_mapping {
+        trace_live_publish(t, slot)
+        trace_store(slot + BTRM_SLOT_ALIVE, 0)
+    }
+    if same_mapping && trace_claim(owner + TG_WD_THREAD, t, 0) {
+        std.rt.atomic_store_at<u64>(owner + TG_WD_AWAKE, 0, .Release)
+    }
+    trace_store(t + TT_ALIVE, 0)
+}
+
+/// After all writers leave, retire the stopped mapping and unmap the one before it.
+priv fn trace_live_detach(g: u64) -> bool {
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live == 0 { return true }
+    let old = rt_load_u64(g, TG_LIVE_RETIRED)
+    if old != 0 {
+        // Keep both mappings reachable for a teardown retry if the handler stalls.
+        let tries = 0u64
+        while trace_load(g + TG_LIVE_PIN) != 0 {
+            if tries >= 1_000 { return false }
+            spin_loop_hint()
+            tries += 1
+        }
+    }
+    trace_store(g + TG_LIVE_BASE, 0)
+    rt_store_u64(g, TG_LIVE_RETIRED, live)
+    if old != 0 {
+        let _ = provide { RtSys } { RtSys.munmap(old, BTRM_FILE_BYTES) }
+    }
+    true
+}
+
+/// Claim only our registration. The sequentially consistent CAS and root load pair with
+/// the stop's root CAS and quiescence scan. Either the writer sees the stop or the scan sees it.
+/// `ROOT_TRACE_STATE == g` invariantly implies `TG_OFF == 0` because `trace_configure_held`
+/// clears `TG_OFF` before publishing `g` and `trace_disable` flips `ROOT_TRACE_STATE` first.
+/// The `SeqCst` CAS already establishes Acquire ordering for the relaxed owner/alive checks.
+@inline(always)
+@overflow(wrap)
+priv fn trace_writer_enter(g: u64, t: u64) -> bool {
+    let reg = tls_get(TLS_TRACE_GEN)
+    if reg == 0 { return false }
+    let base = reg << 1
+    if !trace_claim(t + TT_REG_GEN, base, base | 1) { return false }
+    if std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .SeqCst) == g
+        && std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == g
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Relaxed) == 1
+    {
+        return true
+    }
+    std.rt.atomic_store_at<u64>(t + TT_REG_GEN, base, .Release)
+    false
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_writer_leave(t: u64) {
+    std.rt.atomic_store_at<u64>(t + TT_REG_GEN, tls_get(TLS_TRACE_GEN) << 1, .Release)
+}
+
+// Close admission atomically with observing an idle slot. A late entrant must never
+// release an old generation over the registration that replaces it.
+priv fn trace_unreg_idle(t: u64) -> bool {
+    let word = trace_load(t + TT_REG_GEN)
+    (word & 1) == 0 && (word == 0 || trace_claim(t + TT_REG_GEN, word, 0))
+}
+
+/// Wait for every registered writer of the stopped capture `g`. Returns `false` when one is still
+/// recording after a bounded spin, for example because it was descheduled.
+priv fn trace_quiesce(g: u64) -> bool {
+    let i = 0u64
+    let tries = 0u64
+    while i < 256 {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        if t == 0 || trace_unreg_idle(t) {
+            i = i + 1
+            continue
+        }
+        if tries >= 100_000 { return false }
+        tries = tries + 1
+        spin_loop_hint()
+    }
+    true
+}
+
+// === Section: Lifetime (trace_global) ===
+
+priv fn trace_guard() -> bool {
+    if trace_is_off(trace_load(root_at(ROOT_TRACE_STATE))) {
+        let _ = rt_trace_thread_ptr()
+    }
+    let flags = tls_get(TLS_FLAGS)
+    if (flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return false }
+    tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+    true
+}
+
+priv fn trace_leave() {
+    tls_set(TLS_FLAGS, tls_get(TLS_FLAGS) & (TLS_FLAG_TRACE_ACTIVE ^ 0xffff_ffff_ffff_ffffu64))
+}
+
+priv fn trace_clock() -> u32 {
+    if std.os.linux() { TRACE_CLOCK_MONOTONIC }
+    else if std.os.target_os() == 1 { TRACE_CLOCK_UPTIME_RAW }
+    else if std.os.target_os() == 2 { TRACE_CLOCK_QPC }
+    else { TRACE_CLOCK_UNKNOWN }
+}
+
+priv fn trace_env_scaled(p: u64, scale: u64, fallback: u64) -> u64 {
+    if p == 0 || rt_load_u8(p, 0) == 0 { return fallback }
+    let limit = std.u64.MAX / scale
+    loop (i: u64 = 0, value: u64 = 0) {
+        let b = rt_load_u8(p, i)
+        if b == 0 { break value * scale }
+        if b < '0' || b > '9' { break fallback }
+        let digit = (b - '0').to_u64()
+        if value > limit / 10 || (value == limit / 10 && digit > limit % 10) { break fallback }
+        continue(i + 1, value * 10 + digit)
+    }
+}
+
+priv fn trace_min_ns(p: u64) -> u64 { trace_env_scaled(p, 1_000, 100_000) }
+
+/// Give up on configuring `g`. A `reused` mapping stays allocated but off, because its `atexit`,
+/// `atfork` and TLS-key registrations outlive the failure and the next session needs them.
+priv fn trace_abandon(reused: u64, g: u64) -> u64 {
+    if g == reused {
+        trace_store(g + TG_OFF, 1)
+        return g | 1
+    }
+    let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) }
+    1
+}
+
+/// Configure a capture in the mapping `prev` retains, or in a new one when it has none. Returns
+/// the next root state: the active mapping, or an odd (off) state that keeps any reusable mapping.
+priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump_ns: u64) -> u64 {
+    if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
+    let reused = trace_mapping(prev)
+    // No other thread can reach a new mapping before the root publishes it, so it needs no claim.
+    if !trace_ready(reused) { return trace_configure_held(0, path, n, threshold, hitch_dump_ns) }
+    // A late teardown, flush or stopped registration may still hold the retained mapping. A
+    // registration must either feed the initial header or see the active mapping.
+    let tries = 0u64
+    while !trace_claim(reused + TG_BUSY, 0, 1) {
+        tries = tries + 1
+        // The holder may be a teardown, so never report the cleanup as finished.
+        if tries >= 100_000 { return reused | TRACE_OFF_PENDING }
+        spin_loop_hint()
+    }
+    defer trace_store(reused + TG_BUSY, 0)
+    // Another stop may have timed out, or another start won, since the caller stopped the capture.
+    if trace_load(reused + TG_OFF) != 1 {
+        trace_store(reused + TG_OFF, TRACE_OFF_PENDING)
+        if !trace_teardown_held(reused) { return reused | TRACE_OFF_PENDING }
+    }
+    trace_configure_held(reused, path, n, threshold, hitch_dump_ns)
+}
+
+// The caller holds `TG_BUSY` of a non-zero `reused`.
+priv fn trace_configure_held(reused: u64, path: u64, n: u64, threshold: u64, hitch_dump_ns: u64) -> u64 {
+    let g = if reused != 0 { reused } else { trace_map(TG_BYTES) }
+    if g == 0 { return 1 }
+    // Seed the `BTR1` fallback before `trace_hooks` so it can replace it with the linked image ID.
+    if g != reused {
+        rt_store_u64(g, TG_IMAGE, 0x31525442)
+        rt_store_u64(g, TG_IMAGE + 8, 0)
+    }
+    rt_memcpy(g, TG_PATH, path, 0, n)
+    rt_store_u8(g, TG_PATH + n, 0)
+    let raw_pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+    let pid = raw_pid.to_u64()
+    let mono = monotonic_ns()
+    rt_store_u64(g, TG_PID, pid)
+    // `TG_IMAGE` is seeded and populated once in `trace_hooks` when `g != reused`;
+    // re-configuring keeps any previously extracted or caller-installed image ID.
+    rt_store_u64(g, TG_MONO, mono)
+    rt_store_u64(g, TG_WALL, wall_ns().to_u64())
+    rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())
+    rt_store_u64(g, TG_FREQ, 1_000_000_000)
+    rt_store_u64(g, TG_MIN, threshold)
+    rt_store_u64(g, TG_CAT_FILTER_LEN, 0)
+    rt_store_u64(g, TG_MAX_RATE, 0)
+    trace_store(g + TG_TICK_BASE_NS, 0)
+    trace_store(g + TG_TICK_BASE_TICKS, 0)
+    trace_store(g + TG_HITCH_DUMP_NS, hitch_dump_ns)
+    trace_store(g + TG_HITCH_COOLDOWN_NS, 30_000_000_000)
+    trace_store(g + TG_LAST_HITCH_DUMP_NS, 0)
+    trace_store(g + TG_HITCH_WARNINGS, 0)
+    trace_store(g + TG_HITCH_DUMPS, 0)
+    trace_store(g + TG_HITCH_RATIO_DUMP_NS, DEFAULT_HITCH_RATIO_DUMP_NS)
+    trace_hitch_reset(g)
+    let tmp = ProfOutBuf { bytes: [0u8; 4096] }
+    let tmp_path = prof_out_buf_addr(tmp)
+    let live = 0u64
+    // Reserve the file before `trace_hooks`, whose process registrations cannot be undone.
+    if trace_live_path(g + TG_PATH, n) {
+        if trace_tmp_path(g, tmp_path) { live = trace_live_open(tmp_path) }
+        if live == 0 { return trace_abandon(reused, g) }
+    }
+    if g != reused && !trace_hooks(g) {
+        if live != 0 { trace_live_discard(live, tmp_path) }
+        return trace_abandon(reused, g)
+    }
+    if live != 0 {
+        // The header needs the image ID and base that `trace_hooks` found.
+        trace_live_init(g, live)
+        if !trace_live_install(g, tmp_path, n) {
+            trace_live_discard(live, tmp_path)
+            // The hooks are registered by now, so even a new state is kept for reuse.
+            trace_store(g + TG_OFF, 1)
+            return g | 1
+        }
+        trace_store(g + TG_LIVE_BASE, live)
+    }
+    // Publish the new epoch before the capture becomes visible as active.
+    let count = if g != reused { 0u64 } else { trace_load(g + TG_GEN) & 0xffff_ffffu64 }
+    // Wrap within the low half and skip zero, leaving the PID half intact.
+    let next = if count == 0xffff_ffffu64 { 1u64 } else { count + 1 }
+    trace_store(g + TG_CRASH_PENDING, 0)
+    trace_store(g + TG_GEN, (pid << 32) | next)
+    trace_store(g + TG_OFF, 0)
+    g
+}
+
+priv fn trace_from_env() -> u64 {
+    if std.os.target_os() >= 2 { return 1 }
+    let path = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_OUT\0")) }
+    if path == 0 { return 1 }
+    let n = 0u64
+    while n < 4096 && rt_load_u8(path, n) != 0 { n = n + 1 }
+    let hitch = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_HITCH_MS\0")) }
+    let minimum = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_MIN_US\0")) }
+    let g = trace_configure(0, path, n, trace_min_ns(minimum), trace_env_scaled(hitch, 1_000_000, DEFAULT_HITCH_DUMP_NS))
+    if !trace_ready(g) { return g }
+    let rate = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_MAX_RATE\0")) }
+    rt_store_u64(g, TG_MAX_RATE, trace_env_scaled(rate, 1, 0))
+    let cats = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_CAT\0")) }
+    if cats != 0 {
+        let len = 0u64
+        // Probe one extra byte to distinguish an exact fit from a cut token.
+        while len <= CAT_FILTER_CAP && rt_load_u8(cats, len) != 0 { len += 1 }
+        trace_set_cat_filter(g, cats, len)
+    }
+    g
+}
+
+// `ROOT_TRACE_STATE` encodes "off" in bit 0, so an inline guard skips every off state with one test:
+//   0            not initialized: take the slow path and read the environment
+//   pid << 3 | 2 being initialized by that process
+//   1            off without a mapping
+//   g | 1        off and cleaned up, keeping mapping `g` for the next capture
+//   g | 3        off, but mapping `g` still needs its teardown (`TRACE_OFF_PENDING`)
+//   g            active (page aligned)
+// The init tag stays even so racing hooks still wait or bail out in the slow path, and the LLVM
+// entry hook recognizes it by its low three bits.
+priv fn trace_init_tag() -> u64 {
+    if std.os.target_os() >= 2 { return 2 }
+    let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+    (pid.to_u64() << 3) | 2
+}
+
+priv fn trace_ready(g: u64) -> bool { g >= 4096 && (g & 7) == 0 }
+
+/// Whether root state `s` is off, with or without a retained mapping.
+@inline(always)
+priv fn trace_is_off(s: u64) -> bool { (s & 1) != 0 }
+
+/// Root state `s` without its off bits. An init tag stays intact, so `trace_ready` rejects it.
+/// Check the result with `trace_ready` before using it.
+@inline(always)
+priv fn trace_mapping(s: u64) -> u64 {
+    if trace_is_off(s) { s ^ (s & TRACE_OFF_PENDING) } else { s }
+}
+
+priv fn trace_global() -> u64 {
+    let at = root_at(ROOT_TRACE_STATE)
+    loop {
+        let g = trace_load(at)
+        if trace_ready(g) { return if trace_load(g + TG_OFF) == 0 { g } else { 0u64 } }
+        if trace_is_off(g) { return 0 }
+        let tag = trace_init_tag()
+        if g == 0 {
+            if !trace_claim(at, 0, tag) { continue }
+            let ready = trace_from_env()
+            if trace_init_tag() != tag || !trace_claim(at, tag, ready) {
+                trace_store(at, 1)
+                return 0
+            }
+            return if trace_is_off(ready) { 0u64 } else { ready }
+        }
+        if g != tag {
+            let _ = trace_claim(at, g, 1)
+            return 0
+        }
+        spin_loop_hint()
+    }
+}
+
+/// Install a linked build ID before recording begins.
+pub fn rt_trace_set_image_id(lo: u64, hi: u64) {
+    if !trace_guard() { return () }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return () }
+    while !trace_claim(g + TG_BUSY, 0, 1) { spin_loop_hint() }
+    rt_store_u64(g, TG_IMAGE, lo)
+    rt_store_u64(g, TG_IMAGE + 8, hi)
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 {
+        // The catalog repeats the image ID, so hide it until both copies agree. Release stores
+        // keep the new IDs from becoming visible before the catalog is hidden.
+        let bytes = trace_load(live + BTRM_CATALOG_BYTES)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_IMAGE, lo, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_IMAGE + 8, hi, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_OFF, lo, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_OFF + 8, hi, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, bytes, .Release)
+    }
+    trace_store(g + TG_BUSY, 0)
+}
+
+// The root pointer is the process epoch. A child invalidates it without TLS.
+// Callers may run outside `trace_guard` or nested in another hook, so a stale slot clears only
+// the cached words and never the guard bit, which belongs to whichever frame set it.
+@inline(always)
+@overflow(wrap)
+priv fn rt_trace_thread_ptr() -> u64 {
+    let t = tls_get(TLS_TRACE_STATE)
+    if t == 0 { return 0 }
+    let epoch = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Relaxed)
+    if trace_is_off(epoch) || (t >= 4096 && !trace_slot_current(t, epoch)) {
+        trace_clear_tls()
+        return 0
+    }
+    t
+}
+
+// Whether the cached slot still belongs to this thread's registration. The OS destructor can
+// retire a slot while TLS still caches it, and another thread may then reclaim the same address.
+// `TT_ALIVE` is read with `.Acquire` before `TT_REG_GEN`: a reclaimed slot seen alive also shows its new generation.
+@inline(always)
+@overflow(wrap)
+priv fn trace_slot_current(t: u64, epoch: u64) -> bool {
+    std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed) == epoch
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) == 1
+        && (std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Relaxed) >> 1) == tls_get(TLS_TRACE_GEN)
+}
+
+// Reuse preserves snapshot scratch. Zero depths and high water hide all old payloads.
+priv fn trace_clear_thread(t: u64) {
+    std.rt.atomic_store_at<u64>(t + TT_ALIVE, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_OWNER, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_TID, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_REG_GEN, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_SUPPRESSED, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_OVERFLOW, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_MANUAL_HW, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_AUTO_HW, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, 0, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, 0, .Release)
+    rt_store_u64(t, TT_MANUAL_NEXT, 0)
+    rt_store_u64(t, TT_AUTO_NEXT, 0)
+    rt_store_u64(t, TT_RATE_WIN_NS, 0)
+    rt_store_u64(t, TT_RATE_COUNT, 0)
+}
+
+/// Count a thread the active capture `g` cannot register, and stop it from retrying until the next
+/// capture. The caller holds `TG_REGISTRY`, so the denial names the capture that refused it.
+priv fn trace_deny(g: u64) -> u64 {
+    trace_drop(g, TG_DROPPED_THREADS, BTRM_DROPPED_THREADS)
+    tls_set(TLS_TRACE_GEN, std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire))
+    tls_set(TLS_TRACE_STATE, 1)
+    0
+}
+
+/// Claim a slot for the calling thread, or return `0`. Refusing because the capture stopped leaves
+/// TLS alone, so the thread can register once a capture is active again.
+priv fn trace_register(g: u64) -> u64 {
+    while !trace_claim(g + TG_REGISTRY, 0, 1) { spin_loop_hint() }
+    defer trace_store(g + TG_REGISTRY, 0)
+    // Teardown clears the slots under this lock, so a stop seen here can no longer be missed.
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return 0 }
+    let count = trace_load(g + TG_COUNT)
+    let live = trace_load(g + TG_LIVE_BASE)
+    let idx = count
+    if count == (if live != 0 { BTRM_MAX_THREADS } else { 256u64 }) {
+        idx = 0
+        while idx < count {
+            let t = trace_load(g + TG_THREADS + idx * 8)
+            if t != 0 {
+                let alive = trace_load(t + TT_ALIVE)
+                if (alive == 0 || alive == 2) && trace_unreg_idle(t) {
+                    if alive == 2 { trace_retire(t) }
+                    break
+                }
+            }
+            idx = idx + 1
+        }
+        if idx == count { return trace_deny(g) }
+    }
+    let slot = g + TG_THREADS + idx * 8
+    let spare = g + TG_SPARES + idx * 8
+    let old = if idx < count { trace_load(slot) } else { rt_load_u64(spare, 0) }
+    let t = if old == 0 { trace_map(TT_BYTES) } else { old }
+    if t == 0 { return trace_deny(g) }
+    if !trace_bind(g, t) {
+        if idx == count { rt_store_u64(spare, 0, t) }
+        return trace_deny(g)
+    }
+    if idx < count {
+        // Both retained and previously overwritten records disappear with this slot.
+        let lost = trace_load(rt_load_u64(t, TT_MANUAL_HW_PTR)) + trace_load(rt_load_u64(t, TT_AUTO_HW_PTR))
+        let suppressed = trace_load(t + TT_SUPPRESSED)
+        let overflow = trace_load(rt_load_u64(t, TT_OVERFLOW_PTR))
+        let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_OVERWRITTEN, lost, .SeqCst)
+        let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_SUPPRESSED, suppressed, .SeqCst)
+        let _ = atomic_fetch_add_at<u64>(g + TG_RETIRED_OVERFLOW, overflow, .SeqCst)
+        // Publish the losses before the shared counters they came from are zeroed below. A kill
+        // in between then counts them twice instead of losing them.
+        if live != 0 { trace_live_losses(g, live) }
+        trace_clear_thread(t)
+    } else if live != 0 {
+        // A fresh slot also publishes the current losses, so a live reader does not wait
+        // for a later recycle to see counts retired by threads that already exited.
+        trace_live_losses(g, live)
+    }
+    let tid = pool_tid()
+    std.rt.atomic_store_at<u64>(t + TT_OWNER, g, .Release)
+    std.rt.atomic_store_at<u64>(t + TT_TID, tid, .Release)
+    let shared = if live != 0 { live + BTRM_THREADS_OFF + idx * BTRM_THREAD_STRIDE } else { 0u64 }
+    trace_route(t, shared)
+    // Keep the threshold in ns until the first sampled enter observes a published anchor.
+    rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
+    std.rt.atomic_store_at<u64>(t + TT_MAX_RATE, rt_load_u64(g, TG_MAX_RATE), .Relaxed)
+    rt_store_u64(t, TT_TICK_FREQ, 0)
+    if live != 0 {
+        // Zero high water hides the previous owner's records before the slot changes hands.
+        trace_store(shared + BTRM_SLOT_MANUAL_HW, 0)
+        trace_store(shared + BTRM_SLOT_AUTO_HW, 0)
+        trace_store(shared + BTRM_SLOT_SUPPRESSED, 0)
+        trace_store(shared + BTRM_SLOT_OVERFLOW, 0)
+        trace_store(shared + BTRM_SLOT_TID, tid)
+        trace_store(shared + BTRM_SLOT_ALIVE, 1)
+        if idx == count { trace_store(live + BTRM_THREAD_COUNT, count + 1) }
+    }
+    let reg_gen = trace_inc(g + TG_REG_SEQ) & 0x7fff_ffff_ffff_ffffu64
+    if reg_gen == 0 { reg_gen = trace_inc(g + TG_REG_SEQ) & 0x7fff_ffff_ffff_ffffu64 }
+    std.rt.atomic_store_at<u64>(t + TT_REG_GEN, reg_gen << 1, .Release)
+    // Cache the generation under the lock: a restart may hand the slot to another thread after it.
+    tls_set(TLS_TRACE_GEN, reg_gen)
+    trace_store(t + TT_ALIVE, 1)
+    trace_store(slot, t)
+    if idx == count { trace_store(g + TG_COUNT, count + 1) }
+    t
+}
+
+priv fn trace_thread(g: u64) -> u64 {
+    let cached = rt_trace_thread_ptr()
+    if cached >= 4096 { return cached }
+    if cached == 1 {
+        if tls_get(TLS_TRACE_GEN) == std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) { return 0 }
+        tls_set(TLS_TRACE_STATE, 0)
+    }
+    let t = trace_register(g)
+    if t == 0 { return 0 }
+    tls_set(TLS_TRACE_DEPTH, 0)
+    tls_set(TLS_TRACE_STACK, t + TT_STACK)
+    tls_set(TLS_TRACE_STATE, t)
+    t
+}
+
+@cold
+priv fn trace_clear_tls() {
+    tls_set(TLS_TRACE_STATE, 0)
+    tls_set(TLS_TRACE_STACK, 0)
+    tls_set(TLS_TRACE_DEPTH, 0)
+    tls_set(TLS_TRACE_GEN, 0)
+}
+
+priv fn trace_lock_bounded(at: u64) -> bool {
+    let tries = 0u64
+    while !trace_claim(at, 0, 1) {
+        if tries >= 100_000 { return false }
+        tries += 1
+        spin_loop_hint()
+    }
+    true
+}
+
+priv fn trace_owns_registration(g: u64, t: u64) -> bool {
+    std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) == g
+        && std.rt.atomic_load_at<u64>(t + TT_TID, .Acquire) == pool_tid()
+        && std.rt.atomic_load_at<u64>(t + TT_ALIVE, .Acquire) == 1
+}
+
+// Pin the registration across the identity check and the retirement request.
+// The OS destructor has no runtime TLS, so it supplies the observed generation.
+@overflow(wrap)
+priv fn trace_defer_retirement(g: u64, t: u64, reg: u64) {
+    let word = reg << 1
+    if word == 0 || !trace_claim(t + TT_REG_GEN, word, word | 1) { return () }
+    defer trace_store(t + TT_REG_GEN, word)
+    if trace_owns_registration(g, t) {
+        let _ = trace_claim(t + TT_ALIVE, 1, 2)
+    }
+}
+
+pub fn rt_trace_thread_exit() {
+    defer trace_clear_tls()
+    let t = rt_trace_thread_ptr()
+    if t < 4096 { return () }
+    let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire)
+    if !trace_ready(g) { return () }
+    if !trace_lock_bounded(g + TG_REGISTRY) {
+        trace_defer_retirement(g, t, tls_get(TLS_TRACE_GEN))
+        return ()
+    }
+    defer trace_store(g + TG_REGISTRY, 0)
+    // On unbind failure leave retirement to the OS destructor.
+    if std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) == g
+        && trace_load(t + TT_ALIVE) == 1
+        && (trace_load(t + TT_REG_GEN) >> 1) == tls_get(TLS_TRACE_GEN)
+        && trace_bind(g, 0) {
+        trace_retire(t)
+    }
+}
+
+@c_fn("blood_rt_trace_tls_dtor")
+priv fn trace_tls_dtor(val: u64) {
+    // Runtime TLS may be gone and a later capture may have reassigned the slot.
+    if val < 4096 { return () }
+    let g = std.rt.atomic_load_at<u64>(val + TT_OWNER, .Acquire)
+    if !trace_ready(g) || !trace_owns_registration(g, val) { return () }
+    if !trace_lock_bounded(g + TG_REGISTRY) {
+        if !trace_owns_registration(g, val) { return () }
+        let reg = trace_load(val + TT_REG_GEN) >> 1
+        // A slot recycled during the generation load must not be pinned by this destructor.
+        if trace_owns_registration(g, val) { trace_defer_retirement(g, val, reg) }
+        return ()
+    }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_owns_registration(g, val) { trace_retire(val) }
+}
+
+pub fn rt_trace_atfork_child() {
+    // The inherited path and all descriptors belong to the parent.
+    trace_store(root_at(ROOT_TRACE_STATE), 1)
+}
+
+@c_fn("blood_rt_trace_atfork_child")
+priv fn trace_atfork_child() { rt_trace_atfork_child() }
+
+/// Test sessions own a quiescent runtime. Retain mappings and OS registrations
+/// across sessions. Zero high water makes every old payload unreachable. The linked auto catalog
+/// also stays: its table is registered once per process and serves every later session.
+pub fn rt_trace_test_disable() {
+    let _ = trace_disable()
+}
+
+// Publish pending cleanup in the root immediately. Only the busy lock holder mirrors it
+// into TG_OFF. A later stop or start completes any teardown that timed out.
+priv const TRACE_OFF_PENDING: u64 = 3
+
+priv fn trace_disable() -> bool {
+    rt_trace_thread_exit()
+    let at = root_at(ROOT_TRACE_STATE)
+    let g = 0u64
+    let tries = 0u64
+    loop {
+        let state = trace_load(at)
+        if state == 1 { return true }
+        if state == 0 && trace_claim(at, 0, 1) { return true }
+        g = trace_mapping(state)
+        if trace_ready(g) {
+            if state == (g | 1) && trace_load(g + TG_OFF) == 1 { return true }
+            if state == (g | TRACE_OFF_PENDING) { break }
+            if trace_claim(at, state, g | TRACE_OFF_PENDING) {
+                break
+            }
+        }
+        // An initializer owns its tag (including the PID bits) until it publishes the mapping.
+        if tries >= 100_000 { return false }
+        tries += 1
+        spin_loop_hint()
+    }
+    if !trace_lock_bounded(g + TG_BUSY) { return false }
+    defer trace_store(g + TG_BUSY, 0)
+    // A competing stop may have finished while we waited. Leave any later start alone.
+    if trace_load(at) != (g | TRACE_OFF_PENDING) { return true }
+    trace_store(g + TG_OFF, TRACE_OFF_PENDING)
+    if !trace_teardown_held(g) { return false }
+    trace_claim(at, g | TRACE_OFF_PENDING, g | 1)
+}
+
+/// Reclaim everything the stopped capture `g` used, then mark it completely off. The caller holds
+/// `TG_BUSY` and has set `TG_OFF` to `TRACE_OFF_PENDING`, which stays set when this returns `false`.
+priv fn trace_teardown_held(g: u64) -> bool {
+    // Lock order is `TG_BUSY`, then `TG_REGISTRY`. A thread registering or interning a site may
+    // still write the tables cleared below, so on a timeout reclaim nothing and leave it to a retry.
+    if !trace_lock_bounded(g + TG_REGISTRY) { return false }
+    defer trace_store(g + TG_REGISTRY, 0)
+    // Keep every slot registered so a retry still sees any stalled writer.
+    if !trace_quiesce(g) { return false }
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 {
+        if trace_crash_pending(g) { trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH) }
+        trace_live_sync(g, live)
+        if !trace_live_detach(g) { return false }
+    }
+    let i = 0u64
+    while i < 256 {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        if t != 0 {
+            trace_store(g + TG_THREADS + i * 8, 0)
+            trace_clear_thread(t)
+            trace_route(t, 0)
+            rt_store_u64(g, TG_SPARES + i * 8, t)
+        }
+        i = i + 1
+    }
+    trace_store(g + TG_CRASH_PENDING, 0)
+    zero_bytes(g + TG_SITES, MAX_MANUAL_SITES * 128)
+    zero_bytes(g + TG_INDEX, MAX_MANUAL_SITES * 8)
+    trace_store(g + TG_RETIRED_OVERWRITTEN, 0)
+    trace_store(g + TG_RETIRED_SUPPRESSED, 0)
+    trace_store(g + TG_RETIRED_OVERFLOW, 0)
+    trace_store(g + TG_DROPPED_THREADS, 0)
+    trace_store(g + TG_COUNT, 0)
+    trace_store(g + TG_FLOW, 0)
+    trace_store(g + TG_DROPPED, 0)
+    trace_hitch_reset(g)
+    trace_store(g + TG_OFF, 1)
+    true
+}
+
+pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
+    let (p, n, _) = rt_str_parts(path)
+    if n == 0 || n >= 4096 || !trace_guard() { return false }
+    defer trace_leave()
+    let i = 0u64
+    while i < n {
+        if rt_load_u8(p, i) == 0 { return false }
+        i = i + 1
+    }
+    if !trace_disable() { return false }
+    let at = root_at(ROOT_TRACE_STATE)
+    let prev = trace_load(at)
+    let tag = trace_init_tag()
+    if (prev & TRACE_OFF_PENDING) != 1 || !trace_claim(at, prev, tag) { return false }
+    let g = trace_configure(prev, p, n, min_auto_dur_ns, DEFAULT_HITCH_DUMP_NS)
+    if tag != trace_init_tag() {
+        trace_store(at, 1)
+        return false
+    }
+    trace_claim(at, tag, g) && trace_ready(g)
+}
+
+priv fn trace_set_cat_filter(g: u64, p: u64, n: u64) {
+    let len = n
+    if len > CAT_FILTER_CAP {
+        // A partial component can widen the filter from ui.metal to all of ui.
+        len = CAT_FILTER_CAP
+        while len != 0 && rt_load_u8(p, len - 1) != 44u8 { len -= 1 }
+        if len == 0 {
+            // A comma admits no tokens. Zero length would disable filtering.
+            rt_store_u8(g, TG_CAT_FILTER, 44u8)
+            rt_store_u64(g, TG_CAT_FILTER_LEN, 1)
+            return ()
+        }
+    }
+    if len != 0 { rt_memcpy(g, TG_CAT_FILTER, p, 0, len) }
+    rt_store_u64(g, TG_CAT_FILTER_LEN, len)
+}
+
+pub fn rt_trace_test_set_cat_filter(spec: str) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return () }
+    let (p, n, _) = rt_str_parts(spec)
+    trace_set_cat_filter(g, p, n)
+}
+
+pub fn rt_trace_test_set_max_rate(max_per_sec: u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return () }
+    rt_store_u64(g, TG_MAX_RATE, max_per_sec)
+    // Only the owning thread may write its window and count.
+    let caller = rt_trace_thread_ptr()
+    let count = trace_load(g + TG_COUNT)
+    for i in 0..count {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        if t == 0 || trace_load(t + TT_ALIVE) != 1 { continue }
+        std.rt.atomic_store_at<u64>(t + TT_MAX_RATE, max_per_sec, .Relaxed)
+        if t == caller && trace_owns_registration(g, t) {
+            rt_store_u64(t, TT_RATE_WIN_NS, 0)
+            rt_store_u64(t, TT_RATE_COUNT, 0)
+        }
+    }
+}
+
+/// Change the active test capture's thresholds without resetting its counters.
+pub fn rt_trace_test_set_hitch(dump_ns: u64, cooldown_ns: u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return () }
+    trace_store(g + TG_HITCH_DUMP_NS, dump_ns)
+    trace_store(g + TG_HITCH_COOLDOWN_NS, cooldown_ns)
+}
+
+/// Change the active test capture's hitch time ratio threshold in ns/s. Zero turns that trigger off.
+pub fn rt_trace_test_set_hitch_ratio(ratio_dump_ns: u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return () }
+    trace_store(g + TG_HITCH_RATIO_DUMP_NS, ratio_dump_ns)
+}
+
+/// Set the display refresh period that deadline spans with a zero deadline inherit, clamped to
+/// 1..100 ms. The process root retains it across captures.
+pub fn rt_trace_set_refresh_period_ns(ns: u64) {
+    let period = if ns < MIN_REFRESH_PERIOD_NS { MIN_REFRESH_PERIOD_NS }
+        else if ns > MAX_REFRESH_PERIOD_NS { MAX_REFRESH_PERIOD_NS }
+        else { ns }
+    std.rt.atomic_store_at<u64>(root_at(ROOT_TRACE_REFRESH_NS), period, .Release)
+}
+
+/// Display refresh period in nanoseconds, or the 60 Hz default when never set.
+pub fn rt_trace_refresh_period_ns() -> u64 {
+    let stored = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_REFRESH_NS), .Acquire)
+    if stored != 0 { return stored }
+    DEFAULT_REFRESH_PERIOD_NS
+}
+
+/// `(warnings, criticals, dumps, refresh_period_ns, ratio_ns_per_s, peak_ratio_ns_per_s)` for the
+/// current capture. The ratio covers the second before this call, so it decays without new hitches.
+pub fn rt_trace_hitch_metrics() -> (u64, u64, u64, u64, u64, u64) {
+    let refresh = rt_trace_refresh_period_ns()
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return (0, 0, 0, refresh, 0, 0) }
+    let (warnings, dumps) = rt_trace_hitch_stats()
+    let criticals = std.rt.atomic_load_at<u64>(g + TG_HITCH_CRITICALS, .Relaxed)
+    let ratio = trace_hitch_rolling(g, monotonic_ns() / HITCH_BUCKET_NS)
+    let peak = std.rt.atomic_load_at<u64>(g + TG_HITCH_RATIO_PEAK_NS, .Relaxed)
+    (warnings, criticals, dumps, refresh, ratio, peak)
+}
+
+/// Deadline misses and automatic dump attempts in the current capture.
+pub fn rt_trace_hitch_stats() -> (u64, u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return (0, 0) }
+    let warnings = std.rt.atomic_load_at<u64>(g + TG_HITCH_WARNINGS, .Relaxed)
+    let dumps = std.rt.atomic_load_at<u64>(g + TG_HITCH_DUMPS, .Relaxed)
+    (warnings, dumps)
+}
+
+pub fn rt_trace_is_active() -> bool {
+    if !trace_guard() { return false }
+    defer trace_leave()
+    trace_global() != 0
+}
+
+/// Epoch of the active capture, or `0` while tracing is off. Site and flow IDs are valid only
+/// within one epoch, so cached IDs must be dropped when it changes.
+pub fn rt_trace_generation() -> u64 {
+    let g = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Acquire)
+    if trace_ready(g) {
+        if std.rt.atomic_load_at<u64>(g + TG_OFF, .Acquire) != 0 { return 0 }
+        return std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
+    }
+    if trace_is_off(g) { return 0 }
+    if !trace_guard() { return 0 }
+    defer trace_leave()
+    let init_g = trace_global()
+    if init_g == 0 { 0u64 } else { std.rt.atomic_load_at<u64>(init_g + TG_GEN, .Acquire) }
+}
+
+pub fn rt_trace_next_flow_id() -> u64 { trace_next_flow_id_gen(0) }
+
+/// Allocate only in the specified active capture.
+pub fn rt_trace_next_flow_id_gen(expected_gen: u64) -> u64 {
+    if expected_gen == 0 { return 0 }
+    trace_next_flow_id_gen(expected_gen)
+}
+
+priv fn trace_next_flow_id_gen(expected_gen: u64) -> u64 {
+    if !trace_guard() { return 0 }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return 0 }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
+    let id = trace_inc(g + TG_FLOW)
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
+    id
+}
+
+// === Section: Manual sites (trace_intern) ===
+
+@overflow(wrap)
+priv fn trace_hash(h: u64, p: u64, n: u64) -> u64 {
+    let v = h ^ n
+    let i = 0u64
+    while i < n {
+        v = (v ^ rt_load_u8(p, i).to_u64()) * 1099511628211u64
+        i = i + 1
+    }
+    v
+}
+
+/// Probe for a site. The caller holds `TG_REGISTRY`. Returns its index and `true`, the first empty index and
+/// `false`, or `MAX_MANUAL_SITES` and `false` when the table is full.
+@overflow(wrap)
+priv fn trace_site_find(g: u64, hash: u64, lengths: u64, np: u64, nn: u64, cp: u64, cn: u64) -> (u64, bool) {
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let idx = (hash + i) & 1023
+        let p = trace_load(g + TG_INDEX + idx * 8)
+        if p == 0 { return (idx, false) }
+        if rt_load_u64(p, 8) == hash && rt_load_u64(p, 16) == lengths
+            && (nn == 0 || rt_memcmp(p + 24, np, nn) == 0)
+            && (cn == 0 || rt_memcmp(p + 88, cp, cn) == 0) {
+            return (idx, true)
+        }
+        i = i + 1
+    }
+    (MAX_MANUAL_SITES, false)
+}
+
+// Reserve private storage first. The caller holds `TG_REGISTRY` and publishes the pointer only
+// once the entry is complete, so a crash snapshot never reads partial bytes.
+@overflow(wrap)
+priv fn trace_candidate(g: u64, hash: u64) -> u64 {
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let p = g + TG_SITES + ((hash + i) & 1023) * 128
+        if trace_claim(p, 0, 1) { return p }
+        i = i + 1
+    }
+    0
+}
+
+// Long enough to outlast a snapshot that copies every ring while holding `TG_REGISTRY`.
+priv const SITE_LOCK_TRIES: u64 = 10_000_000
+
+@overflow(wrap)
+priv fn trace_cat_allowed(g: u64, cp: u64, cn: u64) -> bool {
+    let len = rt_load_u64(g, TG_CAT_FILTER_LEN)
+    if len == 0 { return true }
+    if cn == 8 && rt_memcmp(cp, rt_slice_ptr(b"watchdog"), 8) == 0 { return true }
+    let p = g + TG_CAT_FILTER
+    let i = 0u64
+    while i < len {
+        let first = i
+        while i < len && rt_load_u8(p, i) != 44u8 { i += 1 }
+        let end = i
+        while first < end && (rt_load_u8(p, first) == 32u8 || rt_load_u8(p, first) == 9u8) { first += 1 }
+        while end > first && (rt_load_u8(p, end - 1) == 32u8 || rt_load_u8(p, end - 1) == 9u8) { end -= 1 }
+        let tn = end - first
+        if tn > 0 && (cn == tn || (cn > tn && rt_load_u8(cp, tn) == 46u8))
+            && rt_memcmp(cp, p + first, tn) == 0 { return true }
+        i += 1
+    }
+    false
+}
+
+@overflow(wrap)
+priv fn trace_intern(expected_gen: u64, np: u64, nn: u64, cp: u64, cn: u64) -> u32 {
+    if !trace_guard() { return 0 }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return 0 }
+    // Look up and insert under the lock teardown holds while it clears the table and detaches the
+    // live mapping. Never take `TG_BUSY` here: the watchdog interns while holding it.
+    let tries = 0u64
+    while !trace_claim(g + TG_REGISTRY, 0, 1) {
+        tries = tries + 1
+        if tries >= SITE_LOCK_TRIES { return 0u32 }
+        spin_loop_hint()
+    }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return 0 }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
+    if nn > 64 || cn > 32 || (np == 0 && nn != 0) || (cp == 0 && cn != 0)
+        || !str_utf8_valid(np, nn) || !str_utf8_valid(cp, cn) {
+        trace_drop(g, TG_DROPPED, BTRM_DROPPED_SITES)
+        return 0
+    }
+    if !trace_cat_allowed(g, cp, cn) { return 0u32 }
+    let hash = trace_hash(trace_hash(14695981039346656037u64, np, nn), cp, cn)
+    let lengths = nn | (cn << 16)
+    let (idx, found) = trace_site_find(g, hash, lengths, np, nn, cp, cn)
+    if found { return (idx + 1).to_u32() }
+    let fresh = if idx == MAX_MANUAL_SITES { 0u64 } else { trace_candidate(g, hash) }
+    if fresh == 0 {
+        trace_drop(g, TG_DROPPED, BTRM_DROPPED_SITES)
+        return 0
+    }
+    rt_store_u64(fresh, 8, hash)
+    rt_store_u64(fresh, 16, lengths)
+    if nn != 0 { rt_memcpy(fresh, 24, np, 0, nn) }
+    if cn != 0 { rt_memcpy(fresh, 88, cp, 0, cn) }
+    trace_store(g + TG_INDEX + idx * 8, fresh)
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 { trace_live_site(live, idx, fresh) }
+    (idx + 1).to_u32()
+}
+
+pub fn rt_trace_intern_site(name: str, cat: str) -> u32 {
+    trace_intern_site_gen(0, name, cat)
+}
+
+/// Intern only in the specified active capture.
+pub fn rt_trace_intern_site_gen(expected_gen: u64, name: str, cat: str) -> u32 {
+    if expected_gen == 0 { return 0 }
+    trace_intern_site_gen(expected_gen, name, cat)
+}
+
+priv fn trace_intern_site_gen(expected_gen: u64, name: str, cat: str) -> u32 {
+    let (np, nn, _) = rt_str_parts(name)
+    let (cp, cn, _) = rt_str_parts(cat)
+    trace_intern(expected_gen, np, nn, cp, cn)
+}
+
+// === Section: Recording (trace_publish) ===
+
+@overflow(wrap)
+priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8,
+    depth: u64, flow: u64, a: u64, b: u64, meta: u64) {
+    let automatic = kind == TRACE_REC_AUTO_SPAN
+    let cursor = if automatic { TT_AUTO_NEXT } else { TT_MANUAL_NEXT }
+    let seq = rt_load_u64(t, cursor) + 1
+    rt_store_u64(t, cursor, seq)
+    let slot = if automatic {
+        rt_load_u64(t, TT_AUTO_PTR) + ((seq - 1) & (rt_load_u64(t, TT_AUTO_CAP) - 1)) * 32
+    } else {
+        rt_load_u64(t, TT_MANUAL_PTR) + ((seq - 1) & (rt_load_u64(t, TT_MANUAL_CAP) - 1)) * 64
+    }
+    let hw_ptr = rt_load_u64(t, if automatic { TT_AUTO_HW_PTR } else { TT_MANUAL_HW_PTR })
+    let word = id.to_u64() | (flags.to_u64() << 32) | (kind.to_u64() << 40) | (depth << 48)
+    // Per-slot seqlock with one writer and no fence, which would cost a `dmb ish` on ARM64. Every
+    // payload store is a release sequenced after `slot = 0`. A reader whose acquire load sees any
+    // new payload word synchronizes with that store, so `slot = 0` happens before its recheck. The
+    // recheck then reads `0` or a later sequence, never the old one, and rejects the torn record.
+    std.rt.atomic_store_at<u64>(slot, 0, .Release)
+    std.rt.atomic_store_at<u64>(slot + 8, start, .Release)
+    std.rt.atomic_store_at<u64>(slot + 16, dur, .Release)
+    std.rt.atomic_store_at<u64>(slot + 24, word, .Release)
+    if !automatic {
+        std.rt.atomic_store_at<u64>(slot + 32, flow, .Release)
+        std.rt.atomic_store_at<u64>(slot + 40, a, .Release)
+        std.rt.atomic_store_at<u64>(slot + 48, b, .Release)
+        std.rt.atomic_store_at<u64>(slot + 56, meta, .Release)
+    }
+    std.rt.atomic_store_at<u64>(slot, seq, .Release)
+    let live = rt_load_u64(t, TT_LIVE_SLOT)
+    if live != 0 {
+        let sup = rt_load_u64(t, TT_SUPPRESSED)
+        if sup != 0 && std.rt.atomic_load_at<u64>(live + BTRM_SLOT_SUPPRESSED, .Relaxed) < sup {
+            trace_live_raise(live + BTRM_SLOT_SUPPRESSED, sup)
+        }
+    }
+    std.rt.atomic_store_at<u64>(hw_ptr, seq, .Release)
+}
+
+@cold
+priv fn trace_manual_admit_cold(expected_gen: u64) -> (u64, u64) {
+    let t = rt_trace_thread_ptr()
+    let g = if t >= 4096 { std.rt.atomic_load_at<u64>(t + TT_OWNER, .Acquire) } else { trace_global() }
+    if g < 4096 { return (0, 0) }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return (0, 0) }
+    if t < 4096 { t = trace_thread(g) }
+    if t == 0 || !trace_writer_enter(g, t) { return (0, 0) }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Relaxed) != expected_gen {
+        trace_writer_leave(t)
+        return (0, 0)
+    }
+    (g, t)
+}
+
+/// Pin the calling thread's slot for manual recording and verify `expected_gen`.
+/// Pair a non-zero `(g, t)` result with `trace_writer_leave(t)`.
+@inline(always)
+@overflow(wrap)
+priv fn trace_manual_admit(expected_gen: u64) -> (u64, u64) {
+    let t = tls_get(TLS_TRACE_STATE)
+    if t >= 4096 {
+        let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+        if g >= 4096 && trace_writer_enter(g, t) {
+            if expected_gen == 0 || std.rt.atomic_load_at<u64>(g + TG_GEN, .Relaxed) == expected_gen {
+                return (g, t)
+            }
+            trace_writer_leave(t)
+            return (0, 0)
+        }
+    }
+    trace_manual_admit_cold(expected_gen)
+}
+
+@overflow(wrap)
+priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
+    if site_id == 0 { return 0 }
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return 0 }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    defer trace_leave()
+    let (g, t) = trace_manual_admit(expected_gen)
+    if g == 0 { return 0 }
+    defer trace_writer_leave(t)
+    let start = monotonic_ns()
+    let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
+    // Count only stored spans so an untracked end cannot displace an open span.
+    if depth < TT_MANUAL_STACK_CAP {
+        let seq = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_SEQ, .Relaxed)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 1, .Release)
+        let slot = t + TT_MANUAL_STACK + depth * 16
+        std.rt.atomic_store_at<u64>(slot, site_id.to_u64(), .Release)
+        std.rt.atomic_store_at<u64>(slot + 8, start, .Release)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 2, .Release)
+    }
+    start
+}
+
+pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    let _ = (flow_id, arg0, arg1, flags)
+    trace_manual_begin_gen(0, site_id)
+}
+
+/// Like `rt_trace_manual_begin`, but returns `0` without pushing onto the active-span stack
+/// unless `expected_gen` is the active generation. A zero `expected_gen` never begins.
+pub fn rt_trace_manual_begin_gen(expected_gen: u64, site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    let _ = (flow_id, arg0, arg1, flags)
+    if expected_gen == 0 { return 0 }
+    trace_manual_begin_gen(expected_gen, site_id)
+}
+
+/// Reset the capture's watchdog, critical count, peak ratio and rolling window.
+priv fn trace_hitch_reset(g: u64) {
+    let locked = false
+    let tries = 0u64
+    while tries < 100_000 {
+        if trace_claim(g + TG_HITCH_LOCK, 0, 1) {
+            locked = true
+            break
+        }
+        tries = tries + 1
+    }
+    trace_store(g + TG_WD_AWAKE, 0)
+    trace_store(g + TG_WD_HEARTBEAT_NS, 0)
+    trace_store(g + TG_WD_THREAD, 0)
+    trace_store(g + TG_WD_FREEZES, 0)
+    if locked {
+        trace_store(g + TG_HITCH_CRITICALS, 0)
+        trace_store(g + TG_HITCH_RATIO_PEAK_NS, 0)
+        let i = 0u64
+        while i < HITCH_BUCKET_COUNT {
+            let bucket = g + TG_HITCH_BUCKETS + i * 16
+            trace_store(bucket + 8, 0)
+            trace_store(bucket, 0)
+            i = i + 1
+        }
+        trace_store(g + TG_HITCH_LOCK, 0)
+    }
+}
+
+/// Excess nanoseconds in the ten 100 ms buckets ending at `epoch`: the hitch time ratio in ns/s.
+priv fn trace_hitch_rolling(g: u64, epoch: u64) -> u64 {
+    let sum = 0u64
+    let i = 0u64
+    while i < HITCH_BUCKET_COUNT {
+        let bucket = g + TG_HITCH_BUCKETS + i * 16
+        let at = trace_load(bucket)
+        if at <= epoch && epoch - at < HITCH_BUCKET_COUNT {
+            let excess = trace_load(bucket + 8)
+            // Recheck epoch so an unlocked reader never pairs a stale tag with a reused bucket.
+            if trace_load(bucket) == at { sum = sum + excess }
+        }
+        i = i + 1
+    }
+    sum
+}
+
+/// Add `excess` to the rolling window and return the new ratio in ns/s. Never waits: when another
+/// thread holds the window, this hitch is left out of the ratio and the result is `0`.
+priv fn trace_hitch_add(g: u64, now: u64, excess: u64) -> u64 {
+    if !trace_claim(g + TG_HITCH_LOCK, 0, 1) { return 0 }
+    defer trace_store(g + TG_HITCH_LOCK, 0)
+    let epoch = now / HITCH_BUCKET_NS
+    let bucket = g + TG_HITCH_BUCKETS + (epoch % HITCH_BUCKET_COUNT) * 16
+    if trace_load(bucket) != epoch {
+        // Clear first, so an unlocked reader never pairs the new epoch with the old excess.
+        trace_store(bucket + 8, 0)
+        trace_store(bucket, epoch)
+    }
+    trace_store(bucket + 8, trace_load(bucket + 8) + excess)
+    let rolling = trace_hitch_rolling(g, epoch)
+    if rolling > trace_load(g + TG_HITCH_RATIO_PEAK_NS) {
+        trace_store(g + TG_HITCH_RATIO_PEAK_NS, rolling)
+    }
+    rolling
+}
+
+/// Account for a published hitch and snapshot when it is critical by itself or pushes the rolling
+/// ratio over its threshold. A zero `TG_HITCH_DUMP_NS` turns off both kinds of snapshot.
+priv fn trace_hitch(g: u64, now: u64, elapsed: u64, excess: u64) {
+    let rolling = trace_hitch_add(g, now, excess)
+    let threshold = trace_load(g + TG_HITCH_DUMP_NS)
+    if threshold == 0 { return () }
+    if elapsed >= threshold {
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_CRITICALS, 1, .Relaxed)
+    } else {
+        let ratio = trace_load(g + TG_HITCH_RATIO_DUMP_NS)
+        if ratio == 0 || rolling < ratio { return () }
+    }
+    let (claimed, prev) = trace_claim_dump(g, now)
+    if claimed {
+        let saved = trace_flush_with_flags(g, TRACE_HEADER_FLAG_HITCH)
+        trace_finish_dump(g, now, prev, saved)
+    }
+}
+
+priv fn trace_claim_dump(g: u64, now: u64) -> (bool, u64) {
+    let at = g + TG_LAST_HITCH_DUMP_NS
+    let prev = std.rt.atomic_load_at<u64>(at, .Acquire)
+    if prev != 0 && (now < prev || now - prev < trace_load(g + TG_HITCH_COOLDOWN_NS)) {
+        return (false, prev)
+    }
+    (trace_claim(at, prev, now), prev)
+}
+
+priv fn trace_finish_dump(g: u64, now: u64, prev: u64, saved: bool) {
+    if saved {
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_DUMPS, 1, .Relaxed)
+    } else {
+        let _ = trace_claim(g + TG_LAST_HITCH_DUMP_NS, now, prev)
+    }
+}
+
+// === Section: Heartbeat watchdog (rt_trace_watchdog) ===
+
+// Darwin kinfo_proc followed by its size_t length and CTL_KERN/KERN_PROC/KERN_PROC_PID query.
+@repr(C)
+priv struct TraceKinfo {
+    priv words: [u64; 81]
+    priv len: u64
+    priv mib: [i32; 4]
+}
+
+@overflow(trap)
+priv fn trace_kinfo_addr(buf: TraceKinfo) -> u64 = @intrinsic("atomic_addr");
+
+@repr(C)
+priv struct TraceStatus { priv bytes: [u8; 4096] }
+
+@overflow(trap)
+priv fn trace_status_addr(buf: TraceStatus) -> u64 = @intrinsic("atomic_addr");
+
+/// On macOS, report whether `pid` is gone or an unreaped zombie (`p_stat == SZOMB`), where
+/// `kill(pid, 0)` still succeeds. Query failures return `false` so callers fall back to `kill(2)`.
+pub fn rt_trace_pid_is_zombie(pid: i32) -> bool {
+    if !(std.os.target() is .MacOs) || pid <= 0i32 { return false }
+    let buf = TraceKinfo { words: [0u64; 81], len: 648, mib: [1i32, 14i32, 1i32, pid] }
+    let base = trace_kinfo_addr(buf)
+    let rc = provide { TraceSys } { TraceSys.sysctl_kinfo(base + 656, 4, base, base + 648, 0, 0) }
+    if rc != 0 { return false }
+    let out_len = trace_read_u32_le(base, 648) | (trace_read_u32_le(base, 652) << 32)
+    // kp_proc.p_stat at byte 36, SZOMB == 5.
+    out_len == 0 || (out_len >= 40 && rt_load_u8(base, 36) == 5u8)
+}
+
+/// Check for a tracer only after a missed heartbeat. Query failures count as detached.
+pub fn rt_trace_debugger_attached() -> bool {
+    if std.os.target() is .MacOs {
+        let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
+        let buf = TraceKinfo { words: [0u64; 81], len: 648, mib: [1i32, 14i32, 1i32, pid] }
+        let base = trace_kinfo_addr(buf)
+        let rc = provide { TraceSys } { TraceSys.sysctl_kinfo(base + 656, 4, base, base + 648, 0, 0) }
+        // kp_proc.p_flag at byte 32, P_TRACED.
+        return rc == 0 && (trace_read_u32_le(base, 32) & 0x800) != 0
+    }
+    if std.os.target() is .Linux {
+        let fd = trace_open(rt_slice_ptr(b"/proc/self/status\0"), std.os.O_RDONLY | std.os.O_CLOEXEC)
+        if fd < 0 { return false }
+        let buf = TraceStatus { bytes: [0u8; 4096] }
+        let base = trace_status_addr(buf)
+        let end = 0u64
+        while end < 4096 {
+            let n = provide { TraceSys } { TraceSys.read_fd(fd, base + end, 4096 - end) }
+            if n > 0 {
+                end = end + n.to_u64()
+            } else if n < 0 && rt_posix_errno(0) == std.os.EINTR {
+                continue
+            } else {
+                break
+            }
+        }
+        let _ = provide { TraceSys } { TraceSys.close(fd) }
+        if end == 0 { return false }
+        let i = 0u64
+        while i + 10 <= end {
+            if rt_memcmp(base + i, rt_slice_ptr(b"TracerPid:"), 10) == 0 {
+                i += 10
+                while i < end && (rt_load_u8(base, i) == ' ' || rt_load_u8(base, i) == 9) { i += 1 }
+                // A decimal PID is nonzero if any digit after leading zeros is nonzero.
+                while i < end && rt_load_u8(base, i) == '0' { i += 1 }
+                return i < end && rt_load_u8(base, i) >= '1' && rt_load_u8(base, i) <= '9'
+            }
+            while i < end && rt_load_u8(base, i) != 10 { i += 1 }
+            i += 1
+        }
+    }
+    false
+}
+
+pub fn rt_trace_watchdog_heartbeat() {
+    if !trace_guard() { return () }
+    defer trace_leave()
+    let g = trace_global()
+    if g == 0 { return () }
+    let t = trace_thread(g)
+    if t == 0 || !trace_writer_enter(g, t) { return () }
+    defer trace_writer_leave(t)
+    std.rt.atomic_store_at<u64>(g + TG_WD_THREAD, t, .Release)
+    std.rt.atomic_store_at<u64>(g + TG_WD_HEARTBEAT_NS, monotonic_ns(), .Release)
+    std.rt.atomic_store_at<u64>(g + TG_WD_AWAKE, 1, .Release)
+}
+
+pub fn rt_trace_watchdog_pause() {
+    let g = trace_global()
+    if g != 0 { std.rt.atomic_store_at<u64>(g + TG_WD_AWAKE, 0, .Release) }
+}
+
+pub fn rt_trace_watchdog_resume() { rt_trace_watchdog_heartbeat() }
+
+/// Cheap awake probe for live resize: a paused watchdog never polls.
+pub fn rt_trace_watchdog_is_awake() -> bool {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    trace_ready(g) && std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) != 0
+}
+
+pub fn rt_trace_watchdog_freezes() -> u64 {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) { return 0 }
+    std.rt.atomic_load_at<u64>(g + TG_WD_FREEZES, .Relaxed)
+}
+
+/// Sample the watched thread and publish the freeze record while the caller holds
+/// `TG_REGISTRY`. A recycled registration therefore cannot serve these samples.
+priv fn trace_watchdog_sample(g: u64, t: u64, wt: u64, wt_reg: u64, hb: u64, now: u64, site: u32) -> (bool, u64) {
+    // Still the same registration, still awake: the pin is the only guarantee that holds
+    // across the samples below.
+    if trace_load(g + TG_WD_THREAD) != wt || trace_load(wt + TT_OWNER) != g
+        || trace_load(wt + TT_ALIVE) != 1 || (trace_load(wt + TT_REG_GEN) >> 1) != wt_reg
+        || trace_load(g + TG_WD_AWAKE) == 0 || trace_load(g + TG_WD_HEARTBEAT_NS) != hb { return (false, 0u64) }
+    let active_site = 0u64
+    let start = 0u64
+    let attempt = 0u64
+    while attempt < 4 {
+        let s1 = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_SEQ, .Acquire)
+        if (s1 & 1) == 0 {
+            let md = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_DEPTH, .Acquire)
+            let cand_site = 0u64
+            let cand_start = 0u64
+            if md > 0 {
+                let mslot = wt + TT_MANUAL_STACK + (md - 1) * 16
+                cand_site = std.rt.atomic_load_at<u64>(mslot, .Acquire)
+                cand_start = std.rt.atomic_load_at<u64>(mslot + 8, .Acquire)
+            }
+            if std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_SEQ, .Acquire) == s1 {
+                active_site = cand_site
+                start = cand_start
+                break
+            }
+        }
+        attempt = attempt + 1
+    }
+    if active_site == 0 {
+        let auto_depth = std.rt.atomic_load_at<u64>(wt + TT_AUTO_DEPTH, .Acquire)
+        if auto_depth > 0 && auto_depth <= 256 {
+            let frame = wt + TT_STACK + (auto_depth - 1) * 16
+            let fn_addr = std.rt.atomic_load_at<u64>(frame, .Acquire)
+            let auto_start = std.rt.atomic_load_at<u64>(frame + 8, .Acquire)
+            let d2 = std.rt.atomic_load_at<u64>(wt + TT_AUTO_DEPTH, .Acquire)
+            let fn2 = std.rt.atomic_load_at<u64>(frame, .Acquire)
+            let st2 = std.rt.atomic_load_at<u64>(frame + 8, .Acquire)
+            if fn_addr != 0 && d2 == auto_depth && fn2 == fn_addr && st2 == auto_start {
+                active_site = trace_auto_rel(g, fn_addr) | TRACE_WATCHDOG_AUTO_BIT
+                start = trace_start_ns(g, auto_start)
+                if start == std.u64.MAX { start = 0 }
+            }
+        }
+    }
+    // A resumed or recycled registration invalidates both stack samples.
+    if trace_load(g + TG_WD_THREAD) != wt || trace_load(wt + TT_OWNER) != g
+        || trace_load(wt + TT_ALIVE) != 1 || (trace_load(wt + TT_REG_GEN) >> 1) != wt_reg
+        || trace_load(g + TG_WD_AWAKE) == 0 || trace_load(g + TG_WD_HEARTBEAT_NS) != hb { return (false, 0u64) }
+    let (claimed, prev) = trace_claim_dump(g, now)
+    if !claimed { return (false, 0u64) }
+    let stall_ns = now - hb
+    let dur = if start != 0 && now >= start { now - start } else { 0u64 }
+    trace_publish(t, now, 0, site, TRACE_REC_INSTANT, TRACE_FLAG_HITCH, tls_get(TLS_TRACE_DEPTH),
+        0, stall_ns, active_site, dur)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_WD_FREEZES, 1, .Relaxed)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_CRITICALS, 1, .Relaxed)
+    let _ = trace_hitch_add(g, now, stall_ns)
+    (true, prev)
+}
+
+/// Publish on the polling thread so the watched thread can remain blocked throughout the dump.
+pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || threshold_ns == 0 || std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0 { return false }
+    let gen = std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
+    let hb = std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire)
+    if hb == 0 { return false }
+    let now = monotonic_ns()
+    if now <= hb || now - hb < threshold_ns { return false }
+    if !ignore_debugger && rt_trace_debugger_attached() { return false }
+    if !trace_claim(g + TG_BUSY, 0, 1) { return false }
+    defer trace_store(g + TG_BUSY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(g + TG_GEN) != gen { return false }
+    let site = rt_trace_intern_site_gen(gen, "watchdog.freeze", "watchdog")
+    if site == 0 || !trace_guard() { return false }
+    defer trace_leave()
+    if trace_global() != g { return false }
+    let t = trace_thread(g)
+    if t == 0 { return false }
+    // Validate the watched thread before claiming the dump cooldown so a missing/retired
+    // watched thread never consumes the cooldown window.
+    let wt = std.rt.atomic_load_at<u64>(g + TG_WD_THREAD, .Acquire)
+    if wt < 4096 || std.rt.atomic_load_at<u64>(wt + TT_OWNER, .Acquire) != g || trace_load(wt + TT_ALIVE) != 1 { return false }
+    // The main thread may have resumed during the debugger query or thread registration.
+    if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
+        || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
+    // Hold TG_REGISTRY across sampling so the watched slot cannot retire or be recycled
+    // without touching the watched thread's TT_REG_GEN fast-path writer word.
+    if !trace_lock_bounded(g + TG_REGISTRY) { return false }
+    let wt_reg = trace_load(wt + TT_REG_GEN) >> 1
+    let (claimed, prev) = if wt_reg != 0 {
+        trace_watchdog_sample(g, t, wt, wt_reg, hb, now, site)
+    } else {
+        (false, 0u64)
+    }
+    trace_store(g + TG_REGISTRY, 0)
+    if !claimed { return false }
+    let saved = trace_flush_locked(g, TRACE_HEADER_FLAG_HITCH)
+    trace_finish_dump(g, now, prev, saved)
+    true
+}
+
+@overflow(wrap)
+priv fn trace_manual_remove(t: u64, site: u64, start: u64) {
+    let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
+    let i = depth
+    while i != 0 {
+        i -= 1
+        let slot = t + TT_MANUAL_STACK + i * 16
+        if std.rt.atomic_load_at<u64>(slot, .Relaxed) != site { continue }
+        if start != 0 && std.rt.atomic_load_at<u64>(slot + 8, .Relaxed) != start { continue }
+        // Publish the shifted entries and depth as one watchdog snapshot.
+        let seq = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_SEQ, .Relaxed)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 1, .Release)
+        while i + 1 < depth {
+            let dst = t + TT_MANUAL_STACK + i * 16
+            let next_site = std.rt.atomic_load_at<u64>(dst + 16, .Relaxed)
+            let next_start = std.rt.atomic_load_at<u64>(dst + 24, .Relaxed)
+            std.rt.atomic_store_at<u64>(dst, next_site, .Release)
+            std.rt.atomic_store_at<u64>(dst + 8, next_start, .Release)
+            i += 1
+        }
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth - 1, .Release)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 2, .Release)
+        return ()
+    }
+}
+
+priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
+    if site == 0 || kind == TRACE_REC_AUTO_SPAN { return () }
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    defer trace_leave()
+    let (g, t) = trace_manual_admit(expected_gen)
+    if g == 0 { return () }
+    defer trace_writer_leave(t)
+    let ts = start
+    let elapsed = dur
+    let out_flags = flags
+    let out_meta = meta
+    // Time past the deadline, or `0` when the span met it.
+    let excess = 0u64
+    if kind == TRACE_REC_MANUAL_SPAN {
+        let now = monotonic_ns()
+        trace_manual_remove(t, site.to_u64(), start)
+        if now >= start { elapsed = now - start }
+        if (flags & TRACE_FLAG_DEADLINE) != 0u8 {
+            let deadline = if meta != 0 { meta } else { rt_trace_refresh_period_ns() }
+            out_meta = deadline
+            if elapsed > deadline {
+                excess = elapsed - deadline
+                out_flags = flags | TRACE_FLAG_HITCH
+                let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
+            }
+        }
+    } else if kind != TRACE_REC_ASYNC_INTERVAL && start == 0 {
+        ts = monotonic_ns()
+    }
+    trace_publish(t, ts, elapsed, site, kind, out_flags, tls_get(TLS_TRACE_DEPTH), flow, a, b, out_meta)
+    if excess != 0 { trace_hitch(g, start + elapsed, elapsed, excess) }
+}
+
+pub fn rt_trace_manual_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if false { trace_root_c_hooks() }
+    if start_ns != 0 {
+        trace_manual_gen(0, site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+    }
+}
+
+/// Like `rt_trace_manual_end`, but drops the span unless `expected_gen` is the active
+/// generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_end_gen(expected_gen: u64, site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if false { trace_root_c_hooks() }
+    if expected_gen != 0 && start_ns != 0 {
+        trace_manual_gen(expected_gen, site_id, TRACE_REC_MANUAL_SPAN, start_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+    }
+}
+
+pub fn rt_trace_manual_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    trace_manual_gen(0, site_id, kind, 0, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// Like `rt_trace_manual_event`, but drops the event unless `expected_gen` is the active
+/// generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_event_gen(expected_gen: u64, site: u32, kind: u8, flow: u64, a: u64, b: u64, flags: u8, meta: u64) {
+    if expected_gen == 0 { return () }
+    trace_manual_gen(expected_gen, site, kind, 0, 0, flow, a, b, flags, meta)
+}
+
+pub fn rt_trace_manual_event_at(site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    trace_manual_gen(0, site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// Like `rt_trace_manual_event_at`, but drops the event unless `expected_gen` is the active
+/// generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_event_at_gen(expected_gen: u64, site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if expected_gen == 0 { return () }
+    trace_manual_gen(expected_gen, site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+pub fn rt_trace_manual_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    trace_manual_gen(0, site_id, TRACE_REC_ASYNC_INTERVAL, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// Like `rt_trace_manual_interval`, but drops the interval unless `expected_gen` is the
+/// active generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_interval_gen(expected_gen: u64, site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if expected_gen == 0 { return () }
+    trace_manual_gen(expected_gen, site_id, TRACE_REC_ASYNC_INTERVAL, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+// === Section: Auto catalog (trace_catalog) ===
+
+/// Sign-extend the low 32 bits of `raw`, the relative `i32` form a 16-byte auto descriptor holds.
+@inline(always)
+priv fn trace_sext32(raw: u64) -> u64 {
+    let word = raw & 0xffff_ffffu64
+    if (word & 0x8000_0000u64) != 0u64 { 0xffff_ffff_0000_0000u64 | word } else { word }
+}
+
+// Split whole seconds before multiplying. The frequency bound keeps either remainder product in u64.
+priv fn trace_ticks_to_ns(ticks: u64, freq: u64) -> u64 {
+    if freq == 0 || freq == 1_000_000_000 || freq > 18_000_000_000 { return ticks }
+    let secs = ticks / freq
+    let fraction = ((ticks % freq) * 1_000_000_000) / freq
+    if secs > (std.u64.MAX - fraction) / 1_000_000_000 { return std.u64.MAX }
+    secs * 1_000_000_000 + fraction
+}
+
+priv fn trace_ns_to_ticks(ns: u64, freq: u64) -> u64 {
+    if freq == 0 || freq == 1_000_000_000 || freq > 18_000_000_000 { return ns }
+    let secs = ns / 1_000_000_000
+    let fraction = ((ns % 1_000_000_000) * freq) / 1_000_000_000
+    if secs > (std.u64.MAX - fraction) / freq { return std.u64.MAX }
+    secs * freq + fraction
+}
+
+priv fn trace_cache_tick_freq(g: u64, t: u64, tick: u64) -> bool {
+    let freq = std.rt.atomic_load_at<u64>(g + TG_TICK_FREQ, .Acquire)
+    if freq == 0 { return false }
+    // Contenders stay in ns until the winning thread publishes both halves of the anchor.
+    if std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire) == 0 {
+        if !trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) { return false }
+        std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, monotonic_ns(), .Release)
+    }
+    let minimum = rt_load_u64(g, TG_MIN)
+    let ticks = trace_ns_to_ticks(minimum, freq)
+    // Round the filter up so a fractional tick cannot admit a sub-threshold span.
+    if ticks < std.u64.MAX && trace_ticks_to_ns(ticks, freq) < minimum { ticks += 1 }
+    rt_store_u64(t, TT_MIN_CACHE, ticks)
+    rt_store_u64(t, TT_TICK_FREQ, freq)
+    true
+}
+
+// Only the watchdog and an exit missing its counter sample need the capture anchor.
+priv fn trace_start_ns(g: u64, stamp: u64) -> u64 {
+    if (stamp & TICK_TAG) == 0 { return stamp }
+    let base = std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire)
+    if base == 0 { return 0 }
+    let origin = std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_TICKS, .Relaxed)
+    let freq = std.rt.atomic_load_at<u64>(g + TG_TICK_FREQ, .Acquire)
+    let tick = stamp & ~TICK_TAG
+    if tick < origin {
+        let earlier = trace_ticks_to_ns(origin - tick, freq)
+        return if earlier <= base { base - earlier } else { 0u64 }
+    }
+    let elapsed = trace_ticks_to_ns(tick - origin, freq)
+    if elapsed <= std.u64.MAX - base { base + elapsed } else { std.u64.MAX }
+}
+
+/// Publish the compiler's 16-byte auto-descriptor table (`fn_rel: i32`, `name_rel: i32`,
+/// `file_rel: i32`, `line: u32`) for `SEC_AUTO_CATALOG`, and republish the image base both the
+/// catalog and `SEC_AUTO_RECORDS` offsets are relative to: the lowest descriptor's function.
+/// A non-zero `tick` is a counter sample taken just before the call. It anchors the counter to
+/// `monotonic_ns` unless the capture already has an anchor.
+@overflow(wrap)
+pub fn rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64 = 0, tick: u64 = 0) -> bool {
+    // Read the clock before anything can map memory, so it stays adjacent to the `tick` sample.
+    let anchor_ns = if tick != 0 && tick < TICK_TAG { monotonic_ns() } else { 0u64 }
+    if !trace_guard() { return false }
+    defer trace_leave()
+    let g = trace_global()
+    let active = g != 0
+    // Leave registration pending while disabled without state (`root == 1`). If a stopped state
+    // mapping already exists, record the catalog into it once so hooks do not keep retrying.
+    if !active {
+        let stopped = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
+        if !trace_ready(stopped) { return false }
+        g = stopped
+    }
+    // Even an image without descriptors can supply the hardware clock.
+    let has_clock = tick_freq > 0 && tick_freq <= 18_000_000_000
+    // An unresolved weak section must stay pending while stopped.
+    if start == end && !has_clock { return active }
+    if start != end && (start == 0 || end < start || ((end - start) & 15u64) != 0u64) { return false }
+    let count = (end - start) / 16
+    let low = 0u64
+    let i = 0u64
+    while i < count {
+        let desc = start + i * 16
+        let fn_addr = desc + trace_sext32(rt_load_u64(desc, 0))
+        if low == 0 || fn_addr < low { low = fn_addr }
+        i = i + 1
+    }
+    if start != end && low == 0 { return false }
+    // Non-blocking: the compiler enter hook retries on `false`, so never spin behind a flush.
+    if !trace_claim(g + TG_BUSY, 0, 1) { return false }
+    defer trace_store(g + TG_BUSY, 0)
+    if has_clock {
+        // A restart resets both anchor words under `TG_BUSY`, so publish them under it too, and
+        // only for a running capture. Anchor before publishing the frequency, which lets
+        // `trace_cache_tick_freq` claim its own.
+        if active && trace_load(g + TG_OFF) == 0 && anchor_ns != 0
+            && std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire) == 0
+            && trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) {
+            std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, anchor_ns, .Release)
+        }
+        std.rt.atomic_store_at<u64>(g + TG_TICK_FREQ, tick_freq, .Release)
+    }
+    if start == end { return active }
+    std.rt.atomic_store_at<u64>(g + TG_TEXT_LOAD, low, .Release)
+    std.rt.atomic_store_at<u64>(g + TG_CATALOG_START, start, .Release)
+    std.rt.atomic_store_at<u64>(g + TG_CATALOG_END, end, .Release)
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 && std.rt.atomic_load_at<u64>(g + TG_OFF, .Acquire) == 0 {
+        trace_live_catalog(g, live)
+    }
+    true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_auto_push(t: u64, depth: u64, fn_addr: u64, stamp: u64) {
+    let frame = tls_get(TLS_TRACE_STACK) + depth * 16
+    std.rt.atomic_store_at<u64>(frame, fn_addr, .Relaxed)
+    std.rt.atomic_store_at<u64>(frame + 8, stamp, .Relaxed)
+    tls_set(TLS_TRACE_DEPTH, depth + 1)
+    // The watchdog samples this depth twice for best-effort attribution.
+    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth + 1, .Release)
+}
+
+@overflow(wrap)
+pub fn rt_trace_auto_enter(fn_addr: u64, tick: u64 = 0) {
+    // Non-ARM64 tick == 0 keeps monotonic_ns out of line so the ARM64 fast path stays spill-free.
+    // Avoid calling `rt_trace_thread_ptr()` on the fast path: `trace_writer_enter` already
+    // validates the pinned registration without redundant acquire loads or cold TLS-clear calls.
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    let t = tls_get(TLS_TRACE_STATE)
+    let depth = tls_get(TLS_TRACE_DEPTH)
+    if t >= 4096 && depth < 256 && tick != 0 && tick < TICK_TAG {
+        let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+        if g >= 4096 && trace_writer_enter(g, t) {
+            if rt_load_u64(t, TT_TICK_FREQ) != 0 {
+                trace_auto_push(t, depth, fn_addr, tick | TICK_TAG)
+                trace_writer_leave(t)
+                tls_set(TLS_FLAGS, tls_flags)
+                return ()
+            }
+            trace_writer_leave(t)
+        }
+    }
+    trace_auto_enter_cold(fn_addr, tick)
+}
+
+// Both cold hooks inherit the active bit and release it on every return.
+@cold
+@overflow(wrap)
+priv fn trace_auto_enter_cold(fn_addr: u64, tick: u64) {
+    defer trace_leave()
+    let t = rt_trace_thread_ptr()
+    if t < 4096 {
+        let g = trace_global()
+        if g == 0 { return () }
+        t = trace_thread(g)
+        if t == 0 { return () }
+    }
+    let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+    if g < 4096 || !trace_writer_enter(g, t) { return () }
+    defer trace_writer_leave(t)
+    let depth = tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64
+    if depth >= 256 {
+        trace_local_inc(rt_load_u64(t, TT_OVERFLOW_PTR))
+        if depth < 0xffff_ffffu64 { trace_depth(t, depth + 1) }
+        return ()
+    }
+    let stamp = if tick != 0 && tick < TICK_TAG && trace_cache_tick_freq(g, t, tick) {
+        tick | TICK_TAG
+    } else { monotonic_ns() }
+    trace_auto_push(t, depth, fn_addr, stamp)
+}
+
+priv fn trace_depth(t: u64, logical_depth: u64) {
+    let overflow_count = if logical_depth > 256 { logical_depth - 256 } else { 0u64 }
+    tls_set(TLS_TRACE_DEPTH, logical_depth | (overflow_count << 32))
+    std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, logical_depth, .Release)
+}
+
+/// Discard frames above the saved logical depth after a non-local unwind.
+pub fn rt_trace_shadow_reset(depth: u32) {
+    let t = rt_trace_thread_ptr()
+    if t < 4096 { return () }
+    if depth.to_u64() <= (tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64) {
+        trace_depth(t, depth.to_u64())
+    }
+}
+
+priv fn trace_auto_rel(g: u64, fn_addr: u64) -> u64 {
+    let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
+    if text_base != 0 && fn_addr >= text_base {
+        (fn_addr - text_base) & 0xffff_ffffu64
+    } else {
+        fn_addr & 0xffff_ffffu64
+    }
+}
+
+@cold
+priv fn trace_auto_exit_stale() {
+    let _ = rt_trace_thread_ptr()
+}
+
+@overflow(wrap)
+pub fn rt_trace_auto_exit(fn_addr: u64, tick: u64 = 0) {
+    // Non-ARM64 tick == 0 keeps monotonic_ns out of line so the ARM64 fast path stays spill-free.
+    let t = tls_get(TLS_TRACE_STATE)
+    if t < 4096 { return () }
+    let packed = tls_get(TLS_TRACE_DEPTH)
+    let tls_flags = tls_get(TLS_FLAGS)
+    if packed == 0 || (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 {
+        trace_auto_exit_stale()
+        return ()
+    }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    let g = std.rt.atomic_load_at<u64>(t + TT_OWNER, .Relaxed)
+    if g < 4096 || !trace_writer_enter(g, t) {
+        tls_set(TLS_FLAGS, tls_flags)
+        trace_auto_exit_stale()
+        return ()
+    }
+    // Any overflow count puts the packed word above the stored stack limit.
+    if packed <= 256 && tick != 0 && tick < TICK_TAG {
+        let depth = packed - 1
+        let frame = tls_get(TLS_TRACE_STACK) + depth * 16
+        let stamp = rt_load_u64(frame, 8)
+        if rt_load_u64(frame, 0) == fn_addr && (stamp & TICK_TAG) != 0 {
+            let first = stamp & ~TICK_TAG
+            let delta = if tick >= first { tick - first } else { 0u64 }
+            if delta < rt_load_u64(t, TT_MIN_CACHE) {
+                tls_set(TLS_TRACE_DEPTH, depth)
+                std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Release)
+                trace_local_inc(t + TT_SUPPRESSED)
+                trace_writer_leave(t)
+                tls_set(TLS_FLAGS, tls_flags)
+                return ()
+            }
+        }
+    }
+    trace_auto_exit_slow(g, t, fn_addr, tick, packed)
+}
+
+// Inherits both the TLS guard and the registration pin from the fast path.
+@cold
+@overflow(wrap)
+priv fn trace_auto_exit_slow(g: u64, t: u64, fn_addr: u64, tick: u64, packed: u64) {
+    defer trace_leave()
+    defer trace_writer_leave(t)
+    let logical_depth = packed & 0xffff_ffffu64
+    let overflow_count = packed >> 32
+    // Unstored recursive calls can share any stored ancestor's address.
+    if overflow_count != 0 {
+        trace_depth(t, logical_depth - 1)
+        return ()
+    }
+    let stack = tls_get(TLS_TRACE_STACK)
+    let depth = logical_depth
+    while depth != 0 {
+        depth = depth - 1
+        let frame = stack + depth * 16
+        if rt_load_u64(frame, 0) == fn_addr {
+            tls_set(TLS_TRACE_DEPTH, depth)
+            std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, depth, .Release)
+            let stamp = rt_load_u64(frame, 8)
+            let start = 0u64
+            let dur = 0u64
+            if (stamp & TICK_TAG) != 0 && tick != 0 && tick < TICK_TAG {
+                let first = stamp & ~TICK_TAG
+                let delta = if tick >= first { tick - first } else { 0u64 }
+                if delta < rt_load_u64(t, TT_MIN_CACHE) {
+                    trace_local_inc(t + TT_SUPPRESSED)
+                    return ()
+                }
+                // Convert both endpoints from the capture anchor so nested frames
+                // never invert under exit-time clock jitter or fractional-tick rounding.
+                start = trace_start_ns(g, stamp)
+                let end = trace_start_ns(g, tick | TICK_TAG)
+                if start == 0 || start == std.u64.MAX || end == 0 || end == std.u64.MAX || end < start {
+                    trace_local_inc(t + TT_SUPPRESSED)
+                    return ()
+                }
+                dur = end - start
+                // Each endpoint floors on its own, so a span across the anchor can lose 1 ns.
+                if dur < rt_load_u64(g, TG_MIN) {
+                    trace_local_inc(t + TT_SUPPRESSED)
+                    return ()
+                }
+            } else {
+                let now = monotonic_ns()
+                start = trace_start_ns(g, stamp)
+                if (stamp & TICK_TAG) != 0 && (start == 0 || start == std.u64.MAX || start > now) {
+                    trace_local_inc(t + TT_SUPPRESSED)
+                    return ()
+                }
+                dur = if now >= start { now - start } else { 0u64 }
+                let minimum = if rt_load_u64(t, TT_TICK_FREQ) == 0 {
+                    rt_load_u64(t, TT_MIN_CACHE)
+                } else { rt_load_u64(g, TG_MIN) }
+                if dur < minimum {
+                    trace_local_inc(t + TT_SUPPRESSED)
+                    return ()
+                }
+            }
+            let max_rate = std.rt.atomic_load_at<u64>(t + TT_MAX_RATE, .Relaxed)
+            if max_rate != 0 {
+                let win = rt_load_u64(t, TT_RATE_WIN_NS)
+                let end_ns = start + dur
+                if win == 0 || end_ns < win || end_ns - win >= 1_000_000_000 {
+                    rt_store_u64(t, TT_RATE_WIN_NS, end_ns)
+                    rt_store_u64(t, TT_RATE_COUNT, 1)
+                } else {
+                    let count = rt_load_u64(t, TT_RATE_COUNT)
+                    if count >= max_rate {
+                        trace_local_inc(t + TT_SUPPRESSED)
+                        return ()
+                    }
+                    rt_store_u64(t, TT_RATE_COUNT, count + 1)
+                }
+            }
+            let flags = if depth + 1 == logical_depth { TRACE_FLAG_NONE } else { TRACE_FLAG_UNWOUND }
+            let rel = trace_auto_rel(g, fn_addr)
+            trace_publish(t, start, dur, rel.to_u32(), TRACE_REC_AUTO_SPAN, flags, depth, 0, 0, 0, 0)
+            return ()
+        }
+    }
+    // An unmatched exit at normal depth leaves enclosing frames intact.
+}
+
+// === Section: Snapshot (trace_snapshot) ===
+
+@overflow(wrap)
+priv fn trace_snapshot_ring(t: u64, hw: u64, src: u64, dst: u64, cap: u64, width: u64) -> u64 {
+    let lo = if hw > cap { hw - cap + 1 } else { 1u64 }
+    let lost = lo - 1
+    let torn = 0u64
+    let count = 0u64
+    let expected = lo
+    while expected != 0 && expected <= hw {
+        let slot = src + ((expected - 1) & (cap - 1)) * width
+        let target = dst + count * width
+        let first = std.rt.atomic_load_at<u64>(slot, .Acquire)
+        let off = 8u64
+        while off < width {
+            // Pairs with the payload release stores in `trace_publish` and keeps the recheck last.
+            rt_store_u64(target, off, std.rt.atomic_load_at<u64>(slot + off, .Acquire))
+            off = off + 8
+        }
+        let last = std.rt.atomic_load_at<u64>(slot, .Acquire)
+        if first == expected && last == expected {
+            rt_store_u64(target, 0, expected)
+            count = count + 1
+        } else if first > expected || last > expected {
+            lost = lost + 1
+        } else {
+            torn = torn + 1
+        }
+        expected = expected + 1
+    }
+    let stats = t + TT_STATS
+    rt_store_u64(stats, 40, rt_load_u64(stats, 40) + lost)
+    rt_store_u64(stats, 48, rt_load_u64(stats, 48) + torn)
+    count
+}
+
+priv fn trace_snapshot(g: u64) -> (bool, u64) {
+    // Acquire and release the registry here, in the same frame. (`false`, _) means the bounded claim timed out.
+    if !trace_lock_bounded(g + TG_REGISTRY) { return (false, 0) }
+    defer trace_store(g + TG_REGISTRY, 0)
+    let limit = trace_load(g + TG_COUNT)
+    let i = 0u64
+    let count = 0u64
+    while i < limit && i < 256 {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        i = i + 1
+        if t == 0 { continue }
+        if trace_load(t + TT_ALIVE) == 2 { trace_retire(t) }
+        rt_store_u64(g, TG_SNAPSHOT + count * 8, t)
+        count = count + 1
+        let stats = t + TT_STATS
+        rt_store_u64(stats, 0, std.rt.atomic_load_at<u64>(t + TT_TID, .Acquire))
+        rt_store_u64(stats, 8, if trace_load(t + TT_ALIVE) == 1 { 1u64 } else { 0u64 })
+        rt_store_u64(stats, 40, 0)
+        rt_store_u64(stats, 48, 0)
+        let manual_hw = std.rt.atomic_load_at<u64>(t + TT_MANUAL_HW, .Acquire)
+        let manual = trace_snapshot_ring(t, manual_hw, t + TT_MANUAL, t + TT_COPY, TT_MANUAL_SLOTS, 64)
+        let auto_hw = std.rt.atomic_load_at<u64>(t + TT_AUTO_HW, .Acquire)
+        let auto_count = trace_snapshot_ring(t, auto_hw, t + TT_AUTO, t + TT_COPY + 262144, TT_AUTO_SLOTS, 32)
+        rt_store_u64(stats, 16, manual)
+        rt_store_u64(stats, 24, auto_count)
+        rt_store_u64(stats, 32, trace_load(t + TT_SUPPRESSED))
+        rt_store_u64(stats, 56, trace_load(t + TT_OVERFLOW))
+    }
+    rt_store_u64(g, TG_LOSS, trace_load(g + TG_RETIRED_SUPPRESSED))
+    rt_store_u64(g, TG_LOSS + 8, trace_load(g + TG_RETIRED_OVERWRITTEN))
+    rt_store_u64(g, TG_LOSS + 16, trace_load(g + TG_DROPPED_THREADS))
+    rt_store_u64(g, TG_LOSS + 24, trace_load(g + TG_RETIRED_OVERFLOW))
+    (true, count)
+}
+
+priv fn trace_drain(mut w: ProfWriter) {
+    let off = 0u64
+    while w.ok && off < w.pos {
+        let n = rt_write_fd(w.fd, w.base + off, w.pos - off)
+        if n > 0 {
+            off = off + n.to_u64()
+        } else if n == 0 || rt_posix_errno(0) != std.os.EINTR {
+            w.ok = false
+        }
+    }
+    w.pos = 0
+}
+
+priv fn trace_word(mut w: ProfWriter, value: u64) {
+    if w.pos + 8 > w.cap { trace_drain(mut w) }
+    if !w.ok { return () }
+    rt_store_u64(w.base, w.pos, value)
+    w.pos = w.pos + 8
+}
+
+priv fn trace_bytes(mut w: ProfWriter, src: u64, len: u64) {
+    let off = 0u64
+    while off < len && w.ok {
+        if w.pos == w.cap { trace_drain(mut w) }
+        let room = w.cap - w.pos
+        let n = if len - off < room { len - off } else { room }
+        rt_memcpy(w.base, w.pos, src, off, n)
+        w.pos = w.pos + n
+        off = off + n
+    }
+}
+
+priv fn trace_section(mut w: ProfWriter, kind: u64, bytes: u64) {
+    trace_word(mut w, kind)
+    trace_word(mut w, bytes)
+}
+
+/// A single little-endian `u32`. The store keeps the writer's 8-byte alignment; the four bytes
+/// past `pos` are rewritten by the next field and never reach the file.
+priv fn trace_half_word(mut w: ProfWriter, value: u32) {
+    if w.pos + 8 > w.cap { trace_drain(mut w) }
+    if !w.ok { return () }
+    rt_store_u64(w.base, w.pos, value.to_u64())
+    w.pos = w.pos + 4
+}
+
+/// NUL-terminated prefix of `p` clamped to a valid UTF-8 prefix, bounded by `limit`.
+@overflow(wrap)
+priv fn trace_cstr_len(p: u64, limit: u64) -> u64 {
+    if p == 0 { return 0 }
+    let len = prof_cstr_len_bounded(p, limit)
+    while len != 0 && !str_utf8_valid(p, len) { len = len - 1 }
+    len
+}
+
+/// One descriptor's `(fn_rel, line, name_ptr, file_ptr, name_len, file_len)` decoded from the
+/// relative table `start`.
+@derive(Copy)
+priv struct TraceDescEntry {
+    priv fn_rel: u32,
+    priv line: u32,
+    priv name_ptr: u64,
+    priv file_ptr: u64,
+    priv name_len: u64,
+    priv file_len: u64,
+}
+
+@overflow(wrap)
+priv fn trace_desc_entry(start: u64, i: u64, text_base: u64) -> TraceDescEntry {
+    let desc = start + i * 16
+    let head = rt_load_u64(desc, 0)
+    let tail = rt_load_u64(desc, 8)
+    let name_rel = head >> 32
+    let file_rel = tail & 0xffff_ffffu64
+    let fn_addr = desc + trace_sext32(head)
+    let name_ptr = if name_rel == 0 { 0u64 } else { desc + trace_sext32(name_rel) }
+    let file_ptr = if file_rel == 0 { 0u64 } else { desc + trace_sext32(file_rel) }
+    let rel = if text_base != 0 && fn_addr >= text_base { fn_addr - text_base } else { fn_addr }
+    TraceDescEntry {
+        fn_rel: (rel & 0xffff_ffffu64).to_u32(),
+        line: (tail >> 32).to_u32(),
+        name_ptr,
+        file_ptr,
+        name_len: trace_cstr_len(name_ptr, 256),
+        file_len: trace_cstr_len(file_ptr, 256),
+    }
+}
+
+/// `(count, payload_bytes)` for `SEC_AUTO_CATALOG`, precomputed so the section header and the
+/// emitted payload never disagree.
+@overflow(wrap)
+priv fn trace_catalog_bytes(start: u64, end: u64) -> (u64, u64) {
+    let count = (end - start) / 16
+    let bytes = 24u64
+    let i = 0u64
+    while i < count {
+        let entry = trace_desc_entry(start, i, 0)
+        bytes = bytes + 12 + entry.name_len + entry.file_len
+        i = i + 1
+    }
+    (count, bytes)
+}
+
+/// `SEC_AUTO_CATALOG` (`kind = 2`): the header's `image_id`, then one entry per descriptor.
+priv fn trace_catalog(mut w: ProfWriter, g: u64, start: u64, end: u64) {
+    let (count, bytes) = trace_catalog_bytes(start, end)
+    let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
+    trace_section(mut w, 2, bytes)
+    trace_bytes(mut w, g + TG_IMAGE, 16)
+    trace_word(mut w, count)
+    let i = 0u64
+    while i < count && w.ok {
+        let entry = trace_desc_entry(start, i, text_base)
+        trace_word(mut w, entry.fn_rel.to_u64() | (entry.line.to_u64() << 32))
+        trace_half_word(mut w, entry.name_len.to_u32() | (entry.file_len.to_u32() << 16))
+        trace_bytes(mut w, entry.name_ptr, entry.name_len)
+        trace_bytes(mut w, entry.file_ptr, entry.file_len)
+        i = i + 1
+    }
+}
+
+priv fn trace_sites(mut w: ProfWriter, g: u64) {
+    let bytes = 8u64
+    let count = 0u64
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let p = trace_load(g + TG_INDEX + i * 8)
+        if p != 0 {
+            rt_store_u64(g, TG_IDS + count * 8, i)
+            count = count + 1
+            let lengths = rt_load_u64(p, 16)
+            bytes = bytes + 8 + (lengths & 65535) + (lengths >> 16)
+        }
+        i = i + 1
+    }
+    trace_section(mut w, 1, bytes)
+    trace_word(mut w, count)
+    i = 0
+    while i < count {
+        let idx = rt_load_u64(g, TG_IDS + i * 8)
+        let p = trace_load(g + TG_INDEX + idx * 8)
+        let lengths = rt_load_u64(p, 16)
+        trace_word(mut w, (idx + 1) | (lengths << 32))
+        trace_bytes(mut w, p + 24, lengths & 65535)
+        trace_bytes(mut w, p + 88, lengths >> 16)
+        i = i + 1
+    }
+}
+
+priv fn trace_emit(mut w: ProfWriter, g: u64, flags: u64, count: u64) {
+    let suppressed = rt_load_u64(g, TG_LOSS)
+    let overwritten = rt_load_u64(g, TG_LOSS + 8)
+    let incomplete = rt_load_u64(g, TG_LOSS + 16)
+    let overflows = rt_load_u64(g, TG_LOSS + 24)
+    let catalog_end = std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire)
+    let catalog_start = std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire)
+    let has_catalog = catalog_start != 0 && catalog_end > catalog_start
+    let out_flags = if has_catalog { flags | TRACE_HEADER_FLAG_AUTO_CATALOG.to_u64() } else { flags }
+    let sections = if has_catalog { 4 + count * 2 } else { 3 + count * 2 }
+    trace_word(mut w, 0x31525442)
+    trace_word(mut w, 1 | (out_flags << 32))
+    trace_word(mut w, rt_load_u64(g, TG_CLOCK))
+    trace_word(mut w, rt_load_u64(g, TG_FREQ))
+    trace_word(mut w, rt_load_u64(g, TG_MONO))
+    trace_word(mut w, rt_load_u64(g, TG_WALL))
+    trace_word(mut w, rt_load_u64(g, TG_PID))
+    trace_bytes(mut w, g + TG_IMAGE, 16)
+    let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
+    trace_word(mut w, if text_base != 0 { text_base } else { rt_load_u64(g, TG_BASE) })
+    trace_word(mut w, sections | (96u64 << 32))
+    trace_word(mut w, 0)
+    trace_sites(mut w, g)
+    if has_catalog { trace_catalog(mut w, g, catalog_start, catalog_end) }
+    trace_section(mut w, 3, 8 + count * 64)
+    trace_word(mut w, count)
+    let i = 0u64
+    while i < count {
+        let stats = rt_load_u64(g, TG_SNAPSHOT + i * 8) + TT_STATS
+        trace_bytes(mut w, stats, 64)
+        suppressed = suppressed + rt_load_u64(stats, 32)
+        overwritten = overwritten + rt_load_u64(stats, 40)
+        incomplete = incomplete + rt_load_u64(stats, 48)
+        overflows = overflows + rt_load_u64(stats, 56)
+        i = i + 1
+    }
+    i = 0
+    while i < count && w.ok {
+        let t = rt_load_u64(g, TG_SNAPSHOT + i * 8)
+        let stats = t + TT_STATS
+        let tid = rt_load_u64(stats, 0)
+        let manual = rt_load_u64(stats, 16)
+        let spans = rt_load_u64(stats, 24)
+        trace_section(mut w, 4, 16 + manual * 64)
+        trace_word(mut w, tid)
+        trace_word(mut w, manual)
+        trace_bytes(mut w, t + TT_COPY, manual * 64)
+        trace_section(mut w, 5, 16 + spans * 32)
+        trace_word(mut w, tid)
+        trace_word(mut w, spans)
+        trace_bytes(mut w, t + TT_COPY + 262144, spans * 32)
+        i = i + 1
+    }
+    trace_section(mut w, 6, 40)
+    trace_word(mut w, suppressed)
+    trace_word(mut w, overwritten)
+    trace_word(mut w, incomplete)
+    trace_word(mut w, overflows)
+    trace_word(mut w, trace_load(g + TG_DROPPED))
+    trace_drain(mut w)
+}
+
+priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
+    // Only the copy needs the registry. Reuse preserves TT_STATS and TT_COPY.
+    let (locked, count) = trace_snapshot(g)
+    if !locked { return false }
+    // `O_EXCL` on both paths: after the crash unlink, a recreated symlink or
+    // hardlink at the temporary name fails `EEXIST` instead of truncating the
+    // last good snapshot through the new link.
+    let mode = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_EXCL | std.os.O_CLOEXEC
+    if crash {
+        // A stale temporary name could itself link to the last good snapshot.
+        let removed = trace_unlink(path)
+        if removed != 0 && rt_posix_errno(0) != std.os.ENOENT { return false }
+    }
+    let fd = trace_open(path, mode)
+    if fd < 0 { return false }
+    let buf = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(buf)
+    let w = ProfWriter { fd, base, cap: 4096, pos: 0, total: 0, ok: true }
+    trace_emit(mut w, g, flags, count)
+    let rc = provide { TraceSys } { TraceSys.close(fd) }
+    if w.ok && rc == 0 {
+        if trace_rename(path, g + TG_PATH) == 0 { return true }
+    }
+    let _ = trace_unlink(path)
+    false
+}
+
+priv fn trace_flush(flags: u32, init: bool) -> bool {
+    if !trace_guard() { return false }
+    defer trace_leave()
+    let g = if init { trace_global() } else { trace_load(root_at(ROOT_TRACE_STATE)) }
+    trace_flush_with_flags(g, flags)
+}
+
+// The caller holds the TLS guard, including when a span triggers the snapshot.
+priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
+    if !trace_ready(g) || !trace_lock_bounded(g + TG_BUSY) { return false }
+    defer trace_store(g + TG_BUSY, 0)
+    trace_flush_locked(g, flags)
+}
+
+// Within one PID, the low word advances modulo 2^32 and skips zero.
+@overflow(wrap)
+priv fn trace_mark_crash_pending(g: u64, gen: u64) {
+    let p = g + TG_CRASH_PENDING
+    loop {
+        let cur = trace_load(p)
+        let newer = cur == 0 || (cur >> 32) != (gen >> 32)
+            || (cur != gen && ((gen - cur) & 0xffff_ffffu64) < 0x8000_0000u64)
+        if !newer || trace_claim(p, cur, gen) { return () }
+        spin_loop_hint()
+    }
+}
+
+priv fn trace_crash_pending(g: u64) -> bool {
+    let pending = trace_load(g + TG_CRASH_PENDING)
+    pending != 0 && pending == trace_load(g + TG_GEN)
+}
+
+priv fn trace_flush_locked(g: u64, flags: u32) -> bool {
+    if trace_load(g + TG_OFF) != 0 { return false }
+    let effective = if trace_crash_pending(g) { flags | TRACE_HEADER_FLAG_CRASH } else { flags }
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 {
+        if !trace_lock_bounded(g + TG_REGISTRY) { return false }
+        defer trace_store(g + TG_REGISTRY, 0)
+        trace_live_or_flags(live, effective)
+        trace_live_sync(g, live)
+        return true
+    }
+    let tmp = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(tmp)
+    if !trace_tmp_path(g, base) { return false }
+    trace_write(g, base, effective.to_u64(), false)
+}
+
+pub fn rt_trace_flush_now() -> bool { trace_flush(0, true) }
+
+@c_fn("blood_rt_trace_exit")
+pub fn blood_rt_trace_exit() { let _ = trace_flush(0, false) }
+
+/// Skip initialization and runtime TLS. Snapshot with a bounded spin on the registry.
+pub fn rt_trace_flush_crash() {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) { return () }
+    let gen = trace_load(g + TG_GEN)
+    if gen == 0 { return () }
+    if !trace_claim(g + TG_BUSY, 0, 1) {
+        // A fatal signal may never return to the interrupted flush.
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_LIVE_PIN, 1, .AcqRel)
+        if trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
+            let live = trace_load(g + TG_LIVE_BASE)
+            // The pin preserves the mapping, but a restart can replace the base.
+            if live != 0 && trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
+                trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH)
+            }
+        }
+        let _ = std.rt.atomic_fetch_sub_at<u64>(g + TG_LIVE_PIN, 1, .Release)
+        if trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
+            trace_mark_crash_pending(g, gen)
+        }
+        return ()
+    }
+    defer trace_store(g + TG_BUSY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(g + TG_GEN) != gen { return () }
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 {
+        trace_live_or_flags(live, TRACE_HEADER_FLAG_CRASH)
+        if trace_claim(g + TG_REGISTRY, 0, 1) {
+            trace_live_sync(g, live)
+            trace_store(g + TG_REGISTRY, 0)
+        } else {
+            trace_live_losses(g, live)
+        }
+        return ()
+    }
+    let tmp = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(tmp)
+    if !trace_tmp_path(g, base) { return () }
+    let _ = trace_write(g, base, TRACE_HEADER_FLAG_CRASH.to_u64(), true)
+}
+
+@c_fn("blood_rt_trace_crash_flush")
+pub fn blood_rt_trace_crash_flush() { rt_trace_flush_crash() }
+
+// === Section: Linked instrumentation (blood_trace) ===
+
+@c_fn("blood_trace_hitch_count")
+pub fn blood_trace_hitch_count() -> u64 { rt_trace_hitch_stats().0 }
+
+@c_fn("blood_trace_set_refresh_period_ns")
+pub fn blood_trace_set_refresh_period_ns(ns: u64) { rt_trace_set_refresh_period_ns(ns) }
+
+@c_fn("blood_trace_refresh_period_ns")
+pub fn blood_trace_refresh_period_ns() -> u64 { rt_trace_refresh_period_ns() }
+
+@c_fn("blood_trace_generation")
+pub fn blood_trace_generation() -> u64 { rt_trace_generation() }
+
+@c_fn("blood_trace_intern")
+pub fn blood_trace_intern(name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u64) -> u32 {
+    trace_intern(0, name_ptr, name_len, cat_ptr, cat_len)
+}
+
+@c_fn("blood_trace_next_flow_id")
+pub fn blood_trace_next_flow_id() -> u64 { rt_trace_next_flow_id() }
+
+@c_fn("blood_trace_intern_gen")
+pub fn blood_trace_intern_gen(expected_gen: u64, name_ptr: u64, name_len: u64, cat_ptr: u64, cat_len: u64) -> u32 {
+    let name = rt_str_from_parts(name_ptr, name_len, STR_CAP_BORROWED)
+    let cat = rt_str_from_parts(cat_ptr, cat_len, STR_CAP_BORROWED)
+    rt_trace_intern_site_gen(expected_gen, name, cat)
+}
+
+@c_fn("blood_trace_next_flow_id_gen")
+pub fn blood_trace_next_flow_id_gen(expected_gen: u64) -> u64 {
+    rt_trace_next_flow_id_gen(expected_gen)
+}
+
+@c_fn("blood_trace_begin")
+pub fn blood_trace_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    rt_trace_manual_begin(site_id, flow_id, arg0, arg1, flags)
+}
+
+@c_fn("blood_trace_end")
+pub fn blood_trace_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_end(site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_event")
+pub fn blood_trace_event(site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_begin_gen")
+pub fn blood_trace_begin_gen(expected_gen: u64, site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8) -> u64 {
+    rt_trace_manual_begin_gen(expected_gen, site_id, flow_id, arg0, arg1, flags)
+}
+
+@c_fn("blood_trace_end_gen")
+pub fn blood_trace_end_gen(expected_gen: u64, site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_end_gen(expected_gen, site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_event_gen")
+pub fn blood_trace_event_gen(expected_gen: u64, site_id: u32, kind: u8, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event_gen(expected_gen, site_id, kind, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_event_at")
+pub fn blood_trace_event_at(site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event_at(site_id, kind, ts_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_interval")
+pub fn blood_trace_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// `blood_trace_event_at` for late callbacks: drops the event unless `expected_gen` is active.
+@c_fn("blood_trace_event_at_gen")
+pub fn blood_trace_event_at_gen(expected_gen: u64, site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event_at_gen(expected_gen, site_id, kind, ts_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// `blood_trace_interval` for late callbacks: drops the interval unless `expected_gen` is active.
+@c_fn("blood_trace_interval_gen")
+pub fn blood_trace_interval_gen(expected_gen: u64, site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_interval_gen(expected_gen, site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@c_fn("blood_trace_flush")
+pub fn blood_trace_flush() -> u32 {
+    if rt_trace_flush_now() { 1u32 } else { 0u32 }
+}
+
+@c_fn("blood_rt_trace_auto_enter")
+pub fn blood_rt_trace_auto_enter(fn_addr: u64, tick: u64) { rt_trace_auto_enter(fn_addr, tick) }
+
+@c_fn("blood_rt_trace_auto_exit")
+pub fn blood_rt_trace_auto_exit(fn_addr: u64, tick: u64) { rt_trace_auto_exit(fn_addr, tick) }
+
+@c_fn("blood_rt_trace_register_catalog")
+pub fn blood_rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64, tick: u64) -> i32 {
+    if rt_trace_register_catalog(start, end, tick_freq, tick) { 1i32 } else { 0i32 }
+}
+
+priv fn trace_root_c_hooks() {
+    let _ = blood_trace_hitch_count()
+    blood_trace_set_refresh_period_ns(0)
+    let _ = blood_trace_refresh_period_ns()
+    let _ = blood_trace_generation()
+    let _ = blood_trace_intern(0, 0, 0, 0)
+    let _ = blood_trace_intern_gen(0, 0, 0, 0, 0)
+    let _ = blood_trace_next_flow_id()
+    let _ = blood_trace_next_flow_id_gen(0)
+    let _ = blood_trace_begin(0u32, 0, 0, 0, 0u8)
+    let _ = blood_trace_begin_gen(0, 0u32, 0, 0, 0, 0u8)
+    blood_trace_end(0u32, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_end_gen(0, 0u32, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_event(0u32, 0u8, 0, 0, 0, 0u8, 0)
+    blood_trace_event_gen(0, 0u32, 0u8, 0, 0, 0, 0u8, 0)
+    blood_trace_event_at(0u32, 0u8, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_interval(0u32, 0, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_event_at_gen(0, 0u32, 0u8, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_interval_gen(0, 0u32, 0, 0, 0, 0, 0, 0u8, 0)
+    let _ = blood_trace_flush()
+    blood_rt_trace_crash_flush()
+    blood_rt_trace_auto_enter(0, 0)
+    blood_rt_trace_auto_exit(0, 0)
+    let _ = blood_rt_trace_register_catalog(0, 0, 0, 0)
+}

@@ -147,6 +147,240 @@ priv fn takes_buf_place_in(f: BirFunction, m: BirModule, memo: AbiMemo, abi: FnA
     false
 }
 
+/// Invariant: matches consecutive `.`/`$$`-delimited segments `("std", second)`.
+priv fn sym_has_ns(sym: str, second: str) -> bool {
+    let n = sym.len()
+    let pos = loop (cur: u64 = 0u64) {
+        if cur < n && sym.byte(cur) == '@' { continue(cur + 1u64) }
+        if cur + 7u64 <= n && sym[cur..cur + 7u64] == "blood$$" { continue(cur + 7u64) }
+        if cur + 5u64 <= n && sym[cur..cur + 5u64] == "priv." { continue(cur + 5u64) }
+        break cur
+    }
+    let prev_std = false
+    let start = pos
+    let i = pos
+    while i <= n {
+        if i == n || sym.byte(i) == '.' || sym.byte(i) == '$' {
+            let seg = sym[start..i]
+            if prev_std && seg == second { return true }
+            prev_std = seg == "std"
+            if i + 1u64 < n && sym.byte(i) == '$' && sym.byte(i + 1u64) == '$' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    false
+}
+
+priv fn is_trace_excluded_sym(sym: str) -> bool {
+    wasm_is_rt_internal_sym(sym) || sym.contains("std$$rt$$") || sym.contains("std.rt")
+        || sym.contains("std$$perf$$trace") || sym.contains("std.perf.trace")
+        || sym_has_ns(sym, "crypto")
+        || sym_has_ns(sym, "hash")
+        || sym_has_ns(sym, "Redacted")
+        || sym.starts_with("@__blood_") || sym.starts_with("@blood_rt_")
+        || sym.starts_with("@blood_trace_") || sym.starts_with("@blood_restore_")
+        || sym.starts_with("@blood_term_") || sym.starts_with("@blood_sys_")
+        || sym.starts_with("@blood_run_") || sym.starts_with("@blood_win_")
+        || sym.starts_with("@blood_watch_")
+}
+
+/// Weighted BIR floor for straight-line bodies, above the switch-arm inline cap
+/// and closer to XRay's roughly 200 machine instructions.
+priv const TRACE_MIN_WEIGHT: u64 = 160u64
+
+/// Skip small scanner and hash-probe loops unless explicitly marked @inline(never).
+priv const TRACE_MIN_LOOP_WEIGHT: u64 = 80u64
+
+@derive(Copy)
+priv struct TracePathFrame {
+    priv block: u64,
+    priv next_edge: u64,
+    priv end_edge: u64,
+}
+
+/// Longest acyclic entry path and reachable-loop verdict in one 3-color DFS
+/// over blocks reachable from block 0. Each path counts each block at most
+/// once, so its weight cannot exceed leaf_weight(f). `has_loop` is set by a
+/// reachable block's `loop_origin` or a grey backedge; unreachable blocks
+/// contribute neither weight nor a loop.
+priv fn trace_path_info(f: BirFunction) -> (u64, bool) {
+    let nb = f.blocks.len()
+    if nb == 0 { return (0, false) }
+    if nb == 1 {
+        let self_loop = f.blocks[0].loop_origin is Option.Some
+        for succ in successors(f.blocks[0].term) {
+            if succ == f.blocks[0].id { self_loop = true }
+        }
+        return (leaf_weight(f), self_loop)
+    }
+    let by_id = Map.new<u32, u64>()
+    for i in 0..nb { by_id.insert(f.blocks[i].id, i) }
+    let color = Vec.filled(nb, 0u8)
+    let memo = Vec.filled(nb, 0u64)
+    let has_loop = f.blocks[0].loop_origin is Option.Some
+    let edges = successors(f.blocks[0].term)
+    let stack: Vec<TracePathFrame> = [TracePathFrame { block: 0, next_edge: 0, end_edge: edges.len() }]
+    color[0] = 1u8
+    while stack.len() > 0 {
+        let top = stack.len() - 1
+        let frame = stack[top]
+        let u = frame.block
+        if frame.next_edge < frame.end_edge {
+            stack[top].next_edge += 1
+            let .Some(s) = by_id.lookup(edges[frame.next_edge]) else { continue }
+            if color[s] == 1u8 { has_loop = true; continue }
+            if color[s] == 2u8 {
+                if memo[s] > memo[u] { memo[u] = memo[s] }
+                continue
+            }
+            if f.blocks[s].loop_origin is Option.Some { has_loop = true }
+            color[s] = 1u8
+            let start = edges.len()
+            term_push_succs(f.blocks[s].term, mut edges)
+            stack.push(TracePathFrame { block: s, next_edge: start, end_edge: edges.len() })
+            continue
+        }
+
+        // Until this block finishes, memo[u] holds its heaviest completed successor.
+        let weight = 1u64
+        for i in 0..f.blocks[u].insts.len() {
+            let shuffle = match f.blocks[u].insts[i].op {
+                BirOp.Copy { .. } => true
+                BirOp.LoadPlace { place, .. } | BirOp.StorePlace { place, .. } => place.projections.len() == 0
+                _ => false
+            }
+            if !shuffle { weight += 1 }
+        }
+        memo[u] += weight
+        color[u] = 2u8
+        let _ = stack.pop() ?? break
+        if top > 0 {
+            let parent = stack[top - 1].block
+            if memo[u] > memo[parent] { memo[parent] = memo[u] }
+        }
+    }
+    (memo[0], has_loop)
+}
+
+/// Trace large bodies and substantial or explicitly non-inlined loops outside sensitive paths.
+pub fn trace_instrument_eligible(f: BirFunction, fn_sym: str, target: LlvmTarget) -> bool {
+    if !trace_catalog_target(target) { return false }
+    if f.signal_safe || f.cold || !(f.fork_role is ForkRole.Ordinary) { return false }
+    if f.always_inline || f.inline_hint || is_trace_excluded_sym(fn_sym) { return false }
+    let (weight, has_loop) = trace_path_info(f)
+    weight >= TRACE_MIN_WEIGHT || ((weight >= TRACE_MIN_LOOP_WEIGHT || f.inline_never) && has_loop)
+}
+
+priv fn push_rewritten_entry_phi(mut out: str, line: view str) {
+    let at = 0u64
+    while at < line.len() {
+        let hit = try { line.find_from("%entry_alloca", at)? } catch { NotFound {} => break }
+        let after = hit + 13u64
+        let next = if after < line.len() { line.byte(after) } else { 0u8 }
+        if next == 93u8 || (next == 32u8 && after + 1u64 < line.len() && line.byte(after + 1u64) == 93u8) {
+            out.push(line[at..hit])
+            out.push("%__tr_body")
+            at = after
+        } else {
+            out.push(line[at..after])
+            at = after
+        }
+    }
+    out.push(line[at..line.len()])
+}
+
+/// Whether `line` is an `alloca` of constant size. A runtime element count reads `iN %n`, so its
+/// `%` follows a digit and a space; the `%` of a named type (`%S`, `[4 x %S]`, `{ i64, %S }`)
+/// never does.
+priv fn is_static_alloca(line: view str) -> bool {
+    let at = try { line.find_from(" = alloca ", 0u64)? } catch { NotFound {} => return false }
+    for i in at + 10u64..line.len() {
+        if line.byte(i) != 37u8 || line.byte(i - 1u64) != 32u8 { continue }
+        let before = line.byte(i - 2u64)
+        if before >= 48u8 && before <= 57u8 { return false }
+    }
+    true
+}
+
+/// Whether `line` ends the entry block: its terminator or the next block's label.
+priv fn ends_entry_block(line: view str) -> bool {
+    if line.len() == 0 { return false }
+    if line.byte(0u64) != 32u8 {
+        if line.byte(0u64) == 125u8 { return true }
+        // A label may carry a trailing `;` comment (`bb1: ; preds = %entry`): strip the
+        // comment and any spaces before it, then the label must end in `:`.
+        let end: u64 = try { line.find_from(";", 0u64)? } catch { NotFound {} => line.len() }
+        while end > 0u64 && line.byte(end - 1u64) == 32u8 { end = end - 1u64 }
+        return end > 0u64 && line.byte(end - 1u64) == 58u8
+    }
+    line.starts_with("  br ") || line.starts_with("  ret ") || line.starts_with("  switch ") || line.starts_with("  unreachable") || line.starts_with("  indirectbr ") || line.starts_with("  resume ") || line.starts_with("  cleanupret ") || line.starts_with("  catchret ") || line.starts_with("  invoke ") || line.starts_with("  callbr ") || line.starts_with("  catchswitch ")
+}
+
+/// ENTRY_ANCHOR and the typed stack cells precede this body. The guard splits the entry block, so
+/// its static allocas are written first: LLVM treats an alloca outside the entry block as dynamic,
+/// which disables SROA and mem2reg. The split moves all outgoing edges of entry_alloca to __tr_body.
+priv fn insert_trace_guards(body: str, sym: str, cold: u64) -> str {
+    let out = ""
+    let entry_end = 0u64
+    while entry_end < body.len() {
+        let end = try { body.find_from("\n", entry_end)? } catch { NotFound {} => body.len() }
+        let line = body[entry_end..end]
+        if ends_entry_block(line) { break }
+        if is_static_alloca(line) { out.push(line); out.push("\n") }
+        entry_end = end + 1
+    }
+    let desc = trace_descriptor_symbol(sym)
+    out.push("  %__tr_s = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
+    out.push("  %__tr_off = and i64 %__tr_s, 1\n")
+    out.push("  %__tr_on = icmp eq i64 %__tr_off, 0\n")
+    out.push("  br i1 %__tr_on, label %__tr_en, label %__tr_body, !prof !$cold\n__tr_en:\n")
+    out.push("  call preserve_mostcc void @__blood_trace_enter(ptr $sym, ptr $desc)\n")
+    out.push("  br label %__tr_body\n__tr_body:\n")
+    let pos = 0u64
+    let exits = 0u64
+    while pos < body.len() {
+        let end = try { body.find_from("\n", pos)? } catch { NotFound {} => body.len() }
+        let line = body[pos..end]
+        if pos < entry_end && is_static_alloca(line) { pos = end + 1; continue }
+        let phi = line.contains(" = phi ")
+        if line.starts_with("  ret ") {
+            out.push("  %__tr_es_$exits = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
+            out.push("  %__tr_eoff_$exits = and i64 %__tr_es_$exits, 1\n")
+            out.push("  %__tr_eon_$exits = icmp eq i64 %__tr_eoff_$exits, 0\n")
+            out.push("  br i1 %__tr_eon_$exits, label %__tr_ex_$exits, label %__tr_ret_$exits, !prof !$cold\n__tr_ex_$exits:\n")
+            out.push("  call preserve_mostcc void @__blood_trace_exit(ptr $sym)\n")
+            out.push("  br label %__tr_ret_$exits\n__tr_ret_$exits:\n")
+            exits += 1
+        }
+        if phi && line.contains("%entry_alloca") {
+            push_rewritten_entry_phi(mut out, line)
+        } else { out.push(line) }
+        if end < body.len() { out.push("\n") }
+        pos = end + 1
+    }
+    out
+}
+
+/// Apply after specialization assigns final symbols and before adding imported leaves.
+priv fn instrument_trace_body(mut e: Emit, mut row: EmitRow, f: BirFunction, target: LlvmTarget) {
+    if !(row.def is RowDef.Fn) || !trace_instrument_eligible(f, row.key, target) { return }
+    let prev = std.mem.replace<RowDef>(mut row.def, RowDef.Text)
+    if move prev is RowDef.Fn { def: d } {
+        if !d.cold && !(d.linkage is IrLinkage.AvailableExternally) {
+            let cold = shared_node(mut e.md, "!{!\"branch_weights\", i32 1, i32 100000}")
+            d.body = insert_trace_guards(d.body, d.sym, cold)
+            e.trace_descs.push(d.sym.clone())
+        }
+        row.def = RowDef.Fn { def: d }
+    }
+}
+
 /// The frame takes the unit's glue ids for its walk, and `emit_function` hands them back.
 /// Answers the definition's typed header; `e.out` then holds the body from its first line.
 pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef fails { BodyGap } {
@@ -187,10 +421,16 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // A `fails` call's error check gets cold error edges unless its BIR already weighs it.
     for i in 0..f.blocks.len() { if prof.get(i).len() == 0 { let w = fallible_edge_prof(e.memo, f.blocks[i]); if w.len() > 0 { prof.set(i, w) } } }
     let dbg: str = if e.md.debug { " !dbg !$sp" } else { "" }
-    let mem: str = fn_effect_attrs(
+    // The late trace hooks access runtime state outside the effects proved from BIR.
+    let traced = e.trace_instrument && trace_instrument_eligible(f, fn_sym, c.target)
+    let mem: str = if traced { "" } else { fn_effect_attrs(
         m, mut e.memo, f, c.abi, c.ownership, e.bounds, steps, run.linkage,
-    )
-    let decl_attrs: str = if steps is StepCount.Off { run.decl_attrs.clone() } else { "" }
+    ) }
+    // Production declaration summaries are body-only. A whole-module summary
+    // must also lose its promises if a potentially hooked call made this body impure.
+    let decl_attrs: str = if !traced && steps is StepCount.Off && (!e.trace_instrument || mem.len() > 0) {
+        run.decl_attrs.clone()
+    } else { "" }
     let allow_noalias_decl = effect_allows_noalias_decl(mem, decl_attrs)
     let head = IrFnDef { cold: f.cold, decl_attrs, ..ir_fn_head(c.abi, llvm_sret_ty(m, mut e.memo, c.abi.ret), fn_sym, run.linkage, "${attrs}${mem}", dbg) }
     let dbg0: u64 = if e.md.debug { debug_location(mut e.md, sp, 0) } else { 0 }

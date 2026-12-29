@@ -2,6 +2,7 @@
 // MacUnsafeHost native texture binding, optional Metal post-pass hook, a11y_mac.m, and metal_mac.m.
 #pragma once
 #include "../ui_host_abi.h"
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -134,6 +135,30 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx);
+// Packed display timing shared by the macOS shell, the Metal renderer, and the iOS host:
+// target timestamp shifted left one bit, occlusion in bit 0, so a reader always observes a
+// consistent (target_ns, occluded) pair from a single atomic load.
+static inline __attribute__((unused)) uint64_t ui_display_packed(uint64_t target_ns, bool occluded) {
+    return (target_ns << 1) | (occluded ? 1uLL : 0uLL);
+}
+static inline __attribute__((unused)) uint64_t ui_display_target_ns(uint64_t packed) { return packed >> 1; }
+static inline __attribute__((unused)) bool ui_display_occluded(uint64_t packed) { return (packed & 1uLL) != 0uLL; }
+// Refresh periods outside [1 ms, 100 ms] are clamped, so a link reporting zero or a bogus
+// duration can neither stall nor spin the frame deadlines.
+static inline __attribute__((unused)) uint64_t ui_clamp_refresh_period_ns(uint64_t ns) {
+    if (ns < 1000000uLL) return 1000000uLL;
+    if (ns > 100000000uLL) return 100000000uLL;
+    return ns;
+}
+
+// Shell -> renderer display timing (main thread writes, any thread reads): latest
+// CADisplayLink target timestamp (mach_absolute_time ns, 0 = unknown) and window
+// occlusion (1 = occluded). Stored in atomics on UiMetal; never touches AppKit.
+void     ui_metal_set_display_timing(UiMetal *m, uint64_t target_ns, uint8_t occluded);
+// Per-window refresh period in ns (0 = unknown, renderer falls back to the global
+// ui_trace_refresh_period_ns cadence); pushed by the shell with the global setter so
+// mixed-refresh multi-window setups keep separate per-window frame deadlines.
+void     ui_metal_set_refresh_period_ns(UiMetal *m, uint64_t period_ns);
 void     ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);
@@ -141,8 +166,88 @@ bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint6
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
-bool     ui_metal_trace_enabled(const UiMetal *m);
-void     ui_metal_trace_sync_tx(UiMetal *m, uint32_t reason_mask, bool flushed, uint64_t flush_ns);
+#define BLOOD_TRACE_REC_INSTANT        3u
+#define BLOOD_TRACE_REC_FLOW_START     4u
+#define BLOOD_TRACE_REC_FLOW_STEP      5u
+#define BLOOD_TRACE_REC_FLOW_END       6u
+#define BLOOD_TRACE_FLAG_NONE          0u
+#define BLOOD_TRACE_FLAG_DEADLINE      1u
+#define BLOOD_TRACE_FLAG_GPU           8u
+#define BLOOD_TRACE_FLAG_DROPPED      16u
+#if defined(__APPLE__)
+extern uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_next_flow_id(void) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) __attribute__((visibility("hidden")));
+extern void     blood_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern void     blood_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern void     blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern void     blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_generation(void) __attribute__((visibility("hidden")));
+// Weak hidden defaults live in metal_mac.m only (shell_mac.m calls via the wrappers
+// below); strong definitions from std/rt/trace_ring.blood override them at link time.
+extern void     blood_trace_set_refresh_period_ns(uint64_t ns) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_refresh_period_ns(void) __attribute__((visibility("hidden")));
+#endif
+static inline uint32_t ui_trace_intern_cstr(const char *name, const char *cat) {
+#if defined(__APPLE__)
+    if (!name) return 0u;
+    uint64_t name_len = (uint64_t)strlen(name);
+    uint64_t cat_len = cat ? (uint64_t)strlen(cat) : 0uLL;
+    return blood_trace_intern((uint64_t)(uintptr_t)name, name_len, (uint64_t)(uintptr_t)(cat ? cat : ""), cat_len);
+#else
+    (void)name; (void)cat; return 0u;
+#endif
+}
+static inline uint64_t ui_trace_next_flow_id(void) {
+#if defined(__APPLE__)
+    return blood_trace_next_flow_id();
+#else
+    return 0uLL;
+#endif
+}
+static inline uint64_t ui_trace_begin(uint32_t site_id, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags) {
+#if defined(__APPLE__)
+    return site_id != 0u ? blood_trace_begin(site_id, flow_id, arg0, arg1, flags) : 0uLL;
+#else
+    (void)site_id; (void)flow_id; (void)arg0; (void)arg1; (void)flags; return 0uLL;
+#endif
+}
+static inline void ui_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_end(site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)start_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_event(site_id, kind, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)kind; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+#if defined(__APPLE__)
+    if (site_id != 0u) blood_trace_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta);
+#else
+    (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_set_refresh_period_ns(uint64_t ns) {
+#if defined(__APPLE__)
+    blood_trace_set_refresh_period_ns(ns);
+#else
+    (void)ns;
+#endif
+}
+static inline uint64_t ui_trace_refresh_period_ns(void) {
+#if defined(__APPLE__)
+    uint64_t ns = blood_trace_refresh_period_ns();
+    return ns != 0uLL ? ns : 16666667uLL;
+#else
+    return 16666667uLL;
+#endif
+}
 bool     ui_metal_save_png(UiMetal *m, const char *path);
 bool     ui_metal_screenshot(UiMetal *m, const char *path);
 uint64_t ui_metal_read_pixels(UiMetal *m, uint8_t *dst, uint64_t dst_cap);

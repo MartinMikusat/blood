@@ -29,6 +29,9 @@ pub struct WindowSlot<WinId, Msg> {
     priv pending_reveal: bool = false
     priv host_vis: HostVisibility = .Hidden
     priv opened_this_turn: bool = false
+    priv trace_input_flow: u64 = 0u64
+    priv trace_input_ns: u64 = 0u64
+    priv trace_input_gen: u64 = 0u64
     priv focused: bool = false
     priv has_change: bool = false
     priv last_info: Option<ui.WindowInfo> = .None
@@ -153,6 +156,184 @@ priv fn slot_wants_display_link<Msg>(session: ui.Session<Msg>) -> bool {
 @budget(max_heap_allocs: 0)
 priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool {
     lw.sh.needs_active_disarm(slot_wants_display_link(lw.session))
+}
+
+/// Per-capture interned sites for the UI input/frame flows. Refreshed whenever the capture
+/// generation changes so the 120 Hz draw path never re-hashes names and categories.
+/// Deliberately not `Copy`: four generation-bound 16-byte sites plus `gen` exceed the
+/// 64-byte `large_copy_struct` cap, so the cache is mutated in place and borrowed by emitters.
+priv struct TraceUiSites {
+    gen: u64
+    input_to_frame: std.perf.trace.Site
+    input_update: std.perf.trace.Site
+    frame_step: std.perf.trace.Site
+    update_lag: std.perf.trace.Site
+}
+
+/// Uncached guaranteed-inactive sites: `Site.none()` never interns, so a mid-refresh capture
+/// restart cannot be handed sites from the wrong generation, and `gen` 0 never matches a live capture.
+priv fn trace_ui_sites_cold() -> TraceUiSites {
+    TraceUiSites {
+        gen: 0u64
+        input_to_frame: std.perf.trace.Site.none()
+        input_update: std.perf.trace.Site.none()
+        frame_step: std.perf.trace.Site.none()
+        update_lag: std.perf.trace.Site.none()
+    }
+}
+
+/// Mutates `cache` in place to hold sites for capture `gen`: unchanged on a hit (zero lookups),
+/// freshly interned sites on a miss, and cold sites while tracing is off. When the generation is
+/// unchanged after interning, `cache.gen` is always set to `gen` — even when some or all sites
+/// are 0 because the capture's site table is full, so a saturated table still caches `gen` and
+/// does not re-intern. Refusing to cache a 0 site would re-attempt every intern on each frame
+/// and inflate `dropped_sites` endlessly; the runtime ignores site 0 in O(1) instead.
+/// A capture that restarts mid-refresh leaves `gen` at 0 in the cache, so the next call retries
+/// instead of caching stale sites.
+priv fn trace_ui_sites_refresh(mut cache: TraceUiSites, gen: u64) {
+    if gen == 0u64 {
+        if cache.gen != 0u64 { cache = trace_ui_sites_cold() }
+        return
+    }
+    if cache.gen == gen { return }
+    let input_to_frame = std.perf.trace.Site.intern("ui.input.to_frame", "ui")
+    let input_update = std.perf.trace.Site.intern("ui.input.update", "ui")
+    let frame_step = std.perf.trace.Site.intern("ui.frame.step", "ui")
+    let update_lag = std.perf.trace.Site.intern("ui.update.lag", "ui")
+    if std.perf.trace.generation() == gen {
+        cache.gen = gen
+        cache.input_to_frame = input_to_frame
+        cache.input_update = input_update
+        cache.frame_step = frame_step
+        cache.update_lag = update_lag
+        return
+    }
+    cache = trace_ui_sites_cold()
+}
+
+/// Cached-site emitters: use the cached site whenever the cache is for `gen` — including a 0
+/// site from a full site table, which the runtime drops in O(1) without probing the table or
+/// counting `dropped_sites`. On a generation mismatch (tracing off, or a capture that restarted
+/// mid-refresh) drop the emission cleanly instead of interning by name: `begin_site` on a cold
+/// or stale site returns an inactive span, and the flow/interval emitters simply return. The
+/// previous capture's `flow_id` must never be re-emitted into the new capture; the next
+/// update/draw refreshes `r.trace_sites` cleanly.
+priv fn trace_update_span(sites: TraceUiSites, gen: u64, fid: u64) -> std.perf.trace.Span {
+    if gen != 0u64 && sites.gen == gen { return std.perf.trace.Span.begin_flow_site(sites.input_update, fid) }
+    std.perf.trace.Span.begin_site(sites.input_update)
+}
+
+priv fn trace_frame_span(sites: TraceUiSites, gen: u64, deadline_ns: u64) -> std.perf.trace.Span {
+    if gen != 0u64 && sites.gen == gen { return std.perf.trace.Span.begin_deadline_site(sites.frame_step, deadline_ns) }
+    std.perf.trace.Span.begin_site(sites.frame_step)
+}
+
+priv fn trace_flow_start(sites: TraceUiSites, gen: u64, fid: u64) {
+    if gen == 0u64 || sites.gen != gen { return }
+    std.perf.trace.flow_start_site(sites.input_to_frame, fid)
+}
+
+priv fn trace_flow_step(sites: TraceUiSites, gen: u64, fid: u64) {
+    if gen == 0u64 || sites.gen != gen { return }
+    std.perf.trace.flow_step_site(sites.input_to_frame, fid)
+}
+
+priv fn trace_flow_end(sites: TraceUiSites, gen: u64, fid: u64) {
+    if gen == 0u64 || sites.gen != gen { return }
+    std.perf.trace.flow_end_site(sites.input_to_frame, fid)
+}
+
+priv fn trace_lag_interval(sites: TraceUiSites, gen: u64, start_ns: u64, lag_ns: u64, fid: u64) {
+    if gen == 0u64 || sites.gen != gen { return }
+    std.perf.trace.interval_site(sites.update_lag, start_ns, lag_ns, fid, 0u64, 0u64, false)
+}
+
+/// Clears the slot's pending flow and returns its ID, or 0 if it was not started in capture `gen`.
+priv fn trace_take_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, gen: u64) -> u64 {
+    let fid = if gen != 0u64 && lw.trace_input_gen == gen { lw.trace_input_flow } else { 0u64 }
+    lw.trace_input_flow = 0u64
+    lw.trace_input_ns = 0u64
+    lw.trace_input_gen = 0u64
+    fid
+}
+
+/// Closes a flow whose update will never reach a frame (window closed, turn aborted, or app quit).
+priv fn trace_cancel_slot_flow_in<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64, gen: u64) {
+    let fid = trace_take_slot_flow(mut r.live[ix], gen)
+    if fid != 0u64 {
+        trace_ui_sites_refresh(mut r.trace_sites, gen)
+        trace_flow_end(r.trace_sites, gen, fid)
+    }
+}
+
+/// Closes a single slot's pending flow using the current capture generation.
+priv fn trace_cancel_slot_flow<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) {
+    trace_cancel_slot_flow_in(mut r, ix, std.perf.trace.generation())
+}
+
+priv fn Runner.trace_cancel_all_flows<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
+    let gen = std.perf.trace.generation()
+    let ix: u64 = 0u64
+    while ix < r.live.len() {
+        trace_cancel_slot_flow_in(mut r, ix, gen)
+        ix += 1u64
+    }
+}
+
+/// Opens the update span, then marks the slot's flow inside it so viewers bind the flow to the span.
+/// Updates coalesced before one draw share the first update's flow ID and start time. Windowless
+/// updates have no frame to end at, so they carry no flow.
+priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: Option<u64>) -> std.perf.trace.Span {
+    std.perf.trace.watchdog_heartbeat()
+    let fid = 0u64
+    let coalesced = false
+    let gen = std.perf.trace.generation()
+    trace_ui_sites_refresh(mut r.trace_sites, gen)
+    if slot is .Some(ix) {
+        // Drop a flow left over from a capture that stopped before its draw.
+        if r.live[ix].trace_input_gen != gen { let _ = trace_take_slot_flow(mut r.live[ix], gen) }
+        if gen != 0u64 {
+            fid = r.live[ix].trace_input_flow
+            coalesced = fid != 0u64
+            if !coalesced { fid = std.perf.trace.next_flow_id() }
+        }
+    }
+    let sp = trace_update_span(r.trace_sites, gen, fid)
+    // Do not store `fid` on the slot when the sites are not for `gen` (capture restarted
+    // mid-refresh): a dangling flow ID would be ended into a later capture. `trace_begin_draw`
+    // and `trace_cancel_slot_flow_in` need no store guard — `trace_take_slot_flow` already
+    // clears the slot before their wrappers drop mismatched emissions.
+    if fid != 0u64 && r.trace_sites.gen == gen {
+        if coalesced {
+            trace_flow_step(r.trace_sites, gen, fid)
+        } else if slot is .Some(ix) {
+            r.live[ix].trace_input_flow = fid
+            r.live[ix].trace_input_ns = std.perf.now_ns()
+            r.live[ix].trace_input_gen = gen
+            trace_flow_start(r.trace_sites, gen, fid)
+        }
+    }
+    move sp
+}
+
+/// Opens the frame span, then ends the slot's pending flow inside it and records the
+/// update-to-frame lag as an interval.
+priv fn trace_begin_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, mut lw: ui.app.WindowSlot<WinId, Msg>) -> std.perf.trace.Span {
+    std.perf.trace.watchdog_heartbeat()
+    let gen = std.perf.trace.generation()
+    trace_ui_sites_refresh(mut r.trace_sites, gen)
+    // Inherit the live display refresh cadence (e.g. 8.33 ms on 120 Hz ProMotion,
+    // 16.67 ms on 60 Hz) so the recorded deadline is exact on the span record itself.
+    let sp = trace_frame_span(r.trace_sites, gen, std.perf.trace.refresh_period_ns())
+    let input_ns = lw.trace_input_ns
+    let fid = trace_take_slot_flow(mut lw, gen)
+    if fid != 0u64 {
+        let now = std.perf.now_ns()
+        let lag_ns = if now >= input_ns { now - input_ns } else { 0u64 }
+        trace_flow_end(r.trace_sites, gen, fid)
+        trace_lag_interval(r.trace_sites, gen, input_ns, lag_ns, fid)
+    }
+    move sp
 }
 
 priv fn present_slot<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, kind: ui.engine.FrameKind) needs { ui.WindowHost } {
@@ -398,6 +579,7 @@ pub struct Runner<WinId, Msg> {
     priv live_pool: ui.LiveRelayoutPool = ui.LiveRelayoutPool.empty()
     priv live_handles: Vec<u64> = []
     priv live_parked: Vec<u64> = []
+    priv trace_sites: TraceUiSites = trace_ui_sites_cold()
 }
 
 priv fn new_runner<WinId, Msg>(headless: bool, scale: ui.BackingScale) -> ui.app.Runner<WinId, Msg> {
@@ -452,6 +634,7 @@ priv fn detach_fds_for_seq<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, closed_
 
 priv fn finish_closed_live_slot<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64) -> bool needs { ui.WindowHost } {
     if r.live[ix].sh.is_open() { return false }
+    trace_cancel_slot_flow(mut r, ix)
     let sn = r.live[ix].session.now_ns()
     if sn > r.last_now_ns { r.last_now_ns = sn }
     let seq = r.live[ix].seq
@@ -505,6 +688,7 @@ pub fn Runner.close<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) needs { ui.Win
     }
     let wi: u64 = 0u64
     while wi < r.live.len() {
+        trace_cancel_slot_flow(mut r, wi)
         r.live[wi].sh.close()
         wi += 1u64
     }
@@ -2108,10 +2292,12 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
         let text = ui.OutlineText {}
         if wn == 1u64 {
             let start = r.ev_n
+            std.perf.trace.watchdog_pause()
             let ni = {
                 let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut r.ev_buf, start, start + PER_WINDOW_EVENT_CAP)
                 r.live[0u64].sh.poll_window(wait_ms, mut into, mut r.live[0u64].session.scene, text, false)
             }
+            std.perf.trace.watchdog_resume()
             if ni == PER_WINDOW_EVENT_CAP { r.wake_now_flag = true }
             let seq = r.live[0u64].seq
             let k: u64 = 0u64
@@ -2132,6 +2318,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
             let has_parked = !r.live_parked.is_empty()
             let pool_id = r.live_pool.box_id()
             wi = 0u64
+            std.perf.trace.watchdog_pause()
             while wi < wn {
                 let start = r.ev_n
                 let w_ms = if wi == 0u64 { wait_ms } else { 0u64 }
@@ -2153,6 +2340,7 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
                 r.ev_n = start + ni
                 wi += 1u64
             }
+            std.perf.trace.watchdog_resume()
             while !r.live_parked.is_empty() {
                 if vec_pop_opt(mut r.live_parked) is .Some(pi) {
                     r.live_pool.unpark_last(mut r.live[pi].sh, mut r.live[pi].session.scene)
@@ -2162,7 +2350,9 @@ pub fn Runner.poll_and_begin_route<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut
             }
         }
     } else if !r.headless && wait_ms > 0u64 {
+        std.perf.trace.watchdog_pause()
         ui.WindowHost.wait(wait_ms)
+        std.perf.trace.watchdog_resume()
     }
     // On hosts without watch_fd (or before any window opens), surface unattached FD wakes so
     // shell fd callbacks continue making progress.
@@ -2212,6 +2402,7 @@ pub fn Runner.after_route_draw<WinId: std.Copy + std.Eq, Msg: std.Clone>(mut r: 
 /// pruned at the start of `poll_and_begin_route`.
 pub fn Runner.abort_turn<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>) {
     let _ = r.sh.finish_probe()
+    r.trace_cancel_all_flows()
     if r.shell_commit is .Close { seq } {
         carry_close_seq(mut r, seq)
     }
@@ -2587,7 +2778,11 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
     draw: |WinId, S, mut ui.View<Msg>| -> (),
     update: |mut S, move Msg, mut ui.Cmds<Msg>| -> (),
 ) -> bool from {} needs { ui.WindowHost } {
-    if r.should_exit() { return false }
+    if r.should_exit() {
+        // Closing every open flow keeps the capture free of flows that never reach a frame end.
+        r.trace_cancel_all_flows()
+        return false
+    }
     let clean = false
     defer { if !clean { r.abort_turn() } }
 
@@ -2612,7 +2807,11 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
         match move pump {
             .Done => {
                 if r.is_post_route() { break }
-                if r.should_exit() { clean = true; return false }
+                if r.should_exit() {
+                    r.trace_cancel_all_flows()
+                    clean = true
+                    return false
+                }
                 if r.take_shell_dirty() {
                     if shell_retries < 4u8 {
                         shell_retries += 1u8
@@ -2629,7 +2828,11 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                         continue
                     }
                 }
-                if r.check_quit_after_step() { clean = true; return false }
+                if r.check_quit_after_step() {
+                    r.trace_cancel_all_flows()
+                    clean = true
+                    return false
+                }
                 if r.open_count() == 0u64 { r.sample_clock() }
                 let qp = r.maybe_queue_quit()
                 if !(qp is .Done) {
@@ -2645,12 +2848,16 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
                 let leased = r.take_slot(slot)
                 if move leased is .Some(lw) {
                     defer r.restore_slot(slot, move lw)
+                    let trace_sp = trace_begin_draw(mut r, mut lw)
+                    defer std.perf.trace.Span.end(move trace_sp)
                     draw(wid, state, mut lw.session.scene.draft)
                 }
                 pump = r.after_draw()
             }
             .On { slot, msg } => {
                 let sink = r.begin_on_any(slot)
+                let trace_sp = trace_begin_update(mut r, slot)
+                defer std.perf.trace.Span.end(move trace_sp)
                 update(mut state, move msg, mut sink)
                 pump = r.end_on_any(slot, move sink)
             }
@@ -2663,7 +2870,11 @@ pub fn Runner.next<WinId: std.Copy + std.Eq + std.Storable, S: std.Storable, Msg
         }
     }
     clean = true
-    !r.should_exit()
+    if r.should_exit() {
+        r.trace_cancel_all_flows()
+        return false
+    }
+    true
 }
 
 /// Runs a single dark standard desktop window until closed or `Cmds.quit()` fires.
@@ -2699,7 +2910,11 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
             match move pump {
                 .Done => {
                     if r.is_post_route() { break }
-                    if r.check_quit_after_step() { clean = true; return 0u8 }
+                    if r.check_quit_after_step() {
+                        r.trace_cancel_all_flows()
+                        clean = true
+                        return 0u8
+                    }
                     let qp = r.maybe_queue_quit()
                     if !(qp is .Done) {
                         pump = move qp
@@ -2713,12 +2928,16 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
+                        let trace_sp = trace_begin_draw(mut r, mut lw)
+                        defer std.perf.trace.Span.end(move trace_sp)
                         draw(s, mut lw.session.scene.draft)
                     }
                     pump = r.after_draw()
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
+                    let trace_sp = trace_begin_update(mut r, slot)
+                    defer std.perf.trace.Span.end(move trace_sp)
                     on(mut s, move msg, mut sink)
                     pump = r.end_on_any(slot, move sink)
                 }
@@ -2729,5 +2948,6 @@ pub fn run<S, Msg: std.Clone + std.Storable>(
         }
         clean = true
     }
+    r.trace_cancel_all_flows()
     0u8
 }

@@ -156,7 +156,6 @@ typedef struct MacShell {
     bool               glass_was_active;
     GlassKnobs         glass;
     UiMetal         *metal;
-    bool               metal_trace;
     // CADisplayLink instance on macOS 14.0+ (typed as id for pre-14 deployment-target safety).
     id                 display_link;
     bool               link_running;
@@ -194,6 +193,9 @@ typedef struct MacShell {
     uint32_t           inbox_tail;
     // Guarded by s->mu: highest timestamp emitted on EV_TICK/EV_RESIZE so frame clocks stay monotonic.
     uint64_t           last_tick_ns;
+    // Latest CADisplayLink target timestamp (mach ns) packed with the occlusion bit,
+    // mirrored into UiMetal so the renderer never touches AppKit off the main thread.
+    _Atomic uint64_t   display_packed;
 
     EventHandlerRef    hotkey_handler;
     // Carbon EventHotKeyID.signature for this shell/generation; atomic for cross-thread headless adopt.
@@ -413,6 +415,61 @@ static inline uint64_t shell_display_link_ns(double target_s, uint64_t now_ns, u
         }
     }
     return ts < last_ns ? last_ns : ts;
+}
+
+#if TARGET_OS_OSX
+static uint64_t ui_window_refresh_period_ns(NSWindow *win) {
+    double fps = win != nil ? win.screen.maximumFramesPerSecond : 0.0;
+    if (isfinite(fps) && fps > 0.0) return ui_clamp_refresh_period_ns((uint64_t)llround(1e9 / fps));
+    return 16666667uLL;
+}
+static bool ui_window_occluded(NSWindow *win) {
+    return win != nil && (win.occlusionState & NSWindowOcclusionStateVisible) == 0;
+}
+#else
+static uint64_t ui_window_refresh_period_ns(NSWindow *win) { (void)win; return 16666667uLL; }
+static bool ui_window_occluded(NSWindow *win) { (void)win; return false; }
+#endif
+
+// ProMotion: 80 as the floor keeps a slow frame from settling the whole window into 60; the
+// screen's maximum is the ceiling and preferred rate. A nil screen or an unreported maximum
+// falls back to 60 fps, the rate a stock display link already runs at.
+static void ui_apply_preferred_frame_rate(CADisplayLink *dl, NSWindow *win) {
+    if (!dl) return;
+    if (@available(macOS 14.0, *)) {
+        if (![dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) return;
+        double max_fps = win != nil && win.screen != nil ? (double)win.screen.maximumFramesPerSecond : 0.0;
+        if (max_fps < 1.0) max_fps = 60.0;
+        dl.preferredFrameRateRange = max_fps >= 80.0 ? CAFrameRateRangeMake(80.0f, (float)max_fps, (float)max_fps)
+                                                     : CAFrameRateRangeMake((float)max_fps, (float)max_fps, (float)max_fps);
+    }
+}
+
+// period_ns == 0 derives the cadence from the window's screen. Main thread only.
+static void shell_sync_display_timing(MacShell *s, uint64_t target_ns, uint64_t period_ns) {
+    if (!s) return;
+    uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
+    atomic_store_explicit(&s->display_packed, ui_display_packed(target_ns, occluded != 0u), memory_order_relaxed);
+    uint64_t clamped_period_ns = period_ns != 0uLL ? ui_clamp_refresh_period_ns(period_ns)
+                                                    : ui_window_refresh_period_ns(s->window);
+    ui_trace_set_refresh_period_ns(clamped_period_ns);
+    if (s->metal) {
+        ui_metal_set_display_timing(s->metal, target_ns, occluded);
+        // Per-window cadence alongside the global one: on mixed-refresh setups the
+        // last shell to sync must not clobber this window's frame deadline.
+        ui_metal_set_refresh_period_ns(s->metal, clamped_period_ns);
+    }
+}
+
+// Pausing/detaching the link must drop the last pre-pause target on both stores, or the
+// screen/occlusion handlers copy it back and the first frame after idle looks seconds late.
+static void clear_display_targets(MacShell *s) {
+    if (!s) return;
+    {
+        uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
+        atomic_store_explicit(&s->display_packed, ui_display_packed(0uLL, occluded != 0u), memory_order_relaxed);
+        if (s->metal) ui_metal_set_display_timing(s->metal, 0uLL, occluded);
+    }
 }
 
 static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
@@ -952,6 +1009,9 @@ static void set_display_link_active(MacShell *s, bool active) {
         } else if (!active && s->link_running) {
             s->link_running = false;
             dl.paused = YES;
+            clear_display_targets(s);
+        } else if (!active) {
+            clear_display_targets(s);
         }
     }
 }
@@ -2361,13 +2421,36 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     }
     if (resync) sync_close_menu_for_key_window(win);
 }
+- (void)windowDidChangeScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && s->window == target) {
+        shell_sync_display_timing(s, ui_display_target_ns(atomic_load_explicit(&s->display_packed, memory_order_relaxed)), 0uLL);
+        ui_apply_preferred_frame_rate((CADisplayLink *)s->display_link, target);
+    }
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && s->window == target) {
+        shell_sync_display_timing(s, ui_display_target_ns(atomic_load_explicit(&s->display_packed, memory_order_relaxed)), 0uLL);
+    }
+}
 - (void)onDisplayLink:(id)link {
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->link_running) return;
     double target_s = 0.0;
+    double duration_s = 0.0;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = dl.targetTimestamp;
+        if (dl) {
+            target_s = dl.targetTimestamp;
+            if ([dl respondsToSelector:@selector(duration)]) {
+                duration_s = dl.duration;
+            }
+        }
     }
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
@@ -2381,6 +2464,11 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         (void)inbox_push_locked(s, ev);
     }
     pthread_mutex_unlock(&s->mu);
+    uint64_t period_ns = 0uLL;
+    if (isfinite(duration_s) && duration_s > 0.0 && duration_s < 0x1p63 / 1e9) {
+        period_ns = ui_clamp_refresh_period_ns((uint64_t)llround(duration_s * 1e9));
+    }
+    shell_sync_display_timing(s, ts, period_ns);
     if (live_modal) {
         uint64_t target_handle = s->handle;
         bool queued = dispatch_live_modal_event(&s, ev);
@@ -2397,6 +2485,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
 // Leaves the singleton NSApp delegate intact for any other open or future windows.
 static void detach_appkit(MacShell *s) {
     if (s->display_link) {
+        clear_display_targets(s);
         if (@available(macOS 14.0, *)) {
             CADisplayLink *dl = (CADisplayLink *)s->display_link;
             dl.paused = YES;
@@ -2761,7 +2850,6 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 free(s);
                 return 0;
             }
-            s->metal_trace = ui_metal_trace_enabled(s->metal);
             s->a11y = ui_mac_a11y_create(NULL, on_a11y_action, s);
             ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
             return handle;
@@ -2905,8 +2993,8 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
             return 0;
         }
 
-        s->metal_trace = ui_metal_trace_enabled(s->metal);
         s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
+        shell_sync_display_timing(s, 0uLL, 0uLL);
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 
@@ -2915,11 +3003,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
                 if (dl) {
                     dl.paused = YES;
-                    // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
-                    // whole window into 60, and 120 as the ceiling and the preferred rate.
-                    if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                        dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
-                    }
+                    ui_apply_preferred_frame_rate(dl, win);
                     [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                     s->display_link = dl;
                 }
@@ -3943,7 +4027,10 @@ uint64_t blood_ui_present_frame(
     bool on_main = [NSThread isMainThread];
     bool caller_sync_tx = ((flags & UI_PRESENT_SYNC_TX) != 0) && on_main;
 
-    if (!offscreen_only) set_display_link_active(s, any_active);
+    // Start the link before rendering; pausing it clears the display targets, which would
+    // wipe this frame's presentation deadline before ui_metal_render_frame reads it. The
+    // pause therefore happens after the render below (see !any_active after the call).
+    if (!offscreen_only && any_active) set_display_link_active(s, true);
 
     uint32_t qn = (uint32_t)(quad_count < UINT32_MAX ? quad_count : UINT32_MAX);
     uint32_t tn = (uint32_t)(tri_count < UINT32_MAX ? tri_count : UINT32_MAX);
@@ -3976,11 +4063,9 @@ uint64_t blood_ui_present_frame(
         }
     }
 
-    const bool trace_on = __builtin_expect(s->metal_trace, 0);
     bool programmatic_sync = false;
     bool sync_tx = false;
     bool modal_cb = false;
-    uint32_t sync_reason = 0u;
     if (!offscreen_only && on_main) {
         bool pre_show_sync = !s->headless && !ui_shell_core_is_visible(&s->core);
         bool appkit_resize_tx = s->in_live_resize || s->in_set_frame_size;
@@ -3991,11 +4076,6 @@ uint64_t blood_ui_present_frame(
         bool want_sync = next_sync || pre_show_sync || caller_sync_tx || ov_toggled;
         programmatic_sync = !appkit_resize_tx && want_sync;
         sync_tx = appkit_resize_tx || want_sync;
-        if (trace_on && sync_tx) {
-            sync_reason = (appkit_resize_tx ? 1u : 0u) | (next_sync ? 2u : 0u) |
-                          (pre_show_sync ? 4u : 0u) | (caller_sync_tx ? 8u : 0u) |
-                          (ov_toggled ? 16u : 0u);
-        }
         s->sync_next_present = false;
     }
 
@@ -4021,21 +4101,18 @@ uint64_t blood_ui_present_frame(
         frame_flags
     );
 
-    uint64_t sync_flush_ns = 0uLL;
-    bool sync_flushed = false;
+    // Pause only now: set_display_link_active(s, false) clears display_target_ns, which the
+    // final frame above still needed for its addPresentedHandler deadline. No early return
+    // exists between the pre-render start and this line, so every path pauses here.
+    if (!offscreen_only && !any_active) set_display_link_active(s, false);
+
     if (!offscreen_only && !s->headless && on_main) {
         @autoreleasepool {
             if (programmatic_sync) {
-                uint64_t ft0 = trace_on ? shell_now_ns(s) : 0uLL;
                 // Flush the implicit CATransaction containing both the programmatic window/layer
                 // resize (disableActions = YES) and the presentsWithTransaction Metal drawable so
                 // WindowServer composites both atomically on the exact same vsync.
                 [CATransaction flush];
-                if (trace_on) {
-                    uint64_t ft1 = shell_now_ns(s);
-                    sync_flush_ns = ft1 >= ft0 ? (ft1 - ft0) : 0uLL;
-                }
-                sync_flushed = true;
             }
             if (s->shadow_dirty && !any_active && !s->in_live_resize && s->window) {
                 s->shadow_dirty = false;
@@ -4043,10 +4120,6 @@ uint64_t blood_ui_present_frame(
             }
         }
     }
-    if (trace_on && sync_tx) {
-        ui_metal_trace_sync_tx(s->metal, sync_reason, sync_flushed, sync_flush_ns);
-    }
-
     if (s->headless) {
         s->last_quads = qn;
         s->last_tris = tn;

@@ -1,0 +1,436 @@
+/// Manual trace records for spans, events, flows, intervals and counters.
+namespace std.perf.trace;
+
+/// Returns whether the runtime is capturing trace records.
+pub fn is_active() -> bool {
+    std.rt.rt_trace_is_active()
+}
+
+/// Returns a nonzero number identifying the active capture, or `0` while tracing is off.
+/// Flow IDs and interned sites kept across calls are stale once this value changes.
+pub fn generation() -> u64 {
+    std.rt.rt_trace_generation()
+}
+
+/// Returns deadline misses and automatic snapshot attempts for this capture.
+pub fn hitch_stats() -> (u64, u64) {
+    std.rt.rt_trace_hitch_stats()
+}
+
+/// Hitch counts and hitch time ratios for one capture. A ratio is the time spent past deadlines
+/// within one second, so `10_000_000` ns/s is 10 ms/s.
+@derive(Copy, Eq)
+pub struct HitchMetrics {
+    /// Spans that missed their deadline.
+    pub warnings: u64
+    /// Missed spans over the snapshot threshold plus watchdog freezes.
+    pub criticals: u64
+    /// Automatic snapshot attempts.
+    pub dumps: u64
+    /// Deadline used by spans that pass zero.
+    pub refresh_period_ns: u64
+    /// Ratio over the last second. It decays to zero once hitches stop.
+    pub ratio_ns_per_s: u64
+    /// Highest ratio seen in this capture.
+    pub peak_ratio_ns_per_s: u64
+}
+
+/// Returns this capture's hitch metrics. Everything but the refresh period is zero while tracing is off.
+pub fn hitch_metrics() -> HitchMetrics {
+    let (warnings, criticals, dumps, refresh_period_ns, ratio_ns_per_s, peak_ratio_ns_per_s) = std.rt.rt_trace_hitch_metrics()
+    HitchMetrics { warnings, criticals, dumps, refresh_period_ns, ratio_ns_per_s, peak_ratio_ns_per_s }
+}
+
+/// Sets the display refresh period that zero-deadline spans use, clamped to 1..100 ms. Pass
+/// `8_333_333` for 120 Hz. Calling it before the first capture works: the value is retained
+/// process-globally and inherited by subsequent captures.
+pub fn set_refresh_period_ns(ns: u64) {
+    std.rt.rt_trace_set_refresh_period_ns(ns)
+}
+
+/// Returns the display refresh period in nanoseconds, `16_666_667` (60 Hz) unless changed.
+pub fn refresh_period_ns() -> u64 {
+    std.rt.rt_trace_refresh_period_ns()
+}
+
+/// Requests an ID to link records across threads or tasks.
+pub fn next_flow_id() -> u64 {
+    std.rt.rt_trace_next_flow_id()
+}
+
+/// Requests an immediate trace snapshot and reports whether the flush succeeded.
+pub fn flush() -> bool {
+    std.rt.rt_trace_flush_now()
+}
+
+/// Starts or retargets trace capture to `path`, suppressing auto spans shorter than `auto_min_ns`.
+/// Requires `std.sys.Fs` because the runtime writes snapshots to `path`; hot-path recording stays
+/// capability-free.
+pub fn start_to_path(path: str, auto_min_ns: u64 = 100_000) -> bool needs { std.sys.Fs } {
+    if !std.sys.allows_native_watch() { return false }
+    std.rt.rt_trace_test_enable(path, auto_min_ns)
+}
+
+/// Stops trace capture on the current process without flushing. Requires `std.sys.Fs` and
+/// checks `std.sys.allows_native_watch()` so sandboxed/virtual `Fs` layers cannot halt capture.
+pub fn stop() needs { std.sys.Fs } {
+    if !std.sys.allows_native_watch() { return () }
+    std.rt.rt_trace_test_disable()
+}
+
+/// Mark progress on the main thread and arm monitoring for this capture.
+pub fn watchdog_heartbeat() { std.rt.rt_trace_watchdog_heartbeat() }
+
+/// Suspend monitoring before an intentional idle wait.
+pub fn watchdog_pause() { std.rt.rt_trace_watchdog_pause() }
+
+/// Reset the heartbeat on the main thread after an idle wait.
+pub fn watchdog_resume() { std.rt.rt_trace_watchdog_resume() }
+
+/// Returns whether the operating system reports a debugger attached.
+pub fn debugger_attached() -> bool { std.rt.rt_trace_debugger_attached() }
+
+/// Returns the number of freezes that passed the shared snapshot cooldown.
+pub fn watchdog_freezes() -> u64 { std.rt.rt_trace_watchdog_freezes() }
+
+/// A dedicated polling thread. Stop it before tearing down the capture.
+pub linear struct Watchdog {
+    priv thread: std.sys.Thread<()>
+    priv done: std.sync.Shared<std.sync.WaitFlag>
+}
+
+priv linear struct WatchdogArgs {
+    priv done: std.sync.Shared<std.sync.WaitFlag>
+    priv threshold_ns: u64
+}
+
+priv fn watchdog_run(move args: WatchdogArgs) {
+    let WatchdogArgs { done, threshold_ns } = move args
+    let interval = std.num.max(1_000_000u64, std.num.min(threshold_ns / 4, 10_000_000u64))
+    done.with(|flag: std.sync.WaitFlag| {
+        while !flag.wait_timeout(interval) {
+            let _ = std.rt.rt_trace_watchdog_poll(threshold_ns, false)
+        }
+    })
+    std.sync.Shared.release(move done)
+}
+
+/// Start polling for missed heartbeats. Monitoring begins with the first heartbeat.
+pub fn Watchdog.start(threshold_ns: u64 = 100_000_000) -> Option<Watchdog> needs { std.sys.Threads } {
+    if threshold_ns == 0 { return .None }
+    let done = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let args = WatchdogArgs { done: done.share(), threshold_ns }
+    match std.sys.Thread.spawn(move args, watchdog_run) {
+        .Ok(thread) => .Some(Watchdog { thread: move thread, done: move done }),
+        .Err(err) => {
+            let std.sys.Thread.SpawnError { arg, .. } = move err
+            let WatchdogArgs { done: child, .. } = move arg
+            std.sync.Shared.release(move child)
+            std.sync.Shared.release(move done)
+            .None
+        }
+    }
+}
+
+/// Wake the polling thread immediately and wait for any snapshot in progress.
+pub fn Watchdog.stop(move w: Watchdog) {
+    let Watchdog { thread, done } = move w
+    done.with(|flag: std.sync.WaitFlag| { flag.notify_all() })
+    std.sys.Thread.join(move thread)
+    std.sync.Shared.release(move done)
+}
+
+/// Whether the watchdog is currently monitoring, so live resize can skip a paused poller.
+@inline
+pub fn watchdog_is_awake() -> bool { std.rt.rt_trace_watchdog_is_awake() }
+
+/// A name and category interned for reuse within one capture. Records at a site from an earlier
+/// capture are dropped, so intern again once `generation()` changes.
+@derive(Copy, Eq)
+pub struct Site {
+    priv id: u32
+    priv gen: u64
+}
+
+/// Returns a site that stays inactive in every capture without interning a name.
+@inline
+pub fn Site.none() -> Site { Site { id: 0u32, gen: 0u64 } }
+
+/// Intern once before a hot loop to avoid repeated name and category lookups. The site stays
+/// inactive if tracing is off here.
+pub fn Site.intern(name: str, cat: str) -> Site {
+    let gen = generation()
+    if gen == 0u64 { return Site.none() }
+    let id = std.rt.rt_trace_intern_site_gen(gen, name, cat)
+    Site { id, gen: if id != 0u32 { gen } else { 0u64 } }
+}
+
+/// Returns whether this site belongs to the current capture.
+@inline
+pub fn Site.is_active(s: Site) -> bool {
+    s.id != 0u32 && s.gen != 0u64 && s.gen == generation()
+}
+
+/// Returns the runtime ID used in the capture's manual site table.
+pub fn Site.raw(s: Site) -> u32 {
+    s.id
+}
+
+/// Consume the span exactly once on the opening thread with `end` or `end_with`, even when tracing is off.
+pub linear struct Span {
+    priv pinned: std.Pinned = std.Pinned {}
+    priv site_id: u32
+    priv start_ns: u64
+    priv flow_id: u64
+    priv arg0: u64
+    priv arg1: u64
+    priv flags: u8
+    priv arg_meta: u64
+    priv gen: u64
+}
+
+/// Starts a named span without a flow or payload.
+pub fn Span.begin(name: str, cat: str) -> Span {
+    begin_named_span(name, cat, 0, std.rt.TRACE_FLAG_NONE, 0)
+}
+
+/// Starts a span without looking up its name or category.
+@inline
+pub fn Span.begin_site(site: Site) -> Span {
+    Span.begin_with(site, 0, 0, 0, std.rt.TRACE_FLAG_NONE, 0)
+}
+
+/// Starts a named span linked to the given flow.
+pub fn Span.begin_flow(name: str, cat: str, flow_id: u64) -> Span {
+    begin_named_span(name, cat, flow_id, std.rt.TRACE_FLAG_NONE, 0)
+}
+
+/// Starts a span at an interned site linked to the given flow.
+@inline
+pub fn Span.begin_flow_site(site: Site, flow_id: u64) -> Span {
+    Span.begin_with(site, flow_id, 0, 0, std.rt.TRACE_FLAG_NONE, 0)
+}
+
+/// Starts a span with a duration budget in nanoseconds. Zero uses `refresh_period_ns()`.
+pub fn Span.begin_deadline(name: str, cat: str, deadline_ns: u64) -> Span {
+    begin_named_span(name, cat, 0, std.rt.TRACE_FLAG_DEADLINE, deadline_ns)
+}
+
+/// Starts a span at an interned site with a duration budget in nanoseconds. Zero uses `refresh_period_ns()`.
+@inline
+pub fn Span.begin_deadline_site(site: Site, deadline_ns: u64) -> Span {
+    Span.begin_with(site, 0, 0, 0, std.rt.TRACE_FLAG_DEADLINE, deadline_ns)
+}
+
+/// Starts a span with two payload words and flag-specific metadata. Use zero for no flow.
+@inline
+pub fn Span.begin_with(site: Site, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) -> Span {
+    begin_span_gen(site.gen, site.id, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@inline
+priv fn begin_named_span(name: str, cat: str, flow_id: u64, flags: u8, arg_meta: u64) -> Span {
+    let gen = std.rt.rt_trace_generation()
+    if gen == 0u64 { return inactive_span() }
+    let site_id = std.rt.rt_trace_intern_site_gen(gen, name, cat)
+    if site_id == 0u32 { return inactive_span() }
+    begin_span_active(gen, site_id, flow_id, 0, 0, flags, arg_meta)
+}
+
+@inline
+priv fn begin_span_gen(gen: u64, site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) -> Span {
+    if gen == 0u64 || site_id == 0u32 || gen != generation() { return inactive_span() }
+    begin_span_active(gen, site_id, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+@inline
+priv fn begin_span_active(gen: u64, site_id: u32, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) -> Span {
+    let start_ns = std.rt.rt_trace_manual_begin_gen(gen, site_id, flow_id, arg0, arg1, flags)
+    if start_ns == 0u64 { return inactive_span() }
+    Span { site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta, gen }
+}
+
+/// Closes the span with its original payload. Inactive spans and spans from earlier captures emit no record.
+@inline
+pub fn Span.end(move s: Span) {
+    let arg0 = s.arg0
+    let arg1 = s.arg1
+    Span.end_with(move s, arg0, arg1)
+}
+
+/// Replaces both payload words on close, preserving the flow, flags and metadata.
+@inline
+pub fn Span.end_with(move s: Span, arg0: u64, arg1: u64) {
+    let Span { site_id, start_ns, flow_id, flags, arg_meta, gen, .. } = move s
+    if start_ns != 0u64 && gen != 0u64 && gen == generation() {
+        std.rt.rt_trace_manual_end_gen(gen, site_id, start_ns, flow_id, arg0, arg1, flags, arg_meta)
+    }
+}
+
+/// Marks an instant on the current thread.
+pub fn event(name: str, cat: str) {
+    event_with(Site.intern(name, cat), 0, 0, 0)
+}
+
+/// Marks an instant at an interned site with two payload words. Use zero for no flow.
+pub fn event_with(site: Site, flow_id: u64, arg0: u64, arg1: u64) {
+    if site.is_active() {
+        std.rt.rt_trace_manual_event_gen(site.gen, site.id, std.rt.TRACE_REC_INSTANT, flow_id, arg0, arg1, std.rt.TRACE_FLAG_NONE, 0)
+    }
+}
+
+@inline
+priv fn mark_flow(site: Site, flow_id: u64, kind: u8) {
+    if site.is_active() {
+        std.rt.rt_trace_manual_event_gen(site.gen, site.id, kind, flow_id, 0, 0, std.rt.TRACE_FLAG_NONE, 0)
+    }
+}
+
+/// Marks the origin of a flow. Reuse its ID for each step and the end.
+pub fn flow_start(name: str, cat: str, flow_id: u64) {
+    flow_start_site(Site.intern(name, cat), flow_id)
+}
+
+/// Marks the origin of a flow at an interned site.
+@inline
+pub fn flow_start_site(site: Site, flow_id: u64) {
+    mark_flow(site, flow_id, std.rt.TRACE_REC_FLOW_START)
+}
+
+/// Marks an intermediate point in a flow, possibly on another thread.
+pub fn flow_step(name: str, cat: str, flow_id: u64) {
+    flow_step_site(Site.intern(name, cat), flow_id)
+}
+
+/// Marks an intermediate point in a flow at an interned site.
+@inline
+pub fn flow_step_site(site: Site, flow_id: u64) {
+    mark_flow(site, flow_id, std.rt.TRACE_REC_FLOW_STEP)
+}
+
+/// Marks the final point in a flow.
+pub fn flow_end(name: str, cat: str, flow_id: u64) {
+    flow_end_site(Site.intern(name, cat), flow_id)
+}
+
+/// Marks the final point in a flow at an interned site.
+@inline
+pub fn flow_end_site(site: Site, flow_id: u64) {
+    mark_flow(site, flow_id, std.rt.TRACE_REC_FLOW_END)
+}
+
+/// A link between records across threads or tasks. Copies expire when the capture stops.
+@derive(Copy, Eq)
+pub struct Flow {
+    priv id: u64
+    priv gen: u64
+}
+
+@inline
+priv fn start_flow(site: Site) -> Flow {
+    if !site.is_active() { return Flow { id: 0, gen: 0 } }
+    let gen = site.gen
+    let id = std.rt.rt_trace_next_flow_id_gen(gen)
+    if id == 0 { return Flow { id: 0, gen: 0 } }
+    std.rt.rt_trace_manual_event_gen(gen, site.raw(), std.rt.TRACE_REC_FLOW_START, id, 0, 0, std.rt.TRACE_FLAG_NONE, 0)
+    Flow { id, gen }
+}
+
+/// Starts a flow without interning the site while tracing is off.
+@inline
+pub fn Flow.start(name: str, cat: str) -> Flow {
+    let gen = generation()
+    if gen == 0 { return Flow { id: 0, gen: 0 } }
+    let id = std.rt.rt_trace_intern_site_gen(gen, name, cat)
+    start_flow(Site { id, gen })
+}
+
+/// Starts a flow at a site interned in this capture. A stale site returns an inactive flow.
+@inline
+pub fn Flow.start_site(site: Site) -> Flow {
+    start_flow(site)
+}
+
+/// Returns the original flow ID, or zero if tracing was off at creation.
+@inline
+pub fn Flow.id(f: Flow) -> u64 { f.id }
+
+/// Returns whether this flow belongs to the current capture. Ending a flow leaves copies valid.
+@inline
+pub fn Flow.is_active(f: Flow) -> bool {
+    f.id != 0 && f.gen != 0 && f.gen == generation()
+}
+
+/// Marks an intermediate point in the original capture.
+@inline
+pub fn Flow.step(f: Flow, name: str, cat: str) {
+    if f.is_active() { std.rt.rt_trace_manual_event_gen(f.gen, std.rt.rt_trace_intern_site_gen(f.gen, name, cat), std.rt.TRACE_REC_FLOW_STEP, f.id, 0, 0, std.rt.TRACE_FLAG_NONE, 0) }
+}
+
+/// Marks an intermediate point at a site interned in the same capture as the flow.
+@inline
+pub fn Flow.step_site(f: Flow, site: Site) {
+    if site.gen == f.gen && f.is_active() { std.rt.rt_trace_manual_event_gen(f.gen, site.raw(), std.rt.TRACE_REC_FLOW_STEP, f.id, 0, 0, std.rt.TRACE_FLAG_NONE, 0) }
+}
+
+/// Marks the final point in the original capture.
+@inline
+pub fn Flow.end(f: Flow, name: str, cat: str) {
+    if f.is_active() { std.rt.rt_trace_manual_event_gen(f.gen, std.rt.rt_trace_intern_site_gen(f.gen, name, cat), std.rt.TRACE_REC_FLOW_END, f.id, 0, 0, std.rt.TRACE_FLAG_NONE, 0) }
+}
+
+/// Marks the final point at a site interned in the same capture as the flow.
+@inline
+pub fn Flow.end_site(f: Flow, site: Site) {
+    if site.gen == f.gen && f.is_active() { std.rt.rt_trace_manual_event_gen(f.gen, site.raw(), std.rt.TRACE_REC_FLOW_END, f.id, 0, 0, std.rt.TRACE_FLAG_NONE, 0) }
+}
+
+@inline
+priv fn inactive_span() -> Span {
+    Span { site_id: 0, start_ns: 0, flow_id: 0, arg0: 0, arg1: 0, flags: std.rt.TRACE_FLAG_NONE, arg_meta: 0, gen: 0 }
+}
+
+/// Opens a linked span. Close it even when the flow is inactive.
+@inline
+pub fn Flow.span(f: Flow, name: str, cat: str) -> Span {
+    if !f.is_active() { return inactive_span() }
+    let site_id = std.rt.rt_trace_intern_site_gen(f.gen, name, cat)
+    if site_id == 0u32 { return inactive_span() }
+    begin_span_active(f.gen, site_id, f.id, 0, 0, std.rt.TRACE_FLAG_NONE, 0)
+}
+
+/// Opens a linked span at a site interned in the same capture as the flow. Close it even when the
+/// flow is inactive.
+@inline
+pub fn Flow.span_site(f: Flow, site: Site) -> Span {
+    if site.gen != f.gen || !f.is_active() { return inactive_span() }
+    begin_span_active(f.gen, site.raw(), f.id, 0, 0, std.rt.TRACE_FLAG_NONE, 0)
+}
+
+/// Records completed asynchronous work in trace-clock nanoseconds (`std.perf.now_ns()`, which
+/// shares `std.rt.monotonic_ns` with the flight recorder). Set `is_gpu` for GPU work.
+pub fn interval(name: str, cat: str, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, is_gpu: bool) {
+    interval_site(Site.intern(name, cat), start_ns, dur_ns, flow_id, arg0, arg1, is_gpu)
+}
+
+/// Records completed asynchronous work at an interned site, on the same clock as `interval`.
+@inline
+pub fn interval_site(site: Site, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, is_gpu: bool) {
+    if site.is_active() {
+        let flags = if is_gpu { std.rt.TRACE_FLAG_GPU } else { std.rt.TRACE_FLAG_NONE }
+        std.rt.rt_trace_manual_interval_gen(site.gen, site.id, start_ns, dur_ns, flow_id, arg0, arg1, flags, 0)
+    }
+}
+
+/// Samples the current unsigned counter value without accumulating it.
+pub fn counter(name: str, cat: str, value: u64) {
+    counter_site(Site.intern(name, cat), value)
+}
+
+/// Samples the current unsigned counter value at an interned site.
+@inline
+pub fn counter_site(site: Site, value: u64) {
+    if site.is_active() {
+        std.rt.rt_trace_manual_event_gen(site.gen, site.id, std.rt.TRACE_REC_COUNTER, 0, value, 0, std.rt.TRACE_FLAG_NONE, 0)
+    }
+}

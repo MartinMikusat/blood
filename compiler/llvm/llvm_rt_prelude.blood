@@ -4,8 +4,8 @@ namespace compiler;
 pub const STEPS_LEFT_GLOBAL: str = "__blood_steps_left";
 
 /// C-ABI `@c_fn` hooks defined in `std/rt` that compiler-emitted LLVM IR calls directly (never
-/// through `BirOp.CCall`): the abnormal-exit restoration hooks, the export scope unwinder, and the
-/// task preemption poll. `blood.emit.emit_target_dead_units`
+/// through `BirOp.CCall`): the abnormal-exit restoration hooks, the export scope unwinder,
+/// task preemption poll, and crash trace flush. `blood.emit.emit_target_dead_units`
 /// seeds whichever of these units are present in `prog.units` and allowed by their `@target` mask,
 /// so target-OS block pruning never drops a real hook behind a weak default stub or into an undefined symbol at link time.
 /// Every entry is a member of `blood.INTERNAL_EXPORT_HOOKS`.
@@ -13,11 +13,13 @@ pub const RT_HOOK_RESTORE_ABNORMAL_EXIT: str = "blood_restore_abnormal_exit"
 pub const RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC: str = "blood_restore_abnormal_exit_async"
 pub const RT_HOOK_SCOPE_UNWIND: str = "blood_rt_scope_unwind"
 pub const RT_HOOK_PREEMPT_POLL: str = "blood_rt_preempt_poll"
-pub const RT_IR_CALLED_HOOKS: [str; 4] = [
+pub const RT_HOOK_TRACE_CRASH_FLUSH: str = "blood_rt_trace_crash_flush"
+pub const RT_IR_CALLED_HOOKS: [str; 5] = [
     RT_HOOK_RESTORE_ABNORMAL_EXIT,
     RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC,
     RT_HOOK_SCOPE_UNWIND,
     RT_HOOK_PREEMPT_POLL,
+    RT_HOOK_TRACE_CRASH_FLUSH,
 ]
 
 /// The trap lines, private to the runtime: only its trap handlers print them.
@@ -418,6 +420,7 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
     if !target_is_coff(target) {
         out.push("define weak ${link}void @${RT_HOOK_RESTORE_ABNORMAL_EXIT}() #0 {\nret void\n}\n")
         out.push("define weak ${link}void @${RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC}() #0 {\nret void\n}\n")
+        out.push("define weak ${link}void @${RT_HOOK_TRACE_CRASH_FLUSH}() #0 {\nret void\n}\n")
         out.push(DEFINE_STAGE_IDS_PTR)
         return
     }
@@ -425,11 +428,14 @@ priv fn push_weak_default_stubs(mut out: str, mode: TrapBodyMode, target: LlvmTa
     out.push("define void @__blood_default_${RT_HOOK_RESTORE_ABNORMAL_EXIT}() #0 {\nret void\n}\n")
     ensure_rt_decl(mut out, "@${RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC}", "declare void @${RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC}() nounwind")
     out.push("define void @__blood_default_${RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC}() #0 {\nret void\n}\n")
+    ensure_rt_decl(mut out, "@${RT_HOOK_TRACE_CRASH_FLUSH}", "declare void @${RT_HOOK_TRACE_CRASH_FLUSH}() nounwind")
+    out.push("define void @__blood_default_${RT_HOOK_TRACE_CRASH_FLUSH}() #0 {\nret void\n}\n")
     ensure_rt_decl(mut out, "@__b2_stage_ids_ptr", "declare ptr @__b2_stage_ids_ptr() nounwind")
     out.push("define ptr @__blood_default___b2_stage_ids_ptr() #0 {\nret ptr null\n}\n")
     let hooks: Vec<str> = [
         RT_HOOK_RESTORE_ABNORMAL_EXIT,
         RT_HOOK_RESTORE_ABNORMAL_EXIT_ASYNC,
+        RT_HOOK_TRACE_CRASH_FLUSH,
         "__b2_stage_ids_ptr",
     ]
     if mode is TrapBodyMode.Library { hooks.push(RT_HOOK_SCOPE_UNWIND.clone()) }
@@ -495,6 +501,76 @@ priv fn push_err_fmt_ir(mut out: str, target: LlvmTarget, win_id: str, posix_reg
     }
 }
 
+priv fn push_trace_hook_header(mut out: str, signature: str) {
+    out.push("define hidden preserve_mostcc void @__blood_trace_$signature cold noinline #0 {\nentry:\n")
+    out.push("  %state = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) monotonic, align 8\n")
+}
+
+/// Keep the hook signatures visible to LTO so it cannot discard the descriptor argument.
+priv fn push_trace_hooks(mut out: str, target: LlvmTarget) {
+    let (start, end) = if target_is_darwin(target) {
+        ("@\"\\01section$$start$$__DATA$$__blood_trace\"", "@\"\\01section$$end$$__DATA$$__blood_trace\"")
+    } else { ("@__start_blood_trace", "@__stop_blood_trace") }
+    let linkage = if target_is_darwin(target) { "external" } else { "extern_weak hidden" }
+    out.push("$start = $linkage global i8\n$end = $linkage global i8\n")
+    // Zero is unregistered, state|1 is a state-tagged claim, and an untagged pointer identifies the trace state.
+    out.push("@__blood_trace_cat_state = internal global i64 0, align 8\n")
+    out.push("@llvm.used = appending global [2 x ptr] [ptr @__blood_trace_enter, ptr @__blood_trace_exit], section \"llvm.metadata\"\n")
+    // Traced executables link the runtime exports directly on both object formats.
+    let arm64 = target_is_arm64(target)
+    let freq = if arm64 { "%freq" } else { "0" }
+    let tick = if arm64 { "%tick" } else { "0" }
+    let cat_tick = if arm64 { "%cat_tick" } else { "0" }
+    let read_tick = "  %tick = call i64 asm sideeffect \"mrs $$0, cntvct_el0\", \"=r\"()\n"
+    out.push("declare hidden void @blood_rt_trace_auto_enter(i64, i64)\n")
+    out.push("declare hidden void @blood_rt_trace_auto_exit(i64, i64)\n")
+    out.push("declare hidden i32 @blood_rt_trace_register_catalog(i64, i64, i64, i64)\n")
+    push_trace_hook_header(mut out, "enter(ptr %fn, ptr %desc)")
+    // Keep %desc live under full LTO DeadArgElim so callers retain their discardable descriptors.
+    out.push("  call void asm sideeffect \"\", \"r\"(ptr %desc)\n")
+    // Zero reaches registration for lazy initialization. The tag check also rejects bit 0 and both initialization tags.
+    out.push("  %tag = and i64 %state, 7\n  %busy = icmp ne i64 %tag, 0\n  br i1 %busy, label %done, label %catalog\ndone:\n  ret void\ncatalog:\n")
+    // Entry only checks registration. Flush acquires TG_BUSY before reading the catalog.
+    out.push("  %seen = load atomic i64, ptr @__blood_trace_cat_state monotonic, align 8\n")
+    out.push("  %is_ptr = icmp uge i64 %state, 4096\n  %same = icmp eq i64 %seen, %state\n")
+    out.push("  %ready = and i1 %is_ptr, %same\n  br i1 %ready, label %enter, label %check_claim\ncheck_claim:\n")
+    // Tag claims with %state so a child forked mid-claim supersedes the parent's stale claim on a new state pointer.
+    // An already active capture keeps its auto spans paired even while another thread registers or wins the claim.
+    out.push("  %claim_val = or i64 %state, 1\n  %claimed = icmp eq i64 %seen, %claim_val\n  br i1 %claimed, label %claim_cont, label %claim\nclaim_cont:\n")
+    out.push("  br i1 %is_ptr, label %enter, label %done\nclaim:\n")
+    out.push("  %result = cmpxchg ptr @__blood_trace_cat_state, i64 %seen, i64 %claim_val acq_rel acquire, align 8\n")
+    out.push("  %won = extractvalue { i64, i1 } %result, 1\n  br i1 %won, label %bounds, label %claim_cont\n")
+    out.push("bounds:\n")
+    out.push("  %has_start = icmp ne ptr $start, null\n  %has_end = icmp ne ptr $end, null\n")
+    out.push("  %present = and i1 %has_start, %has_end\n  br i1 %present, label %addresses, label %register\naddresses:\n")
+    out.push("  %lo = ptrtoint ptr $start to i64\n  %hi = ptrtoint ptr $end to i64\n  br label %register\nregister:\n")
+    out.push("  %start = phi i64 [ 0, %bounds ], [ %lo, %addresses ]\n  %end = phi i64 [ 0, %bounds ], [ %hi, %addresses ]\n")
+    if arm64 {
+        out.push("  %freq = call i64 asm \"mrs $$0, cntfrq_el0\", \"=r\"()\n")
+        // Sample the counter last: registration pairs it with the clock it reads on entry.
+        out.push("  %cat_tick = call i64 asm sideeffect \"mrs $$0, cntvct_el0\", \"=r\"()\n")
+    }
+    out.push("  %status = call i32 @blood_rt_trace_register_catalog(i64 %start, i64 %end, i64 $freq, i64 $cat_tick)\n")
+    // Registration can initialize tracing. Publish only the resulting untagged pointer without clobbering a newer claim.
+    out.push("  %after = load atomic i64, ptr getelementptr inbounds (i8, ptr @__blood_rt_root, i64 ${std.rt.ROOT_TRACE_STATE}) acquire, align 8\n")
+    out.push("  %ok_status = icmp eq i32 %status, 1\n  %ok_ptr = icmp uge i64 %after, 4096\n")
+    out.push("  %after_tag = and i64 %after, 7\n  %ok_tag = icmp eq i64 %after_tag, 0\n")
+    out.push("  %valid = and i1 %ok_ptr, %ok_tag\n  %ok_base = and i1 %ok_status, %valid\n")
+    out.push("  %same_state = icmp eq i64 %after, %state\n  %not_ptr = xor i1 %is_ptr, true\n")
+    out.push("  %match_state = or i1 %not_ptr, %same_state\n  %ok = and i1 %ok_base, %match_state\n")
+    out.push("  br i1 %ok, label %publish, label %retry\nretry:\n")
+    out.push("  %retry_res = cmpxchg ptr @__blood_trace_cat_state, i64 %claim_val, i64 0 acq_rel monotonic, align 8\n  ret void\npublish:\n")
+    out.push("  %pub_res = cmpxchg ptr @__blood_trace_cat_state, i64 %claim_val, i64 %after acq_rel monotonic, align 8\n  br label %enter\nenter:\n")
+    if arm64 { out.push(read_tick) }
+    out.push("  %addr = ptrtoint ptr %fn to i64\n  call void @blood_rt_trace_auto_enter(i64 %addr, i64 $tick)\n  ret void\n}\n")
+    push_trace_hook_header(mut out, "exit(ptr %fn)")
+    out.push("  %active = icmp uge i64 %state, 4096\n  br i1 %active, label %check_tag, label %done\ncheck_tag:\n")
+    // The runtime handles an empty trace stack when entry skipped registration.
+    out.push("  %tag = and i64 %state, 7\n  %idle = icmp eq i64 %tag, 0\n  br i1 %idle, label %trace, label %done\ndone:\n  ret void\ntrace:\n")
+    if arm64 { out.push(read_tick) }
+    out.push("  %addr = ptrtoint ptr %fn to i64\n  call void @blood_rt_trace_auto_exit(i64 %addr, i64 $tick)\n  ret void\n}\n")
+}
+
 /// `blood trap: integer_overflow in f (expr 12 or expr 15: ...)`, kept for shared runtime ABI.
 pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, target: LlvmTarget) {
     let mode = trap_mode_for(library)
@@ -528,7 +604,7 @@ pub fn push_among_handler_for(mut out: str, link: str, library: bool, pal: u64, 
     push_err_fmt_ir(mut out, target, "be", "%w_e", "ptr nonnull @.trap_among_or, i32 %e")
     out.push("br label %body_done\nbody_done:\n%i1 = add i32 %i, 1\nbr label %head\ntail:\n")
     push_err_fmt_ir(mut out, target, "tl", "%wt", "ptr nonnull @.trap_among_tail")
-    out.push("${RESTORE_ABNORMAL_IR}${TRAP_FRAME_ADDR_IR}${TRAP_UNWIND_WRITE_IR}call void @_exit(i32 101)\nunreachable\n}\n\n")
+    out.push("${TRACE_CRASH_FLUSH_IR}${RESTORE_ABNORMAL_IR}${TRAP_FRAME_ADDR_IR}${TRAP_UNWIND_WRITE_IR}call void @_exit(i32 101)\nunreachable\n}\n\n")
 }
 
 @derive(Copy)
@@ -588,6 +664,7 @@ priv fn push_trap_body(mut out: str, link: str, mode: TrapBodyMode, target: Llvm
         }
         TrapBodyKind.Bounds { .. } => ()
     }
+    out.push(TRACE_CRASH_FLUSH_IR)
     out.push(RESTORE_ABNORMAL_IR)
     match kind {
         TrapBodyKind.Bounds { .. } => out.push(TRAP_FRAME_ADDR_IR)

@@ -40,6 +40,13 @@ For OTLP/HTTP export, `http.ClientHeaders` propagation adapters, and the `std.Lo
   - Histograms may omit the distribution. Otherwise bounds must be finite and strictly increasing, with one more bucket than bounds and a bucket total equal to `count` without `u64` overflow. A zero count allows only an absent or zero sum (rejecting NaN), and optional `min`/`max` must not be NaN and must satisfy `min <= max` when both are set.
   - `encode_export_logs_request` accepts `LogRecord` bodies drawn from `AttrValue`, and `SeverityNumber.from_level` maps `std.log.Level` to its base OTLP severity. Records carry eight-bit trace flags and optional `std.log.TraceId` and `std.log.SpanId`. A span ID is encoded only with a trace ID.
   - `decode_export_metrics_response` and `decode_export_logs_response` share the trace decoder for merging repeated `partial_success` messages.
+- **Blood trace captures (`btr_bridge.blood`)**:
+  - `btr_to_otel(bytes, BtrExportConfig {})` converts `.btr` v1 and live pre-mapped `.btrm` v1 captures (including after SIGKILL) to a `BtrExport` (`resource`, `spans`, `dropped_spans`, `total_loss`) offline with `needs {}`. Pass its resource and spans to any trace encoder.
+  - The whole capture is validated, even sections excluded by `include_auto`, `include_manual` or `max_spans`. Bad input fails with a typed `BtrDecodeError`. Unknown section kinds are skipped, and the header clock must be in nanoseconds.
+  - `max_spans` (default 4096) keeps the newest records, output is chronological, and `dropped_spans` counts the rest.
+  - Functions merged by safe ICF show up to three names and files joined with ` / `, plus ` (+N)`.
+  - Auto spans carry `blood.trace.depth` and a `parent_span_id` when the enclosing span on the same thread is retained. Trace IDs mix the image ID, PID, flow ID and wall-clock anchor, so runs that reuse a PID stay distinct.
+  - Hitch/watchdog export: resource attributes `blood.trace.hitch.warnings`, `blood.trace.hitch.criticals`, `blood.trace.hitch.peak_ratio_ns_per_s`, `blood.trace.hitch.severity`; `"watchdog.freeze"` span attributes `blood.trace.watchdog_freeze`, `blood.trace.stall_ns`, `blood.trace.in_flight_ns`, `blood.trace.active_span`, `blood.trace.active_file`, `blood.trace.active_line`.
 
 ## Quick start
 

@@ -1,0 +1,3063 @@
+/// Tests for `std/rt/trace_ring.blood` against the locked `.btr` v1 contract: dormant-when-disabled
+/// behavior, site interning, header/section emission, manual-ring wrap under stress, auto-duration
+/// suppression with dual-ring isolation, shadow-stack overflow and unmatched exits, `fork` child
+/// reset, and the zero-allocation hot path. Every test disables tracing on exit so no state leaks.
+namespace std.rt;
+
+/// Little-endian `u32` read from `bytes` at `off`, or `0` when out of bounds.
+priv fn trace_test_rd32(bytes: Vec<u8>, off: u64) -> u32 {
+    if off + 4 > bytes.len() { return 0 }
+    let b0 = bytes[off].to_u32()
+    let b1 = bytes[off + 1].to_u32()
+    let b2 = bytes[off + 2].to_u32()
+    let b3 = bytes[off + 3].to_u32()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+}
+
+/// Little-endian `u64` read from `bytes` at `off`, or `0` when out of bounds.
+priv fn trace_test_rd64(bytes: Vec<u8>, off: u64) -> u64 {
+    if off + 8 > bytes.len() { return 0 }
+    let b0 = bytes[off].to_u64()
+    let b1 = bytes[off + 1].to_u64()
+    let b2 = bytes[off + 2].to_u64()
+    let b3 = bytes[off + 3].to_u64()
+    let b4 = bytes[off + 4].to_u64()
+    let b5 = bytes[off + 5].to_u64()
+    let b6 = bytes[off + 6].to_u64()
+    let b7 = bytes[off + 7].to_u64()
+    b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56)
+}
+
+/// Forget the registered catalog, which outlives a session, before its test table is freed.
+priv fn trace_test_drop_catalog() {
+    let g = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
+    if !trace_ready(g) { return () }
+    trace_store(g + TG_CATALOG_START, 0)
+    trace_store(g + TG_CATALOG_END, 0)
+    trace_store(g + TG_TEXT_LOAD, 0)
+}
+
+/// Assert the Mach-O UUID parser rejects `base` and leaves the `BTR1` fallback in `dst`.
+priv fn trace_test_assert_uuid_rejected(base: u64, dst: u64) {
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert !trace_read_macho_uuid(base, dst)
+    assert rt_load_u64(dst, 0) == 0x31525442
+    assert rt_load_u64(dst, 8) == 0
+}
+
+/// Assert the ELF build-ID parser rejects `base` and leaves the `BTR1` fallback in `dst`.
+priv fn trace_test_assert_elf_rejected(base: u64, dst: u64) {
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert !trace_read_elf_build_id(base, dst)
+    assert rt_load_u64(dst, 0) == 0x31525442
+    assert rt_load_u64(dst, 8) == 0
+}
+
+/// Write a synthetic ELF64 fixture at `base` (assumes a zeroed 512-byte buffer):
+/// ELF header at 0 (`e_phoff` 64, `e_phentsize` 56, `e_phnum` 2), `PT_LOAD` at
+/// 64 with `p_vaddr` `load_vaddr`, `PT_NOTE` at 120 with `p_vaddr`
+/// `load_vaddr + 256` and `p_filesz` 56. The notes at 256 are a non-GNU note
+/// (`"FOO\0"`, type 1, 4-byte desc, 20 bytes total) followed by an
+/// `NT_GNU_BUILD_ID` at 276 (`"GNU\0"`, type 3, 20-byte desc: the 16-byte ID
+/// `0x0123456789abcdef`/`0xfedcba9876543210` plus 4 trailing bytes).
+priv fn trace_test_write_elf_fixture(base: u64, load_vaddr: u64) {
+    rt_store_u64(base, 0, 0x464c457f)
+    rt_store_u8(base, 4, 2u8)
+    rt_store_u8(base, 5, 1u8)
+    rt_store_u64(base, 32, 64u64)
+    rt_store_u64(base, 48, (64u64 << 32) | (56u64 << 48))
+    rt_store_u64(base, 56, 2u64)
+    rt_store_u64(base, 64, 1u64 | (4u64 << 32)) // PT_LOAD with PF_R
+    rt_store_u64(base, 80, load_vaddr)
+    rt_store_u64(base, 96, 512u64)
+    rt_store_u64(base, 120, 4u64)
+    rt_store_u64(base, 136, load_vaddr + 256)
+    rt_store_u64(base, 152, 56u64)
+    rt_store_u64(base, 256, 4u64 | (4u64 << 32))
+    rt_store_u64(base, 264, 1u64)
+    rt_store_u64(base, 268, 0x004f4f46)
+    rt_store_u64(base, 272, 0x44434241)
+    rt_store_u64(base, 276, 4u64 | (20u64 << 32))
+    rt_store_u64(base, 284, 3u64)
+    rt_store_u64(base, 288, 0x00554e47)
+    rt_store_u64(base, 292, 0x0123456789abcdef)
+    rt_store_u64(base, 300, 0xfedcba9876543210)
+    rt_store_u64(base, 308, 0xdeadbeef)
+}
+
+/// What one `.btr` parse found: header fields, section presence, manual/auto record counts,
+/// whether manual `seq` values are non-zero and strictly increasing, and the loss counters.
+priv struct TraceTestParse {
+    priv walk_ok: bool,
+    priv version: u32,
+    priv header_bytes: u32,
+    priv section_count: u32,
+    priv has_sites: bool,
+    priv has_threads: bool,
+    priv has_manual: bool,
+    priv has_auto: bool,
+    priv has_loss: bool,
+    priv manual_records: u64,
+    priv first_manual: u64,
+    priv auto_records: u64,
+    priv seq_ok: bool,
+    priv suppressed: u64,
+    priv overwritten: u64,
+    priv shadow_overflows: u64,
+    priv incomplete: u64,
+    priv dropped_sites: u64,
+}
+
+/// Validate each interleaved payload against its own count and record width.
+priv fn trace_test_walk(bytes: Vec<u8>, move p0: TraceTestParse) -> TraceTestParse {
+    let p = move p0
+    let n = bytes.len()
+    let count = p.section_count.to_u64()
+    if n < 96 || trace_test_rd64(bytes, 0) != 0x31525442 || p.version != 1
+        || p.header_bytes != 96 || count < 3 || count > 515 || count % 2 != 1 { return p }
+    let cursor = 96u64
+    for idx: u64 in 0..count {
+        if n - cursor < 16 { return p }
+        let kind = trace_test_rd64(bytes, cursor)
+        let plen = trace_test_rd64(bytes, cursor + 8)
+        let start = cursor + 16
+        if plen > n - start || plen < 8 { return p }
+        cursor = start + plen
+        if idx == 0 {
+            if kind != 1 { return p }
+            let sites = trace_test_rd64(bytes, start)
+            if sites > 1024 { return p }
+            let pos = start + 8
+            for _i: u64 in 0..sites {
+                if cursor - pos < 8 { return p }
+                let lengths = trace_test_rd32(bytes, pos + 4).to_u64()
+                let name = lengths & 65535
+                let cat = lengths >> 16
+                if name > 64 || cat > 32 || name + cat > cursor - pos - 8 { return p }
+                pos += 8 + name + cat
+            }
+            if pos != cursor { return p }
+            p.has_sites = true
+        } else if idx == 1 {
+            let threads = (count - 3) / 2
+            if kind != 3 || plen != 8 + threads * 64 || trace_test_rd64(bytes, start) != threads { return p }
+            p.has_threads = true
+        } else if idx + 1 == count {
+            if kind != 6 || plen != 40 { return p }
+            p.has_loss = true
+            p.suppressed = trace_test_rd64(bytes, start)
+            p.overwritten = trace_test_rd64(bytes, start + 8)
+            p.incomplete = trace_test_rd64(bytes, start + 16)
+            p.shadow_overflows = trace_test_rd64(bytes, start + 24)
+            p.dropped_sites = trace_test_rd64(bytes, start + 32)
+        } else {
+            if kind != 4 + idx % 2 || plen < 16 { return p }
+            let records = trace_test_rd64(bytes, start + 8)
+            let width = if kind == 4 { 64u64 } else { 32u64 }
+            if records > 262144 / width || plen != 16 + records * width { return p }
+            if kind == 4 {
+                p.has_manual = true
+                if records != 0 && p.manual_records == 0 { p.first_manual = start + 16 }
+                p.manual_records += records
+            } else {
+                p.has_auto = true
+                p.auto_records += records
+            }
+            let prev = 0u64
+            for r: u64 in 0..records {
+                let seq = trace_test_rd64(bytes, start + 16 + r * width)
+                if seq <= prev { p.seq_ok = false }
+                prev = seq
+            }
+        }
+    }
+    p.walk_ok = cursor == n
+    p
+}
+
+priv fn trace_test_parse(bytes: Vec<u8>) -> TraceTestParse {
+    let p: TraceTestParse = TraceTestParse {
+        walk_ok: false,
+        version: trace_test_rd32(bytes, 8),
+        header_bytes: trace_test_rd32(bytes, 84),
+        section_count: trace_test_rd32(bytes, 80),
+        has_sites: false,
+        has_threads: false,
+        has_manual: false,
+        has_auto: false,
+        has_loss: false,
+        manual_records: 0,
+        first_manual: 0,
+        auto_records: 0,
+        seq_ok: true,
+        suppressed: 0,
+        overwritten: 0,
+        shadow_overflows: 0,
+        incomplete: 0,
+        dropped_sites: 0,
+    }
+    trace_test_walk(bytes, p)
+}
+
+/// Zero-allocation hot path: one begin/end span plus one instant against a pre-interned site.
+/// The caller warms up first so lazy `mmap` setup is already done before the budgeted call.
+@budget(max_heap_allocs: 0)
+priv fn trace_test_hot_path(site_id: u32, flow_id: u64) {
+    let start_ns: u64 = rt_trace_manual_begin(site_id, flow_id, 1, 2, TRACE_FLAG_NONE)
+    rt_trace_manual_end(site_id, start_ns, flow_id, 1, 2, TRACE_FLAG_NONE, 0)
+    rt_trace_manual_event(site_id, TRACE_REC_INSTANT, flow_id, 3, 4, TRACE_FLAG_NONE, 0)
+}
+
+/// Whether `bytes` holds `want` (UTF-8) starting at `off`.
+priv fn trace_test_ascii_at(bytes: Vec<u8>, off: u64, want: str) -> bool {
+    let (p, n, _) = rt_str_parts(want)
+    if off + n > bytes.len() { return false }
+    let i = 0u64
+    while i < n {
+        if bytes[off + i] != rt_load_u8(p, i) { return false }
+        i = i + 1
+    }
+    true
+}
+
+@budget(max_heap_allocs: 0)
+priv fn trace_test_deadline(site: u32, elapsed: u64) {
+    rt_trace_manual_end(site, monotonic_ns() - elapsed, 0, 0, 0, TRACE_FLAG_DEADLINE, 16_000_000)
+}
+
+test "trace deadline misses trigger atomic snapshots subject to cooldown" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_hitch_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "hitch.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let site = rt_trace_intern_site("present", "frame")
+        assert rt_trace_manual_begin(site, 0, 0, 0, TRACE_FLAG_DEADLINE) != 0
+        trace_test_deadline(site, 5_000_000)
+        let (early, early_dumps) = rt_trace_hitch_stats()
+        assert early == 0 && early_dumps == 0
+        trace_test_deadline(site, 20_000_000)
+        let (late, late_dumps) = rt_trace_hitch_stats()
+        assert late == 1 && late_dumps == 0
+        trace_test_deadline(site, 120_000_000)
+        let (warnings, dumps) = rt_trace_hitch_stats()
+        assert warnings == 2 && dumps == 1
+        let bytes = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_HITCH) != 0
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok && parsed.manual_records == 3
+        trace_test_deadline(site, 120_000_000)
+        let (cooled, cooled_dumps) = rt_trace_hitch_stats()
+        assert cooled == 3 && cooled_dumps == 1
+        assert blood_trace_hitch_count() == cooled
+        rt_trace_test_set_hitch(100_000_000, 0)
+        trace_test_deadline(site, 120_000_000)
+        let (again, again_dumps) = rt_trace_hitch_stats()
+        assert again == 4 && again_dumps == 2
+        rt_trace_test_set_hitch(0, 0)
+        trace_test_deadline(site, 120_000_000)
+        let (disabled, disabled_dumps) = rt_trace_hitch_stats()
+        assert disabled == 5 && disabled_dumps == 2
+    }
+}
+
+test "refresh period clamps, survives a restart and backs zero deadlines" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_refresh_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "refresh.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        // The process root outlives this test, so leave the default behind.
+        defer rt_trace_set_refresh_period_ns(DEFAULT_REFRESH_PERIOD_NS)
+        rt_trace_set_refresh_period_ns(0)
+        assert rt_trace_refresh_period_ns() == 1_000_000
+        rt_trace_set_refresh_period_ns(std.u64.MAX)
+        assert rt_trace_refresh_period_ns() == 100_000_000
+        blood_trace_set_refresh_period_ns(8_333_333)
+        assert blood_trace_refresh_period_ns() == 8_333_333
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_refresh_period_ns() == 8_333_333
+
+        // 12 ms misses a 120 Hz frame but fits a 100 ms one.
+        let site = rt_trace_intern_site("present", "frame")
+        rt_trace_manual_end(site, monotonic_ns() - 12_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 0)
+        assert rt_trace_hitch_stats().0 == 1
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok && parsed.manual_records == 1
+        assert bytes[parsed.first_manual + 29] == TRACE_REC_MANUAL_SPAN
+        assert trace_test_rd64(bytes, parsed.first_manual + 56) == 8_333_333
+        rt_trace_set_refresh_period_ns(100_000_000)
+        rt_trace_manual_end(site, monotonic_ns() - 12_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 0)
+        assert rt_trace_hitch_stats().0 == 1
+    }
+}
+
+test "stale capture cannot intern sites, allocate flows or push active spans" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_stale_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "stale.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let stale = rt_trace_generation()
+        assert rt_trace_test_enable(path, 0)
+        let gen = rt_trace_generation()
+        assert stale != 0 && gen != stale
+        let site = rt_trace_intern_site_gen(gen, "outer", "frame")
+        assert site != 0
+        let start = rt_trace_manual_begin_gen(gen, site, 0, 0, 0, TRACE_FLAG_NONE)
+        assert start != 0
+        let t = rt_trace_thread_ptr()
+        assert t >= 4096 && trace_load(t + TT_ACTIVE_DEPTH) == 1
+        for rejected in [stale, 0u64] {
+            assert rt_trace_intern_site_gen(rejected, "stale", "frame") == 0
+            assert rt_trace_next_flow_id_gen(rejected) == 0
+            assert rt_trace_manual_begin_gen(rejected, site, 0, 0, 0, TRACE_FLAG_NONE) == 0
+            assert trace_load(t + TT_ACTIVE_DEPTH) == 1
+        }
+        assert rt_trace_next_flow_id_gen(gen) == 1
+        rt_trace_manual_end_gen(gen, site, start, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+    }
+}
+
+test "refresh period set while off is retained and stale-generation events drop" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_refresh_off_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "refresh_off.btr")
+        rt_trace_test_disable()
+        defer rt_trace_set_refresh_period_ns(DEFAULT_REFRESH_PERIOD_NS)
+        rt_trace_set_refresh_period_ns(8_333_333)
+        assert rt_trace_refresh_period_ns() == 8_333_333
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        assert rt_trace_refresh_period_ns() == 8_333_333
+        let site = rt_trace_intern_site("present", "frame")
+        assert site != 0
+        let gen = rt_trace_generation()
+        assert gen != 0
+        rt_trace_manual_event_gen(gen + 1, site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event_gen(0, site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event_gen(gen, site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok && parsed.manual_records == 1
+    }
+}
+
+test "timestamped events and C callbacks publish only in their own generation" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_event_at_gen_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "event_at_gen.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let stale = rt_trace_generation()
+        assert rt_trace_test_enable(path, 0)
+        let gen = rt_trace_generation()
+        assert stale != 0 && gen != 0 && gen != stale
+        let site = rt_trace_intern_site_gen(gen, "present", "frame")
+        assert site != 0
+        let now = monotonic_ns()
+        for rejected in [stale, 0u64] {
+            rt_trace_manual_event_at_gen(rejected, site, TRACE_REC_INSTANT, now, 0, 0, 0, TRACE_FLAG_NONE, 0)
+            blood_trace_event_at_gen(rejected, site, TRACE_REC_INSTANT, now, 0, 0, 0, TRACE_FLAG_NONE, 0)
+            blood_trace_interval_gen(rejected, site, now, 1, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        }
+        assert rt_trace_flush_now()
+        let before = trace_test_parse(std.sys.Fs.read(path)?)
+        assert before.walk_ok && before.manual_records == 0
+
+        rt_trace_manual_event_at_gen(gen, site, TRACE_REC_INSTANT, now, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        blood_trace_event_at_gen(gen, site, TRACE_REC_INSTANT, 0, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        blood_trace_interval_gen(gen, site, now, 1, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert rt_trace_flush_now()
+        let after = trace_test_parse(std.sys.Fs.read(path)?)
+        assert after.walk_ok && after.manual_records == 3
+    }
+}
+
+test "sites and intervals from an earlier capture never publish" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_site_gen_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "site_gen.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let stale_gen = rt_trace_generation()
+        let inactive = std.perf.trace.Site.none()
+        assert inactive.raw() == 0 && !inactive.is_active()
+        std.perf.trace.Span.end(std.perf.trace.Span.begin_site(inactive))
+        assert rt_trace_flush_now()
+        let empty = trace_test_parse(std.sys.Fs.read(path)?)
+        assert empty.walk_ok && empty.manual_records == 0
+        let stale = std.perf.trace.Site.intern("old", "frame")
+        assert stale.is_active()
+        let stale_flow = std.perf.trace.Flow.start_site(stale)
+        assert stale_flow.is_active()
+
+        assert rt_trace_test_enable(path, 0)
+        let gen = rt_trace_generation()
+        let site = std.perf.trace.Site.intern("new", "frame")
+        assert site.is_active() && !stale.is_active()
+        let flow = std.perf.trace.Flow.start_site(site)
+        assert flow.is_active()
+
+        // Only the flow start above may publish until the fresh site is used below.
+        let now = monotonic_ns()
+        rt_trace_manual_interval_gen(stale_gen, site.raw(), now, 1, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_interval_gen(0, site.raw(), now, 1, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        std.perf.trace.event_with(stale, 0, 0, 0)
+        std.perf.trace.flow_step_site(stale, flow.id())
+        std.perf.trace.interval_site(stale, now, 1, 0, 0, 0, false)
+        std.perf.trace.counter_site(stale, 1)
+        std.perf.trace.Span.end(std.perf.trace.Span.begin_site(stale))
+        assert !std.perf.trace.Flow.start_site(stale).is_active()
+        flow.step_site(stale)
+        flow.end_site(stale)
+        std.perf.trace.Span.end(flow.span_site(stale))
+        stale_flow.step_site(site)
+        assert rt_trace_flush_now()
+        let before = trace_test_parse(std.sys.Fs.read(path)?)
+        assert before.walk_ok && before.manual_records == 1
+
+        rt_trace_manual_interval_gen(gen, site.raw(), now, 1, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        std.perf.trace.event_with(site, 0, 0, 0)
+        std.perf.trace.interval_site(site, now, 1, 0, 0, 0, false)
+        std.perf.trace.counter_site(site, 1)
+        std.perf.trace.Span.end(std.perf.trace.Span.begin_site(site))
+        flow.step_site(site)
+        std.perf.trace.Span.end(flow.span_site(site))
+        flow.end_site(site)
+        assert rt_trace_flush_now()
+        let after = trace_test_parse(std.sys.Fs.read(path)?)
+        assert after.walk_ok && after.manual_records == 9
+    }
+}
+
+test "rolling hitch time ratio snapshots after many small hitches" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_ratio_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "ratio.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        // Only the ratio can trigger: no single hitch comes near 60 s.
+        rt_trace_test_set_hitch(60_000_000_000, 30_000_000_000)
+        rt_trace_test_set_hitch_ratio(0)
+        let site = rt_trace_intern_site("present", "frame")
+        rt_trace_manual_end(site, monotonic_ns() - 2_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 1_000_000)
+        let (first, _, no_dumps, _, _, first_peak) = rt_trace_hitch_metrics()
+        assert first == 1 && no_dumps == 0 && first_peak >= 1_000_000
+
+        // One more hitch reaches the threshold only if the window still holds the first one.
+        let threshold = first_peak + 1_000_000
+        rt_trace_test_set_hitch_ratio(threshold)
+        rt_trace_manual_end(site, monotonic_ns() - 2_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 1_000_000)
+        let (warnings, criticals, dumps, _, _, peak) = rt_trace_hitch_metrics()
+        assert warnings == 2 && criticals == 0 && dumps == 1
+        assert peak >= threshold
+        let bytes = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_HITCH) != 0
+
+        // The cooldown gates ratio snapshots too, and a new capture starts from zero.
+        rt_trace_manual_end(site, monotonic_ns() - 2_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 1_000_000)
+        let (cooled, cooled_dumps) = rt_trace_hitch_stats()
+        assert cooled == 3 && cooled_dumps == 1
+        assert rt_trace_test_enable(path, 0)
+        let (w, c, d, _, ratio, p) = rt_trace_hitch_metrics()
+        assert w == 0 && c == 0 && d == 0 && ratio == 0 && p == 0
+    }
+}
+
+test "BLOOD_TRACE_MIN_US accepts zero and falls back on invalid or overflowing durations" {
+    assert trace_min_ns(0) == 100_000
+    assert trace_min_ns(rt_slice_ptr(b"\0")) == 100_000
+    assert trace_min_ns(rt_slice_ptr(b"0\0")) == 0
+    assert trace_min_ns(rt_slice_ptr(b"023\0")) == 23_000
+    assert trace_min_ns(rt_slice_ptr(b"-1\0")) == 100_000
+    assert trace_min_ns(rt_slice_ptr(b"30us\0")) == 100_000
+    assert trace_min_ns(rt_slice_ptr(b"18446744073709552\0")) == 100_000
+}
+
+test "trace category filters match whole components and preserve watchdog sites" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_cat_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "cat.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        rt_trace_test_set_cat_filter("ui,tasks")
+        assert rt_trace_intern_site("frame", "ui") != 0
+        assert rt_trace_intern_site("draw", "ui.metal") != 0
+        assert rt_trace_intern_site("run", "tasks") != 0
+        assert rt_trace_intern_site("freeze", "watchdog") != 0
+        assert rt_trace_intern_site("lookup", "uid") == 0
+        assert rt_trace_intern_site("read", "io") == 0
+        rt_trace_test_set_cat_filter(" , ui\t,\ttasks ,")
+        assert rt_trace_intern_site("app", "ui.app") != 0
+        assert rt_trace_intern_site("spawn", "tasks") != 0
+        assert rt_trace_intern_site("read", "io") == 0
+        assert trace_load(g + TG_DROPPED) == 0
+        rt_trace_test_set_cat_filter("")
+        assert rt_trace_intern_site("read", "io") != 0
+    }
+}
+
+test "a truncated category token cannot widen the allowlist" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_cat_cap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "cat.btr"), 0)
+        defer rt_trace_test_disable()
+        // The first 256 bytes end immediately after the prefix ui.
+        let padding = " ".repeat(CAT_FILTER_CAP - 8)
+        rt_trace_test_set_cat_filter("tasks$padding,ui.metal")
+        assert rt_trace_intern_site("run", "tasks") != 0
+        assert rt_trace_intern_site("other", "ui.other") == 0
+        assert rt_trace_intern_site("draw", "ui.metal") == 0
+    }
+}
+
+test "an oversized first category admits only watchdog until the filter is cleared" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_cat_long_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "cat.btr"), 0)
+        defer rt_trace_test_disable()
+        rt_trace_test_set_cat_filter("x".repeat(300))
+        assert rt_trace_intern_site("draw", "ui") == 0
+        assert rt_trace_intern_site("freeze", "watchdog") != 0
+        rt_trace_test_set_cat_filter("")
+        assert rt_trace_intern_site("draw", "ui") != 0
+    }
+}
+
+test "auto rate cap suppresses excess spans until the next second" {
+    if std.os.target_os() >= 2 { return }
+    assert trace_env_scaled(rt_slice_ptr(b"18446744073709551615\0"), 1, 0) == std.u64.MAX
+    assert trace_env_scaled(rt_slice_ptr(b"18446744073709551616\0"), 1, 0) == 0
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rate_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "rate.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        trace_store(g + TG_TICK_BASE_TICKS, 100)
+        trace_store(g + TG_TICK_BASE_NS, 1_000_000_000)
+        rt_trace_test_set_max_rate(1)
+        rt_trace_auto_enter(42, 100)
+        rt_trace_auto_exit(42, 101)
+        let t = rt_trace_thread_ptr()
+        assert t >= 4096 && trace_load(t + TT_AUTO_HW) == 1
+        rt_trace_auto_enter(42, 102)
+        rt_trace_auto_exit(42, 1_000_000_100)
+        assert trace_load(t + TT_AUTO_HW) == 1 && trace_load(t + TT_SUPPRESSED) == 1
+        rt_trace_auto_enter(42, 1_000_000_100)
+        rt_trace_auto_exit(42, 1_000_000_101)
+        assert trace_load(t + TT_AUTO_HW) == 2 && trace_load(t + TT_SUPPRESSED) == 1
+        rt_trace_test_set_max_rate(0)
+        rt_trace_auto_enter(42, 1_000_000_102)
+        rt_trace_auto_exit(42, 1_000_000_103)
+        assert trace_load(t + TT_AUTO_HW) == 3 && trace_load(t + TT_SUPPRESSED) == 1
+    }
+}
+
+test "normal trace test execution has no debugger" {
+    assert !rt_trace_debugger_attached()
+}
+
+test "paused watchdog ignores a stale heartbeat until resumed" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_pause_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "pause.btr"), 0)
+        defer rt_trace_test_disable()
+        rt_trace_watchdog_heartbeat()
+        rt_trace_watchdog_pause()
+        let paused = monotonic_ns()
+        while monotonic_ns() <= paused {}
+        assert !rt_trace_watchdog_poll(1, true)
+        assert rt_trace_watchdog_freezes() == 0
+        rt_trace_watchdog_resume()
+        let resumed = monotonic_ns()
+        while monotonic_ns() <= resumed {}
+        assert rt_trace_watchdog_poll(1, true)
+        assert !rt_trace_watchdog_poll(1, true)
+        assert rt_trace_watchdog_freezes() == 1
+    }
+}
+
+test "watchdog reports the outer manual span after the inner span closes" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watchdog_nested_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "freeze.btr"), 0)
+        defer rt_trace_test_disable()
+        let outer = rt_trace_intern_site("outer.frame", "ui")
+        let inner = rt_trace_intern_site("inner.layout", "ui")
+        let freeze = rt_trace_intern_site("watchdog.freeze", "watchdog")
+        assert outer != 0 && inner != 0 && outer != inner
+        rt_trace_watchdog_heartbeat()
+        let frame = rt_trace_manual_begin(outer, 0, 0, 0, TRACE_FLAG_NONE)
+        let layout = rt_trace_manual_begin(inner, 0, 0, 0, TRACE_FLAG_NONE)
+        assert frame != 0 && layout != 0
+        rt_trace_manual_end(inner, layout, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        let t = rt_trace_thread_ptr()
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 1
+        let entered = monotonic_ns()
+        while monotonic_ns() <= entered {}
+        assert rt_trace_watchdog_poll(1, true)
+        // The inner span occupies the first record and the freeze occupies the second.
+        let slot = trace_load(t + TT_MANUAL_PTR) + 64
+        assert (trace_load(slot + 24) & 0xffff_ffffu64) == freeze.to_u64()
+        assert trace_load(slot + 48) == outer.to_u64()
+        rt_trace_manual_end(outer, frame, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+    }
+}
+
+test "manual span end succeeds without writer contention while watchdog holds registry lock" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watchdog_reg_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "reg.btr"), 0)
+        defer rt_trace_test_disable()
+        let site = rt_trace_intern_site("frame", "ui")
+        rt_trace_watchdog_heartbeat()
+        let start = rt_trace_manual_begin(site, 0, 0, 0, TRACE_FLAG_NONE)
+        let t = rt_trace_thread_ptr()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert start != 0 && trace_load(t + TT_ACTIVE_DEPTH) == 1
+        let hw = trace_load(t + TT_MANUAL_HW)
+        // Simulate watchdog sampling holding TG_REGISTRY without touching TT_REG_GEN.
+        assert trace_claim(g + TG_REGISTRY, 0, 1)
+        rt_trace_manual_end(site, start, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        trace_store(g + TG_REGISTRY, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+        assert trace_load(t + TT_MANUAL_HW) == hw + 1
+    }
+}
+
+test "watchdog keeps the latest open span after out of order and duplicate ends" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watchdog_overlap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "freeze.btr"), 0)
+        defer rt_trace_test_disable()
+        let a = rt_trace_intern_site("frame", "ui")
+        let b = rt_trace_intern_site("layout", "ui")
+        rt_trace_watchdog_heartbeat()
+        let first = rt_trace_manual_begin(a, 0, 0, 0, TRACE_FLAG_NONE)
+        let middle = rt_trace_manual_begin(b, 0, 0, 0, TRACE_FLAG_NONE)
+        while monotonic_ns() <= first {}
+        let last = rt_trace_manual_begin(a, 0, 0, 0, TRACE_FLAG_NONE)
+        assert first != 0 && middle != 0 && last > first
+        let t = rt_trace_thread_ptr()
+        rt_trace_manual_end(a, first, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 2
+        assert trace_load(t + TT_MANUAL_STACK) == b.to_u64()
+        assert trace_load(t + TT_MANUAL_STACK + 24) == last
+        rt_trace_manual_end(a, first, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 2
+        rt_trace_manual_end(b, middle, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 1
+        assert trace_load(t + TT_MANUAL_STACK + 8) == last
+        assert rt_trace_watchdog_poll(1, true)
+        assert trace_load(trace_load(t + TT_MANUAL_PTR) + 3 * 64 + 48) == a.to_u64()
+        rt_trace_manual_end(a, last, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+    }
+}
+
+test "watchdog freeze reports the active auto frame without a manual span" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watchdog_auto_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "freeze.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        std.rt.atomic_store_at<u64>(g + TG_TEXT_LOAD, 0x40000, .Release)
+        let site = rt_trace_intern_site("watchdog.freeze", "watchdog")
+        rt_trace_watchdog_heartbeat()
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        assert rt_trace_register_catalog(0, 0, 24_000_000)
+        rt_trace_auto_enter(0x40120, 24_000_000)
+        let t = rt_trace_thread_ptr()
+        assert trace_load(t + TT_STACK + 8) == (TICK_TAG | 24_000_000u64)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+        let entered = monotonic_ns()
+        while monotonic_ns() <= entered {}
+        assert rt_trace_watchdog_poll(1, true)
+        let slot = trace_load(t + TT_MANUAL_PTR)
+        let word = trace_load(slot + 24)
+        assert (word & 0xffff_ffffu64) == site.to_u64()
+        assert ((word >> 40) & 255) == TRACE_REC_INSTANT.to_u64()
+        assert ((word >> 32) & TRACE_FLAG_HITCH.to_u64()) != 0
+        assert trace_load(slot + 48) == (TRACE_WATCHDOG_AUTO_BIT | 0x120u64)
+        assert trace_load(slot + 56) > 0
+        rt_trace_auto_exit(0x40120, 24_000_024)
+        assert trace_load(t + TT_AUTO_DEPTH) == 0
+    }
+}
+
+test "rolling hitch window drops buckets older than one second" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_window_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "window.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let base = 1_000 * HITCH_BUCKET_NS
+        assert trace_hitch_add(g, base, 3) == 3
+        assert trace_hitch_add(g, base + 1, 4) == 7
+        assert trace_hitch_add(g, base + 9 * HITCH_BUCKET_NS, 5) == 12
+        // Ten buckets later the first slot is reused rather than added to.
+        assert trace_hitch_add(g, base + 10 * HITCH_BUCKET_NS, 6) == 11
+        assert trace_hitch_rolling(g, 1_018) == 11
+        assert trace_hitch_rolling(g, 1_019) == 6
+        assert trace_hitch_rolling(g, 1_020) == 0
+        assert trace_load(g + TG_HITCH_RATIO_PEAK_NS) == 12
+        // A held window is skipped, never waited on.
+        trace_store(g + TG_HITCH_LOCK, 1)
+        assert trace_hitch_add(g, base + 10 * HITCH_BUCKET_NS, 9) == 0
+        trace_store(g + TG_HITCH_LOCK, 0)
+        assert trace_hitch_rolling(g, 1_010) == 11
+    }
+}
+
+test "trace ring stays dormant when disabled" {
+    defer rt_trace_test_disable()
+    rt_trace_test_disable()
+    assert !rt_trace_is_active()
+    assert rt_trace_next_flow_id() == 0
+    assert rt_trace_intern_site("a", "b") == 0
+    assert rt_trace_manual_begin(7, 9, 1, 2, TRACE_FLAG_NONE) == 0
+    assert !rt_trace_flush_now()
+}
+
+test "stopping sets the root off bit and restarting reuses the mapping" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_off_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/trace.btr"
+        let root = root_at(ROOT_TRACE_STATE)
+        // Racing hooks must not mistake a capture being configured for a stopped one.
+        assert !trace_is_off(trace_init_tag())
+        assert rt_trace_test_enable(path, 0)
+        let g = trace_load(root)
+        assert g >= 4096 && (g & 7) == 0
+
+        rt_trace_test_disable()
+        assert (trace_load(root) & 1) == 1
+        assert trace_load(root) == (g | 1)
+        assert !rt_trace_is_active()
+        assert rt_trace_generation() == 0
+        assert !rt_trace_flush_now()
+        // A repeated stop keeps the mapping.
+        rt_trace_test_disable()
+        assert trace_load(root) == (g | 1)
+        // So does a capture that cannot open its file.
+        assert !rt_trace_test_enable("${td.path()}/missing/live.btrm", 0)
+        assert trace_load(root) == (g | 1)
+
+        assert rt_trace_test_enable(path, 0)
+        let again = trace_load(root)
+        assert again >= 4096 && (again & 7) == 0
+        assert again == g
+        assert rt_trace_is_active()
+    }
+}
+
+test "auto catalog registration retries after tracing starts disabled" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let table = rt_alloc_host(128)
+        assert table != 0
+        defer rt_free_host(table)
+        zero_bytes(table, 128)
+        rt_store_u64(table, 0, 32u64 | (64u64 << 32))
+        rt_store_u64(table, 8, 80u64 | (42u64 << 32))
+
+        // A stopped session can retain a mapping. Simulate the initially disabled root.
+        rt_trace_test_disable()
+        let root = root_at(ROOT_TRACE_STATE)
+        let saved = trace_load(root)
+        trace_store(root, 1)
+        let disabled = rt_trace_register_catalog(table, table + 16)
+        trace_store(root, saved)
+        assert !disabled
+        assert rt_trace_test_enable("${td.path()}/trace.btr", 0)
+        defer trace_test_drop_catalog()
+        assert rt_trace_register_catalog(table, table + 16)
+    }
+}
+
+test "trace generation advances per capture and reads zero while disabled" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        rt_trace_test_disable()
+        assert rt_trace_generation() == 0
+        assert rt_trace_test_enable(path, 0)
+        let first = rt_trace_generation()
+        assert first != 0 && rt_trace_generation() == first
+        assert blood_trace_generation() == first
+        // The PID half keeps a forked child's epochs apart from its parent's.
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert (first >> 32) == rt_load_u64(g, TG_PID)
+        assert (first & 0xffff_ffffu64) != 0
+        rt_trace_test_disable()
+        assert rt_trace_generation() == 0
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_generation() == first + 1
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "trace generation reads active epoch while reentrancy guard is held" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let first = rt_trace_generation()
+        assert first != 0
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        let nested = rt_trace_generation()
+        tls_set(TLS_FLAGS, flags)
+        assert nested == first
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "trace ring interns sites deduplicated and emits valid btr v1 header and sections" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_is_active()
+        let site_a: u32 = rt_trace_intern_site("trace_test.alpha", "cat")
+        let site_a_again: u32 = rt_trace_intern_site("trace_test.alpha", "cat")
+        let site_b: u32 = rt_trace_intern_site("trace_test.beta", "cat")
+        assert site_a != 0
+        assert site_a_again == site_a
+        assert site_b != 0
+        assert site_b != site_a
+        let flow_id: u64 = rt_trace_next_flow_id()
+        assert flow_id != 0
+        let start_ns: u64 = rt_trace_manual_begin(site_a, flow_id, 1, 2, TRACE_FLAG_NONE)
+        rt_trace_manual_end(site_a, start_ns, flow_id, 1, 2, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event(site_a, TRACE_REC_INSTANT, flow_id, 3, 4, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event(site_a, TRACE_REC_FLOW_START, flow_id, 5, 6, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event(site_a, TRACE_REC_FLOW_STEP, flow_id, 7, 8, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event(site_a, TRACE_REC_FLOW_END, flow_id, 9, 10, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_interval(site_b, start_ns, 1000, 0, 11, 12, TRACE_FLAG_GPU, 0)
+        rt_trace_manual_event(site_a, TRACE_REC_COUNTER, 0, 13, 14, TRACE_FLAG_NONE, 15)
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes: Vec<u8> = raw?
+        assert bytes.len() >= 96
+        assert bytes[0] == 0x42
+        assert bytes[1] == 0x54
+        assert bytes[2] == 0x52
+        assert bytes[3] == 0x31
+        assert bytes[4] == 0
+        assert bytes[5] == 0
+        assert bytes[6] == 0
+        assert bytes[7] == 0
+        let parsed: TraceTestParse = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.version == 1
+        assert parsed.header_bytes == 96
+        assert parsed.section_count > 0
+        assert parsed.has_sites
+        assert parsed.has_threads
+        assert parsed.has_manual
+        assert parsed.has_loss
+        assert parsed.manual_records >= 6
+    }
+}
+
+test "trace ring wrap stress records overwritten count with zero torn records" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let site: u32 = rt_trace_intern_site("trace_test.stress", "cat")
+        assert site != 0
+        for i: u64 in 0..5000 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0)
+        }
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes: Vec<u8> = raw?
+        let parsed: TraceTestParse = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.has_manual
+        assert parsed.has_loss
+        assert parsed.manual_records == 4096
+        assert parsed.seq_ok
+        assert parsed.overwritten == 904
+        assert parsed.incomplete == 0
+    }
+}
+
+priv linear struct TraceTestWriter {
+    priv ready: std.sync.Shared<std.sync.Latch>
+    priv site: u32
+    priv wrap: bool
+}
+
+priv fn trace_test_publish(move writer: TraceTestWriter) -> bool {
+    let TraceTestWriter { ready, site, wrap } = move writer
+    rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+    // Finish registration before the first snapshot tries to claim the registry.
+    ready.with(|gate: std.sync.Latch| { gate.arrive_and_wait() })
+    std.sync.Shared.release(move ready)
+    if wrap {
+        for i: u64 in 0..6000 {
+            if i != 0 { rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0) }
+            rt_trace_auto_enter(0x40120)
+            rt_trace_auto_exit(0x40120)
+        }
+    }
+    rt_trace_thread_ptr() >= 4096
+}
+
+priv fn trace_test_wave(site: u32, wrap: bool) -> bool needs { std.sys.Threads } {
+    let ready = std.sync.Shared.new(std.sync.Latch.new(9))
+    let handles = Vec.new_linear<std.sys.Thread<bool>>()
+    let ok = true
+    for _i: u64 in 0..8 {
+        let writer = TraceTestWriter { ready: ready.share(), site, wrap }
+        match std.sys.Thread.spawn(move writer, trace_test_publish) {
+            .Ok(h) => handles.push_linear(move h),
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                let TraceTestWriter { ready: child, .. } = move arg
+                std.sync.Shared.release(move child)
+                ready.with(|gate: std.sync.Latch| { gate.count_down() })
+                ok = false
+            },
+        }
+    }
+    ready.with(|gate: std.sync.Latch| { gate.arrive_and_wait() })
+    std.sync.Shared.release(move ready)
+    if wrap {
+        for _i: u64 in 0..10 { ok = rt_trace_flush_now() && ok }
+    }
+    for h in move handles { ok = std.sys.Thread.join(move h) && ok }
+    ok
+}
+
+test "concurrent snapshots preserve wrapped manual and automatic rings in both formats" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("btr_wrap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        defer rt_trace_test_disable()
+        let path = std.path.join(td.path(), "wrap.btr")
+        assert rt_trace_test_enable(path, 0)
+        let site = rt_trace_intern_site("wrap.snapshot", "worker")
+        assert site != 0
+        assert trace_test_wave(site, true)
+        assert rt_trace_flush_now()
+        let parsed = trace_test_parse(std.sys.Fs.read(path)?)
+        assert parsed.walk_ok && parsed.seq_ok && parsed.incomplete == 0
+        assert parsed.manual_records == 8 * TT_MANUAL_SLOTS
+        assert parsed.auto_records == 8 * 6000
+        assert parsed.overwritten == 8 * (6000 - TT_MANUAL_SLOTS)
+
+        let live = std.path.join(td.path(), "wrap.btrm")
+        assert rt_trace_test_enable(live, 0)
+        let live_site = rt_trace_intern_site("wrap.live", "worker")
+        assert live_site != 0
+        assert trace_test_wave(live_site, true)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(live)?
+        assert bytes.len() == BTRM_FILE_BYTES && trace_test_rd64(bytes, 0) == BTRM_MAGIC
+        assert trace_test_rd64(bytes, BTRM_THREAD_COUNT) == 8
+        assert trace_test_rd64(bytes, BTRM_DROPPED_THREADS) == 0
+        // Live slots account for wrap through high water. Retired loss only changes on reuse.
+        let overwritten = 0u64
+        for i: u64 in 0..8 {
+            let slot = BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE
+            let manual = trace_test_rd64(bytes, slot + BTRM_SLOT_MANUAL_HW)
+            let auto_count = trace_test_rd64(bytes, slot + BTRM_SLOT_AUTO_HW)
+            assert manual == 6000 && auto_count == 6000
+            overwritten += (manual - BTRM_MANUAL_CAP) + (auto_count - BTRM_AUTO_CAP)
+            let last = slot + BTRM_SLOT_MANUAL + ((manual - 1) % BTRM_MANUAL_CAP) * 64
+            assert trace_test_rd64(bytes, last) == manual
+            assert trace_test_rd32(bytes, last + 24) == live_site
+            assert trace_test_rd64(bytes, last + 40) == 5999
+            let last_auto = slot + BTRM_SLOT_AUTO + ((auto_count - 1) % BTRM_AUTO_CAP) * 32
+            assert trace_test_rd64(bytes, last_auto) == auto_count
+        }
+        assert overwritten > 0
+    }
+}
+
+test "live thread churn recycles retired slots without dropping writers" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("btrm_churn_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "churn.btrm")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let site = rt_trace_intern_site("churn.live", "worker")
+        assert site != 0
+        for _wave: u64 in 0..3 { assert trace_test_wave(site, false) }
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd64(bytes, 0) == BTRM_MAGIC
+        assert trace_test_rd64(bytes, BTRM_DROPPED_THREADS) == 0
+        assert trace_test_rd64(bytes, BTRM_THREAD_COUNT) == BTRM_MAX_THREADS
+        assert trace_test_rd64(bytes, BTRM_RETIRED_OVERWRITTEN) == 24 - BTRM_MAX_THREADS
+        for i: u64 in 0..BTRM_MAX_THREADS {
+            let slot = BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE
+            assert trace_test_rd64(bytes, slot + BTRM_SLOT_ALIVE) == 0
+            assert trace_test_rd64(bytes, slot + BTRM_SLOT_MANUAL_HW) == 1
+            assert trace_test_rd32(bytes, slot + BTRM_SLOT_MANUAL + 24) == site
+        }
+    }
+}
+
+test "auto counter conversion preserves multi-hour durations and fractional seconds" {
+    let ns = 43_200_125_000_000u64
+    for freq in [1_000_000_000u64, 24_000_000u64, 50_000_000u64] {
+        let ticks = 43_200 * freq + freq / 8
+        assert trace_ns_to_ticks(ns, freq) == ticks
+        assert trace_ticks_to_ns(ticks, freq) == ns
+    }
+    assert trace_ticks_to_ns(1, 24_000_000) == 41
+    assert trace_ns_to_ticks(41, 24_000_000) == 0
+    assert trace_ticks_to_ns(ns, 0) == ns
+    assert trace_ns_to_ticks(ns, 18_000_000_001) == ns
+}
+
+test "auto counter refreshes an early thread and anchors only published durations" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_ticks_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "ticks.btr")
+        assert rt_trace_test_enable(path, 100_001)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 0)
+        assert rt_trace_register_catalog(0, 0, 18_000_000_001)
+        let t = trace_thread(g)
+        assert t >= 4096 && rt_load_u64(t, TT_TICK_FREQ) == 0
+        assert rt_trace_register_catalog(0, 0, 24_000_000)
+        rt_trace_auto_enter(42, 10_000)
+        assert rt_load_u64(t, TT_TICK_FREQ) == 24_000_000
+        assert rt_load_u64(t, TT_MIN_CACHE) == 2_401
+        // A busy registration must reject both fast hooks without popping the original frame.
+        assert trace_writer_enter(g, t)
+        rt_trace_auto_enter(43, 10_001)
+        let depth = trace_load(t + TT_AUTO_DEPTH)
+        rt_trace_auto_exit(42, 10_002)
+        let remaining = tls_get(TLS_TRACE_DEPTH)
+        let suppressed = trace_load(t + TT_SUPPRESSED)
+        trace_writer_leave(t)
+        assert depth == 1 && remaining == 1 && suppressed == 0
+        assert trace_start_ns(g, TICK_TAG | 12_400u64) == trace_load(g + TG_TICK_BASE_NS) + 100_000
+        rt_trace_auto_exit(42, 12_400)
+        assert trace_load(t + TT_SUPPRESSED) == 1
+        assert trace_load(t + TT_AUTO_HW) == 0
+        rt_trace_auto_enter(42, 20_000)
+        rt_trace_auto_exit(42, 24_800)
+        assert trace_load(t + TT_AUTO_HW) == 1
+        let slot = rt_load_u64(t, TT_AUTO_PTR)
+        let start_ns = trace_load(slot + 8)
+        let dur = trace_load(slot + 16)
+        let end_ns = start_ns + dur
+        assert dur == 200_000
+        assert start_ns == trace_start_ns(g, TICK_TAG | 20_000u64)
+        assert end_ns == trace_start_ns(g, TICK_TAG | 24_800u64)
+        // Nested frames converted via the fixed capture anchor never invert at 24 MHz.
+        rt_trace_auto_enter(43, 30_001)
+        rt_trace_auto_enter(44, 30_002)
+        rt_trace_auto_exit(44, 35_005)
+        rt_trace_auto_exit(43, 35_006)
+        assert trace_load(t + TT_AUTO_HW) == 3
+        let child_slot = rt_load_u64(t, TT_AUTO_PTR) + 32
+        let parent_slot = rt_load_u64(t, TT_AUTO_PTR) + 64
+        let c_start = trace_load(child_slot + 8)
+        let c_end = c_start + trace_load(child_slot + 16)
+        let p_start = trace_load(parent_slot + 8)
+        let p_end = p_start + trace_load(parent_slot + 16)
+        assert p_start <= c_start && c_end <= p_end
+        assert rt_trace_test_enable(path, 0)
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == g
+        assert trace_load(g + TG_TICK_FREQ) == 24_000_000
+        rt_trace_auto_enter(42, 30_000)
+        rt_trace_auto_exit(42)
+        let next = rt_trace_thread_ptr()
+        assert trace_load(rt_load_u64(next, TT_AUTO_PTR) + 8) == trace_load(g + TG_TICK_BASE_NS)
+    }
+}
+
+test "high-bit and zero ticks fall back and zero-duration spans publish" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_tick_fallback_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "tick_fallback.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        rt_trace_auto_enter(42, TICK_TAG | 1234)
+        assert tls_get(TLS_TRACE_DEPTH) == 1
+        rt_trace_auto_exit(42, TICK_TAG | 5678)
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        rt_trace_auto_enter(43, 0)
+        rt_trace_auto_exit(43, 0)
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        trace_store(g + TG_TICK_FREQ, 0)
+        assert rt_trace_register_catalog(0, 0, 18_000_000_001)
+        let t = trace_thread(g)
+        assert rt_load_u64(t, TT_TICK_FREQ) == 0
+        assert rt_trace_register_catalog(0, 0, 24_000_000)
+        let hw_before = trace_load(t + TT_AUTO_HW)
+        rt_trace_auto_enter(44, 10_000)
+        rt_trace_auto_exit(44, 10_000)
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert trace_load(t + TT_AUTO_HW) == hw_before + 1
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok && parsed.auto_records >= 1
+    }
+}
+
+test "unanchored and saturated tagged starts are suppressed on exit" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_tick_suppress_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "tick_suppress.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 0)
+        assert rt_trace_register_catalog(0, 0, 18_000_000_001)
+        let t = trace_thread(g)
+        assert rt_load_u64(t, TT_TICK_FREQ) == 0
+        assert rt_trace_register_catalog(0, 0, 24_000_000)
+        rt_trace_auto_enter(42, 10_000)
+        assert trace_load(g + TG_TICK_BASE_NS) != 0
+        trace_store(g + TG_TICK_BASE_NS, 0)
+        let suppressed = trace_load(t + TT_SUPPRESSED)
+        let hw = trace_load(t + TT_AUTO_HW)
+        rt_trace_auto_exit(42, 0)
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert trace_load(t + TT_SUPPRESSED) == suppressed + 1
+        assert trace_load(t + TT_AUTO_HW) == hw
+        rt_trace_auto_enter(42, 20_000)
+        trace_store(g + TG_TICK_BASE_NS, std.u64.MAX - 1000)
+        let suppressed2 = trace_load(t + TT_SUPPRESSED)
+        rt_trace_auto_exit(42, 0)
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert trace_load(t + TT_SUPPRESSED) == suppressed2 + 1
+        assert trace_load(t + TT_AUTO_HW) == hw
+    }
+}
+
+test "span across the counter anchor that floors below the minimum is suppressed" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_tick_floor_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "floor.btr"), 125)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 24_000_000)
+        trace_store(g + TG_TICK_BASE_TICKS, 10_000)
+        trace_store(g + TG_TICK_BASE_NS, 1_000_000_000)
+        rt_trace_auto_enter(42, 9_999)
+        let t = rt_trace_thread_ptr()
+        assert t >= 4096 && rt_load_u64(t, TT_MIN_CACHE) == 3
+        // Three ticks are 125 ns, but the endpoints floor to -41 ns and +83 ns.
+        rt_trace_auto_exit(42, 10_002)
+        assert trace_load(t + TT_SUPPRESSED) == 1
+        assert trace_load(t + TT_AUTO_HW) == 0
+        assert trace_load(t + TT_AUTO_DEPTH) == 0
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
+    }
+}
+
+test "catalog registration anchors the counter sample it receives" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_tick_anchor_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "anchor.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        assert trace_load(g + TG_TICK_BASE_NS) == 0
+        let before = monotonic_ns()
+        assert rt_trace_register_catalog(0, 0, 24_000_000, 50_000)
+        let base = trace_load(g + TG_TICK_BASE_NS)
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 50_000
+        assert base != 0 && base >= before && base <= monotonic_ns()
+        // The first anchor stays for the whole capture.
+        assert rt_trace_register_catalog(0, 0, 24_000_000, 60_000)
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 50_000
+        assert trace_load(g + TG_TICK_BASE_NS) == base
+    }
+}
+
+test "catalog registration without descriptors anchors only a running capture" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_anchor_off_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "anchor.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        assert trace_load(g + TG_TICK_BASE_NS) == 0
+
+        // The hook retries when the lock is held, so nothing may be published yet.
+        trace_store(g + TG_BUSY, 1)
+        let busy = rt_trace_register_catalog(0, 0, 24_000_000, 60_000)
+        trace_store(g + TG_BUSY, 0)
+        assert !busy
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 0 && trace_load(g + TG_TICK_BASE_NS) == 0
+
+        rt_trace_test_disable()
+        assert trace_load(g + TG_OFF) == 1
+        assert !rt_trace_register_catalog(0, 0, 24_000_000, 60_000)
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 0 && trace_load(g + TG_TICK_BASE_NS) == 0
+        assert trace_load(g + TG_BUSY) == 0
+
+        assert rt_trace_test_enable(path, 0)
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == g
+        let before = monotonic_ns()
+        assert rt_trace_register_catalog(0, 0, 24_000_000, 60_000)
+        let base = trace_load(g + TG_TICK_BASE_NS)
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 60_000
+        assert base != 0 && base >= before && base <= monotonic_ns()
+        assert trace_load(g + TG_TICK_FREQ) == 24_000_000
+        assert trace_load(g + TG_BUSY) == 0
+    }
+}
+
+test "a stopped capture refuses thread registration without denying the next one" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_reg_off_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "reg.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        rt_trace_test_disable()
+        assert trace_load(g + TG_OFF) == 1
+        let count = trace_load(g + TG_COUNT)
+        let dropped = trace_load(g + TG_DROPPED_THREADS)
+        assert trace_register(g) == 0
+        assert trace_thread(g) == 0
+        assert trace_load(g + TG_COUNT) == count
+        assert trace_load(g + TG_DROPPED_THREADS) == dropped
+        assert trace_load(g + TG_REGISTRY) == 0
+        assert tls_get(TLS_TRACE_STATE) == 0
+
+        assert rt_trace_test_enable(path, 0)
+        let t = trace_thread(g)
+        assert t >= 4096
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
+        assert tls_get(TLS_TRACE_GEN) == (trace_load(t + TT_REG_GEN) >> 1)
+    }
+}
+
+test "flush retries after contention and a failed hitch preserves the prior cooldown" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_retry_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        for name in ["retry.btr", "retry.btrm"] {
+            assert rt_trace_test_enable(std.path.join(td.path(), name), 0)
+            defer rt_trace_test_disable()
+            let g = trace_load(root_at(ROOT_TRACE_STATE))
+            trace_store(g + TG_REGISTRY, 1)
+            let saved = rt_trace_flush_now()
+            let missed = rt_trace_intern_site("contended", "registry")
+            let held = trace_load(g + TG_REGISTRY)
+            trace_store(g + TG_REGISTRY, 0)
+            assert missed == 0 && trace_load(g + TG_DROPPED) == 0
+            assert !saved && held == 1 && trace_load(g + TG_BUSY) == 0
+            assert rt_trace_flush_now()
+
+            rt_trace_test_set_hitch(1, 30_000_000_000)
+            let now = 40_000_000_000u64
+            trace_store(g + TG_LAST_HITCH_DUMP_NS, 7)
+            trace_store(g + TG_BUSY, 1)
+            trace_hitch(g, now, 2, 1)
+            let busy = trace_load(g + TG_BUSY)
+            trace_store(g + TG_BUSY, 0)
+            assert busy == 1 && trace_load(g + TG_HITCH_DUMPS) == 0
+            assert trace_load(g + TG_LAST_HITCH_DUMP_NS) == 7
+            trace_hitch(g, now, 2, 1)
+            assert trace_load(g + TG_HITCH_DUMPS) == 1
+            assert trace_load(g + TG_LAST_HITCH_DUMP_NS) == now
+        }
+    }
+}
+
+test "stale writer cannot pin a reused registration or delay teardown" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_pin_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "pin.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let t = trace_thread(g)
+        let old = tls_get(TLS_TRACE_GEN)
+        assert t >= 4096 && old != 0
+        assert rt_trace_test_enable(path, 0)
+        assert trace_thread(g) == t
+        let current = tls_get(TLS_TRACE_GEN)
+        assert current != old && current != 0
+        tls_set(TLS_TRACE_GEN, old)
+        assert !trace_writer_enter(g, t)
+        assert trace_load(t + TT_REG_GEN) == (current << 1)
+        tls_set(TLS_TRACE_GEN, current)
+        assert trace_writer_enter(g, t)
+        assert !trace_writer_enter(g, t)
+        assert trace_load(t + TT_REG_GEN) == ((current << 1) | 1)
+        trace_writer_leave(t)
+        assert trace_disable()
+        assert trace_load(t + TT_OWNER) == 0
+    }
+}
+
+test "live suppressed spans stay private until publication flush or retirement" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_suppress_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "short.btrm"), 100)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        let site = rt_trace_intern_site("publish", "live")
+        assert site != 0
+        let t = trace_thread(g)
+        assert t >= 4096
+        let slot = rt_load_u64(t, TT_LIVE_SLOT)
+        assert slot != 0
+        for i: u64 in 0..4 {
+            rt_trace_auto_enter(42, 1000 + i * 10)
+            rt_trace_auto_exit(42, 1001 + i * 10)
+            assert trace_load(t + TT_SUPPRESSED) == i + 1
+            assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == i
+            if i == 0 {
+                rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+            } else if i == 1 {
+                assert rt_trace_flush_now()
+            } else if i == 2 {
+                rt_trace_flush_crash()
+            } else {
+                rt_trace_thread_exit()
+            }
+            assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == i + 1
+        }
+        assert trace_load(slot + BTRM_SLOT_ALIVE) == 0
+    }
+}
+
+test "stop publishes trailing live suppression and a pending crash without a flush" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_stop_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "stop.btrm")
+        assert rt_trace_test_enable(path, 100)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        let t = trace_thread(g)
+        assert t >= 4096
+        let slot = rt_load_u64(t, TT_LIVE_SLOT)
+        assert slot != 0
+        rt_trace_auto_enter(42, 1000)
+        rt_trace_auto_exit(42, 1001)
+        assert trace_load(t + TT_SUPPRESSED) == 1
+        assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == 0
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        trace_store(g + TG_BUSY, 0)
+        assert trace_load(g + TG_CRASH_PENDING) == trace_load(g + TG_GEN)
+        assert trace_load(slot + BTRM_SLOT_SUPPRESSED) == 0
+        rt_trace_test_disable()
+        assert trace_load(g + TG_CRASH_PENDING) == 0
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd64(bytes, BTRM_THREADS_OFF + BTRM_SLOT_SUPPRESSED) == 1
+        assert (trace_test_rd64(bytes, BTRM_VERSION) & (TRACE_HEADER_FLAG_CRASH.to_u64() << 32)) != 0
+    }
+}
+
+test "live flush retires a thread whose exit could not acquire the registry" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_retire_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "exit.btrm"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let t = trace_thread(g)
+        assert t >= 4096
+        let slot = rt_load_u64(t, TT_LIVE_SLOT)
+        assert slot != 0 && trace_load(slot + BTRM_SLOT_ALIVE) == 1
+        trace_store(g + TG_REGISTRY, 1)
+        rt_trace_thread_exit()
+        trace_store(g + TG_REGISTRY, 0)
+        assert trace_load(t + TT_ALIVE) == 2
+        assert rt_trace_flush_now()
+        assert trace_load(t + TT_ALIVE) == 0 && trace_load(slot + BTRM_SLOT_ALIVE) == 0
+    }
+}
+
+test "a contended thread exit rejects late writers and recycles at capacity" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_pending_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "pending.btrm"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let t = trace_thread(g)
+        let reg = tls_get(TLS_TRACE_GEN)
+        assert t >= 4096 && reg != 0
+        trace_store(g + TG_REGISTRY, 1)
+        rt_trace_thread_exit()
+        trace_store(g + TG_REGISTRY, 0)
+        assert trace_load(t + TT_ALIVE) == 2
+        assert tls_get(TLS_TRACE_STATE) == 0
+        trace_test_cache_slot(t, reg)
+        assert !trace_slot_current(t, g)
+        assert !trace_writer_enter(g, t)
+        assert trace_load(t + TT_REG_GEN) == (reg << 1)
+        trace_clear_tls()
+        for i: u64 in 1..BTRM_MAX_THREADS {
+            assert trace_thread(g) >= 4096
+            assert trace_load(g + TG_COUNT) == i + 1
+            rt_trace_thread_exit()
+        }
+        assert trace_thread(g) == t
+        assert tls_get(TLS_TRACE_GEN) != reg
+        assert trace_load(t + TT_ALIVE) == 1
+        assert trace_writer_enter(g, t)
+        trace_writer_leave(t)
+    }
+}
+
+test "stopping reclaims nothing while a registration holds the registry" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_reg_held_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "held.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let t = trace_thread(g)
+        assert t >= 4096
+        let count = trace_load(g + TG_COUNT)
+        trace_store(g + TG_REGISTRY, 1)
+        trace_tls_dtor(t)
+        rt_trace_thread_exit()
+        let alive = trace_load(t + TT_ALIVE)
+        let stopped = trace_disable()
+        let held = trace_load(g + TG_REGISTRY)
+        trace_store(g + TG_REGISTRY, 0)
+        assert !stopped && held == 1
+        assert alive == 2 && tls_get(TLS_TRACE_STATE) == 0
+        assert trace_load(g + TG_OFF) == TRACE_OFF_PENDING
+        assert trace_load(g + TG_COUNT) == count
+        assert trace_load(g + TG_BUSY) == 0
+        // The next stop finishes the cleanup.
+        assert trace_disable()
+        assert trace_load(g + TG_COUNT) == 0
+        assert trace_load(g + TG_REGISTRY) == 0
+    }
+}
+
+test "a stop that times out stays pending until a restart finishes its teardown" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_busy_held_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "busy.btr")
+        let root = root_at(ROOT_TRACE_STATE)
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root)
+
+        // The first round restarts through the public path. The second enters `trace_configure`
+        // directly, as a start does when another stop times out after its own `trace_disable`.
+        for direct in [false, true] {
+            let t = trace_thread(g)
+            assert t >= 4096
+            let reg = tls_get(TLS_TRACE_GEN)
+            // Model a writer on another thread, unaffected by the stopping thread's exit.
+            trace_clear_tls()
+            let site = rt_trace_intern_site("old", "frame")
+            assert site != 0
+            let entry = g + TG_INDEX + (site.to_u64() - 1) * 8
+            let count = trace_load(g + TG_COUNT)
+            assert count != 0 && trace_load(entry) != 0
+
+            trace_store(g + TG_BUSY, 1)
+            let stopped = trace_disable()
+            let held = trace_load(g + TG_BUSY)
+            let state = trace_load(root)
+            let off = trace_load(g + TG_OFF)
+            let active = rt_trace_is_active()
+            trace_test_cache_slot(t, reg)
+            let entered = trace_writer_enter(g, t)
+            if entered { trace_writer_leave(t) }
+            trace_clear_tls()
+            trace_store(g + TG_BUSY, 0)
+            assert !stopped && held == 1
+            assert off == 0 && !active && !entered
+            assert trace_load(t + TT_REG_GEN) == (reg << 1)
+            assert state == (g | TRACE_OFF_PENDING)
+            assert trace_is_off(state) && trace_mapping(state) == g
+            assert !rt_trace_is_active() && rt_trace_generation() == 0
+            assert rt_trace_intern_site("old", "frame") == 0
+            assert trace_load(g + TG_COUNT) == count && trace_load(entry) != 0
+
+            if direct {
+                let (p, n, _) = rt_str_parts(path)
+                assert trace_configure(state, p, n, 0, DEFAULT_HITCH_DUMP_NS) == g
+            } else {
+                assert rt_trace_test_enable(path, 0)
+                assert trace_load(root) == g
+            }
+            assert trace_load(g + TG_OFF) == 0
+            assert trace_load(g + TG_COUNT) == 0 && trace_load(entry) == 0
+            assert trace_load(g + TG_BUSY) == 0 && trace_load(g + TG_REGISTRY) == 0
+        }
+        // The direct start never published its root, so this stop must still clean up.
+        assert trace_disable()
+        assert trace_load(root) == (g | 1) && trace_load(g + TG_OFF) == 1
+    }
+}
+
+test "crash flush marks a live capture while another flush holds the lock" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_crash_busy_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "busy.btrm"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let live = trace_load(g + TG_LIVE_BASE)
+        assert live != 0 && trace_load(g + TG_OFF) == 0
+        let crash = TRACE_HEADER_FLAG_CRASH.to_u64() << 32
+        let before = trace_load(live + BTRM_VERSION)
+        let gen = trace_load(g + TG_GEN)
+        assert gen != 0
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        let marked = trace_load(live + BTRM_VERSION)
+        let held = trace_load(g + TG_BUSY)
+        trace_store(g + TG_BUSY, 0)
+        assert (before & crash) == 0
+        assert held == 1
+        assert trace_load(g + TG_LIVE_PIN) == 0
+        assert trace_load(g + TG_CRASH_PENDING) == gen
+        assert marked == (before | crash)
+        assert rt_trace_flush_now()
+        assert trace_load(live + BTRM_VERSION) == (before | crash)
+        assert trace_load(g + TG_CRASH_PENDING) == gen
+    }
+}
+
+test "pending crash generation advances across rollover and rejects a late pre-wrap crash" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_pending_wrap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "pending.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let pid_bits = trace_load(g + TG_GEN) & 0xffff_ffff_0000_0000u64
+        let last = pid_bits | 0xffff_ffffu64
+        let first = pid_bits | 1u64
+        trace_mark_crash_pending(g, last)
+        assert trace_load(g + TG_CRASH_PENDING) == last
+        trace_mark_crash_pending(g, first)
+        assert trace_load(g + TG_CRASH_PENDING) == first
+        trace_mark_crash_pending(g, last)
+        assert trace_load(g + TG_CRASH_PENDING) == first
+    }
+}
+
+test "a delayed crash handler cannot lower a newer pending generation" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_pending_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "pending.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let newer = trace_load(g + TG_GEN) + 1
+        trace_store(g + TG_CRASH_PENDING, newer)
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        trace_store(g + TG_BUSY, 0)
+        assert trace_load(g + TG_CRASH_PENDING) == newer
+    }
+}
+
+test "a late crash from an older generation cannot mark a restarted capture" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_crash_restart_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "restart.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let old = trace_load(g + TG_GEN)
+        assert old != 0
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        trace_store(g + TG_BUSY, 0)
+        assert trace_load(g + TG_CRASH_PENDING) == old
+        assert rt_trace_flush_now()
+        let first = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(first, 12) & TRACE_HEADER_FLAG_CRASH) != 0
+        assert trace_disable()
+        assert trace_load(g + TG_CRASH_PENDING) == 0
+
+        // Simulate a delayed store both before and after the new capture starts.
+        trace_store(g + TG_CRASH_PENDING, old)
+        assert rt_trace_test_enable(path, 0)
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == g && trace_load(g + TG_GEN) != old
+        assert trace_load(g + TG_CRASH_PENDING) == 0
+        trace_store(g + TG_CRASH_PENDING, old)
+        assert rt_trace_flush_now()
+        let second = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(second, 12) & TRACE_HEADER_FLAG_CRASH) == 0
+
+        let live_path = std.path.join(td.path(), "restart.btrm")
+        assert rt_trace_test_enable(live_path, 0)
+        trace_store(g + TG_CRASH_PENDING, old)
+        assert trace_disable()
+        let bytes = std.sys.Fs.read(live_path)?
+        assert (trace_test_rd64(bytes, BTRM_VERSION) & (TRACE_HEADER_FLAG_CRASH.to_u64() << 32)) == 0
+    }
+}
+
+test "dropped trace records have a dedicated flag" {
+    assert TRACE_FLAG_DROPPED == 16u8
+}
+
+test "stopping preserves an in-progress trace initialization" {
+    let root = root_at(ROOT_TRACE_STATE)
+    let saved = trace_load(root)
+    defer trace_store(root, saved)
+    for tag in [2u64, trace_init_tag()] {
+        trace_store(root, tag)
+        assert !trace_disable()
+        assert trace_load(root) == tag
+    }
+}
+
+test "stopping retains a stalled writer until a retry can finish teardown" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_stalled_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "stalled.btrm")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let live = trace_load(g + TG_LIVE_BASE)
+        let t = trace_thread(g)
+        assert live != 0 && t >= 4096
+        assert trace_writer_enter(g, t)
+        assert (trace_load(t + TT_REG_GEN) & 1) == 1
+        trace_writer_leave(t)
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
+        // Simulate the stop on a different thread with its own empty TLS.
+        let reg = tls_get(TLS_TRACE_GEN)
+        assert trace_writer_enter(g, t)
+        trace_clear_tls()
+        assert !trace_disable()
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == (g | TRACE_OFF_PENDING)
+        assert trace_load(g + TG_OFF) == TRACE_OFF_PENDING
+        assert !rt_trace_test_enable(path, 0)
+        assert (trace_load(t + TT_REG_GEN) & 1) == 1
+        assert trace_load(g + TG_LIVE_BASE) == live
+        assert trace_load(live) == BTRM_MAGIC
+        assert rt_load_u64(t, TT_LIVE_SLOT) != 0
+        trace_test_cache_slot(t, reg)
+        trace_writer_leave(t)
+        assert (trace_load(t + TT_REG_GEN) & 1) == 0
+        assert trace_disable()
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == (g | 1)
+        assert trace_load(g + TG_LIVE_BASE) == 0
+        assert rt_load_u64(g, TG_LIVE_RETIRED) == live
+        assert rt_trace_test_enable(path, 0)
+        assert trace_load(root_at(ROOT_TRACE_STATE)) == g
+        assert trace_thread(g) >= 4096
+    }
+}
+
+test "trace ring auto duration filter suppresses short spans and isolates dual rings" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 10_000_000_000)
+        let site: u32 = rt_trace_intern_site("trace_test.manual_only", "cat")
+        assert site != 0
+        for i: u64 in 0..5 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0)
+        }
+        for i: u64 in 0..50 {
+            let fn_addr: u64 = 0x10000 + i * 16
+            rt_trace_auto_enter(fn_addr)
+            rt_trace_auto_exit(fn_addr)
+        }
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes: Vec<u8> = raw?
+        let parsed: TraceTestParse = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.has_manual
+        assert parsed.has_loss
+        assert parsed.manual_records == 5
+        assert parsed.auto_records == 0
+        assert parsed.seq_ok
+        assert parsed.suppressed >= 50
+    }
+}
+
+test "trace ring shadow stack handles overflow past 256 and unmatched exits safely" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        for _i: u64 in 0..270 {
+            rt_trace_auto_enter(0x20000)
+        }
+        for _i: u64 in 0..272 {
+            rt_trace_auto_exit(0x20000)
+        }
+        assert rt_trace_is_active()
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes: Vec<u8> = raw?
+        let parsed: TraceTestParse = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.has_loss
+        assert parsed.shadow_overflows == 14
+        assert parsed.auto_records == 256
+    }
+}
+
+test "trace ring atfork child resets active state cleanly" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_is_active()
+        let site: u32 = rt_trace_intern_site("trace_test.atfork", "cat")
+        assert site != 0
+        rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 1, 2, TRACE_FLAG_NONE, 0)
+        rt_trace_auto_enter(42)
+        let prior = tls_get(TLS_TRACE_STATE)
+        assert prior >= 4096
+        rt_trace_atfork_child()
+        assert tls_get(TLS_TRACE_STATE) == prior
+        assert tls_get(TLS_TRACE_DEPTH) == 1
+        std.r#test.TempDir.close(move td)?
+        assert !rt_trace_is_active()
+        assert tls_get(TLS_TRACE_STATE) == 0
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert tls_get(TLS_TRACE_STACK) == 0
+    }
+}
+
+test "trace ring re-enables with fresh global state and catalog after atfork child" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_fork_re_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let path1 = "$dir/parent.btr"
+        let path2 = "$dir/child.btr"
+        assert rt_trace_test_enable(path1, 0)
+        let g_parent = trace_load(root_at(ROOT_TRACE_STATE))
+        assert trace_ready(g_parent)
+        rt_trace_atfork_child()
+        assert !rt_trace_is_active()
+        assert rt_trace_test_enable(path2, 0)
+        let g_child = trace_load(root_at(ROOT_TRACE_STATE))
+        assert trace_ready(g_child) && g_child != g_parent
+        let site: u32 = rt_trace_intern_site("trace_test.post_fork", "cat")
+        assert site != 0
+        rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 7, 8, TRACE_FLAG_NONE, 0)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path2)?
+        assert bytes.len() >= 96 && trace_test_rd64(bytes, 0) == 0x31525442
+    }
+}
+
+/// Recreate the TLS a thread keeps when its slot is retired behind its back, one frame deep.
+priv fn trace_test_cache_slot(t: u64, reg_gen: u64) {
+    tls_set(TLS_TRACE_DEPTH, 1)
+    tls_set(TLS_TRACE_STACK, t + TT_STACK)
+    tls_set(TLS_TRACE_GEN, reg_gen)
+    tls_set(TLS_TRACE_STATE, t)
+}
+
+test "automatic spans retry denied thread registration only in a new capture" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${td.path()}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let first = rt_trace_generation()
+        tls_set(TLS_TRACE_GEN, first)
+        tls_set(TLS_TRACE_STATE, 1)
+        rt_trace_auto_enter(42)
+        assert tls_get(TLS_TRACE_STATE) == 1
+
+        // Recreate the denied registration retained by a thread other than the starter.
+        assert rt_trace_test_enable(path, 0)
+        tls_set(TLS_TRACE_GEN, first)
+        tls_set(TLS_TRACE_STATE, 1)
+        rt_trace_auto_enter(42)
+        assert tls_get(TLS_TRACE_STATE) >= 4096
+        rt_trace_auto_exit(42)
+    }
+}
+
+test "trace ring rejects a cached slot that was retired or reclaimed" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let site = rt_trace_intern_site("trace_test.aba", "cat")
+        assert site != 0
+        rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 1, 0, TRACE_FLAG_NONE, 0)
+        rt_trace_auto_enter(42)
+        let t = tls_get(TLS_TRACE_STATE)
+        let reg_gen = tls_get(TLS_TRACE_GEN)
+        assert t >= 4096 && reg_gen != 0
+        assert trace_load(t + TT_REG_GEN) == (reg_gen << 1)
+        assert rt_trace_thread_ptr() == t
+
+        // Retired, not yet reclaimed.
+        trace_store(t + TT_ALIVE, 0)
+        assert rt_trace_thread_ptr() == 0
+        assert tls_get(TLS_TRACE_STATE) == 0
+        assert tls_get(TLS_TRACE_STACK) == 0
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert tls_get(TLS_TRACE_GEN) == 0
+
+        // Reclaimed at the same address by a new registration.
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let new_gen = trace_inc(g + TG_REG_SEQ)
+        assert new_gen != reg_gen
+        trace_store(t + TT_TID, pool_tid() ^ 1u64)
+        trace_store(t + TT_REG_GEN, new_gen << 1)
+        trace_store(t + TT_ALIVE, 1)
+        trace_store(g + TG_REGISTRY, 1)
+        trace_tls_dtor(t)
+        trace_store(g + TG_REGISTRY, 0)
+        assert trace_load(t + TT_REG_GEN) == (new_gen << 1)
+        assert trace_load(t + TT_ALIVE) == 1
+        trace_tls_dtor(t)
+        assert trace_load(t + TT_ALIVE) == 1
+        let manual = trace_load(t + TT_MANUAL_HW)
+        let automatic = trace_load(t + TT_AUTO_HW)
+        let suppressed = trace_load(t + TT_SUPPRESSED)
+        assert manual == 1
+
+        // A stale exit nested in another hook must also leave that hook's guard bit set.
+        trace_test_cache_slot(t, reg_gen)
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        rt_trace_auto_exit(42)
+        let after = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags)
+        assert after == (flags | TLS_FLAG_TRACE_ACTIVE)
+        assert tls_get(TLS_TRACE_STATE) == 0
+
+        trace_test_cache_slot(t, reg_gen)
+        rt_trace_auto_exit(42)
+        assert tls_get(TLS_TRACE_STATE) == 0
+
+        // A stale thread exit must not retire the new owner.
+        trace_test_cache_slot(t, reg_gen)
+        rt_trace_thread_exit()
+        assert trace_load(t + TT_ALIVE) == 1
+
+        // A manual hook registers a fresh slot instead of writing to the reclaimed one.
+        trace_test_cache_slot(t, reg_gen)
+        rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 2, 0, TRACE_FLAG_NONE, 0)
+        let fresh = tls_get(TLS_TRACE_STATE)
+        assert fresh >= 4096 && fresh != t
+        assert tls_get(TLS_TRACE_GEN) == (trace_load(fresh + TT_REG_GEN) >> 1)
+        assert tls_get(TLS_TRACE_GEN) > new_gen
+        assert trace_load(fresh + TT_MANUAL_HW) == 1
+
+        assert trace_load(t + TT_REG_GEN) == (new_gen << 1)
+        assert trace_load(t + TT_MANUAL_HW) == manual
+        assert trace_load(t + TT_AUTO_HW) == automatic
+        assert trace_load(t + TT_SUPPRESSED) == suppressed
+    }
+}
+
+test "trace ring hot path performs zero heap allocations" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path: str = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_is_active()
+        let site: u32 = rt_trace_intern_site("trace_test.hot", "cat")
+        assert site != 0
+        let flow_id: u64 = rt_trace_next_flow_id()
+        assert flow_id != 0
+        trace_test_hot_path(site, flow_id)
+        trace_test_hot_path(site, flow_id)
+        assert rt_trace_flush_now()
+        std.r#test.TempDir.close(move td)?
+    }
+}
+
+test "trace ring rejects truncated UTF-8 in either C site field" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let (p, n, _) = rt_str_parts("é")
+        assert blood_trace_intern(p, 1, p, n) == 0
+        assert blood_trace_intern(p, n, p, 1) == 0
+        assert blood_trace_intern(p, n, p, n) != 0
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes = raw?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.dropped_sites == 2
+        assert trace_test_rd64(bytes, 112) == 1
+    }
+}
+
+test "mixed recursion beyond the shadow stack preserves every stored duration" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_mixed_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "mixed.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 1_000_000_000)
+        trace_store(g + TG_TICK_BASE_TICKS, 100)
+        trace_store(g + TG_TICK_BASE_NS, 1_000_000_000)
+        for i: u64 in 0..259 {
+            rt_trace_auto_enter(42 + i % 2, 100 + i)
+        }
+        let t = rt_trace_thread_ptr()
+        for i: u64 in 0..3 {
+            rt_trace_auto_exit(42 + i % 2, 400 + i)
+            assert trace_load(t + TT_AUTO_HW) == 0
+            assert trace_load(t + TT_AUTO_DEPTH) == 258 - i
+        }
+        assert tls_get(TLS_TRACE_DEPTH) == 256
+        let ring = rt_load_u64(t, TT_AUTO_PTR)
+        for i: u64 in 0..256 {
+            let ancestor = 255 - i
+            rt_trace_auto_exit(42 + ancestor % 2, 500 + i)
+            assert trace_load(ring + i * 32 + 8) == 1_000_000_000 + ancestor
+            assert trace_load(ring + i * 32 + 16) == 400 + i - ancestor
+        }
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+    }
+}
+
+test "overflow exits consume unstored frames before matching a stored address" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        for i: u64 in 0..260 { rt_trace_auto_enter(0x20000 + i) }
+        for i: u64 in 0..4 {
+            rt_trace_auto_exit(0x20000 + 255)
+            assert tls_get(TLS_TRACE_DEPTH) == (((3 - i) << 32) | (259 - i))
+        }
+        rt_trace_auto_exit(0x20000 + 255)
+        assert tls_get(TLS_TRACE_DEPTH) == 255
+        rt_trace_shadow_reset(1)
+        rt_trace_auto_exit(0x20000)
+        assert tls_get(TLS_TRACE_DEPTH) == 0
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes = raw?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.auto_records == 2
+        assert parsed.shadow_overflows == 4
+    }
+}
+
+test "trace ring image identity is stable across fresh sessions" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_flush_now()
+        let first = try std.sys.Fs.read(path)
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_flush_now()
+        let second = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let a = first?
+        let b = second?
+        assert trace_test_parse(a).walk_ok
+        assert trace_test_parse(b).walk_ok
+        assert trace_test_rd64(a, 56) == trace_test_rd64(b, 56)
+        assert trace_test_rd64(a, 64) == trace_test_rd64(b, 64)
+    }
+}
+
+test "crash snapshot releases the registry for the next flush" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_crash_registry_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "crash.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        rt_trace_flush_crash()
+        assert trace_load(g + TG_REGISTRY) == 0
+        assert std.sys.Fs.exists(path)?
+        assert rt_trace_flush_now()
+    }
+}
+
+test "trace ring crash flush replaces a snapshot despite a stale temporary file" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_flush_now()
+        let before = std.sys.Fs.read(path)?
+        assert trace_test_parse(before).walk_ok
+        assert (trace_test_rd32(before, 12) & TRACE_HEADER_FLAG_CRASH) == 0
+        let pid = trace_test_rd64(before, 48)
+        let tmp = "${path}.tmp.${pid}"
+        std.sys.Fs.write(tmp, before)?
+        assert !rt_trace_flush_now()
+        rt_trace_flush_crash()
+        let after = std.sys.Fs.read(path)?
+        assert trace_test_parse(after).walk_ok
+        assert (trace_test_rd32(after, 12) & TRACE_HEADER_FLAG_CRASH) != 0
+        assert !std.sys.Fs.exists(tmp)?
+    }
+}
+
+test "trace ring crash flush preserves the snapshot when the stale temporary cannot be removed" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_flush_now()
+        let before = std.sys.Fs.read(path)?
+        assert trace_test_parse(before).walk_ok
+        let pid = trace_test_rd64(before, 48)
+        let tmp = "${path}.tmp.${pid}"
+        // A directory at the temporary name cannot be unlinked, so neither the
+        // normal nor the crash flush may open or truncate anything: the last
+        // good snapshot stays byte-for-byte intact.
+        std.sys.Fs.make_dir_all(tmp)?
+        assert !rt_trace_flush_now()
+        rt_trace_flush_crash()
+        let after = std.sys.Fs.read(path)?
+        assert after.len() == before.len()
+        assert trace_test_parse(after).walk_ok
+        assert (trace_test_rd32(after, 12) & TRACE_HEADER_FLAG_CRASH) == 0
+        assert trace_test_rd64(after, 56) == trace_test_rd64(before, 56)
+        assert std.sys.Fs.exists(tmp)?
+    }
+}
+
+test "trace ring crash flush bypasses the active TLS guard" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        rt_trace_set_image_id(123, 456)
+        rt_trace_auto_enter(42)
+        let state = tls_get(TLS_TRACE_STATE)
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        rt_trace_flush_crash()
+        let after = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags)
+        assert after == (flags | TLS_FLAG_TRACE_ACTIVE)
+        assert tls_get(TLS_TRACE_STATE) == state
+        assert tls_get(TLS_TRACE_DEPTH) == 1
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes = raw?
+        assert trace_test_parse(bytes).walk_ok
+        assert trace_test_rd64(bytes, 56) == 123
+        assert trace_test_rd64(bytes, 64) == 456
+    }
+}
+
+test "trace ring folds retired records and suppression into process loss" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 10_000_000_000)
+        let site = rt_trace_intern_site("retire", "cat")
+        assert site != 0
+        for i: u64 in 0..257 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0)
+            rt_trace_auto_enter(42)
+            rt_trace_auto_exit(42)
+            rt_trace_thread_exit()
+        }
+        assert rt_trace_flush_now()
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes = raw?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.manual_records == 256
+        assert parsed.overwritten == 1
+        assert parsed.incomplete == 0
+        assert parsed.suppressed == 257
+    }
+}
+
+test "trace ring auto catalog shares one text base with the auto records" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        // Two 16-byte relative descriptors plus their NUL-terminated strings, one allocation.
+        let table = rt_alloc_host(256)
+        assert table != 0
+        zero_bytes(table, 256)
+        let fn_lo = table + 64
+        let fn_hi = table + 96
+        let name = table + 160
+        let file = table + 176
+        rt_memcpy(name, 0, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(file, 0, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        let desc0 = table
+        let desc1 = table + 16
+        rt_store_u64(desc0, 0, (fn_lo - desc0) | ((name - desc0) << 32))
+        rt_store_u64(desc0, 8, (file - desc0) | (42u64 << 32))
+        rt_store_u64(desc1, 0, (fn_hi - desc1) | ((name - desc1) << 32))
+        rt_store_u64(desc1, 8, (file - desc1) | (42u64 << 32))
+        assert (trace_init_tag() & 7) == 2
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        let busy = blood_rt_trace_register_catalog(table, table + 32, 0, 0)
+        tls_set(TLS_FLAGS, flags)
+        assert busy == 0
+        assert blood_rt_trace_register_catalog(0, 0, 0, 0) == 1
+        assert blood_rt_trace_register_catalog(table, table + 32, 0, 0) == 1
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire) == table + 32
+        assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire) == table
+        assert std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire) == fn_lo
+        blood_rt_trace_auto_enter(fn_hi, 0)
+        blood_rt_trace_auto_exit(fn_hi, 0)
+        assert rt_trace_flush_now()
+        trace_test_drop_catalog()
+        rt_free_host(table)
+        let raw = try std.sys.Fs.read(path)
+        std.r#test.TempDir.close(move td)?
+        let bytes = raw?
+        assert bytes.len() >= 96
+        assert (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_AUTO_CATALOG) != 0
+        let sections = trace_test_rd32(bytes, 80).to_u64()
+        let cursor = 96u64
+        let cat = 0u64
+        let cat_len = 0u64
+        let auto = 0u64
+        let auto_len = 0u64
+        let i = 0u64
+        while i < sections && cursor + 16 <= bytes.len() {
+            let kind = trace_test_rd32(bytes, cursor)
+            let plen = trace_test_rd64(bytes, cursor + 8)
+            if kind == 2 { cat = cursor + 16; cat_len = plen }
+            if kind == 5 { auto = cursor + 16; auto_len = plen }
+            cursor = cursor + 16 + plen
+            i = i + 1
+        }
+        assert cursor == bytes.len()
+        assert cat != 0 && cat_len >= 24
+        assert trace_test_rd64(bytes, cat) == trace_test_rd64(bytes, 56)
+        assert trace_test_rd64(bytes, cat + 8) == trace_test_rd64(bytes, 64)
+        assert trace_test_rd32(bytes, cat + 16) == 2
+        let e0 = cat + 24
+        assert trace_test_rd32(bytes, e0) == 0
+        assert trace_test_rd32(bytes, e0 + 4) == 42
+        assert (trace_test_rd32(bytes, e0 + 8) & 65535) == 7
+        assert (trace_test_rd32(bytes, e0 + 8) >> 16) == 10
+        assert trace_test_ascii_at(bytes, e0 + 12, "demo_fn")
+        assert trace_test_ascii_at(bytes, e0 + 19, "demo.blood")
+        let e1 = e0 + 12 + 7 + 10
+        assert trace_test_rd32(bytes, e1) == 32
+        assert trace_test_rd32(bytes, e1 + 4) == 42
+        assert trace_test_ascii_at(bytes, e1 + 12, "demo_fn")
+        assert trace_test_ascii_at(bytes, e1 + 19, "demo.blood")
+        assert cat + cat_len == e1 + 12 + 7 + 10
+        assert auto != 0 && auto_len == 48
+        assert trace_test_rd32(bytes, auto + 40) == 32
+    }
+}
+
+test "unmatched auto exit at normal depth preserves enclosing shadow-stack frames" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        rt_trace_auto_enter(0x2000)
+        rt_trace_auto_enter(0x2040)
+        rt_trace_auto_exit(0x9999)
+        assert tls_get(TLS_TRACE_DEPTH) == 2
+        rt_trace_auto_exit(0x2040)
+        rt_trace_auto_exit(0x2000)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.auto_records >= 2
+        let sections = trace_test_rd32(bytes, 80).to_u64()
+        let cursor = 96u64
+        let outer_seen = false
+        let inner_seen = false
+        let i = 0u64
+        while i < sections && cursor + 16 <= bytes.len() {
+            let kind = trace_test_rd32(bytes, cursor)
+            let plen = trace_test_rd64(bytes, cursor + 8)
+            if kind == 5 {
+                let auto = cursor + 16
+                let records = trace_test_rd64(bytes, auto + 8)
+                for r: u64 in 0..records {
+                    let packed = trace_test_rd64(bytes, auto + 16 + r * 32 + 24)
+                    let fn_rel = (packed & 0xffff_ffffu64).to_u32()
+                    let flags = ((packed >> 32) & 0xffu64).to_u8()
+                    assert flags == 0u8
+                    if fn_rel == 0x2000u32 { outer_seen = true }
+                    if fn_rel == 0x2040u32 { inner_seen = true }
+                }
+            }
+            cursor = cursor + 16 + plen
+            i = i + 1
+        }
+        assert cursor == bytes.len()
+        assert outer_seen && inner_seen
+    }
+}
+
+test "auto catalog text_load_addr header field matches lowest registered function address" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let table = rt_alloc_host(256)
+        assert table != 0
+        zero_bytes(table, 256)
+        let fn_lo = table + 64
+        let fn_hi = table + 96
+        let name = table + 160
+        let file = table + 176
+        rt_memcpy(name, 0, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(file, 0, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        let desc0 = table
+        let desc1 = table + 16
+        rt_store_u64(desc0, 0, (fn_lo - desc0) | ((name - desc0) << 32))
+        rt_store_u64(desc0, 8, (file - desc0) | (42u64 << 32))
+        rt_store_u64(desc1, 0, (fn_hi - desc1) | ((name - desc1) << 32))
+        rt_store_u64(desc1, 8, (file - desc1) | (42u64 << 32))
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        let busy = blood_rt_trace_register_catalog(table, table + 32, 0, 0)
+        tls_set(TLS_FLAGS, flags)
+        assert busy == 0
+        assert rt_trace_register_catalog(table, table + 32)
+        assert rt_trace_flush_now()
+        trace_test_drop_catalog()
+        rt_free_host(table)
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes.len() >= 96 && trace_test_rd64(bytes, 0) == 0x31525442
+        assert trace_test_rd32(bytes, 8) == 1 && (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_AUTO_CATALOG) != 0
+        assert trace_test_rd32(bytes, 84) == 96
+        assert trace_test_rd64(bytes, 72) == fn_lo
+    }
+}
+
+test "thread churn past 256 lifetime threads reuses slots cleanly without leaking" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let site = rt_trace_intern_site("trace_test.churn", "cat")
+        assert site != 0
+        provide { std.sys.Threads.Live } {
+            let wave = 0u64
+            while wave < 45 {
+                let handles: Vec<std.sys.Thread<bool>> = Vec.new_linear<std.sys.Thread<bool>>()
+                let spawned = true
+                for _t: u64 in 0..6 {
+                    match std.sys.Thread.spawn(site, { move s =>
+                        rt_trace_manual_event(s, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+                        true
+                    }) {
+                        .Ok(h) => handles.push_linear(move h),
+                        .Err(_) => {
+                            spawned = false
+                            break
+                        },
+                    }
+                }
+                let all_ok = true
+                for h in move handles { all_ok = std.sys.Thread.join(move h) && all_ok }
+                assert spawned && all_ok
+                wave = wave + 1
+            }
+        }
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        // 270 lifetime threads across 256 slots: retained + overwritten on slot reuse equals 270.
+        assert parsed.manual_records > 0 && parsed.manual_records <= 256
+        assert parsed.overwritten >= 1
+        assert parsed.manual_records + parsed.overwritten == 270
+    }
+}
+
+test "Mach-O LC_UUID parser extracts 16-byte image id and rejects malformed headers" {
+    let base = rt_alloc_host(256)
+    let dst = rt_alloc_host(256)
+    assert base != 0 && dst != 0
+    zero_bytes(base, 256)
+    zero_bytes(dst, 256)
+    // `mach_header_64`: magic, then `ncmds`/`sizeofcmds` packed at offset 16.
+    // Dummy 16-byte command at 32, `LC_UUID` (24 bytes) at 48, UUID at 56.
+    rt_store_u64(base, 0, 0xfeedfacf)
+    rt_store_u64(base, 16, 2u64 | (40u64 << 32))
+    rt_store_u64(base, 32, 0x2u64 | (16u64 << 32))
+    rt_store_u64(base, 48, 0x1bu64 | (24u64 << 32))
+    rt_store_u64(base, 56, 0x0011223344556677)
+    rt_store_u64(base, 64, 0x8899aabbccddeeff)
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert trace_read_macho_uuid(base, dst)
+    assert rt_load_u64(dst, 0) == 0x0011223344556677
+    assert rt_load_u64(dst, 8) == 0x8899aabbccddeeff
+    // Every malformed variant must fail and leave the `BTR1` fallback intact.
+    rt_store_u64(base, 0, 0xdeadbeef)
+    trace_test_assert_uuid_rejected(base, dst)
+    rt_store_u64(base, 0, 0xfeedfacf)
+    rt_store_u64(base, 32, 0x2)
+    trace_test_assert_uuid_rejected(base, dst)
+    rt_store_u64(base, 32, 0x2u64 | (4096u64 << 32))
+    trace_test_assert_uuid_rejected(base, dst)
+    rt_store_u64(base, 32, 0x2u64 | (16u64 << 32))
+    rt_store_u64(base, 56, 0)
+    rt_store_u64(base, 64, 0)
+    trace_test_assert_uuid_rejected(base, dst)
+    rt_store_u64(base, 56, 0x0011223344556677)
+    rt_store_u64(base, 64, 0x8899aabbccddeeff)
+    rt_store_u64(base, 48, 0x2u64 | (24u64 << 32))
+    trace_test_assert_uuid_rejected(base, dst)
+    assert (base & 3) == 0
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert !trace_read_macho_uuid(0, dst)
+    assert rt_load_u64(dst, 0) == 0x31525442 && rt_load_u64(dst, 8) == 0
+    rt_free_host(base)
+    rt_free_host(dst)
+}
+
+test "ELF64 NT_GNU_BUILD_ID parser extracts 16-byte image id and rejects malformed headers" {
+    let base = rt_alloc_host(512)
+    let dst = rt_alloc_host(512)
+    assert base != 0 && dst != 0
+    zero_bytes(base, 512)
+    zero_bytes(dst, 512)
+    // PIE (`ET_DYN`): lowest `PT_LOAD` `p_vaddr` is 0, so the note segment
+    // maps at `base + 256`; the parser must skip the non-GNU note and copy
+    // exactly the first 16 desc bytes (not the 4 trailing desc bytes).
+    trace_test_write_elf_fixture(base, 0)
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert trace_read_elf_build_id(base, dst)
+    assert rt_load_u64(dst, 0) == 0x0123456789abcdef
+    assert rt_load_u64(dst, 8) == 0xfedcba9876543210
+    assert rt_load_u64(dst, 16) == 0
+    // Non-PIE (`ET_EXEC`): lowest `PT_LOAD` `p_vaddr` is `0x400000` and the
+    // note `p_vaddr` is `0x400000 + 256`, so the bias subtraction must still
+    // land on `base + 256`.
+    zero_bytes(base, 512)
+    trace_test_write_elf_fixture(base, 0x400000)
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert trace_read_elf_build_id(base, dst)
+    assert rt_load_u64(dst, 0) == 0x0123456789abcdef
+    assert rt_load_u64(dst, 8) == 0xfedcba9876543210
+    // Every malformed variant must fail and leave the `BTR1` fallback intact.
+    rt_store_u64(base, 0, 0xdeadbeef)
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 0, 0x464c457f)
+    rt_store_u8(base, 4, 1u8)
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u8(base, 4, 2u8)
+    rt_store_u64(base, 288, 0x004f4f46)
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 288, 0x00554e47)
+    rt_store_u64(base, 276, 4u64 | (8u64 << 32))
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 276, 4u64 | (20u64 << 32))
+    rt_store_u64(base, 152, 32u64)
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 152, 56u64)
+    rt_store_u64(base, 292, 0)
+    rt_store_u64(base, 300, 0)
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 292, 0x0123456789abcdef)
+    rt_store_u64(base, 300, 0xfedcba9876543210)
+    rt_store_u64(dst, 0, 0x31525442)
+    rt_store_u64(dst, 8, 0)
+    assert !trace_read_elf_build_id(0, dst)
+    assert rt_load_u64(dst, 0) == 0x31525442 && rt_load_u64(dst, 8) == 0
+    rt_free_host(base)
+    rt_free_host(dst)
+}
+
+test "ELF64 build ID uses the mapped page start for an unaligned first load" {
+    let base = rt_alloc_host(512)
+    let dst = rt_alloc_host(16)
+    assert base != 0 && dst != 0
+    zero_bytes(base, 512)
+    trace_test_write_elf_fixture(base, 0x400000)
+    // The load starts 128 bytes into the page. The note stays at offset 256.
+    rt_store_u64(base, 72, 128)
+    rt_store_u64(base, 80, 0x400080)
+    rt_store_u64(base, 96, 384)
+    rt_store_u64(base, 112, 4096)
+    assert trace_read_elf_build_id(base, dst)
+    assert rt_load_u64(dst, 0) == 0x0123456789abcdef
+    assert rt_load_u64(dst, 8) == 0xfedcba9876543210
+    rt_free_host(base)
+    rt_free_host(dst)
+}
+
+test "ELF64 build ID floors the first load to a page and ignores larger p_align" {
+    let base = rt_alloc_host(512)
+    let dst = rt_alloc_host(16)
+    assert base != 0 && dst != 0
+    // `-z max-page-size=0x200000`. Rounding 0x401000 down to `p_align` would give 0x400000,
+    // a page below the mapped header.
+    for vaddr: u64 in [0x400000u64, 0x401000u64] {
+        zero_bytes(base, 512)
+        zero_bytes(dst, 16)
+        trace_test_write_elf_fixture(base, vaddr)
+        rt_store_u64(base, 112, 0x200000)
+        assert trace_read_elf_build_id(base, dst)
+        assert rt_load_u64(dst, 0) == 0x0123456789abcdef
+        assert rt_load_u64(dst, 8) == 0xfedcba9876543210
+    }
+    rt_free_host(base)
+    rt_free_host(dst)
+}
+
+test "ELF64 build ID rejects a program header table that ends past the bound" {
+    let base = rt_alloc_host(512)
+    let dst = rt_alloc_host(16)
+    assert base != 0 && dst != 0
+    zero_bytes(base, 512)
+    trace_test_write_elf_fixture(base, 0)
+    // The table starts inside the 65536-byte bound but its two entries end past it.
+    rt_store_u64(base, 32, 65528)
+    trace_test_assert_elf_rejected(base, dst)
+    rt_free_host(base)
+    rt_free_host(dst)
+}
+
+test "ELF64 build ID requires a readable load covering the entire note" {
+    let base = rt_alloc_host(512)
+    let dst = rt_alloc_host(16)
+    assert base != 0 && dst != 0
+    zero_bytes(base, 512)
+    trace_test_write_elf_fixture(base, 0)
+    rt_store_u64(base, 96, 311) // Last byte of the note is outside the file-backed range.
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 96, 312)
+    assert trace_read_elf_build_id(base, dst)
+    rt_store_u64(base, 64, 1u64) // No PF_R.
+    trace_test_assert_elf_rejected(base, dst)
+    rt_store_u64(base, 64, 0u64) // No PT_LOAD.
+    trace_test_assert_elf_rejected(base, dst)
+    rt_free_host(base)
+    rt_free_host(dst)
+}
+
+/// Assert the `(offset, bytes)` pairs in `fields` are word-aligned, disjoint and end by `total`.
+priv fn trace_test_assert_layout(fields: [u64], total: u64) {
+    assert fields.len() % 2 == 0
+    let i = 0u64
+    while i < fields.len() {
+        let lo = fields[i]
+        let hi = lo + fields[i + 1]
+        assert lo % 8 == 0 && hi > lo && hi <= total
+        let j = i + 2
+        while j < fields.len() {
+            assert hi <= fields[j] || fields[j] + fields[j + 1] <= lo
+            j = j + 2
+        }
+        i = i + 2
+    }
+}
+
+test "trace global and thread layouts have unique aligned fields" {
+    let global: [u64; 112] = [
+        TG_MONO, 8, TG_WALL, 8, TG_PID, 8, TG_BASE, 8, TG_MIN, 8, TG_FLOW, 8, TG_DROPPED, 8,
+        TG_BUSY, 8, TG_KEY, 8, TG_COUNT, 8, TG_CLOCK, 8, TG_IMAGE, 16, TG_FREQ, 8, TG_OFF, 8,
+        TG_THREADS, 2048, TG_RETIRED_OVERWRITTEN, 8, TG_RETIRED_SUPPRESSED, 8,
+        TG_RETIRED_OVERFLOW, 8, TG_DROPPED_THREADS, 8, TG_REGISTRY, 8, TG_LOSS, 32,
+        TG_HITCH_DUMP_NS, 8, TG_HITCH_COOLDOWN_NS, 8, TG_LAST_HITCH_DUMP_NS, 8,
+        TG_HITCH_WARNINGS, 8, TG_HITCH_DUMPS, 8, TG_TEXT_LOAD, 8, TG_CATALOG_START, 8,
+        TG_CATALOG_END, 8, TG_GEN, 8, TG_REG_SEQ, 8, TG_LIVE_BASE, 8, TG_LIVE_RETIRED, 8,
+        TG_PATH, 4096, TG_SITES, 131072, TG_SNAPSHOT, 2048, TG_IDS, 8192, TG_INDEX, 8192,
+        TG_SPARES, 2048, TG_HITCH_RATIO_DUMP_NS, 8, TG_CRASH_PENDING, 8, TG_LIVE_PIN, 8,
+        TG_TICK_FREQ, 8, TG_TICK_BASE_NS, 8, TG_TICK_BASE_TICKS, 8, TG_HITCH_CRITICALS, 8,
+        TG_HITCH_RATIO_PEAK_NS, 8, TG_HITCH_LOCK, 8, TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16,
+        TG_WD_HEARTBEAT_NS, 8, TG_WD_AWAKE, 8, TG_WD_THREAD, 8, TG_WD_FREEZES, 8,
+        TG_MAX_RATE, 8, TG_CAT_FILTER_LEN, 8, TG_CAT_FILTER, 256,
+    ]
+    trace_test_assert_layout(global[0..112], TG_BYTES)
+    assert TG_TICK_FREQ == 2704 && TG_TICK_BASE_NS == 2712 && TG_TICK_BASE_TICKS == 2720
+    assert TG_MAX_RATE == 2728 && TG_MAX_RATE + 8 <= TG_HITCH_CRITICALS
+    assert TG_CAT_FILTER_LEN == 3328 && TG_CAT_FILTER == 3336 && TG_CAT_FILTER + CAT_FILTER_CAP <= TG_PATH
+    assert TG_WD_HEARTBEAT_NS % 128 == 0 && TG_WD_HEARTBEAT_NS >= TG_HITCH_BUCKETS + HITCH_BUCKET_COUNT * 16
+    assert TG_WD_FREEZES + 8 <= TG_WD_HEARTBEAT_NS + 128 && TG_WD_HEARTBEAT_NS + 128 <= TG_PATH
+    // Recording reads the hot words, so no counter or lock may share or neighbor their line.
+    let hot = [TG_MIN, TG_OFF, TG_TEXT_LOAD, TG_CATALOG_START, TG_CATALOG_END, TG_GEN, TG_LIVE_BASE]
+    let written = [
+        TG_FLOW, TG_DROPPED, TG_BUSY, TG_COUNT, TG_RETIRED_OVERWRITTEN, TG_RETIRED_SUPPRESSED,
+        TG_RETIRED_OVERFLOW, TG_DROPPED_THREADS, TG_REGISTRY, TG_LAST_HITCH_DUMP_NS,
+        TG_HITCH_WARNINGS, TG_HITCH_DUMPS, TG_REG_SEQ, TG_LIVE_RETIRED, TG_HITCH_CRITICALS,
+        TG_HITCH_RATIO_PEAK_NS, TG_HITCH_LOCK, TG_HITCH_BUCKETS, TG_CRASH_PENDING, TG_LIVE_PIN,
+        TG_WD_HEARTBEAT_NS, TG_WD_AWAKE, TG_WD_THREAD, TG_WD_FREEZES,
+    ]
+    assert TG_HOT % 128 == 0 && TG_HOT + 128 <= TG_PATH
+    for h in hot {
+        assert h >= TG_HOT && h + 8 <= TG_HOT + 128
+        for w in written { assert w + 128 <= h || h + 128 <= w }
+    }
+    let thread: [u64; 64] = [
+        TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
+        TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_REG_GEN, 8,
+        TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
+        TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8,
+        TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
+        TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8, TT_TICK_FREQ, 8,
+        TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
+        TT_MAX_RATE, 8, TT_RATE_WIN_NS, 8, TT_RATE_COUNT, 8,
+    ]
+    trace_test_assert_layout(thread[0..64], TT_BYTES)
+    assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
+    assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_TICK_FREQ
+    assert TT_TICK_FREQ == 312 && TT_TICK_FREQ + 8 <= TT_MANUAL_STACK
+    assert TT_MANUAL_STACK + TT_MANUAL_STACK_CAP * 16 <= TT_STACK
+    // Registration zeroes everything below `TT_STATS`, so the cursors must stay there.
+    assert TT_REG_GEN < TT_STATS && TT_MANUAL_NEXT < TT_STATS && TT_AUTO_NEXT < TT_STATS
+    assert BTRM_CATALOG_OFF == 135_168
+    assert BTRM_THREADS_OFF == 659_456
+    assert BTRM_SLOT_AUTO == 69_632
+    assert BTRM_THREAD_STRIDE == 135_168
+    assert BTRM_THREADS_OFF + BTRM_MAX_THREADS * BTRM_THREAD_STRIDE <= BTRM_FILE_BYTES
+    assert TRACE_HEADER_FLAG_CRASH == 1u32
+    assert TRACE_HEADER_FLAG_HITCH == 2u32
+    assert TRACE_HEADER_FLAG_AUTO_CATALOG == 4u32
+    assert TRACE_HEADER_FLAG_CATALOG_TRUNCATED == 8u32
+}
+
+priv fn trace_test_live_open(c_path: str) -> u64 {
+    let (p, _, _) = rt_str_parts(c_path)
+    trace_live_open(p)
+}
+
+priv fn trace_test_live_discard(live: u64, c_path: str) {
+    let (p, _, _) = rt_str_parts(c_path)
+    trace_live_discard(live, p)
+}
+
+test "live btrm preallocation yields a full zeroed file" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/fill.btrm"
+        let c_path = "${path}\0"
+        let live = trace_test_live_open(c_path)
+        assert live != 0
+        let bytes = std.sys.Fs.read(path)?
+        let dirty = 0u64
+        for b in bytes { if b != 0u8 { dirty = dirty + 1 } }
+        // Shared stores must reach the file at both ends of the mapping.
+        rt_store_u64(live, 0, 0x1122_3344)
+        rt_store_u64(live, BTRM_FILE_BYTES - 8, 0x5566_7788)
+        let after = std.sys.Fs.read(path)?
+        trace_test_live_discard(live, c_path)
+        assert bytes.len() == 3_145_728
+        assert dirty == 0
+        assert after.len() == 3_145_728
+        assert trace_test_rd64(after, 0) == 0x1122_3344
+        assert trace_test_rd64(after, BTRM_FILE_BYTES - 8) == 0x5566_7788
+    }
+}
+
+test "seqlock snapshots racing a wrapping writer accept no torn record" {
+    if std.os.target_os() >= 2 { return }
+    let t = trace_map(TT_BYTES)
+    assert t != 0
+    trace_route(t, 0)
+    // A tiny ring keeps the writer lapping the reader inside single slots.
+    rt_store_u64(t, TT_MANUAL_CAP, 4)
+    let spawned = false
+    let joined = false
+    let accepted = 0u64
+    let torn = 0u64
+    let final_count = 0u64
+    provide { std.sys.Host } {
+        provide { std.sys.Threads.Live } {
+            match std.sys.Thread.spawn(t, { move ring =>
+                for i: u64 in 1..400_001 {
+                    trace_publish(ring, i, i * 3, 7, TRACE_REC_INSTANT, TRACE_FLAG_NONE, 0, i * 5, i * 7, i * 11, i * 13)
+                }
+                true
+            }) {
+                .Ok(h) => {
+                    spawned = true
+                    loop {
+                        let hw = std.rt.atomic_load_at<u64>(t + TT_MANUAL_HW, .Acquire)
+                        let n = trace_snapshot_ring(t, hw, t + TT_MANUAL, t + TT_COPY, 4, 64)
+                        for r: u64 in 0..n {
+                            let rec = t + TT_COPY + r * 64
+                            let seq = rt_load_u64(rec, 0)
+                            let same = rt_load_u64(rec, 8) == seq && rt_load_u64(rec, 16) == seq * 3
+                                && rt_load_u64(rec, 32) == seq * 5 && rt_load_u64(rec, 40) == seq * 7
+                                && rt_load_u64(rec, 48) == seq * 11 && rt_load_u64(rec, 56) == seq * 13
+                            if !same { torn = torn + 1 }
+                        }
+                        accepted = accepted + n
+                        if hw == 400_000 {
+                            final_count = n
+                            break
+                        }
+                    }
+                    joined = std.sys.Thread.join(move h)
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    let _ = provide { RtSys } { RtSys.munmap(t, TT_BYTES) }
+    assert spawned && joined
+    assert torn == 0
+    // Once the writer is done, the whole ring is readable.
+    assert final_count == 4 && accepted >= 4
+}
+
+test "live btrm capture is on disk without any flush" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable(path, 0)
+        rt_trace_set_image_id(123, 456)
+        let site = rt_trace_intern_site("live.span", "cat")
+        assert site != 0
+        let flow = rt_trace_next_flow_id()
+        let start = rt_trace_manual_begin(site, flow, 1, 2, TRACE_FLAG_NONE)
+        rt_trace_manual_end(site, start, flow, 1, 2, TRACE_FLAG_NONE, 9)
+        rt_trace_manual_event(site, TRACE_REC_FLOW_START, flow, 3, 4, TRACE_FLAG_NONE, 0)
+        rt_trace_manual_event(site, TRACE_REC_FLOW_END, flow, 5, 6, TRACE_FLAG_NONE, 0)
+        rt_trace_auto_enter(0x30000)
+        rt_trace_auto_enter(0x30010)
+        rt_trace_auto_exit(0x30010)
+        rt_trace_auto_exit(0x30000)
+
+        // No flush: these are the bytes a reader finds after `SIGKILL`.
+        let bytes = std.sys.Fs.read(path)?
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        assert bytes.len() == 3_145_728
+        assert trace_test_rd64(bytes, 0) == 0x4d525442
+        assert trace_test_ascii_at(bytes, 0, "BTRM")
+        assert trace_test_rd32(bytes, 8) == 1 && trace_test_rd32(bytes, 12) == 0
+        assert trace_test_rd64(bytes, 16) == (if std.os.linux() { 2u64 } else { 1u64 })
+        assert trace_test_rd64(bytes, 24) == 1_000_000_000
+        assert trace_test_rd64(bytes, 32) == rt_load_u64(g, TG_MONO)
+        assert trace_test_rd64(bytes, 40) == rt_load_u64(g, TG_WALL)
+        assert trace_test_rd64(bytes, 48) == rt_load_u64(g, TG_PID)
+        assert trace_test_rd64(bytes, 56) == 123 && trace_test_rd64(bytes, 64) == 456
+        assert trace_test_rd64(bytes, 72) == rt_load_u64(g, TG_BASE)
+        assert trace_test_rd64(bytes, 80) == 16
+        assert trace_test_rd64(bytes, 88) == 1024
+        assert trace_test_rd64(bytes, 96) == 2048
+        assert trace_test_rd64(bytes, 104) == 1
+        assert trace_test_rd64(bytes, 112) == 0
+        assert trace_test_rd64(bytes, 120) == 1
+        assert trace_test_rd64(bytes, 168) == 4096
+        assert trace_test_rd64(bytes, 176) == 135_168
+        assert trace_test_rd64(bytes, 184) == 524_288
+        assert trace_test_rd64(bytes, 192) == 659_456
+        assert trace_test_rd64(bytes, 200) == 135_168
+
+        let entry = 4096 + (site.to_u64() - 1) * 128
+        assert trace_test_rd64(bytes, entry) == 1
+        assert trace_test_rd32(bytes, entry + 8) == site
+        assert trace_test_rd32(bytes, entry + 12) == (9u32 | (3u32 << 16))
+        assert trace_test_ascii_at(bytes, entry + 16, "live.span")
+        assert trace_test_ascii_at(bytes, entry + 80, "cat")
+
+        let slot = 659_456u64
+        assert trace_test_rd64(bytes, slot) == pool_tid()
+        assert trace_test_rd64(bytes, slot + 8) == 1
+        assert trace_test_rd64(bytes, slot + 16) == 3
+        assert trace_test_rd64(bytes, slot + 24) == 2
+        assert trace_test_rd64(bytes, slot + 32) == 0
+        assert trace_test_rd64(bytes, slot + 40) == 0
+        let manual = slot + 4096
+        for i: u64 in 0..3 {
+            let rec = manual + i * 64
+            assert trace_test_rd64(bytes, rec) == i + 1
+            assert trace_test_rd32(bytes, rec + 24) == site
+            assert trace_test_rd64(bytes, rec + 32) == flow
+            assert trace_test_rd64(bytes, rec + 40) == i * 2 + 1
+            assert trace_test_rd64(bytes, rec + 48) == i * 2 + 2
+        }
+        assert trace_test_rd64(bytes, manual + 8) == start
+        assert bytes[manual + 29] == TRACE_REC_MANUAL_SPAN
+        assert bytes[manual + 64 + 29] == TRACE_REC_FLOW_START
+        assert bytes[manual + 128 + 29] == TRACE_REC_FLOW_END
+        assert trace_test_rd64(bytes, manual + 56) == 9
+        assert trace_test_rd64(bytes, manual + 192) == 0
+        // The inner span exits first.
+        let automatic = slot + 69_632
+        assert trace_test_rd64(bytes, automatic) == 1
+        assert trace_test_rd32(bytes, automatic + 24) == 0x30010
+        assert bytes[automatic + 29] == TRACE_REC_AUTO_SPAN
+        assert trace_test_rd64(bytes, automatic + 32) == 2
+        assert trace_test_rd32(bytes, automatic + 56) == 0x30000
+        assert trace_test_rd64(bytes, automatic + 64) == 0
+    }
+}
+
+test "live btrm capture wraps its rings and recycles thread slots" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable(path, 10_000_000_000)
+        let site = rt_trace_intern_site("live.recycle", "cat")
+        assert site != 0
+        let (p, _, _) = rt_str_parts("é")
+        assert blood_trace_intern(p, 1, p, 0) == 0
+        for i: u64 in 0..1025 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0)
+        }
+        rt_trace_auto_enter(42)
+        rt_trace_auto_exit(42)
+        rt_trace_thread_exit()
+        let wrapped = std.sys.Fs.read(path)?
+        let slot = 659_456u64
+        assert trace_test_rd64(wrapped, slot + 8) == 0
+        assert trace_test_rd64(wrapped, slot + 16) == 1025
+        assert trace_test_rd64(wrapped, slot + 32) == 1
+        assert trace_test_rd64(wrapped, slot + 4096) == 1025
+        assert trace_test_rd64(wrapped, slot + 4096 + 64) == 2
+        assert trace_test_rd64(wrapped, slot + 4096 + 1023 * 64) == 1024
+
+        // Fifteen more registrations fill the table, and the next one reuses the first slot.
+        for i: u64 in 0..16 {
+            rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 7000 + i, 0, TRACE_FLAG_NONE, 0)
+            if i < 15 { rt_trace_thread_exit() }
+        }
+        assert rt_trace_flush_now()
+        rt_trace_flush_crash()
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd64(bytes, 0) == 0x4d525442
+        assert trace_test_rd64(bytes, 120) == 16
+        assert trace_test_rd64(bytes, 128) == 1
+        assert trace_test_rd64(bytes, 136) == 1025
+        assert trace_test_rd64(bytes, 144) == 0
+        assert trace_test_rd64(bytes, 152) == 0
+        assert trace_test_rd64(bytes, 160) == 1
+        assert trace_test_rd64(bytes, slot + 8) == 1
+        assert trace_test_rd64(bytes, slot + 16) == 1
+        assert trace_test_rd64(bytes, slot + 32) == 0
+        assert trace_test_rd64(bytes, slot + 4096) == 1
+        assert trace_test_rd64(bytes, slot + 4096 + 40) == 7015
+
+        // A later snapshot capture records into private rings again.
+        let snapshot = "${std.r#test.TempDir.path(td)}/after.btr"
+        assert rt_trace_test_enable(snapshot, 0)
+        let again = rt_trace_intern_site("after", "cat")
+        rt_trace_manual_event(again, TRACE_REC_INSTANT, 0, 1, 0, TRACE_FLAG_NONE, 0)
+        assert rt_trace_flush_now()
+        let parsed = trace_test_parse(std.sys.Fs.read(snapshot)?)
+        assert parsed.walk_ok && parsed.manual_records == 1
+        // Stopping the live capture only retired its thread.
+        let stopped = std.sys.Fs.read(path)?
+        assert trace_test_rd64(stopped, 0) == 0x4d525442
+        assert trace_test_rd64(stopped, 104) == 1
+        assert trace_test_rd64(stopped, slot + 8) == 0
+        assert trace_test_rd64(stopped, slot + 16) == 1
+    }
+}
+
+test "live btrm capture serializes a catalog registered after it starts" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable(path, 0)
+        let table = rt_alloc_host(128)
+        assert table != 0
+        zero_bytes(table, 128)
+        rt_memcpy(table, 64, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(table, 80, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        rt_store_u64(table, 0, 32u64 | (64u64 << 32))
+        rt_store_u64(table, 8, 80u64 | (42u64 << 32))
+        let registered = rt_trace_register_catalog(table, table + 16)
+        rt_trace_set_image_id(123, 456)
+        trace_test_drop_catalog()
+        rt_free_host(table)
+        assert registered
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd32(bytes, 8) == 1
+        assert trace_test_rd32(bytes, 12) == TRACE_HEADER_FLAG_AUTO_CATALOG
+        assert trace_test_rd64(bytes, 72) == table + 32
+        assert trace_test_rd64(bytes, 112) == 24 + 12 + 7 + 10
+        let cat = 135_168u64
+        assert trace_test_rd64(bytes, cat) == 123 && trace_test_rd64(bytes, cat + 8) == 456
+        assert trace_test_rd64(bytes, cat + 16) == 1
+        assert trace_test_rd32(bytes, cat + 24) == 0
+        assert trace_test_rd32(bytes, cat + 28) == 42
+        assert trace_test_rd32(bytes, cat + 32) == (7u32 | (10u32 << 16))
+        assert trace_test_ascii_at(bytes, cat + 36, "demo_fn")
+        assert trace_test_ascii_at(bytes, cat + 43, "demo.blood")
+        assert trace_test_rd64(bytes, cat + 53) == 0
+    }
+}
+
+test "linked auto catalog survives a stop and a crash flush keeps its header flag" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/live.btrm"
+        assert rt_trace_test_enable("${std.r#test.TempDir.path(td)}/first.btr", 0)
+        let table = rt_alloc_host(128)
+        assert table != 0
+        zero_bytes(table, 128)
+        rt_memcpy(table, 64, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(table, 80, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        rt_store_u64(table, 0, 32u64 | (64u64 << 32))
+        rt_store_u64(table, 8, 80u64 | (42u64 << 32))
+        let registered = rt_trace_register_catalog(table, table + 16)
+        rt_trace_test_disable()
+        let restarted = rt_trace_test_enable(path, 0)
+        defer rt_free_host(table)
+        defer trace_test_drop_catalog()
+        assert registered && restarted
+        let before = std.sys.Fs.read(path)?
+        assert trace_test_rd32(before, 12) == TRACE_HEADER_FLAG_AUTO_CATALOG
+        assert trace_test_rd64(before, 72) == table + 32
+        assert trace_test_rd64(before, 112) == 24 + 12 + 7 + 10
+        assert trace_test_rd64(before, 135_168 + 16) == 1
+        assert trace_test_ascii_at(before, 135_168 + 36, "demo_fn")
+
+        assert rt_trace_register_catalog(table, table + 16)
+        rt_store_u64(table, 8, 80u64 | (43u64 << 32))
+        assert rt_trace_register_catalog(table, table + 16)
+        let updated = std.sys.Fs.read(path)?
+        assert trace_test_rd32(updated, BTRM_CATALOG_OFF + 28) == 43
+
+        rt_trace_flush_crash()
+        let after = std.sys.Fs.read(path)?
+        assert trace_test_rd32(after, 8) == 1
+        assert trace_test_rd32(after, 12) == (TRACE_HEADER_FLAG_CRASH | TRACE_HEADER_FLAG_AUTO_CATALOG)
+
+        rt_trace_test_disable()
+        let stopped = trace_load(root_at(ROOT_TRACE_STATE))
+        assert trace_is_off(stopped) && trace_ready(trace_mapping(stopped))
+        trace_test_drop_catalog()
+        assert !rt_trace_register_catalog(0, 0)
+        assert rt_trace_register_catalog(table, table + 16)
+        assert rt_trace_test_enable(path, 0)
+        let resumed = std.sys.Fs.read(path)?
+        assert trace_test_rd64(resumed, BTRM_CATALOG_BYTES) > 0
+        assert (trace_test_rd32(resumed, 12) & TRACE_HEADER_FLAG_AUTO_CATALOG) != 0
+    }
+}
+
+test "live btrm capture leaves another live process's file alone" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() >= 2 { return }
+    let parent = provide { RtProfPosix } { RtProfPosix.getppid() }
+    // A parent outside this PID namespace reads as zero.
+    if parent <= 0 { return }
+    let owner = parent.to_u64()
+    let pid = (provide { RtProfPosix } { RtProfPosix.getpid() }).to_u64()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let path = "$dir/live.btrm"
+        let header: Vec<u8> = Vec.filled(64, 0u8)
+        header[0] = 0x42u8
+        header[1] = 0x54u8
+        header[2] = 0x52u8
+        header[3] = 0x4du8
+        for i: u64 in 0..8 { header[48 + i] = ((owner >> (i * 8)) & 255).to_u8() }
+        std.sys.Fs.write(path, header)?
+        assert rt_trace_test_enable(path, 0)
+        let kept = std.sys.Fs.read(path)?
+        assert kept.len() == 64 && trace_test_rd64(kept, 48) == owner
+        let ours = std.sys.Fs.read("${dir}/live.${pid}.btrm")?
+        assert ours.len() == 3_145_728
+        assert trace_test_rd64(ours, 0) == 0x4d525442 && trace_test_rd64(ours, 48) == pid
+        assert !std.sys.Fs.exists("${dir}/live.${pid}.btrm.tmp.${pid}")?
+
+        // A failed open leaves tracing off, and the next session still starts.
+        assert !rt_trace_test_enable("$dir/missing/live.btrm", 0)
+        assert !rt_trace_is_active()
+        assert rt_trace_test_enable("$dir/next.btrm", 0)
+    }
+}
+
+test "macOS flight recorder populates real Mach-O LC_UUID image id in .btr header" {
+    defer rt_trace_test_disable()
+    if std.os.target_os() != 1 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_parse(bytes).walk_ok
+        assert bytes.len() >= 72
+        let lo = trace_test_rd64(bytes, 56)
+        let hi = trace_test_rd64(bytes, 64)
+        assert !(lo == 0x31525442 && hi == 0)
+        assert (lo | hi) != 0
+    }
+}

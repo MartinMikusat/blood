@@ -1,0 +1,1330 @@
+/// Synthetic and runtime-written BTR1 and BTRM captures through the OTLP bridge.
+namespace otel;
+
+priv fn push_section(mut out: std.bytes.Bytes, kind: u32, size: u64) {
+    out.push_u32_le(kind)
+    out.push_u32_le(0)
+    out.push_u64_le(size)
+}
+
+priv fn push_record(mut out: std.bytes.Bytes, seq: u64, kind: u8, flags: u8, flow: u64) {
+    out.push_u64_le(seq)
+    out.push_u64_le(1000u64 + seq * 10u64)
+    out.push_u64_le(50)
+    out.push_u32_le(7)
+    out.push_byte(flags)
+    out.push_byte(kind)
+    out.push_u16_le(0)
+    if kind != 1u8 {
+        out.push_u64_le(flow)
+        out.push_u64_le(42)
+        out.push_u64_le(0)
+        out.push_u64_le(25)
+    }
+}
+
+priv fn sample_capture() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(7)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+
+    push_section(mut out, 1, 24)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    out.push_str("main")
+
+    // Two manual rings share a flow. Deliberately put the catalog after the auto ring.
+    push_section(mut out, 4, 208)
+    out.push_u64_le(11)
+    out.push_u64_le(3)
+    push_record(mut out, 1, 2, 0, 0)
+    push_record(mut out, 2, 2, 3, 0)
+    push_record(mut out, 3, 4, 0, 77)
+    push_section(mut out, 4, 336)
+    out.push_u64_le(22)
+    out.push_u64_le(5)
+    push_record(mut out, 1, 7, 8, 77)
+    push_record(mut out, 2, 3, 0, 0)
+    push_record(mut out, 3, 5, 0, 77)
+    push_record(mut out, 4, 6, 0, 77)
+    push_record(mut out, 5, 8, 0, 0)
+    push_section(mut out, 5, 48)
+    out.push_u64_le(11)
+    out.push_u64_le(1)
+    push_record(mut out, 1, 1, 4, 0)
+
+    push_section(mut out, 2, 66)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(2)
+    for i in 0..2u64 {
+        out.push_u32_le(7)
+        out.push_u32_le(if i == 0 { 4u32 } else { 23u32 })
+        out.push_u16_le(4)
+        out.push_u16_le(5)
+        out.push_str(if i == 0 { "zeta" } else { "beta" })
+        out.push_str(if i == 0 { "z.src" } else { "b.src" })
+    }
+    push_section(mut out, 3, 136)
+    out.push_u64_le(2)
+    for i in 0..2u64 {
+        out.push_u64_le(if i == 0 { 11u64 } else { 22u64 })
+        out.push_u64_le(0)
+        out.push_u64_le(if i == 0 { 3u64 } else { 5u64 })
+        out.push_u64_le(if i == 0 { 1u64 } else { 0u64 })
+        for _j in 0..4u64 { out.push_u64_le(0) }
+    }
+    push_section(mut out, 6, 40)
+    for i in 1..6u64 { out.push_u64_le(i) }
+    out.into_vec()
+}
+
+test "BTR span IDs distinguish ring wraps and rings at the same offset" {
+    let capture = sample_capture()
+    let row = BtrRecord { start_ns: 10, seq: 1, offset: 160, tid: 11, ring_idx: 0, dur_ns: 5, depth: 0, auto: false }
+    let first = record_context(capture.view_of(), row, 77).span.span_id
+    row.seq = 1025u64
+    assert record_context(capture.view_of(), row, 77).span.span_id != first
+    row.seq = 1u64
+    row.ring_idx = 2u64
+    assert record_context(capture.view_of(), row, 77).span.span_id != first
+}
+
+test "BTR hitch windows exclude the previous second's boundary" {
+    let sites: Map<u32, BtrSite> = Map.new()
+    let a = BtrHitch { start_ns: 0, dur_ns: 25, site_id: 7, kind: 2, auto: false, arg0: 0, arg_meta: 16 }
+    let b = a
+    b.start_ns = 1_000_000_000u64
+    let hitches: Vec<BtrHitch> = [a, b]
+    assert hitch_summary(hitches.view_of(), sites).2 == 9u64
+}
+
+test "BTR1 maps recorder metadata, intervals, points and cross-thread flow identity" {
+    let capture = sample_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 9u64
+    assert exp.dropped_spans == 0u64
+    assert exp.total_loss == 15u64
+    assert exp.resource.attributes.contains(Attribute.str("service.name", "blood"))
+    assert exp.resource.attributes.contains(Attribute.int("process.pid", 123))
+    assert exp.resource.attributes.contains(Attribute.bool("blood.trace.crash", true))
+    assert exp.resource.attributes.contains(Attribute.str("blood.trace.image_id", "000102030405060708090a0b0c0d0e0f"))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.suppressed", 1))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.overwritten", 2))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.incomplete", 3))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.shadow_overflows", 4))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.dropped_sites", 5))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.warnings", 1))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.criticals", 0))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.peak_ratio_ns_per_s", 25))
+    assert exp.resource.attributes.contains(Attribute.str("blood.trace.hitch.severity", "good"))
+    assert exp.spans[0].name == "work"
+    assert exp.spans[0].kind is .Internal
+    assert exp.spans[0].scope == Scope.new("blood.trace", "1")
+    assert exp.spans[0].start_time_unix_nano == 9010u64
+    assert exp.spans[0].end_time_unix_nano == 9060u64
+    assert exp.spans[0].attributes.contains(Attribute.str("blood.trace.category", "main"))
+    assert exp.spans[0].attributes.contains(Attribute.int("blood.trace.tid", 11))
+    // Output is chronological: three records at 1010, two at 1020, two at 1030, then 1040 and 1050.
+    assert exp.spans[3].attributes.contains(Attribute.int("blood.trace.deadline_ns", 25))
+    assert exp.spans[3].attributes.contains(Attribute.bool("blood.trace.hitch", true))
+    assert exp.spans[3].status == SpanStatus.Error("deadline hitch")
+    assert exp.spans[5].attributes.contains(Attribute.int("blood.trace.tid", 11))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.tid", 22))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.kind", 7))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.flow_id", 77))
+    assert exp.spans[1].attributes.contains(Attribute.bool("blood.trace.gpu", true))
+    assert exp.spans[1].duration_ns() == 50u64
+    assert exp.spans[5].context.span.trace_id == exp.spans[1].context.span.trace_id
+    assert exp.spans[5].context.span.trace_id != exp.spans[0].context.span.trace_id
+    assert exp.spans[0].context.span.span_id != exp.spans[1].context.span.span_id
+    for i in 4..9u64 { assert exp.spans[i].duration_ns() == 0u64 }
+    assert exp.spans[8].attributes.contains(Attribute.int("blood.trace.value", 42))
+    assert exp.spans[2].name == "beta / zeta"
+    assert exp.spans[2].attributes.contains(Attribute.str("blood.trace.file", "b.src / z.src"))
+    assert exp.spans[2].attributes.contains(Attribute.int("blood.trace.line", 23))
+    assert exp.spans[2].attributes.contains(Attribute.int("blood.trace.depth", 0))
+    assert exp.spans[2].attributes.contains(Attribute.bool("blood.trace.unwound", true))
+    assert exp.spans[2].context.span.span_id != exp.spans[0].context.span.span_id
+    assert exp.spans[2].context.span.trace_id == exp.spans[0].context.span.trace_id
+}
+
+priv fn push_full_record(mut out: std.bytes.Bytes, seq: u64, start_ns: u64, dur_ns: u64, site: u32, flags: u8, kind: u8, flow: u64, arg0: u64, arg1: u64, arg_meta: u64) {
+    out.push_u64_le(seq)
+    out.push_u64_le(start_ns)
+    out.push_u64_le(dur_ns)
+    out.push_u32_le(site)
+    out.push_byte(flags)
+    out.push_byte(kind)
+    out.push_u16_le(0)
+    out.push_u64_le(flow)
+    out.push_u64_le(arg0)
+    out.push_u64_le(arg1)
+    out.push_u64_le(arg_meta)
+}
+
+priv fn manual_flow_capture() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(3)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+
+    let sites = std.bytes.Bytes.new()
+    sites.push_u64_le(4)
+    let site_rows: [(u32, str, str); 4] = [
+        (1u32, "outer", "main"),
+        (2u32, "inner", "main"),
+        (3u32, "worker", "worker"),
+        (4u32, "flow.start", "flow"),
+    ]
+    for row in site_rows {
+        sites.push_u32_le(row.0)
+        sites.push_u16_le(row.1.len().to_u16())
+        sites.push_u16_le(row.2.len().to_u16())
+        sites.push_str(row.1)
+        sites.push_str(row.2)
+    }
+    push_section(mut out, 1, sites.len())
+    out.push_bytes(sites.view_of())
+
+    let ring_a = std.bytes.Bytes.new()
+    ring_a.push_u64_le(11)
+    ring_a.push_u64_le(3)
+    push_full_record(mut ring_a, 1, 1000, 100, 1, 0, 2, 0, 0, 0, 0)
+    push_full_record(mut ring_a, 2, 1010, 20, 2, 0, 2, 0, 0, 0, 0)
+    push_full_record(mut ring_a, 3, 1030, 0, 4, 0, 4, 55, 0, 0, 0)
+    push_section(mut out, 4, ring_a.len())
+    out.push_bytes(ring_a.view_of())
+
+    let ring_b = std.bytes.Bytes.new()
+    ring_b.push_u64_le(22)
+    ring_b.push_u64_le(2)
+    push_full_record(mut ring_b, 1, 1040, 50, 3, 0, 7, 55, 0, 0, 0)
+    push_full_record(mut ring_b, 2, 1100, 0, 4, 0, 6, 55, 0, 0, 0)
+    push_section(mut out, 4, ring_b.len())
+    out.push_bytes(ring_b.view_of())
+    out.into_vec()
+}
+
+test "BTR1 links nested manual spans and cross-thread flow spans to their origin" {
+    let capture = manual_flow_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 5u64
+    // outer (1000), inner (1010), flow.start (1030), worker (1040), flow.end (1100).
+    assert exp.spans[0].parent_span_id is .None
+    assert exp.spans[1].parent_span_id == .Some(exp.spans[0].context.span.span_id)
+    assert exp.spans[2].links.is_empty()
+    assert exp.spans[3].parent_span_id is .None
+    assert exp.spans[3].links.len() == 1u64
+    assert exp.spans[3].links[0].context.span == exp.spans[2].context.span
+    assert exp.spans[3].links[0].attributes.contains(Attribute.int("blood.trace.flow_id", 55))
+    assert exp.spans[4].links.len() == 1u64
+    assert exp.spans[4].links[0].context.span == exp.spans[2].context.span
+}
+
+priv fn watchdog_capture() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(1)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(3)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+
+    push_section(mut out, 1, 55)
+    out.push_u64_le(2)
+    out.push_u32_le(9)
+    out.push_u16_le(15)
+    out.push_u16_le(8)
+    out.push_str("watchdog.freeze")
+    out.push_str("watchdog")
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    out.push_str("main")
+
+    push_section(mut out, 4, 272)
+    out.push_u64_le(11)
+    out.push_u64_le(4)
+    push_full_record(mut out, 1, 2000, 0, 9, 2, 3, 0, 150_000_000, 7, 30_000_000)
+    push_full_record(mut out, 2, 3000, 0, 9, 2, 3, 0, 120_000_000, 0x8000_0000_0000_0000u64 | 42u64, 5_000_000)
+    push_full_record(mut out, 3, 4000, 0, 9, 2, 3, 0, 10, 0, 0)
+    push_full_record(mut out, 4, 5000, 200_000_000, 7, 2, 2, 0, 0, 0, 16_666_667)
+
+    push_section(mut out, 2, 51)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(1)
+    out.push_u32_le(42)
+    out.push_u32_le(123)
+    out.push_u16_le(6)
+    out.push_u16_le(9)
+    out.push_str("hot_fn")
+    out.push_str("hot.blood")
+    out.into_vec()
+}
+
+test "BTR1 decodes watchdog freezes and summarizes WWDC hitch ratio on the resource" {
+    let capture = watchdog_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 4u64
+    assert exp.spans[0].name == "watchdog.freeze"
+    assert exp.spans[0].attributes.contains(Attribute.bool("blood.trace.watchdog_freeze", true))
+    assert exp.spans[0].attributes.contains(Attribute.int("blood.trace.stall_ns", 150_000_000))
+    assert exp.spans[0].attributes.contains(Attribute.int("blood.trace.in_flight_ns", 30_000_000))
+    assert exp.spans[0].attributes.contains(Attribute.str("blood.trace.active_span", "work"))
+    assert exp.spans[1].attributes.contains(Attribute.bool("blood.trace.watchdog_freeze", true))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.stall_ns", 120_000_000))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.in_flight_ns", 5_000_000))
+    assert exp.spans[1].attributes.contains(Attribute.str("blood.trace.active_span", "hot_fn"))
+    assert exp.spans[1].attributes.contains(Attribute.str("blood.trace.active_file", "hot.blood"))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.active_line", 123))
+    assert exp.spans[2].attributes.contains(Attribute.str("blood.trace.active_span", "<idle>"))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.warnings", 4))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.criticals", 4))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.peak_ratio_ns_per_s", 453_333_343))
+    assert exp.resource.attributes.contains(Attribute.str("blood.trace.hitch.severity", "critical"))
+}
+
+priv fn json_span_count(doc: std.json.Doc) -> Option<u64> {
+    let spans = doc.root().get("resourceSpans")?.at(0)?.get("scopeSpans")?.at(0)?.get("spans")?
+    .Some(spans.len())
+}
+
+test "BTR1 exports valid OTLP JSON and round-trips through OTLP protobuf" {
+    let capture = sample_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {
+        service_name: "demo", scope_name: "offline", scope_version: "2",
+    })?
+    let json = encode_spans_json(exp.resource, exp.spans.view_of())
+    let doc = std.json.Doc.parse(json)?
+    assert json_span_count(doc) == .Some(9u64)
+    assert json.contains("\"startTimeUnixNano\":\"9010\"")
+    assert json.contains("\"message\":\"deadline hitch\"")
+    assert json.contains(exp.spans[1].context.span.trace_id.to_hex())
+    let wire = encode_spans_proto(exp.resource, exp.spans.view_of())
+    let decoded = decode_export_trace_request(wire.view_of())?
+    assert decoded.resource_spans.len() == 1u64
+    assert decoded.resource_spans[0].resource == exp.resource
+    assert decoded.resource_spans[0].resource.attributes.contains(Attribute.str("service.name", "demo"))
+    assert decoded.resource_spans[0].scope_spans.len() == 1u64
+    assert decoded.resource_spans[0].scope_spans[0].scope == Scope.new("offline", "2")
+    assert decoded.resource_spans[0].scope_spans[0].spans == exp.spans
+}
+
+test "BTR1 clips to the newest enabled records and keeps stable identifiers" {
+    let capture = sample_capture()
+    let all = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    let limited = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 2, include_auto: false })?
+    assert limited.spans.len() == 2u64
+    assert limited.dropped_spans == 6u64
+    assert limited.total_loss == all.total_loss
+    assert limited.spans[0].context == all.spans[7].context
+    assert limited.spans[0].name == all.spans[7].name
+    assert limited.spans[0].links.is_empty()
+    assert all.spans[7].links.len() == 1u64
+    assert limited.spans[1] == all.spans[8]
+    let auto = btr_to_otel(capture.view_of(), BtrExportConfig { include_manual: false })?
+    assert auto.spans.len() == 1u64
+    assert auto.spans[0] == all.spans[2]
+    assert auto.dropped_spans == 0u64
+    let none = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 0 })?
+    assert none.spans.is_empty()
+    assert none.dropped_spans == 9u64
+}
+
+// Two early hitches behind three plain records, so clipping to the newest record keeps
+// neither hitch in `spans` while the resource summary still sees both.
+priv fn hitch_capture() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(2)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+
+    push_section(mut out, 1, 24)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    out.push_str("main")
+
+    push_section(mut out, 4, 336)
+    out.push_u64_le(11)
+    out.push_u64_le(5)
+    push_record(mut out, 1, 6, 3, 0)
+    push_record(mut out, 2, 6, 3, 0)
+    push_record(mut out, 3, 6, 0, 0)
+    push_record(mut out, 4, 6, 0, 0)
+    push_record(mut out, 5, 6, 0, 0)
+    out.into_vec()
+}
+
+test "BTR1 summarizes hitches across the whole capture when max_spans clips spans" {
+    let capture = hitch_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 1 })?
+    assert exp.spans.len() == 1u64
+    assert exp.dropped_spans == 4u64
+    assert !exp.spans[0].attributes.contains(Attribute.bool("blood.trace.hitch", true))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.warnings", 2))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.criticals", 0))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.peak_ratio_ns_per_s", 50))
+    assert exp.resource.attributes.contains(Attribute.str("blood.trace.hitch.severity", "good"))
+    let all = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert all.spans.len() == 5u64
+    assert all.resource.attributes.contains(Attribute.int("blood.trace.hitch.warnings", 2))
+}
+
+test "BTR1 uses the resolved custom 120 Hz deadline for hitch excess" {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(2)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+    push_section(mut out, 1, 24)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    out.push_str("main")
+    push_section(mut out, 4, 80)
+    out.push_u64_le(11)
+    out.push_u64_le(1)
+    push_full_record(mut out, 1, 2000, 12_000_000, 7, 2, 2, 0, 0, 0, 8_333_333)
+    let capture = out.into_vec()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.warnings", 1))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.criticals", 0))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.hitch.peak_ratio_ns_per_s", 3_666_667))
+}
+
+test "BTR1 exports Metal GPU queue delay and present lateness attributes" {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(2)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+    push_section(mut out, 1, 24)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    out.push_str("main")
+    push_section(mut out, 4, 208)
+    out.push_u64_le(11)
+    out.push_u64_le(3)
+    push_full_record(mut out, 1, 2000, 5000, 7, 8, 7, 77, 0, 0, 420_000)
+    push_full_record(mut out, 2, 3000, 0, 7, 8, 6, 77, 0, 0, 1_500_000)
+    push_full_record(mut out, 3, 4000, 0, 7, 24, 6, 77, 0, 0, 0)
+    let capture = out.into_vec()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 3u64
+    assert exp.spans[0].attributes.contains(Attribute.bool("blood.trace.gpu", true))
+    assert exp.spans[0].attributes.contains(Attribute.int("blood.trace.gpu_queue_delay_ns", 420_000))
+    assert exp.spans[1].attributes.contains(Attribute.bool("blood.trace.gpu", true))
+    assert exp.spans[1].attributes.contains(Attribute.int("blood.trace.present_lateness_ns", 1_500_000))
+    assert exp.spans[2].attributes.contains(Attribute.bool("blood.trace.dropped_frame", true))
+    let has_lateness = false
+    for a in exp.spans[2].attributes.view_of() {
+        if a.key == "blood.trace.present_lateness_ns" { has_lateness = true }
+    }
+    assert !has_lateness
+}
+
+@derive(std.Copy)
+priv struct ManualRow {
+    priv start_ns: u64,
+    priv dur_ns: u64,
+    priv kind: u8,
+    priv flow: u64,
+    priv flags: u8 = 0u8,
+    priv arg_meta: u64 = 0u64,
+}
+
+priv fn manual_capture(rows: [ManualRow]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(1000)
+    out.push_u64_le(9000)
+    out.push_u64_le(123)
+    for i in 0..16u64 { out.push_byte(i.to_u8()) }
+    out.push_u64_le(0)
+    out.push_u32_le(2)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+    push_section(mut out, 1, 24)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    out.push_str("main")
+    push_section(mut out, 4, 16u64 + 64u64 * rows.len())
+    out.push_u64_le(11)
+    out.push_u64_le(rows.len())
+    for i in 0..rows.len() {
+        let row = rows[i]
+        push_full_record(mut out, i + 1u64, row.start_ns, row.dur_ns, 7, row.flags, row.kind, row.flow, 0, 0, row.arg_meta)
+    }
+    out.into_vec()
+}
+
+test "BTR1 exports CPU-only dropped frames without the GPU flag" {
+    let rows: Vec<ManualRow> = [ManualRow {
+        start_ns: 2000, dur_ns: 0, kind: 6, flow: 0, flags: 16, arg_meta: 500_000,
+    }]
+    let capture = manual_capture(rows.view_of())
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 1u64
+    assert exp.spans[0].attributes.contains(Attribute.bool("blood.trace.dropped_frame", true))
+    assert !exp.spans[0].attributes.contains(Attribute.bool("blood.trace.gpu", true))
+    for a in exp.spans[0].attributes.view_of() {
+        assert a.key != "blood.trace.present_lateness_ns"
+    }
+}
+
+test "BTR1 does not parent manual spans across different flows" {
+    let rows: Vec<ManualRow> = [
+        ManualRow { start_ns: 1000, dur_ns: 100, kind: 2, flow: 1 },
+        ManualRow { start_ns: 1010, dur_ns: 20, kind: 2, flow: 2 },
+    ]
+    let capture = manual_capture(rows.view_of())
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 2u64
+    assert exp.spans[0].parent_span_id is .None
+    assert exp.spans[1].parent_span_id is .None
+    assert exp.spans[0].context.span.trace_id != exp.spans[1].context.span.trace_id
+}
+
+test "BTR1 excludes counters from manual parenting and uses half-open point containment" {
+    let rows: Vec<ManualRow> = [
+        ManualRow { start_ns: 1000, dur_ns: 100, kind: 2, flow: 0 },
+        ManualRow { start_ns: 1030, dur_ns: 0, kind: 8, flow: 0 },
+        ManualRow { start_ns: 1050, dur_ns: 0, kind: 3, flow: 0 },
+        ManualRow { start_ns: 1100, dur_ns: 0, kind: 3, flow: 0 },
+    ]
+    let capture = manual_capture(rows.view_of())
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 4u64
+    assert exp.spans[0].parent_span_id is .None
+    assert exp.spans[1].parent_span_id is .None
+    assert exp.spans[2].parent_span_id == .Some(exp.spans[0].context.span.span_id)
+    assert exp.spans[3].parent_span_id is .None
+}
+
+test "BTR1 instant with corrupt raw duration never parents a following span" {
+    let rows: Vec<ManualRow> = [
+        ManualRow { start_ns: 1000, dur_ns: 5000, kind: 3, flow: 0 },
+        ManualRow { start_ns: 2000, dur_ns: 100, kind: 2, flow: 0 },
+    ]
+    let capture = manual_capture(rows.view_of())
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 2u64
+    assert exp.spans[0].duration_ns() == 0u64
+    assert exp.spans[0].parent_span_id is .None
+    assert exp.spans[1].parent_span_id is .None
+}
+
+test "BTR1 instant with corrupt raw duration at a span start still parents to the span" {
+    let rows: Vec<ManualRow> = [
+        ManualRow { start_ns: 1000, dur_ns: 9999, kind: 3, flow: 0 },
+        ManualRow { start_ns: 1000, dur_ns: 100, kind: 2, flow: 0 },
+    ]
+    let capture = manual_capture(rows.view_of())
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 2u64
+    let span_idx = 0u64
+    let instant_idx = 0u64
+    for i in 0..exp.spans.len() {
+        if exp.spans[i].duration_ns() == 100u64 { span_idx = i } else { instant_idx = i }
+    }
+    assert exp.spans[span_idx].duration_ns() == 100u64
+    assert exp.spans[instant_idx].duration_ns() == 0u64
+    assert exp.spans[span_idx].parent_span_id is .None
+    assert exp.spans[instant_idx].parent_span_id == .Some(exp.spans[span_idx].context.span.span_id)
+}
+
+test "BTR1 reports the effective span limit only when the request exceeds the cap" {
+    let capture = sample_capture()
+    let clamped = Attribute.int("blood.trace.max_spans_clamped", BTR_MAX_SPANS_CAP.to_i64())
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: BTR_MAX_SPANS_CAP + 1u64 })?
+    assert exp.resource.attributes.contains(clamped)
+    assert exp.dropped_spans == 0u64
+    let exact = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: BTR_MAX_SPANS_CAP })?
+    assert !exact.resource.attributes.contains(clamped)
+}
+
+test "BTR1 clamps timestamps and loss arithmetic at both limits" {
+    let capture = sample_capture()
+    capture.put_u64_le(32, 2000)
+    capture.put_u64_le(40, 100)
+    let last = capture.len() - 8u64
+    capture.put_u64_le(last, std.u64.MAX)
+    let early = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert early.spans[0].start_time_unix_nano == 0u64
+    assert early.total_loss == std.u64.MAX
+    capture.put_u64_le(32, 0)
+    capture.put_u64_le(40, std.u64.MAX)
+    let late = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert late.spans[0].end_time_unix_nano == std.u64.MAX
+}
+
+@derive(std.Copy)
+priv struct AutoRow {
+    priv tid: u64,
+    priv ring_idx: u64 = 0,
+    priv seq: u64,
+    priv start_ns: u64,
+    priv dur_ns: u64,
+    priv depth: u16,
+}
+
+// Adjacent rows with the same thread and ring share a record section.
+priv fn auto_capture(rows: [AutoRow], entries: [(str, str)]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_le(0x31525442)
+    out.push_u32_le(1)
+    out.push_u32_le(0)
+    out.push_u64_le(1)
+    out.push_u64_le(1_000_000_000)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(123)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u32_le(0)
+    out.push_u32_le(96)
+    out.push_u64_le(0)
+    let sections = 1u32
+    let first = 0u64
+    while first < rows.len() {
+        let end = first + 1u64
+        while end < rows.len() && rows[end].tid == rows[first].tid && rows[end].ring_idx == rows[first].ring_idx {
+            end += 1u64
+        }
+        push_section(mut out, 5, 16u64 + 32u64 * (end - first))
+        out.push_u64_le(rows[first].tid)
+        out.push_u64_le(end - first)
+        for row in rows[first..end] {
+            out.push_u64_le(row.seq)
+            out.push_u64_le(row.start_ns)
+            out.push_u64_le(row.dur_ns)
+            out.push_u32_le(7)
+            out.push_byte(0)
+            out.push_byte(1)
+            out.push_u16_le(row.depth)
+        }
+        sections += 1u32
+        first = end
+    }
+    out.put_u32_le(80, sections)
+    let size = 24u64
+    for i in 0..entries.len() { size += 12u64 + entries[i].0.len() + entries[i].1.len() }
+    push_section(mut out, 2, size)
+    out.push_u64_le(0)
+    out.push_u64_le(0)
+    out.push_u64_le(entries.len())
+    for i in 0..entries.len() {
+        out.push_u32_le(7)
+        out.push_u32_le(i.to_u32() + 1u32)
+        out.push_u16_le(entries[i].0.len().to_u16())
+        out.push_u16_le(entries[i].1.len().to_u16())
+        out.push_str(entries[i].0)
+        out.push_str(entries[i].1)
+    }
+    out.into_vec()
+}
+
+priv fn expect_folded(entries: [(str, str)], name: str, file: str) fails { BtrDecodeError } {
+    let rows: Vec<AutoRow> = [AutoRow { tid: 1, seq: 1, start_ns: 10, dur_ns: 5, depth: 0 }]
+    let capture = auto_capture(rows.view_of(), entries)
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans[0].name == name
+    assert exp.spans[0].attributes.contains(Attribute.str("blood.trace.file", file))
+}
+
+test "BTR1 folds safe-ICF names and files like the profiler" {
+    let two: Vec<(str, str)> = [("beta", "b.blood"), ("alpha", "a.blood")]
+    expect_folded(two.view_of(), "alpha / beta", "a.blood / b.blood")?
+    let shared: Vec<(str, str)> = [("beta", "a.blood"), ("alpha", "a.blood")]
+    expect_folded(shared.view_of(), "alpha / beta", "a.blood")?
+    let empty_first: Vec<(str, str)> = [("alpha", ""), ("beta", "b.blood")]
+    expect_folded(empty_first.view_of(), "alpha / beta", "b.blood")?
+    let many: Vec<(str, str)> = [
+        ("e", "5.blood"), ("d", "4.blood"), ("c", "3.blood"), ("b", "2.blood"), ("a", "1.blood"),
+    ]
+    expect_folded(many.view_of(), "a / b / c (+2)", "1.blood / 2.blood / 3.blood (+2)")?
+}
+
+test "BTR1 keeps the newest records whatever order the rings are stored in" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 9, start_ns: 400, dur_ns: 1, depth: 0 },
+        AutoRow { tid: 2, seq: 1, start_ns: 100, dur_ns: 1, depth: 0 },
+        AutoRow { tid: 3, seq: 6, start_ns: 300, dur_ns: 1, depth: 0 },
+        AutoRow { tid: 3, seq: 5, start_ns: 300, dur_ns: 1, depth: 0 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let all = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert all.spans[0].start_time_unix_nano == 100u64
+    let newest = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 2 })?
+    assert newest.dropped_spans == 2u64
+    assert newest.spans.len() == 2u64
+    // Sequence 6 outranks sequence 5 at the same start time.
+    assert newest.spans[0] == all.spans[2]
+    assert newest.spans[0].context.span.span_id != all.spans[1].context.span.span_id
+    assert newest.spans[1].start_time_unix_nano == 400u64
+}
+
+test "BTR1 wall anchors separate trace identifiers of runs that reuse a PID" {
+    let capture = sample_capture()
+    let first = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    let again = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    capture.put_u64_le(40, 9001)
+    let second = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    for i in 0..first.spans.len() {
+        assert first.spans[i].context.span.trace_id == again.spans[i].context.span.trace_id
+        assert first.spans[i].context.span.trace_id != second.spans[i].context.span.trace_id
+    }
+}
+
+test "BTR1 isolates rings that reuse a thread ID and restart the sequence" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 7, seq: 1, start_ns: 110, dur_ns: 1, depth: 1 },
+        AutoRow { tid: 7, seq: 2, start_ns: 100, dur_ns: 20, depth: 0 },
+        AutoRow { tid: 7, ring_idx: 1, seq: 1, start_ns: 110, dur_ns: 1, depth: 1 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    assert spans[1].context.span.span_id != spans[2].context.span.span_id
+    assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+    assert spans[2].parent_span_id is .None
+    let newest = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 1 })?
+    assert newest.spans[0] == spans[2]
+    assert newest.dropped_spans == 2u64
+}
+
+test "BTR1 links a zero-duration child to the first enclosing frame that exits after it" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 1, start_ns: 100, dur_ns: 0, depth: 0 },
+        AutoRow { tid: 1, seq: 2, start_ns: 100, dur_ns: 0, depth: 1 },
+        AutoRow { tid: 1, seq: 3, start_ns: 100, dur_ns: 10, depth: 0 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    assert spans[1].parent_span_id == .Some(spans[2].context.span.span_id)
+}
+
+test "BTR1 finds the enclosing parent in either exit order at the same depth" {
+    let entries: Vec<(str, str)> = []
+    for parent_seq in 2u64..4u64 {
+        let rows: Vec<AutoRow> = [
+            AutoRow { tid: 1, seq: 1, start_ns: 110, dur_ns: 10, depth: 2 },
+            AutoRow { tid: 1, seq: parent_seq, start_ns: 100, dur_ns: 50, depth: 1 },
+            AutoRow { tid: 1, seq: 5u64 - parent_seq, start_ns: 200, dur_ns: 50, depth: 1 },
+        ]
+        let capture = auto_capture(rows.view_of(), entries.view_of())
+        let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+        assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+    }
+}
+
+test "BTR1 links depth 2 span to depth 0 ancestor when depth 1 is missing" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 1, start_ns: 120, dur_ns: 10, depth: 2 },
+        AutoRow { tid: 1, seq: 2, start_ns: 100, dur_ns: 100, depth: 0 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    assert spans.len() == 2u64
+    assert spans[0].parent_span_id is .None
+    assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+}
+
+test "BTR1 links flat siblings by exit order and leaves earlier orphans unlinked" {
+    let rows: Vec<AutoRow> = []
+    for i in 0..500u64 {
+        rows.push(AutoRow { tid: 1, seq: i + 1u64, start_ns: 90, dur_ns: 0, depth: 1 })
+    }
+    for i in 0..500u64 {
+        let seq = 501u64 + i * 2u64
+        rows.push(AutoRow { tid: 1, seq, start_ns: 100, dur_ns: 0, depth: 1 })
+        rows.push(AutoRow { tid: 1, seq: seq + 1u64, start_ns: 100, dur_ns: 0, depth: 0 })
+    }
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: std.u64.MAX })?.spans
+    assert spans.len() == 1500u64
+    for i in 0..500u64 {
+        assert spans[i].parent_span_id is .None
+        let child = 500u64 + i * 2u64
+        assert spans[child].parent_span_id == .Some(spans[child + 1u64].context.span.span_id)
+        assert spans[child + 1u64].parent_span_id is .None
+    }
+}
+
+test "BTR1 shares a nonzero fallback trace ID for zero capture and flow metadata" {
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 1, start_ns: 100, dur_ns: 1, depth: 0 },
+        AutoRow { tid: 1, seq: 2, start_ns: 110, dur_ns: 1, depth: 0 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    capture.put_u64_le(48, 0)
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    let trace_id = spans[0].context.span.trace_id
+    assert trace_id.hi() != 0u64 || trace_id.lo() != 0u64
+    assert spans[1].context.span.trace_id == trace_id
+}
+
+test "BTR1 rebuilds auto span parents from depth and enclosure on one thread" {
+    // Children finish first, so they are recorded before their parents.
+    let rows: Vec<AutoRow> = [
+        AutoRow { tid: 1, seq: 1, start_ns: 120, dur_ns: 10, depth: 2 },
+        AutoRow { tid: 1, seq: 2, start_ns: 110, dur_ns: 40, depth: 1 },
+        AutoRow { tid: 1, seq: 3, start_ns: 160, dur_ns: 20, depth: 1 },
+        AutoRow { tid: 1, seq: 4, start_ns: 100, dur_ns: 100, depth: 0 },
+        AutoRow { tid: 1, seq: 5, start_ns: 190, dur_ns: 20, depth: 1 },
+        AutoRow { tid: 1, seq: 6, start_ns: 195, dur_ns: 1, depth: 3 },
+        AutoRow { tid: 2, seq: 1, start_ns: 130, dur_ns: 5, depth: 1 },
+    ]
+    let entries: Vec<(str, str)> = []
+    let capture = auto_capture(rows.view_of(), entries.view_of())
+    let spans = btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans
+    // Starts: 100, 110, 120, 130 (tid 2), 160, 190, 195.
+    assert spans[0].parent_span_id is .None
+    assert spans[1].parent_span_id == .Some(spans[0].context.span.span_id)
+    assert spans[2].parent_span_id == .Some(spans[1].context.span.span_id)
+    assert spans[2].attributes.contains(Attribute.int("blood.trace.depth", 2))
+    assert spans[3].parent_span_id is .None
+    assert spans[4].parent_span_id == .Some(spans[0].context.span.span_id)
+    // Runs past the candidate parent's end.
+    assert spans[5].parent_span_id is .None
+    // Depth 2 is missing here, so no span qualifies.
+    assert spans[6].parent_span_id is .None
+    // Clipping the root leaves its children without a dangling parent.
+    let clipped = btr_to_otel(capture.view_of(), BtrExportConfig { max_spans: 6 })?.spans
+    assert clipped[0].parent_span_id is .None
+    assert clipped[1].parent_span_id == .Some(clipped[0].context.span.span_id)
+}
+
+priv fn expect_config_error(bytes: [u8], config: BtrExportConfig, expected: BtrDecodeError) {
+    let result: Result<BtrExport, BtrDecodeError> = try { btr_to_otel(bytes, config)? }
+    assert result.err() == Option<BtrDecodeError>.Some(expected)
+}
+
+priv fn expect_capture_error(bytes: [u8], expected: BtrDecodeError) {
+    expect_config_error(bytes, BtrExportConfig {}, expected)
+}
+
+test "BTR1 validates sections that selection or clipping would discard" {
+    let capture = sample_capture()
+    // Kind byte of the first manual record.
+    capture[197] = 0u8
+    expect_config_error(capture.view_of(), BtrExportConfig { include_manual: false }, .BadSection)
+    expect_config_error(capture.view_of(), BtrExportConfig { max_spans: 0 }, .BadSection)
+    capture[197] = 2u8
+    // Kind byte of the only auto record.
+    capture[773] = 0u8
+    expect_config_error(capture.view_of(), BtrExportConfig { include_auto: false }, .BadSection)
+    expect_config_error(capture.view_of(), BtrExportConfig { max_spans: 0 }, .BadSection)
+}
+
+test "BTR1 skips unknown section kinds but still bounds them" {
+    let capture = sample_capture()
+    capture[96] = 99u8
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 9u64
+    assert exp.spans[0].name == "site_7"
+    capture.put_u64_le(104, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .Truncated)
+}
+
+test "BTR1 accepts only nanosecond clocks" {
+    let capture = sample_capture()
+    capture.put_u64_le(24, 24_000_000)
+    expect_capture_error(capture.view_of(), .BadClockFreq)
+    capture.put_u64_le(24, 0)
+    assert btr_to_otel(capture.view_of(), BtrExportConfig {})?.spans.len() == 9u64
+}
+
+test "BTR1 rejects corrupt headers, payloads, counts and strings with typed errors" {
+    let capture = sample_capture()
+    expect_capture_error(capture.view_of()[0u64..95u64], .Truncated)
+    capture[0] = 0u8
+    expect_capture_error(capture.view_of(), .BadMagic)
+    capture[0] = 0x42u8
+    capture[8] = 2u8
+    expect_capture_error(capture.view_of(), .BadVersion)
+    capture[8] = 1u8
+    capture[84] = 0u8
+    expect_capture_error(capture.view_of(), .BadHeaderBytes)
+    capture[84] = 96u8
+    capture[56] = 1u8
+    expect_capture_error(capture.view_of(), .ImageIdMismatch)
+    capture[56] = 0u8
+    capture[96] = 0u8
+    expect_capture_error(capture.view_of(), .BadSection)
+    capture[96] = 1u8
+    capture[128] = 255u8
+    expect_capture_error(capture.view_of(), .BadUtf8)
+    capture[128] = 119u8
+    capture.put_u64_le(160, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .CountOverflow)
+    capture.put_u64_le(104, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .Truncated)
+    let whole = sample_capture()
+    expect_capture_error(whole.view_of()[0u64..whole.len() - 1u64], .Truncated)
+}
+
+// === Section: Live mapped captures (mapped_capture) ===
+
+priv fn mapped_capture() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let catalog = 135_168u64
+    let thread = catalog + 64u64
+    let site = 4096u64 + 6u64 * 128u64
+    for _i in 0..(site / 8u64) { out.push_u64_le(0) }
+    out.put_u64_le(0, 0x4d525442)
+    out.put_u32_le(8, 1)
+    out.put_u32_le(12, 4)
+    out.put_u64_le(16, 1)
+    out.put_u64_le(24, 1_000_000_000)
+    out.put_u64_le(32, 1000)
+    out.put_u64_le(40, 9000)
+    out.put_u64_le(48, 123)
+    out.put_u64_le(56, 42)
+    out.put_u64_le(80, 1)
+    out.put_u64_le(88, 4)
+    out.put_u64_le(96, 2)
+    out.put_u64_le(104, 1)
+    out.put_u64_le(112, 45)
+    out.put_u64_le(120, 1)
+    for i in 0..5u64 { out.put_u64_le(128u64 + i * 8u64, i + 1u64) }
+    out.put_u64_le(168, 4096)
+    out.put_u64_le(176, catalog)
+    out.put_u64_le(184, 64)
+    out.put_u64_le(192, thread)
+    out.put_u64_le(200, 4416)
+    // Only the seventh slot is published.
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u16_le(4)
+    out.push_u16_le(4)
+    out.push_str("work")
+    while out.len() < site + 80u64 { out.push_byte(0) }
+    out.push_str("main")
+    out.push_u32_le(0)
+    while out.len() < catalog { out.push_u64_le(0) }
+    out.push_u64_le(42)
+    out.push_u64_le(0)
+    out.push_u64_le(1)
+    out.push_u32_le(7)
+    out.push_u32_le(23)
+    out.push_u16_le(4)
+    out.push_u16_le(5)
+    out.push_str("betab.src")
+    while out.len() < thread { out.push_byte(0) }
+    out.push_u64_le(11)
+    out.push_u64_le(1)
+    out.push_u64_le(6)
+    out.push_u64_le(2)
+    out.push_u64_le(6)
+    out.push_u64_le(7)
+    while out.len() < thread + 4096u64 { out.push_u64_le(0) }
+    // Sequences 1 and 2 wrapped out, 3 was overwritten and 4 never committed.
+    push_record(mut out, 5, 2, 0, 0)
+    push_record(mut out, 6, 2, 0, 0)
+    push_record(mut out, 7, 2, 0, 0)
+    push_record(mut out, 0, 2, 0, 0)
+    let auto = out.len()
+    push_record(mut out, 1, 1, 0, 0)
+    push_record(mut out, 2, 1, 0, 0)
+    out.put_u16_le(auto + 30u64, 1)
+    out.put_u64_le(auto + 40u64, 1000)
+    out.put_u64_le(auto + 48u64, 100)
+    out.into_vec()
+}
+
+test "BTRM counts wrapped manual records as overwritten and retains the newest commits" {
+    let capture = mapped_capture()
+    let thread = std.bytes.load_u64_le(capture.view_of(), 192)
+    // The first two slots hold sequences 5 and 6 at high water mark 6.
+    capture.put_u64_le(88, 2)
+    capture.put_u64_le(thread + 24u64, 0)
+    capture.put_u64_le(thread + 32u64, 0)
+    capture.put_u64_le(thread + 40u64, 0)
+    for i in 0..5u64 { capture.put_u64_le(128u64 + i * 8u64, 0) }
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.total_loss == 4u64
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.overwritten", 4))
+    assert exp.dropped_spans == 0u64
+    assert exp.spans.len() == 2u64
+    assert exp.spans[0].start_time_unix_nano == 9050u64
+    assert exp.spans[1].start_time_unix_nano == 9060u64
+}
+
+test "BTRM recovers committed spans and loss through OTLP JSON and protobuf" {
+    let capture = mapped_capture()
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.spans.len() == 4u64
+    assert exp.spans[0].name == "beta"
+    assert exp.spans[0].attributes.contains(Attribute.str("blood.trace.file", "b.src"))
+    assert exp.spans[1].parent_span_id == .Some(exp.spans[0].context.span.span_id)
+    assert exp.spans[2].name == "work"
+    assert exp.spans[2].attributes.contains(Attribute.str("blood.trace.category", "main"))
+    assert exp.spans[3].start_time_unix_nano == 9060u64
+    assert exp.dropped_spans == 0u64
+    assert exp.total_loss == 32u64
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.suppressed", 7))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.overwritten", 5))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.incomplete", 4))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.shadow_overflows", 11))
+    assert exp.resource.attributes.contains(Attribute.int("blood.trace.loss.dropped_sites", 5))
+    let json = encode_spans_json(exp.resource, exp.spans.view_of())
+    let doc = std.json.Doc.parse(json)?
+    assert json_span_count(doc) == .Some(4u64)
+    assert json.contains("\"name\":\"beta\"")
+    assert json.contains("\"name\":\"work\"")
+    let wire = encode_spans_proto(exp.resource, exp.spans.view_of())
+    let decoded = decode_export_trace_request(wire.view_of())?
+    assert decoded.resource_spans[0].resource == exp.resource
+    assert decoded.resource_spans[0].scope_spans[0].spans == exp.spans
+    let limited = btr_to_otel(capture.view_of(), BtrExportConfig { include_manual: false, max_spans: 1 })?
+    assert limited.total_loss == exp.total_loss
+    assert limited.dropped_spans == 1u64
+    assert limited.spans[0].context.span.span_id == exp.spans[1].context.span.span_id
+    assert limited.spans[0].parent_span_id is .None
+}
+
+test "BTRM bounds sections and rejects malformed capacities and catalog metadata" {
+    let capture = mapped_capture()
+    expect_capture_error(capture.view_of()[0u64..4095u64], .Truncated)
+    expect_capture_error(capture.view_of()[0u64..capture.len() - 1u64], .Truncated)
+    capture.put_u64_le(88, 3)
+    expect_capture_error(capture.view_of(), .BadSection)
+    capture.put_u64_le(88, 4)
+    capture.put_u64_le(56, 43)
+    expect_capture_error(capture.view_of(), .ImageIdMismatch)
+    capture.put_u64_le(56, 42)
+    capture.put_u64_le(135_184, 4_294_967_297)
+    expect_capture_error(capture.view_of(), .CountOverflow)
+    capture.put_u64_le(200, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .Truncated)
+    capture.put_u64_le(168, std.u64.MAX)
+    expect_capture_error(capture.view_of(), .Truncated)
+}
+
+test "BTRM bounds maximum high water marks and saturates recorder loss" {
+    let capture = mapped_capture()
+    capture.put_u64_le(120, std.u64.MAX)
+    capture.put_u64_le(135_248, std.u64.MAX)
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.total_loss == std.u64.MAX
+    assert exp.spans.len() == 2u64
+}
+
+priv fn expect_live_error(snap1: [u8], snap2: [u8], expected: BtrDecodeError) {
+    let result: Result<BtrExport, BtrDecodeError> = try { btr_to_otel_live(snap1, snap2, BtrExportConfig {})? }
+    assert result.err() == Option<BtrDecodeError>.Some(expected)
+}
+
+test "BTRM live double read ignores mutable header ranges and exports every committed span" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    // Flags, text load address, counts and losses move while the recorder runs.
+    snap2.put_u32_le(12, 5)
+    snap2.put_u64_le(72, 0x1234_5678)
+    snap2.put_u64_le(104, 9)
+    snap2.put_u64_le(120, 1)
+    snap2.put_u64_le(128, 11)
+    let single = btr_to_otel(snap1.view_of(), BtrExportConfig {})?
+    let live = btr_to_otel_live(snap1.view_of(), snap2.view_of(), BtrExportConfig {})?
+    assert live.spans.len() == 4u64
+    assert live.dropped_spans == 0u64
+    assert live.total_loss == single.total_loss
+    assert live.resource == single.resource
+    for i in 0..single.spans.len() { assert live.spans[i] == single.spans[i] }
+}
+
+test "BTRM live double read drops a slot the writer replaced between reads" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    let thread = std.bytes.load_u64_le(snap1.view_of(), 192)
+    // Corrupt the tag byte of the first retained manual slot in snap2 to simulate a torn write:
+    // snap2 metadata validation must still pass and the torn slot must be counted as overwritten.
+    let at = thread + 4096u64 + 29u64
+    snap2[at] = 99u8
+    let single = btr_to_otel(snap1.view_of(), BtrExportConfig {})?
+    let live = btr_to_otel_live(snap1.view_of(), snap2.view_of(), BtrExportConfig {})?
+    assert live.spans.len() == 3u64
+    assert live.total_loss == single.total_loss + 1u64
+    assert live.resource.attributes.contains(Attribute.int("blood.trace.loss.overwritten", 6))
+    assert live.spans[0] == single.spans[0]
+    assert live.spans[1] == single.spans[1]
+    assert live.spans[2] == single.spans[3]
+    assert live.spans[2].start_time_unix_nano == 9060u64
+}
+
+test "BTRM live double read drops spans from a recycled thread slot" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    let thread = std.bytes.load_u64_le(snap1.view_of(), 192)
+    let manual_count = std.bytes.load_u64_le(snap1.view_of(), thread + 16u64)
+    let auto_count = std.bytes.load_u64_le(snap1.view_of(), thread + 24u64)
+    let baseline = std.bytes.load_u64_le(snap1.view_of(), 136)
+    // A different thread now owns the slot, so every sequence in either read is untrustworthy.
+    snap2.put_u64_le(thread, 9999u64)
+    let live = btr_to_otel_live(snap1.view_of(), snap2.view_of(), BtrExportConfig {})?
+    assert live.spans.is_empty()
+    assert live.dropped_spans == 0u64
+    assert live.resource.attributes.contains(Attribute.int(
+        "blood.trace.loss.overwritten", (baseline + manual_count + auto_count).to_i64(),
+    ))
+    // Header losses still apply, but the recycled slot reports no suppressed or shadow counts.
+    assert live.total_loss == baseline + manual_count + auto_count + 1u64 + 3u64 + 4u64 + 5u64
+}
+
+test "BTRM live double read rejects a different image or layout between reads" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    snap2.put_u64_le(56, 43)
+    expect_live_error(snap1.view_of(), snap2.view_of(), .ImageIdMismatch)
+    let layout = mapped_capture()
+    layout.put_u64_le(88, 2)
+    expect_live_error(snap1.view_of(), layout.view_of(), .BadSection)
+    let moved = mapped_capture()
+    moved.put_u64_le(192, 135_168)
+    expect_live_error(snap1.view_of(), moved.view_of(), .BadSection)
+    // Neither snapshot may be a packed or corrupt capture.
+    let whole = mapped_capture()
+    expect_live_error(sample_capture().view_of(), whole.view_of(), .BadMagic)
+    expect_live_error(snap1.view_of(), snap1.view_of()[0u64..4095u64], .Truncated)
+    expect_live_error(snap1.view_of()[0u64..4095u64], whole.view_of(), .Truncated)
+}
+
+test "BTRM live double read rejects an auto catalog rewritten between reads" {
+    let snap1 = mapped_capture()
+    let snap2 = mapped_capture()
+    let catalog = 135_168u64
+    // Renaming the catalog entry in snap2 only simulates a mid-capture registration rewrite.
+    snap2[catalog + 36u64] = 99u8
+    expect_live_error(snap1.view_of(), snap2.view_of(), .BadSection)
+    snap2[catalog + 36u64] = snap1[catalog + 36u64]
+    snap2.put_u64_le(112, 46)
+    expect_live_error(snap1.view_of(), snap2.view_of(), .BadSection)
+}
+
+test "BTR1 renders a loss counter above the signed range as exact decimal text" {
+    let capture = sample_capture()
+    // The first word of the kind-6 loss section is `blood.trace.loss.suppressed`.
+    capture.put_u64_le(1026, std.u64.MAX)
+    let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
+    assert exp.resource.attributes.contains(Attribute.str("blood.trace.loss.suppressed", "18446744073709551615"))
+    assert exp.total_loss == std.u64.MAX
+}
+
+// === Section: Runtime captures (live_span_index) ===
+
+priv fn live_span_index(exp: BtrExport, name: str) -> u64 fails { NotFound } {
+    for i in 0..exp.spans.len() {
+        if exp.spans[i].name == name { return i }
+    }
+    fail NotFound {}
+}
+
+priv fn expect_live_round_trip(exp: BtrExport, count: u64) fails { std.json.Bad, Error } {
+    assert exp.spans.len() == count
+    assert exp.resource.attributes.contains(Attribute.str("service.name", "live-app"))
+    let json = encode_spans_json(exp.resource, exp.spans.view_of())
+    let doc = std.json.Doc.parse(json)?
+    assert json_span_count(doc) == .Some(count)
+    let wire = encode_spans_proto(exp.resource, exp.spans.view_of())
+    let decoded = decode_export_trace_request(wire.view_of())?
+    assert decoded.resource_spans.len() == 1u64
+    assert decoded.resource_spans[0].resource == exp.resource
+    assert decoded.resource_spans[0].scope_spans.len() == 1u64
+    assert decoded.resource_spans[0].scope_spans[0].spans == exp.spans
+}
+
+test "live BTR1 snapshot exports deadline, flow, GPU and counter records through OTLP" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("otel-live-btr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let path = "$dir/live.btr"
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+
+        let work = std.perf.trace.Span.begin("live.work", "app")
+        std.perf.trace.Span.end(move work)
+        let frame = std.perf.trace.Span.begin_deadline("live.hitch", "ui", 1u64)
+        for i in 0..256u64 { let _ = std.u64.black_box(i) }
+        std.perf.trace.Span.end(move frame)
+        let fid = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("live.send", "net", fid)
+        let request = std.perf.trace.Span.begin_flow("live.flow_span", "net", fid)
+        std.perf.trace.Span.end(move request)
+        std.perf.trace.interval("live.gpu", "ui.gpu", std.perf.now_ns(), 5000u64, fid, 1u64, 2u64, true)
+        std.perf.trace.flow_end("live.done", "net", fid)
+        std.perf.trace.counter("live.queue", "metrics", 42u64)
+        assert std.perf.trace.flush()
+
+        let bytes = std.sys.Fs.read(path)?
+        let exp = btr_to_otel(bytes.view_of(), BtrExportConfig { service_name: "live-app" })?
+        let normal = live_span_index(exp, "live.work")?
+        let hitch = live_span_index(exp, "live.hitch")?
+        let flow = live_span_index(exp, "live.flow_span")?
+        let gpu = live_span_index(exp, "live.gpu")?
+        let queue = live_span_index(exp, "live.queue")?
+        assert exp.spans[hitch].attributes.contains(Attribute.bool("blood.trace.hitch", true))
+        assert exp.spans[hitch].status == SpanStatus.Error("deadline hitch")
+        assert exp.spans[gpu].attributes.contains(Attribute.bool("blood.trace.gpu", true))
+        let trace_id = exp.spans[flow].context.span.trace_id
+        assert exp.spans[normal].context.span.trace_id != trace_id
+        assert exp.spans[gpu].context.span.trace_id == trace_id
+        assert exp.spans[queue].attributes.contains(Attribute.int("blood.trace.value", 42))
+        expect_live_round_trip(exp, 7u64)?
+    }
+}
+
+test "live BTRM exports shared writes through OTLP before flush or stop" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("otel-live-btrm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let path = "$dir/live.btrm"
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+
+        let fid = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("live.mapped_start", "net", fid)
+        let work = std.perf.trace.Span.begin_flow("live.mapped", "app", fid)
+        std.perf.trace.Span.end(move work)
+        std.perf.trace.flow_end("live.mapped_end", "net", fid)
+        std.perf.trace.counter("live.mapped_cnt", "metrics", 42u64)
+
+        // Read while the MAP_SHARED writer is active, before any explicit flush.
+        let bytes = std.sys.Fs.read(path)?
+        let exp = btr_to_otel(bytes.view_of(), BtrExportConfig { service_name: "live-app" })?
+        let mapped = live_span_index(exp, "live.mapped")?
+        let start = live_span_index(exp, "live.mapped_start")?
+        let done = live_span_index(exp, "live.mapped_end")?
+        let counter = live_span_index(exp, "live.mapped_cnt")?
+        let trace_id = exp.spans[mapped].context.span.trace_id
+        assert exp.spans[start].context.span.trace_id == trace_id
+        assert exp.spans[done].context.span.trace_id == trace_id
+        assert exp.spans[counter].attributes.contains(Attribute.int("blood.trace.value", 42))
+        expect_live_round_trip(exp, 4u64)?
+    }
+}
+
+test "live BTRM double read exports stable shared writes through OTLP while active" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("otel-live-btrm-dbl")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let path = "$dir/live.btrm"
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+
+        let fid = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("live.dbl_start", "net", fid)
+        let work = std.perf.trace.Span.begin_flow("live.dbl", "app", fid)
+        std.perf.trace.Span.end(move work)
+        std.perf.trace.flow_end("live.dbl_end", "net", fid)
+        std.perf.trace.counter("live.dbl_cnt", "metrics", 42u64)
+
+        // Two live reads while the MAP_SHARED writer is still active: snap2 advances
+        // write_seq/counts relative to snap1, proving the exporter reads snap1's window.
+        let snap1 = std.sys.Fs.read(path)?
+        let extra = std.perf.trace.Span.begin("live.after_snap1", "app")
+        std.perf.trace.Span.end(move extra)
+        let snap2 = std.sys.Fs.read(path)?
+
+        let exp = btr_to_otel_live(snap1.view_of(), snap2.view_of(), BtrExportConfig { service_name: "live-app" })?
+        let mapped = live_span_index(exp, "live.dbl")?
+        let start = live_span_index(exp, "live.dbl_start")?
+        let done = live_span_index(exp, "live.dbl_end")?
+        let counter = live_span_index(exp, "live.dbl_cnt")?
+        let trace_id = exp.spans[mapped].context.span.trace_id
+        assert exp.spans[start].context.span.trace_id == trace_id
+        assert exp.spans[done].context.span.trace_id == trace_id
+        assert exp.spans[counter].attributes.contains(Attribute.int("blood.trace.value", 42))
+        for i in 0..exp.spans.len() {
+            assert exp.spans[i].name != "live.after_snap1"
+        }
+        expect_live_round_trip(exp, 4u64)?
+    }
+}

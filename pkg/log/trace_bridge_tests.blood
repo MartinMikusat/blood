@@ -1,0 +1,383 @@
+/// Unit tests for `log.TraceBridge` forwarding, `.btr` mirroring, level gating, and active-span cleanup.
+namespace log;
+
+priv const TB_KIND_SPAN: u8 = 7u8;
+priv const TB_KIND_INSTANT: u8 = 3u8;
+
+priv fn tb_record_offset(data: [u8], name: str, cat: str, kind: u8) -> Option<u64> {
+    let id = std.perf.trace.Site.intern(name, cat).raw()
+    let section: u64 = 96
+    while section < data.len() {
+        let payload = section + 16
+        let limit = payload + std.bytes.load_u64_le(data, section + 8)
+        if limit > data.len() { return .None }
+        if std.bytes.load_u32_le(data, section) == 4 {
+            let at = payload + 16
+            while at + 64 <= limit {
+                if data[at + 29] == kind && std.bytes.load_u32_le(data, at + 24) == id {
+                    return .Some(at)
+                }
+                at += 64
+            }
+        }
+        section = limit
+    }
+    .None
+}
+
+priv fn tb_record_count(data: [u8], name: str, cat: str, kind: u8) -> u64 {
+    let id = std.perf.trace.Site.intern(name, cat).raw()
+    let count: u64 = 0
+    let section: u64 = 96
+    while section < data.len() {
+        let payload = section + 16
+        let limit = payload + std.bytes.load_u64_le(data, section + 8)
+        if limit > data.len() { return count }
+        if std.bytes.load_u32_le(data, section) == 4 {
+            let at = payload + 16
+            while at + 64 <= limit {
+                if data[at + 29] == kind && std.bytes.load_u32_le(data, at + 24) == id { count += 1 }
+                at += 64
+            }
+        }
+        section = limit
+    }
+    count
+}
+
+priv fn tb_active(span_id: std.log.SpanId, start_ns: u64) -> TraceBridgeActive {
+    TraceBridgeActive {
+        span_id,
+        site: std.perf.trace.Site.intern("s", "t"),
+        start_ns,
+        flow_id: 0u64,
+        arg0: 0u64,
+        arg1: 0u64,
+        target: "t",
+        gen: 1u64,
+    }
+}
+
+test "TraceBridge forwards logs, mirrors spans and warn/error markers, and bounds active spans" {
+    // Disabled capture: every event and span still reaches the downstream Ring cleanly.
+    provide { std.sys.SystemFs } { std.perf.trace.stop() }
+    assert !std.perf.trace.is_active()
+    let disabled_buf = Ring.Buffer.new(16)
+    defer disabled_buf.close()
+    provide { std.sys.Clock.Fixed, std.Log.Null, Ring(disabled_buf), TraceBridge(.Warn) } {
+        let s = std.Log.span_at(.Info, "app", .None, "disabled-span", [])
+        std.Log.warn("disabled-warn", [])
+        s.end()
+    }
+    let disabled_recs = disabled_buf.drain()
+    assert disabled_recs.len() == 3
+    assert disabled_recs[0].kind is .SpanBegin && disabled_recs[0].msg == "disabled-span"
+    assert disabled_recs[1].kind is .Event && disabled_recs[1].msg == "disabled-warn"
+    assert disabled_recs[2].kind is .SpanEnd && disabled_recs[2].msg == "disabled-span"
+
+    // Active-span table: bounded, pops newest match, ignores unmatched ends.
+    let id1 = std.log.SpanId.from_u64(1u64).get()?
+    let id2 = std.log.SpanId.from_u64(2u64).get()?
+    let id3 = std.log.SpanId.from_u64(3u64).get()?
+    let st = TraceBridgeState { active: [], evicted: 0u64 }
+    assert trace_bridge_push(mut st, tb_active(id1, 1u64)).0 is .Stored
+    assert trace_bridge_push(mut st, tb_active(id2, 2u64)).0 is .Stored
+    assert st.active.len() == 2
+    let hit = trace_bridge_take(mut st, id2)
+    assert hit is .Some && st.active.len() == 1
+    let miss = trace_bridge_take(mut st, id2)
+    assert miss is .None && st.active.len() == 1
+    let hit1 = trace_bridge_take(mut st, id1)
+    assert hit1 is .Some && st.active.len() == 0
+
+    let full = TraceBridgeState { active: [], evicted: 0u64 }
+    for i in 0..TRACE_MAX_ACTIVE_SPANS {
+        let sid = std.log.SpanId.from_u64(i + 1u64).get()?
+        assert trace_bridge_push(mut full, tb_active(sid, 1u64)).0 is .Stored
+    }
+    assert full.active.len() == TRACE_MAX_ACTIVE_SPANS
+    // Pushing past the cap evicts the oldest inserted entry and increments the evicted counter.
+    let (push_res, evicted_n) = trace_bridge_push(mut full, tb_active(id3, 99u64))
+    assert push_res is .EvictedOldest && evicted_n == 1u64
+    assert full.active.len() == TRACE_MAX_ACTIVE_SPANS
+    assert full.active[full.active.len() - 1u64].start_ns == 99u64
+    let fresh = tb_active(id1, 100u64)
+    fresh.gen = 2u64
+    let (fresh_result, fresh_evictions) = trace_bridge_push(mut full, move fresh)
+    assert fresh_result is .Stored
+    assert fresh_evictions == 0u64
+    assert full.active.len() == 1u64
+    // While tracing is off, interning returns site 0 and must not pin a failed cache entry.
+    let off_site = trace_bridge_evicted_site(mut full, 7u64)
+    assert off_site.raw() == 0u32 && full.evicted_gen == 0u64 && full.evicted_site is .None
+
+    // Active capture: nested spans become manual span records; only Warn/Error events become instants.
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "bridge.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+        assert std.perf.trace.is_active()
+        // Active capture: the evicted counter site is interned once per capture generation, then reused.
+        let evicted_site = trace_bridge_evicted_site(mut full, 7u64)
+        assert evicted_site.raw() != 0u32
+        assert trace_bridge_evicted_site(mut full, 7u64) == evicted_site
+        assert full.evicted_gen == 7u64 && full.evicted_site is .Some
+        assert trace_bridge_evicted_site(mut full, 8u64) == evicted_site
+        assert full.evicted_gen == 8u64
+
+        let buf = Ring.Buffer.new(32)
+        defer buf.close()
+        let outer_sid: u64 = 0u64
+        let outer_tlo: u64 = 0u64
+        let inner_sid: u64 = 0u64
+        provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), TraceBridge(.Warn) } {
+            let outer = std.Log.span_at(.Info, "app", .None, "outer", [])
+            let .Some(outer_ctx) = outer.context() else { assert false; outer.end(); return }
+            outer_sid = outer_ctx.span_id.as_u64()
+            outer_tlo = outer_ctx.trace_id.lo()
+            let inner = std.Log.span_at(.Info, "app", .None, "inner", [])
+            let .Some(inner_ctx) = inner.context() else { assert false; inner.end(); outer.end(); return }
+            inner_sid = inner_ctx.span_id.as_u64()
+            std.Log.debug("debug-noise", [])
+            std.Log.info("info-noise", [])
+            std.Log.warn("warn-marker", [])
+            std.Log.error("error-marker", [])
+            inner.end()
+            outer.end()
+
+            // Out-of-order ends and an unmatched raw end must not panic or corrupt tracking.
+            let a = std.Log.span_at(.Info, "app", .None, "ord-a", [])
+            let b = std.Log.span_at(.Info, "app", .None, "ord-b", [])
+            a.end()
+            b.end()
+            let fake_ctx = std.log.SpanContext {
+                trace_id: outer_ctx.trace_id,
+                span_id: std.log.SpanId.from_u64(0xdead_beefu64).get()?,
+                flags: 1u8,
+            }
+            std.Log.end_span(std.log.SpanOpen.new(fake_ctx, .None, 0u64), .Ok, [])
+        }
+
+        let recs = buf.drain()
+        assert recs.len() == 12
+        assert recs[0].kind is .SpanBegin && recs[0].msg == "outer"
+        assert recs[1].kind is .SpanBegin && recs[1].msg == "inner"
+        assert recs[2].kind is .Event && recs[2].msg == "debug-noise"
+        assert recs[3].kind is .Event && recs[3].msg == "info-noise"
+        assert recs[4].kind is .Event && recs[4].msg == "warn-marker"
+        assert recs[5].kind is .Event && recs[5].msg == "error-marker"
+        assert recs[6].kind is .SpanEnd && recs[6].msg == "inner"
+        assert recs[7].kind is .SpanEnd && recs[7].msg == "outer"
+        assert recs[8].kind is .SpanBegin && recs[8].msg == "ord-a"
+        assert recs[9].kind is .SpanBegin && recs[9].msg == "ord-b"
+        assert recs[10].kind is .SpanEnd && recs[10].msg == "ord-a"
+        assert recs[11].kind is .SpanEnd && recs[11].msg == "ord-b"
+
+        assert std.perf.trace.flush()
+        let bytes = std.sys.Fs.read(path)?
+        let data = bytes.view_of()
+
+        assert tb_record_count(data, "outer", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "inner", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "ord-a", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "ord-b", "app", TB_KIND_SPAN) == 1
+        let outer_at = tb_record_offset(data, "outer", "app", TB_KIND_SPAN).get()?
+        assert std.bytes.load_u64_le(data, outer_at + 32) == outer_tlo
+        assert std.bytes.load_u64_le(data, outer_at + 40) == 9u64
+        assert std.bytes.load_u64_le(data, outer_at + 48) == outer_sid
+        let inner_at = tb_record_offset(data, "inner", "app", TB_KIND_SPAN).get()?
+        assert std.bytes.load_u64_le(data, inner_at + 32) == outer_tlo
+        assert std.bytes.load_u64_le(data, inner_at + 48) == inner_sid
+
+        let warn_tgt = recs[4].target
+        let err_tgt = recs[5].target
+        let warn_cat = if warn_tgt.len() > 0u64 { truncate_utf8(warn_tgt, 32u64) } else { "log" }
+        let err_cat = if err_tgt.len() > 0u64 { truncate_utf8(err_tgt, 32u64) } else { "log" }
+        assert tb_record_count(data, "log.warn:${warn_tgt}", warn_cat, TB_KIND_INSTANT) == 1
+        assert tb_record_count(data, "log.error:${err_tgt}", err_cat, TB_KIND_INSTANT) == 1
+        assert tb_record_count(data, "warn-marker", warn_tgt, TB_KIND_INSTANT) == 0
+        assert tb_record_count(data, "error-marker", err_tgt, TB_KIND_INSTANT) == 0
+        let info_tgt = recs[3].target
+        let debug_tgt = recs[2].target
+        assert tb_record_count(data, "log.info:${info_tgt}", warn_cat, TB_KIND_INSTANT) == 0
+        assert tb_record_count(data, "log.debug:${debug_tgt}", warn_cat, TB_KIND_INSTANT) == 0
+        let warn_at = tb_record_offset(data, "log.warn:${warn_tgt}", warn_cat, TB_KIND_INSTANT).get()?
+        assert std.bytes.load_u64_le(data, warn_at + 40) == 13u64
+        let error_at = tb_record_offset(data, "log.error:${err_tgt}", err_cat, TB_KIND_INSTANT).get()?
+        assert std.bytes.load_u64_le(data, error_at + 40) == 17u64
+    }
+}
+
+test "TraceBridge records error span status as a bounded instant event" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge-error")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "error.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+        let buf = Ring.Buffer.new(16)
+        defer buf.close()
+        let err_tlo: u64 = 0u64
+        let err_sid: u64 = 0u64
+        provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), TraceBridge(.Warn) } {
+            let failing = std.Log.span_at(.Info, "app", .None, "failing", [])
+            let .Some(ctx) = failing.context() else { assert false; failing.end(); return }
+            err_tlo = ctx.trace_id.lo()
+            err_sid = ctx.span_id.as_u64()
+            failing.end_with(.Error, [])
+            let passing = std.Log.span_at(.Info, "app", .None, "passing", [])
+            passing.end_with(.Ok, [])
+        }
+        let recs = buf.drain()
+        assert recs.len() == 4
+        assert std.perf.trace.flush()
+        let bytes = std.sys.Fs.read(path)?
+        let data = bytes.view_of()
+        assert tb_record_count(data, "failing", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "passing", "app", TB_KIND_SPAN) == 1
+        assert tb_record_count(data, "log.span.error:app", "app", TB_KIND_INSTANT) == 1
+        let err_at = tb_record_offset(data, "log.span.error:app", "app", TB_KIND_INSTANT).get()?
+        assert std.bytes.load_u64_le(data, err_at + 32) == err_tlo
+        assert std.bytes.load_u64_le(data, err_at + 48) == err_sid
+    }
+}
+
+test "TraceBridge drops a span whose capture generation changed before it ended" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge-gen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path_a = std.path.join(dir.path(), "gen-a.btr")
+        let path_b = std.path.join(dir.path(), "gen-b.btr")
+        assert std.perf.trace.start_to_path(path_a, 0)
+        defer std.perf.trace.stop()
+        let buf = Ring.Buffer.new(16)
+        defer buf.close()
+        provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), TraceBridge(.Warn) } {
+            let stale = std.Log.span_at(.Info, "app", .None, "stale-span", [])
+            // Restart capture while the log span is still open, so its interned site and flow
+            // belong to the stopped generation.
+            std.perf.trace.stop()
+            assert std.perf.trace.start_to_path(path_b, 0)
+            stale.end()
+            let fresh = std.Log.span_at(.Info, "app", .None, "fresh-span", [])
+            fresh.end()
+        }
+        let recs = buf.drain()
+        assert recs.len() == 4
+
+        assert std.perf.trace.flush()
+        let bytes = std.sys.Fs.read(path_b)?
+        let data = bytes.view_of()
+        // The stale span ends silently: capture B never learns about it.
+        assert tb_record_count(data, "stale-span", "app", TB_KIND_SPAN) == 0
+        // The span opened in capture B still records normally.
+        assert tb_record_count(data, "fresh-span", "app", TB_KIND_SPAN) == 1
+    }
+}
+
+test "TraceBridge cached evicted site is not reused after capture restart" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge-site-gen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let st = TraceBridgeState { active: [], evicted: 0u64 }
+        std.perf.trace.stop()
+        assert std.perf.trace.start_to_path(std.path.join(dir.path(), "site-a.btr"), 0)
+        let gen_a = std.perf.trace.generation()
+        assert gen_a != 0u64
+        let site_a = trace_bridge_evicted_site(mut st, gen_a)
+        assert site_a.raw() != 0u32 && site_a.is_active()
+        assert trace_bridge_evicted_site(mut st, gen_a) == site_a
+
+        std.perf.trace.stop()
+        assert std.perf.trace.start_to_path(std.path.join(dir.path(), "site-b.btr"), 0)
+        defer std.perf.trace.stop()
+        let gen_b = std.perf.trace.generation()
+        assert gen_b != gen_a
+        // Sites are generation-bound: capture A's cached site is inactive in B and
+        // the bridge re-interns for B instead of handing the stale site back.
+        assert !site_a.is_active()
+        let site_b = trace_bridge_evicted_site(mut st, gen_b)
+        assert site_b.raw() != 0u32 && site_b.is_active()
+        assert site_b != site_a
+        assert st.evicted_gen == gen_b
+        assert trace_bridge_evicted_site(mut st, gen_b) == site_b
+    }
+}
+
+test "TraceBridge bounds site names and categories so long and dynamic messages are recorded" {
+    assert truncate_utf8("abc", 64u64) == "abc"
+    assert truncate_utf8("aébc", 2u64) == "a"
+    assert truncate_utf8("aébc", 3u64) == "aé"
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge-bounded")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "bounded.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+        let buf = Ring.Buffer.new(4096)
+        defer buf.close()
+        provide { std.sys.Clock.Fixed, std.Log.Null, Ring(buf), TraceBridge(.Warn) } {
+            let long_msg = "mmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmmm"
+            std.Log.log(.Warn, "app", long_msg, [])
+            for i in 0..1050u64 {
+                std.Log.log(.Warn, "app", "dyn-${i}", [])
+            }
+            let long_span = "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+            let span = std.Log.span_at(.Info, "app", .None, long_span, [])
+            span.end()
+        }
+        assert std.perf.trace.flush()
+        let bytes = std.sys.Fs.read(path)?
+        let data = bytes.view_of()
+        // One bounded site serves the long message and all 1,050 distinct dynamic
+        // messages on (warn, app): no message is dropped and no slots are saturated.
+        assert tb_record_count(data, "log.warn:app", "app", TB_KIND_INSTANT) == 1051
+        // The 100-byte span name is recorded under its 64-byte truncation, not dropped.
+        let trunc_span = "ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss"
+        assert trunc_span.len() == 64u64
+        assert tb_record_count(data, trunc_span, "app", TB_KIND_SPAN) == 1
+    }
+}
+
+test "TraceBridge inactive or filtered spans never occupy active slots or evict allowed spans" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-log-trace-bridge-filtered")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "filtered.btr")
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+        assert std.perf.trace.Site.intern("allowed-span", "app").is_active()
+        // Saturate the remaining manual site slots so subsequent distinct names intern inactive.
+        for s in 0..1024u64 {
+            let _ = std.perf.trace.Site.intern("fill-$s", "fill")
+        }
+        assert !std.perf.trace.Site.intern("overflow-span", "filtered").is_active()
+
+        let state = trace_bridge_open()
+        defer trace_bridge_close(move state)
+        let allowed_ctx = std.log.SpanContext {
+            trace_id: std.log.TraceId.from_u64s(0, 42).get()?,
+            span_id: std.log.SpanId.from_u64(1u64).get()?,
+            flags: 1u8,
+        }
+        trace_bridge_begin(state, .Info, "app", "allowed-span", allowed_ctx)
+        let filtered_n = TRACE_MAX_ACTIVE_SPANS + 5u64
+        for i in 0..filtered_n {
+            let ctx = std.log.SpanContext {
+                trace_id: allowed_ctx.trace_id,
+                span_id: std.log.SpanId.from_u64(i + 2u64).get()?,
+                flags: 1u8,
+            }
+            trace_bridge_begin(state, .Info, "filtered", "overflow-$i", ctx)
+        }
+        let (active_n, evicted_n) = std.sync.Mutex.with<TraceBridgeState, (u64, u64)>(state, |mut st: TraceBridgeState| -> (u64, u64) {
+            (st.active.len(), st.evicted)
+        })
+        assert active_n == 1u64 && evicted_n == 0u64
+        trace_bridge_end(state, allowed_ctx, false)
+        let remaining = std.sync.Mutex.with<TraceBridgeState, u64>(state, |mut st: TraceBridgeState| -> u64 { st.active.len() })
+        assert remaining == 0u64
+    }
+}
