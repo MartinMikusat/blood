@@ -4,7 +4,9 @@ Self-hosting programming language written in Blood (native host bindings where n
 
 ## Route
 
-Work directly on `main`. Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.md), and [docs/invariants.md](docs/invariants.md) before editing.
+**Work and commit directly on `main`. Never create or use other branches.**
+
+Read [skills/blood/SKILL.md](skills/blood/SKILL.md), [docs/style.md](docs/style.md), and [docs/invariants.md](docs/invariants.md) before editing.
 
 - **Write Blood (syntax, idioms, CLI, stdlib & `pkg/`):** [skills/blood/SKILL.md](skills/blood/SKILL.md)
 - **Compiler/stdlib/pkg workflow:** [docs/compiler-workflow.md](docs/compiler-workflow.md)
@@ -32,7 +34,7 @@ blood build --dev blood.drive.main -o /tmp/blood-new  # omit --dev for a release
 
 Set `BLOOD_STD_STORE=0` (or empty) to disable the sealed `std-store` ([blood-defaults.md](docs/blood-defaults.md)).
 
-**Finish & PR gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub` breaks with a column-0 `Breaking:` line in the commit and PR body. Wait for review and green CI before merging.
+**Finish gate:** run `blood check`, `blood lint`, `blood-dev ci ratchet-diff --base REF --ratchet lint --scope std --scope compiler --include-advice`, and `BASE_REF=REF blood-dev kaizen --strict` (plus reaching tests, `blood build` for binaries). Use `blood rewrite` (Linux/macOS) for mechanical sweeps. Tag `pub` breaks with a column-0 `Breaking:` line in the commit message.
 
 ## Docs in the code
 
