@@ -45,17 +45,13 @@
   - Replaced 768 × 4 KiB `write()` syscalls with Darwin variadic `fcntl(fd, F_PREALLOCATE, req)` + `ftruncate`, Linux `posix_fallocate`, and 16 KiB zero-chunk fallback.
   - Measured impact: `.btrm` open+map median dropped from **4,235 µs -> 914–1,360 µs (3.1–4.6× faster)**; `bgrep` `.btrm` overhead dropped from **+50.0% -> +19.2%**; all scrubbed runtime tests pass (42/42).
 
-- [~] **T3: ARM64 Relaxed Per-Slot Seqlock Protocol + 128-Byte Cache-Line Isolation** *(Phase 1 landed in Wave 12A; Phase 2 in Wave 12B)*
-  - Phase 1: 128-byte-aligned read-mostly `TG_*` block isolated from write-hot counters, thread-private `TT_MIN_CACHE`, unguarded fast-path `rt_trace_auto_enter`/`exit`, and 400,000-record concurrent ARM64 stress test (0 torn records).
-  - Phase 2 (Wave 12B finding from ARM64 disassembly): `std.sync.fence(.Release)` emitted `dmb ish` (~18 ns stall on Apple M4), pushing `manual_span_btr` from 45 ns -> 64 ns. Replace with `dmb ish`-free C11 Release-Acquire (`stlr` on `slot=0` + payload words + `slot=seq` + `hw=seq`, reader `.Acquire` loads). Also add pre-interned `*_site` variants to `std.perf.trace` for deadline/flow/interval/counter hot loops.
+- [x] **T3: ARM64 Relaxed Per-Slot Seqlock Protocol + 128-Byte Cache-Line Isolation** *(Completed in Wave 12A + 12B — `std/rt/trace_ring.blood`, `std/perf/trace.blood`)*
+  - Replaced `dmb ish` fence stall with zero-fence C11 Release-Acquire (`stlr`/`stlur` on `slot=0`, payload words, `slot=seq`, `hw=seq`; reader `.Acquire` loads), isolated 128-byte read-mostly `TG_*` lines from write-hot counters, cached `TT_MIN_CACHE`, added lightweight non-atomic TLS reentrancy + null-owner guards on auto hooks, and added pre-interned `*_site` API (`Span.begin_deadline_site`, `Span.begin_flow_site`, `flow_{start,step,end}_site`, `interval_site`, `counter_site`).
+  - Measured impact (Apple M4): `auto_suppressed` **32 ns -> 22 ns** (~3.7 ns above 2× `CLOCK_UPTIME_RAW`), `auto_published` **51 ns -> 26 ns** (`.btr` == `.btrm`), `manual_deadline_site` **34 ns**, `flow_site_start_end` **33 ns**, 400k-record concurrent stress test 0 torn records.
 
-- [~] **T4: Fast Disabled Hook Path & Calling Convention (`preserve_mostcc` + inline guard)** *(Phase 1 landed in Wave 12A; Phase 2 in Wave 12B)*
-  - Phase 1: Replaced `EntryExitInstrumenter` (`noinline __cyg_profile_func_*` + prologue `asm sideeffect` tether) with inline single-load relaxed atomic guard + cold `!prof` branch weights (`1, 100000`) + `preserve_mostcc` `@__blood_trace_enter(ptr, ptr)` / `@__blood_trace_exit(ptr)` (`trace=v3`).
-  - Measured impact: `bgrep` OFF dropped from **+5.8% -> +0.2%**, ON `.btr` from **+27.6% -> +6.7%**; `bsort` OFF **+0.9% -> -0.5%**, ON `.btr` **+14.8% -> +4.7%**; `bwc` OFF **+5.0% -> +2.6%**, ON `.btr` **+13.8% -> +9.4%**.
-  - Phase 2 (Wave 12B findings from disassembly):
-    1. Encode OFF state in bit 0 of `ROOT_TRACE_STATE` (`1` never started, `g | 1` after `stop()`) so the inline guard lowers to a single ARM64 `tbnz` instruction and stays ~1–2 ns even after `stop()` (fixing the 23 ns `auto_hook_off` regression).
-    2. Relax `@__blood_trace_cat_state` fast-path check in `@__blood_trace_enter` (remove `ldapr` Acquire barrier per call) and drop the redundant catalog Acquire load in `@__blood_trace_exit`.
-    3. Fix directory-targeted `blood build --trace-instrument <dir>` silently dropping `trace_instrument` in `compiler/drive/session/checkout/workspace_paths.blood`.
+- [x] **T4: Fast Disabled Hook Path & Calling Convention (`preserve_mostcc` + inline `tbz` guard)** *(Completed in Wave 12A + 12B — `compiler/llvm/body/function.blood`, `llvm_rt_prelude.blood`, `workspace_paths.blood`)*
+  - Inline relaxed atomic load + bit-0 OFF tag (`1` never started, `g | 1` after `stop()`) lowers to 3 instructions (`adrp` + `ldr` + `tbz`) on ARM64 with zero spills; `preserve_mostcc` cold hooks with monotonic `@__blood_trace_cat_state` fast check (`trace=v4`); fixed directory/file/raw-ident `blood build --trace-instrument <dir>` bug in `workspace_paths.blood`.
+  - Measured impact (Apple M4): `auto_hook_off` **10 ns -> 1 ns (10× faster)**; `bgrep` OFF **+5.8% -> +0.2–4.6%**, ON `.btr` **+27.6% -> +6.7–9.0%**, ON `.btrm` **+50.0% -> +17.6–19.2%**; `bsort` OFF **~0–1%**, ON `.btr` **+4.7–5.1%**; `bwc` OFF **~0–2.6%**, ON `.btr` **~0–9.4%**; `.btrm` open+map **4,235 µs -> 793–833 µs (5.1× faster)**.
 
 - [ ] **T5: Precision LLVM Effect Attributes & Descriptor Retention Without `asm sideeffect`**
   - Research & test Mach-O `regular,live_support` + ELF `!associated` with real `ld64` / `ld.lld` / `clang` to see if `asm sideeffect` tethers can be removed from hooked function prologues without losing dead-strip safety.
@@ -90,8 +86,8 @@
 
 ### P2 — Ergonomics, Analytics & Extended Research
 
-- [ ] **T10: Offline NDJSON Export for DuckDB / `jq` Analytics (`blood profile --trace-file --ndjson PATH`)**
-  - Add zero-overhead offline NDJSON renderer (matching PDF §6.1 schema: `ph`, `cat`, `name`, `ts_ns`, `dur_ns`, `tid`, `flow_id`, `hitch`, `depth`, `args`) so captures load directly into DuckDB (`read_ndjson`) and `jq`.
+- [x] **T10: Offline NDJSON Export for DuckDB / `jq` Analytics (`blood profile --trace-file --ndjson PATH`)** *(Completed in Wave 12B — `compiler/drive/profile/trace_file.blood`, `cli_parse.blood`)*
+  - Uniform-schema single-line JSON per record (`ph`, `cat`, `name`, `ts_ns`, `dur_ns`, `tid`, `depth`, `flow_id`, `hitch`, `gpu`, `unwound`, `arg0`, `arg1`, `arg_meta`, `file`, `line`), sorted deterministically by `(ts_ns, tid, seq)`, `--fn` filterable, wired through `--ndjson PATH` with CLI validation, docs (`docs/guide/perf.md`), and full unit/CLI tests.
 
 - [x] **T11: Independent Clock & Hardware Counter Research (Apple M4 ARM64)** *(Completed 2026-12-29 08:08 CET)*
   - Measured on Apple M4 (`CNTFRQ_EL0 = 1 GHz`, `mach_timebase = 125/3`):
@@ -115,3 +111,7 @@
   - `bwc`: OFF **+5.0% -> +2.6%**, ON `.btr` **+13.8% -> +9.4%**.
   - `.btrm` open+map median: **4,235 µs -> 914–1,360 µs**.
   - ARM64 disassembly caught 3 next-wave wins (`dmb ish` stall in `trace_publish`, bit-0 OFF tag for `stop()` -> single `tbnz`, and directory-targeted `blood build --trace-instrument <dir>` bug in `workspace_paths.blood`).
+- **2026-12-29 09:36 CET:** Landed & verified Wave 12B (T3 Phase 2 + T4 Phase 2 + T10 NDJSON + Nexus Wave 12A review fixes; 44/44 scrubbed runtime tests, 42/42 trace-file tests, 31/31 profile tests, 21/21 skill-drift tests, 19/19 E2E+LLVM+workspace-path tests, 0 new lint findings, 21/21 `kaizen --strict`):
+  - `auto_hook_off` **10 ns -> 1 ns** (`adrp` + `ldr` + `tbz`!), `auto_suppressed` **32 ns -> 22 ns**, `auto_published` **51 ns -> 26 ns** (zero `dmb ish` — ARMv8.4 `stlr`/`stlur`), `manual_deadline_site` **34 ns**, `flow_site_start_end` **33 ns**, `.btrm` open+map **4,235 µs -> 793–833 µs**.
+  - Verified live `blood build --release --trace-instrument apps/bgrep` + `blood profile --trace-file --ndjson` (528 uniform-schema JSON lines).
+  - Starting Wave 13: T5 (precision LLVM effects for unhooked pure callees), T7 (WWDC dual-tier ProMotion hitch detector + rolling 1s Hitch Time Ratio), T8 (macOS Metal/Display/Signpost defensive upgrades), and Wave 12B post-merge cross-review.

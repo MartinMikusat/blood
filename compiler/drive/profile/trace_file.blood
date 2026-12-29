@@ -1327,6 +1327,58 @@ pub fn trace_perfetto_bytes(data: TraceFileData) -> std.bytes.Bytes {
     blood.drive_core.render_perfetto_events(spans, data.header.pid, wall_ns, .Some(extra))
 }
 
+/// Offline NDJSON export as UTF-8 bytes: one compact JSON object per line, sorted by
+/// `(ts_ns, tid, seq)`, with a uniform key set on every row so DuckDB `read_ndjson_auto`
+/// infers one clean schema and `jq` can consume the stream directly. Manual spans carry
+/// their site `cat`; auto spans carry the catalog `file`/`line` (empty/0 elsewhere).
+pub fn trace_ndjson_bytes(data: TraceFileData, filter: str = "") -> std.bytes.Bytes {
+    let sites = trace_site_lookup(data)
+    let catalog = trace_catalog_lookup(data)
+    let all: Vec<TraceRecord> = Vec.with_capacity(data.manual_records.len() + data.auto_records.len())
+    for r in data.manual_records.view_of() { all.push(r.clone()) }
+    for r in data.auto_records.view_of() { all.push(r.clone()) }
+    all.sort_by(|a: TraceRecord, b: TraceRecord| -> std.Ordering {
+        let by_ts = a.start_ns.cmp(b.start_ns)
+        if !(by_ts is std.Ordering.Equal) { return by_ts }
+        let by_tid = a.tid.cmp(b.tid)
+        if !(by_tid is std.Ordering.Equal) { return by_tid }
+        a.seq.cmp(b.seq)
+    })
+    let out = std.bytes.Bytes.new()
+    for rec in all.view_of() {
+        let (name, cat_or_file) = trace_record_name(sites, catalog, rec)
+        if !trace_name_matches(name, filter) { continue }
+        let ph = if rec.kind == TRACE_REC_INSTANT {
+            "i"
+        } else if rec.kind == TRACE_REC_FLOW_START {
+            "s"
+        } else if rec.kind == TRACE_REC_FLOW_STEP {
+            "t"
+        } else if rec.kind == TRACE_REC_FLOW_END {
+            "f"
+        } else if rec.kind == TRACE_REC_COUNTER {
+            "C"
+        } else {
+            "X"
+        }
+        let auto_line: u32 = match catalog.get_view(rec.site_id) {
+            .Some(hit) => hit.line,
+            .None => 0u32,
+        }
+        let (cat, file, line): (str, str, u32) = if rec.auto { ("", cat_or_file, auto_line) } else { (cat_or_file, "", 0u32) }
+        let hitch = rec.flags & TRACE_FLAG_HITCH != 0u8
+        let gpu = rec.flags & TRACE_FLAG_GPU != 0u8
+        let unwound = rec.flags & TRACE_FLAG_UNWOUND != 0u8
+        out.push_str("{\"ph\":${trace_js(ph)},\"cat\":${trace_js(cat)},\"name\":${trace_js(name)},\"ts_ns\":${rec.start_ns},\"dur_ns\":${rec.dur_ns},\"tid\":${rec.tid},\"depth\":${rec.depth},\"flow_id\":${rec.flow_id},\"hitch\":${hitch},\"gpu\":${gpu},\"unwound\":${unwound},\"arg0\":${rec.arg0},\"arg1\":${rec.arg1},\"arg_meta\":${rec.arg_meta},\"file\":${trace_js(file)},\"line\":$line}\n")
+    }
+    out
+}
+
+/// Offline NDJSON export rendered as a UTF-8 string via [[trace_ndjson_bytes]].
+priv fn render_trace_ndjson(data: TraceFileData, filter: str = "") -> str {
+    (try trace_ndjson_bytes(data, filter).to_str()).ok() ?? ""
+}
+
 priv fn trace_folded_frame(name: str) -> str {
     name.replace(";", "_").replace("\n", "_").replace("\r", "_")
 }
@@ -1704,8 +1756,8 @@ pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.Render
     if prof_sample_validate_req_for(req, 0u8, "") is .Some((_flag, why)) {
         return prof_k2_error("invalid_request", why, fmt)
     }
-    let (path, perfetto, folded): (str, Option<str>, Option<str>) = match req.mode {
-        ProfileMode.TraceFile { path, perfetto, folded } => (path.clone(), perfetto.clone(), folded.clone())
+    let (path, perfetto, folded, ndjson): (str, Option<str>, Option<str>, Option<str>) = match req.mode {
+        ProfileMode.TraceFile { path, perfetto, folded, ndjson } => (path.clone(), perfetto.clone(), folded.clone(), ndjson.clone())
         _ => return prof_k2_error("invalid_request", "--trace-file is inspect-only and requires --trace-file PATH", fmt),
     }
     let data = match read_trace_capture(path, "--trace-file", "", fmt) {
@@ -1735,6 +1787,13 @@ pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.Render
         match (try std.sys.Fs.write(fp, std.bytes.of_str(text))) {
             .Ok(()) => {}
             .Err(e) => return prof_k2_error("io_failed", "cannot write --folded '$fp': ${blood.drive_core.io_error_text(e, fp)}", fmt),
+        }
+    }
+    if ndjson is .Some(np) {
+        let bytes = trace_ndjson_bytes(data, req.filter)
+        match (try std.sys.Fs.write(np, std.bytes.Bytes.into_vec(move bytes))) {
+            .Ok(()) => {}
+            .Err(e) => return prof_k2_error("io_failed", "cannot write --ndjson '$np': ${blood.drive_core.io_error_text(e, np)}", fmt),
         }
     }
     if compare_report is Option.Some(report) {

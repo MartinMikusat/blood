@@ -750,7 +750,7 @@ priv fn trace_route(t: u64, live: u64) {
 priv fn trace_retire(t: u64) {
     let slot = rt_load_u64(t, TT_LIVE_SLOT)
     // A forked child inherits the parent's shared pages but must not write to them.
-    if slot != 0 && trace_load(root_at(ROOT_TRACE_STATE)) == rt_load_u64(t, TT_OWNER) {
+    if slot != 0 && trace_mapping(trace_load(root_at(ROOT_TRACE_STATE))) == rt_load_u64(t, TT_OWNER) {
         trace_store(slot + BTRM_SLOT_ALIVE, 0)
     }
     trace_store(t + TT_ALIVE, 0)
@@ -769,7 +769,7 @@ priv fn trace_live_detach(g: u64) {
 // === Section: Lifetime (trace_global) ===
 
 priv fn trace_guard() -> bool {
-    if trace_load(root_at(ROOT_TRACE_STATE)) == 1 {
+    if trace_is_off(trace_load(root_at(ROOT_TRACE_STATE))) {
         let _ = rt_trace_thread_ptr()
     }
     let flags = tls_get(TLS_FLAGS)
@@ -802,25 +802,26 @@ priv fn trace_hitch_ns(p: u64) -> u64 {
     }
 }
 
-/// Give up on configuring `g`. A reused `prev` stays allocated but off, because its `atexit`,
+/// Give up on configuring `g`. A `reused` mapping stays allocated but off, because its `atexit`,
 /// `atfork` and TLS-key registrations outlive the failure and the next session needs them.
-priv fn trace_abandon(prev: u64, g: u64) -> u64 {
-    if g == prev {
+priv fn trace_abandon(reused: u64, g: u64) -> u64 {
+    if g == reused {
         trace_store(g + TG_OFF, 1)
-        return g
+        return g | 1
     }
     let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) }
     1
 }
 
-/// Configure a capture in `prev`, or in a new state when `prev` is not one. Returns `1` when
-/// tracing is unavailable, or a state with `TG_OFF` set when only this capture failed.
+/// Configure a capture in the mapping `prev` retains, or in a new one when it has none. Returns
+/// the next root state: the active mapping, or an odd (off) state that keeps any reusable mapping.
 priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump_ns: u64) -> u64 {
     if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
-    let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
+    let reused = trace_mapping(prev)
+    let g = if trace_ready(reused) { reused } else { trace_map(TG_BYTES) }
     if g == 0 { return 1 }
     // Seed the `BTR1` fallback before `trace_hooks` so it can replace it with the linked image ID.
-    if g != prev {
+    if g != reused {
         rt_store_u64(g, TG_IMAGE, 0x31525442)
         rt_store_u64(g, TG_IMAGE + 8, 0)
     }
@@ -830,7 +831,7 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     let pid = raw_pid.to_u64()
     let mono = monotonic_ns()
     rt_store_u64(g, TG_PID, pid)
-    // `TG_IMAGE` is seeded and populated once in `trace_hooks` when `g != prev`;
+    // `TG_IMAGE` is seeded and populated once in `trace_hooks` when `g != reused`;
     // re-configuring keeps any previously extracted or caller-installed image ID.
     rt_store_u64(g, TG_MONO, mono)
     rt_store_u64(g, TG_WALL, wall_ns().to_u64())
@@ -848,11 +849,11 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     // Reserve the file before `trace_hooks`, whose process registrations cannot be undone.
     if trace_live_path(g + TG_PATH, n) {
         if trace_live_dest(g, n) && trace_tmp_path(g, tmp_path) { live = trace_live_open(tmp_path) }
-        if live == 0 { return trace_abandon(prev, g) }
+        if live == 0 { return trace_abandon(reused, g) }
     }
-    if g != prev && !trace_hooks(g) {
+    if g != reused && !trace_hooks(g) {
         if live != 0 { trace_live_discard(live, tmp_path) }
-        return trace_abandon(prev, g)
+        return trace_abandon(reused, g)
     }
     // A stopped registration must either feed the initial header or see the active mapping.
     while !trace_claim(g + TG_BUSY, 0, 1) { spin_loop_hint() }
@@ -865,12 +866,12 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
             trace_live_discard(live, tmp_path)
             // The hooks are registered by now, so even a new state is kept for reuse.
             trace_store(g + TG_OFF, 1)
-            return g
+            return g | 1
         }
         trace_store(g + TG_LIVE_BASE, live)
     }
     // Publish the new epoch before the capture becomes visible as active.
-    let count = if g != prev { 0u64 } else { trace_load(g + TG_GEN) & 0xffff_ffffu64 }
+    let count = if g != reused { 0u64 } else { trace_load(g + TG_GEN) & 0xffff_ffffu64 }
     // Wrap within the low half and skip zero, leaving the PID half intact.
     let next = if count == 0xffff_ffffu64 { 1u64 } else { count + 1 }
     trace_store(g + TG_GEN, (pid << 32) | next)
@@ -888,7 +889,14 @@ priv fn trace_from_env() -> u64 {
     trace_configure(0, path, n, 100_000, trace_hitch_ns(hitch))
 }
 
-// The LLVM entry hook checks the low three bits for the busy tag.
+// `ROOT_TRACE_STATE` encodes "off" in bit 0, so an inline guard skips both off states with one test:
+//   0            not initialized: take the slow path and read the environment
+//   pid << 3 | 2 being initialized by that process
+//   1            off without a mapping
+//   g | 1        off, keeping mapping `g` for the next capture
+//   g            active (page aligned)
+// The init tag stays even so racing hooks still wait or bail out in the slow path, and the LLVM
+// entry hook recognizes it by its low three bits.
 priv fn trace_init_tag() -> u64 {
     if std.os.target_os() >= 2 { return 2 }
     let pid = provide { RtProfPosix } { RtProfPosix.getpid() }
@@ -897,12 +905,20 @@ priv fn trace_init_tag() -> u64 {
 
 priv fn trace_ready(g: u64) -> bool { g >= 4096 && (g & 7) == 0 }
 
+/// Whether root state `s` is off, with or without a retained mapping.
+@inline(always)
+priv fn trace_is_off(s: u64) -> bool { (s & 1) != 0 }
+
+/// Root state `s` without its off bit. Check the result with `trace_ready` before using it.
+@inline(always)
+priv fn trace_mapping(s: u64) -> u64 { s ^ (s & 1) }
+
 priv fn trace_global() -> u64 {
     let at = root_at(ROOT_TRACE_STATE)
     loop {
         let g = trace_load(at)
         if trace_ready(g) { return if trace_load(g + TG_OFF) == 0 { g } else { 0u64 } }
-        if g == 1 { return 0 }
+        if trace_is_off(g) { return 0 }
         let tag = trace_init_tag()
         if g == 0 {
             if !trace_claim(at, 0, tag) { continue }
@@ -911,7 +927,7 @@ priv fn trace_global() -> u64 {
                 trace_store(at, 1)
                 return 0
             }
-            return if ready == 1 || trace_load(ready + TG_OFF) != 0 { 0u64 } else { ready }
+            return if trace_is_off(ready) { 0u64 } else { ready }
         }
         if g != tag {
             let _ = trace_claim(at, g, 1)
@@ -952,7 +968,7 @@ priv fn rt_trace_thread_ptr() -> u64 {
     let t = tls_get(TLS_TRACE_STATE)
     if t == 0 { return 0 }
     let epoch = std.rt.atomic_load_at<u64>(root_at(ROOT_TRACE_STATE), .Acquire)
-    if epoch == 1 || (t >= 4096 && !trace_slot_current(t, epoch)) {
+    if trace_is_off(epoch) || (t >= 4096 && !trace_slot_current(t, epoch)) {
         trace_clear_tls()
         return 0
     }
@@ -1093,11 +1109,14 @@ priv fn trace_atfork_child() { rt_trace_atfork_child() }
 pub fn rt_trace_test_disable() {
     rt_trace_thread_exit()
     let g = trace_load(root_at(ROOT_TRACE_STATE))
+    // Already off. Storing `1` here would leak the mapping that `g | 1` retains.
+    if trace_is_off(g) { return () }
     if !trace_ready(g) {
         trace_store(root_at(ROOT_TRACE_STATE), 1)
         return ()
     }
     trace_store(g + TG_OFF, 1)
+    trace_store(root_at(ROOT_TRACE_STATE), g | 1)
     let i = 0u64
     while i < 256 {
         let t = trace_load(g + TG_THREADS + i * 8)
@@ -1141,7 +1160,7 @@ pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
         trace_store(at, 1)
         return false
     }
-    trace_claim(at, tag, g) && trace_ready(g) && trace_load(g + TG_OFF) == 0
+    trace_claim(at, tag, g) && trace_ready(g)
 }
 
 /// Change the active test capture's thresholds without resetting its counters.
@@ -1175,7 +1194,7 @@ pub fn rt_trace_generation() -> u64 {
         if std.rt.atomic_load_at<u64>(g + TG_OFF, .Acquire) != 0 { return 0 }
         return std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
     }
-    if g == 1 { return 0 }
+    if trace_is_off(g) { return 0 }
     if !trace_guard() { return 0 }
     defer trace_leave()
     let init_g = trace_global()
@@ -1283,18 +1302,19 @@ priv fn trace_publish(t: u64, start: u64, dur: u64, id: u32, kind: u8, flags: u8
     }
     let hw_ptr = rt_load_u64(t, if automatic { TT_AUTO_HW_PTR } else { TT_MANUAL_HW_PTR })
     let word = id.to_u64() | (flags.to_u64() << 32) | (kind.to_u64() << 40) | (depth << 48)
-    // Per-slot seqlock with one writer. The release fence orders the invalidation before every
-    // payload store, so a reader that sees a new payload word also sees the slot change.
-    std.rt.atomic_store_at<u64>(slot, 0, .Relaxed)
-    std.sync.fence(.Release)
-    std.rt.atomic_store_at<u64>(slot + 8, start, .Relaxed)
-    std.rt.atomic_store_at<u64>(slot + 16, dur, .Relaxed)
-    std.rt.atomic_store_at<u64>(slot + 24, word, .Relaxed)
+    // Per-slot seqlock with one writer and no fence, which would cost a `dmb ish` on ARM64. Every
+    // payload store is a release sequenced after `slot = 0`. A reader whose acquire load sees any
+    // new payload word synchronizes with that store, so `slot = 0` happens before its recheck. The
+    // recheck then reads `0` or a later sequence, never the old one, and rejects the torn record.
+    std.rt.atomic_store_at<u64>(slot, 0, .Release)
+    std.rt.atomic_store_at<u64>(slot + 8, start, .Release)
+    std.rt.atomic_store_at<u64>(slot + 16, dur, .Release)
+    std.rt.atomic_store_at<u64>(slot + 24, word, .Release)
     if !automatic {
-        std.rt.atomic_store_at<u64>(slot + 32, flow, .Relaxed)
-        std.rt.atomic_store_at<u64>(slot + 40, a, .Relaxed)
-        std.rt.atomic_store_at<u64>(slot + 48, b, .Relaxed)
-        std.rt.atomic_store_at<u64>(slot + 56, meta, .Relaxed)
+        std.rt.atomic_store_at<u64>(slot + 32, flow, .Release)
+        std.rt.atomic_store_at<u64>(slot + 40, a, .Release)
+        std.rt.atomic_store_at<u64>(slot + 48, b, .Release)
+        std.rt.atomic_store_at<u64>(slot + 56, meta, .Release)
     }
     std.rt.atomic_store_at<u64>(slot, seq, .Release)
     std.rt.atomic_store_at<u64>(hw_ptr, seq, .Release)
@@ -1386,9 +1406,9 @@ pub fn rt_trace_register_catalog(start: u64, end: u64) -> bool {
     // Leave registration pending while disabled without state (`root == 1`). If a stopped state
     // mapping already exists, record the catalog into it once so hooks do not keep retrying.
     if !active {
-        let raw = trace_load(root_at(ROOT_TRACE_STATE))
-        if !trace_ready(raw) { return false }
-        g = raw
+        let stopped = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
+        if !trace_ready(stopped) { return false }
+        g = stopped
     }
     // An unresolved weak section must stay pending while stopped.
     if start == end { return active }
@@ -1425,17 +1445,21 @@ priv fn trace_auto_register() -> u64 {
     if g == 0 { 0u64 } else { trace_thread(g) }
 }
 
-// A registered thread skips `trace_guard`: everything past registration is an uninstrumented
-// runtime primitive, so the hook cannot recurse.
+// A registered thread uses a lightweight non-atomic TLS reentrancy bit instead of `trace_guard`
+// (skipping the root-state atomic load while staying safe if a signal or FFI callback re-enters).
 pub fn rt_trace_auto_enter(fn_addr: u64) {
     let t = rt_trace_thread_ptr()
     if t >= 4096 {
         let g = rt_load_u64(t, TT_OWNER)
-        if std.rt.atomic_load_at<u64>(g + TG_OFF, .Relaxed) != 0 { return () }
+        if g < 4096 || std.rt.atomic_load_at<u64>(g + TG_OFF, .Relaxed) != 0 { return () }
     } else {
         t = trace_auto_register()
         if t == 0 { return () }
     }
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    defer tls_set(TLS_FLAGS, tls_flags)
     let depth = tls_get(TLS_TRACE_DEPTH) & 0xffff_ffffu64
     if depth >= 256 {
         // Preserve ordinary recursion when stored and unstored frames share an address.
@@ -1472,6 +1496,10 @@ pub fn rt_trace_auto_exit(fn_addr: u64) {
     let t = rt_trace_thread_ptr()
     let packed = tls_get(TLS_TRACE_DEPTH)
     if t < 4096 || packed == 0 { return () }
+    let tls_flags = tls_get(TLS_FLAGS)
+    if (tls_flags & TLS_FLAG_TRACE_ACTIVE) != 0 { return () }
+    tls_set(TLS_FLAGS, tls_flags | TLS_FLAG_TRACE_ACTIVE)
+    defer tls_set(TLS_FLAGS, tls_flags)
     let logical_depth = packed & 0xffff_ffffu64
     let overflow_count = packed >> 32
     if overflow_count != 0 && rt_load_u64(t, TT_OVERFLOW_ADDR) == fn_addr {
@@ -1493,6 +1521,7 @@ pub fn rt_trace_auto_exit(fn_addr: u64) {
                 return ()
             }
             let g = rt_load_u64(t, TT_OWNER)
+            if g < 4096 { return () }
             let flags = if depth + 1 == logical_depth { TRACE_FLAG_NONE } else { TRACE_FLAG_UNWOUND }
             let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
             let rel = if text_base != 0 && fn_addr >= text_base {
@@ -1528,12 +1557,11 @@ priv fn trace_snapshot_ring(t: u64, hw: u64, src: u64, dst: u64, cap: u64, width
         let first = std.rt.atomic_load_at<u64>(slot, .Acquire)
         let off = 8u64
         while off < width {
-            rt_store_u64(target, off, std.rt.atomic_load_at<u64>(slot + off, .Relaxed))
+            // Pairs with the payload release stores in `trace_publish` and keeps the recheck last.
+            rt_store_u64(target, off, std.rt.atomic_load_at<u64>(slot + off, .Acquire))
             off = off + 8
         }
-        // Pairs with the release fence in `trace_publish`: the payload is read before the recheck.
-        std.sync.fence(.Acquire)
-        let last = std.rt.atomic_load_at<u64>(slot, .Relaxed)
+        let last = std.rt.atomic_load_at<u64>(slot, .Acquire)
         if first == expected && last == expected {
             rt_store_u64(target, 0, expected)
             count = count + 1
