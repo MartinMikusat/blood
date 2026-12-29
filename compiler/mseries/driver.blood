@@ -274,10 +274,23 @@ priv fn ms_pre_inline_pass(move funcs: Vec<SsaFunc>, cheap: bool, mut stats: Ssa
     out
 }
 
+// Pre-inline passes for modules that did not go through the fused lowering:
+// a cheap fold, a liveness prune, then the full per-function pipeline.
+priv fn ms_prepare_funcs(move funcs: Vec<SsaFunc>, entry_sym: str, mut stats: SsaOptStats, mut phases: MSeriesPhaseStats) -> Vec<SsaFunc> {
+    let opt_mark = std.perf.now_ns()
+    let folded = ms_pre_inline_pass(move funcs, true, mut stats)
+    let live = ms_live_mask(folded, entry_sym)
+    let kept = ms_keep_live(move folded, live)
+    let prepared = ms_pre_inline_pass(move kept, false, mut stats)
+    phases.opt_ns = std.perf.now_ns() - opt_mark
+    prepared
+}
+
 priv fn ms_optimize_module_funcs(
     move funcs: Vec<SsaFunc>,
     entry_sym: str,
     optimize: bool,
+    pre_inlined: bool,
     mut stats: SsaOptStats,
     mut inlined_count: u64,
     mut phases: MSeriesPhaseStats,
@@ -288,12 +301,9 @@ priv fn ms_optimize_module_funcs(
         let pre_opted = Vec.filled(stage1.len(), false)
         return (move stage1, pre_opted)
     }
-    let opt_mark = std.perf.now_ns()
-    let folded = ms_pre_inline_pass(move stage1, true, mut stats)
-    let live1 = ms_live_mask(folded, entry_sym)
-    let stage2 = ms_keep_live(move folded, live1)
-    let prepared = ms_pre_inline_pass(move stage2, false, mut stats)
-    phases.opt_ns = std.perf.now_ns() - opt_mark
+    // Pre-inlined input was optimized during lowering, so only the liveness
+    // prune above is needed; `phases.opt_ns` then keeps the caller's value.
+    let prepared = if pre_inlined { move stage1 } else { ms_prepare_funcs(move stage1, entry_sym, mut stats, mut phases) }
     let inline_mark = std.perf.now_ns()
     let inlined = ssa_inline_module_tracked(mut prepared, mut stats)
     // `tracked` reports which callers changed; count them as the inlined tally
@@ -505,16 +515,20 @@ pub fn compile_ssa_module_to_exe_with_ffi(
     ffi_syms: Vec<str>,
 ) -> (MachoLinked, SsaOptStats) fails { MSeriesBuildError } {
     let phases = MSeriesPhaseStats {}
-    let (linked, stats, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(move m, ret_u8, optimize, ffi_dylib, ffi_syms, mut phases)?
+    let (linked, stats, _, _, _, _) = ms_compile_ssa_module_to_exe_with_ffi(move m, ret_u8, optimize, false, SsaOptStats {}, ffi_dylib, ffi_syms, mut phases)?
     (linked, stats)
 }
 
 // Priv impl carrying the telemetry counters the public wrapper must not
 // surface: MIR stats, functions in, live functions emitted, inlined tally.
+// `pre_inlined` says every function already ran `ms_pre_inline`; `pre_stats`
+// is what those runs counted, folded into the returned stats.
 priv fn ms_compile_ssa_module_to_exe_with_ffi(
     move m: SsaModule,
     ret_u8: bool,
     optimize: bool,
+    pre_inlined: bool,
+    pre_stats: SsaOptStats,
     ffi_dylib: str,
     ffi_syms: Vec<str>,
     mut phases: MSeriesPhaseStats,
@@ -533,8 +547,9 @@ priv fn ms_compile_ssa_module_to_exe_with_ffi(
     }
     let call_syms: Vec<str> = []
     let stats = SsaOptStats {}
+    ms_add_stats(mut stats, pre_stats)
     let inlined_count: u64 = 0
-    let (funcs_opt, pre_opted) = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, mut stats, mut inlined_count, mut phases)
+    let (funcs_opt, pre_opted) = ms_optimize_module_funcs(move funcs_in, entry_sym, optimize, pre_inlined, mut stats, mut inlined_count, mut phases)
     let mir_stats = MirOptStats {}
     let fn_count_live: u64 = 0
     let emit_mark = std.perf.now_ns()
@@ -824,7 +839,7 @@ priv fn ms_resolve_consts(mut f: SsaFunc, rows: MsConstRows, entry: bool) {
 
 priv enum MsLowerSlot {
     Empty,
-    Ok { func: SsaFunc, thunks: Vec<SsaFunc>, export_func: Option<SsaFunc>, data: Vec<SsaData>, entry_sym: str, ret_u8: bool, is_entry: bool },
+    Ok { func: SsaFunc, thunks: Vec<SsaFunc>, export_func: Option<SsaFunc>, data: Vec<SsaData>, entry_sym: str, ret_u8: bool, is_entry: bool, stats: SsaOptStats },
     Err { msg: str },
 }
 
@@ -886,7 +901,7 @@ priv fn ms_export_wrapper(sf: SsaFunc, c_name: str) -> SsaFunc {
 
 priv fn ms_lower_unit(ui: u64, cu: blood.query.FinalUnit, prog: blood.query.ClosedBundle,
     env: blood.link.DirectEmitEnv, rt_table: Vec<compiler.UnitRtDecl>,
-    opts: blood.link.UnitDirectOptions, rows: MsConstRows, is_entry: bool,
+    opts: blood.link.UnitDirectOptions, rows: MsConstRows, is_entry: bool, optimize: bool,
     move f: compiler.BirFunction, move refs: Vec<Option<blood.link.DefRef>>) -> MsLowerSlot {
     let const_u8 = blood.link.rt_refs_const_u8_slices(refs.view_of(), env.const_by_id)
     let dec = try {
@@ -907,16 +922,22 @@ priv fn ms_lower_unit(ui: u64, cu: blood.query.FinalUnit, prog: blood.query.Clos
     }
     ms_scope_data(ui, mut data, mut sf)
     ms_resolve_consts(mut sf, rows, is_entry)
+    let stats = SsaOptStats {}
     let export_func: Option<SsaFunc> = Option.None
     if input.function.export_name is .Some(c_name) && c_name.len() > 0 {
         if c_name == fn_name {
             sf.abi = SsaAbi.CAbi
             sf.exported = true
         } else {
-            export_func = Option.Some(ms_export_wrapper(sf, c_name))
+            let wrapper = ms_export_wrapper(sf, c_name)
+            if optimize { ms_pre_inline(mut wrapper, false, mut stats) }
+            export_func = Option.Some(move wrapper)
         }
     }
-    MsLowerSlot.Ok { func: sf, thunks, export_func, data, entry_sym: fn_name, ret_u8, is_entry }
+    // Shrink the function before it is stored, so raw SSA never piles up across
+    // units. Thunks repeat between units: the caller optimizes the unique ones.
+    if optimize { ms_pre_inline(mut sf, false, mut stats) }
+    MsLowerSlot.Ok { func: sf, thunks, export_func, data, entry_sym: fn_name, ret_u8, is_entry, stats }
 }
 
 priv struct MsLowerJob {
@@ -926,7 +947,7 @@ priv struct MsLowerJob {
 priv fn ms_lower_chunk(lo: u64, mut part: [MsLowerJob], prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
     env: blood.link.DirectEmitEnv, rt_table: Vec<compiler.UnitRtDecl>,
-    opts: blood.link.UnitDirectOptions, rows: MsConstRows, entry_unit: blood.link.UnitId) {
+    opts: blood.link.UnitDirectOptions, rows: MsConstRows, entry_unit: blood.link.UnitId, optimize: bool) {
     for j in 0..part.len() {
         let ui = lo + j
         let cu = prog.units[ui]
@@ -937,7 +958,7 @@ priv fn ms_lower_chunk(lo: u64, mut part: [MsLowerJob], prog: blood.query.Closed
                 continue
             }
         }
-        part[j].output = ms_lower_unit(ui, cu, prog, env, rt_table, opts, rows, cu.id == entry_unit, move f, move refs)
+        part[j].output = ms_lower_unit(ui, cu, prog, env, rt_table, opts, rows, cu.id == entry_unit, optimize, move f, move refs)
     }
 }
 
@@ -978,6 +999,7 @@ pub fn build_closed_bundle_mseries_with_ffi(
     let data: Vec<SsaData> = []
     let entry_sym = ""
     let ret_u8 = false
+    let pre_stats = SsaOptStats {}
     {
     let (env, rt_table) = ms_build_env(prog, const_by_hash)?
     phases.decode_ns = std.perf.now_ns() - phase_mark
@@ -1020,18 +1042,20 @@ pub fn build_closed_bundle_mseries_with_ffi(
     if chunk > 0 {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_for_chunks_mut<MsLowerJob>(mut all, chunk, |c: u64, mut part: [MsLowerJob]| -> () {
-                ms_lower_chunk(c * chunk, mut part, prog, const_by_hash, env, rt_table, opts, rows, entry_unit)
+                ms_lower_chunk(c * chunk, mut part, prog, const_by_hash, env, rt_table, opts, rows, entry_unit, optimize)
             })
         }
     } else {
-        ms_lower_chunk(0, mut all, prog, const_by_hash, env, rt_table, opts, rows, entry_unit)
+        ms_lower_chunk(0, mut all, prog, const_by_hash, env, rt_table, opts, rows, entry_unit, optimize)
     }
     phases.lower_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()
     let seen_thunks = Map.with_capacity<str, bool>(jobs.len())
+    let unique_thunks: Vec<SsaFunc> = []
     for job in move jobs {
         match move job.output {
-            .Ok { func, thunks, export_func, data: literals, entry_sym: name, ret_u8: returns_value, is_entry } => {
+            .Ok { func, thunks, export_func, data: literals, entry_sym: name, ret_u8: returns_value, is_entry, stats: local } => {
+                ms_add_stats(mut pre_stats, local)
                 if is_entry {
                     entry_sym = move name
                     ret_u8 = returns_value
@@ -1040,7 +1064,7 @@ pub fn build_closed_bundle_mseries_with_ffi(
                 for thunk in move thunks {
                     if seen_thunks.lookup_str(thunk.name) is Option.None {
                         seen_thunks.insert(thunk.name.clone(), true)
-                        funcs.push(move thunk)
+                        unique_thunks.push(move thunk)
                     }
                 }
                 match move export_func {
@@ -1053,10 +1077,20 @@ pub fn build_closed_bundle_mseries_with_ffi(
             .Empty => fail ms_build_fail("missing unit lowering result")
         }
     }
+    if optimize {
+        // Unit functions were optimized inside `lower_ns`, so `opt_ns` covers
+        // only the deduplicated thunks (in parallel when there are enough).
+        let opt_mark = std.perf.now_ns()
+        let opted = ms_pre_inline_pass(move unique_thunks, false, mut pre_stats)
+        for thunk in move opted { funcs.push(move thunk) }
+        phases.opt_ns = std.perf.now_ns() - opt_mark
+    } else {
+        for thunk in move unique_thunks { funcs.push(move thunk) }
+    }
     }
     let fn_count = funcs.len()
     let module = SsaModule { entry_sym, funcs, data, imports: [] }
-    let (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count) = ms_compile_ssa_module_to_exe_with_ffi(move module, ret_u8, optimize, ffi_dylib, ffi_syms, mut phases)?
+    let (linked, stats, mir_stats, fn_count_in, fn_count_live, inlined_count) = ms_compile_ssa_module_to_exe_with_ffi(move module, ret_u8, optimize, optimize, pre_stats, ffi_dylib, ffi_syms, mut phases)?
     phases.emit_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()
     let staged = try { std.sys.AtomicFile.create(out_path, 0o755u32)? } catch { std.sys.IoError { .. } => fail ms_build_fail("failed to create output executable") }

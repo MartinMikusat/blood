@@ -1195,23 +1195,132 @@ priv fn slot_cache_off_direct(offset: i64, scale: i64) -> bool {
     (offset >= -256 && offset <= 255) || (offset >= 0 && offset < 4096 * scale && offset % scale == 0)
 }
 
+priv fn mir_opt_reg_is(r: MReg, id: u32) -> bool {
+    match r {
+        MReg.Phys { id: rid } => rid == id,
+        _ => false,
+    }
+}
+
+priv fn mir_opt_reads_phys(inst: MInst, id: u32) -> bool {
+    match inst {
+        MInst.Mov { src, .. } => mir_opt_reg_is(src, id),
+        MInst.AluRR { lhs, rhs, .. } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
+        MInst.MSub { mul_l, mul_r, sub_from, .. } => {
+            mir_opt_reg_is(mul_l, id) || mir_opt_reg_is(mul_r, id) || mir_opt_reg_is(sub_from, id)
+        }
+        MInst.AluRI { lhs, .. } => mir_opt_reg_is(lhs, id),
+        MInst.Unary { src, .. } => mir_opt_reg_is(src, id),
+        MInst.CmpRR { lhs, rhs } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
+        MInst.CmpRI { lhs, .. } => mir_opt_reg_is(lhs, id),
+        MInst.CSel { lhs, rhs, .. } => mir_opt_reg_is(lhs, id) || mir_opt_reg_is(rhs, id),
+        MInst.LoadIdx { base, idx, .. } => mir_opt_reg_is(base, id) || mir_opt_reg_is(idx, id),
+        MInst.StoreIdx { src, base, idx, .. } => {
+            mir_opt_reg_is(src, id) || mir_opt_reg_is(base, id) || mir_opt_reg_is(idx, id)
+        }
+        MInst.Load { base, .. } => mir_opt_reg_is(base, id),
+        MInst.Store { src, base, .. } => mir_opt_reg_is(src, id) || mir_opt_reg_is(base, id),
+        MInst.StoreSlot { src, .. } => mir_opt_reg_is(src, id),
+        MInst.CallIndirect { target, .. } => mir_opt_reg_is(target, id),
+        MInst.FMovFromGpr { src, .. } => mir_opt_reg_is(src, id),
+        MInst.SCvtF { src, .. } => mir_opt_reg_is(src, id),
+        MInst.FLoad { base, .. } | MInst.FStore { base, .. } |
+        MInst.VLoad { base, .. } | MInst.VStore { base, .. } => mir_opt_reg_is(base, id),
+        MInst.FLoadIdx { base, idx, .. } | MInst.FStoreIdx { base, idx, .. } |
+        MInst.VLoadIdx { base, idx, .. } | MInst.VStoreIdx { base, idx, .. } => {
+            mir_opt_reg_is(base, id) || mir_opt_reg_is(idx, id)
+        }
+        MInst.VDup { src, .. } => mir_opt_reg_is(src, id),
+        _ => false,
+    }
+}
+
+priv fn mir_opt_writes_phys(inst: MInst, id: u32) -> bool {
+    match inst {
+        MInst.CallDirect { .. } | MInst.CallIndirect { .. } => id == 16 || id == 17,
+        MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
+        MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
+        MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
+        MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } |
+        MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } | MInst.FMovToGpr { dst, .. } |
+        MInst.FCvtToInt { dst, .. } | MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => {
+            mir_opt_reg_is(dst, id)
+        }
+        _ => false,
+    }
+}
+
+// Scratch GPRs are never live across blocks, so a block terminator only keeps
+// them alive when it branches on them.
+priv fn mir_opt_scratch_dead(insts: Vec<MInst>, start: u64, id: u32, term: MTerm) -> bool {
+    let i = start
+    while i < insts.len() {
+        if mir_opt_reads_phys(insts[i], id) { return false }
+        if mir_opt_writes_phys(insts[i], id) { return true }
+        i += 1
+    }
+    match term {
+        MTerm.Cbz { reg, .. } | MTerm.Cbnz { reg, .. } => return !mir_opt_reg_is(reg, id),
+        _ => return true,
+    }
+}
+
 // Compact moves before forwarding so newly adjacent slot accesses are visible.
 // Moves created by forwarding must not participate in the first pass.
-priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
+priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, term: MTerm) {
     fold_redundant_extends_allocated(mut insts, mut stats)
     let has_slot: Vec<bool> = Vec.filled(33, false)
     let slot_id: Vec<u32> = Vec.filled(33, 0u32)
     let slot_off: Vec<i64> = Vec.filled(33, 0i64)
     let slot_w: Vec<MWidth> = Vec.filled(33, MWidth.B8)
     let kept = 0u64
-    for i in 0..insts.len() {
-        if insts[i] is MInst.Nop { continue }
+    let i = 0u64
+    while i < insts.len() {
+        let skip = false
+        // Fold the regalloc spill scratch: Mov X16/X17, Rx; StoreSlot X16/X17 -> StoreSlot Rx.
+        if insts[i] is MInst.Mov { dst, src } {
+            if dst is MReg.Phys { id } && (id == 16 || id == 17) {
+                if src is MReg.Phys { id: rx } && rx != 16 && rx != 17 && rx != 31 && i + 1 < insts.len() {
+                    if insts[i + 1] is MInst.StoreSlot { width, src: ss, slot, offset } {
+                        if mir_opt_reg_is(ss, id) && mir_opt_scratch_dead(insts, i + 2, id, term) {
+                            insts[i] = MInst.StoreSlot { width: width, src: src, slot: slot, offset: offset }
+                            skip = true
+                            stats.dead_insts_removed += 1
+                        }
+                    }
+                }
+            }
+        }
+        // Fold the reload scratch: LoadSlot X16/X17; Mov Rx, X16/X17 -> LoadSlot Rx.
+        if !skip {
+            if insts[i] is MInst.LoadSlot { width, dst, slot, offset } {
+                if dst is MReg.Phys { id } && (id == 16 || id == 17) && i + 1 < insts.len() {
+                    if insts[i + 1] is MInst.Mov { dst: md, src: ms } {
+                        if mir_opt_reg_is(ms, id) {
+                            if md is MReg.Phys { id: rx } && rx != 16 && rx != 17 && rx != 31 && rx != 32 {
+                                if mir_opt_scratch_dead(insts, i + 2, id, term) {
+                                    insts[i] = MInst.LoadSlot { width: width, dst: md, slot: slot, offset: offset }
+                                    skip = true
+                                    stats.dead_insts_removed += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if insts[i] is MInst.Nop {
+            i += if skip { 2 } else { 1 }
+            continue
+        }
         if insts[i] is MInst.Mov { dst, src } && dst == src {
             stats.self_movs_removed += 1
+            i += if skip { 2 } else { 1 }
             continue
         }
         if insts[i] is MInst.VMov { dst, src } && dst == src {
             stats.self_movs_removed += 1
+            i += if skip { 2 } else { 1 }
             continue
         }
         match insts[i] {
@@ -1220,6 +1329,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                     let k = id.to_u64()
                     if k < 33 && has_slot[k] && slot_id[k] == slot && slot_off[k] == offset && slot_w[k] == width {
                         stats.store_load_forwarded += 1
+                        i += if skip { 2 } else { 1 }
                         continue
                     }
                     // A deep frame slot outside immediate range may use X16/X17 during emission.
@@ -1292,6 +1402,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                 if insts[kept - 1] is MInst.Unary { op: prev_op, dst: prev_dst, .. } {
                     if prev_dst == dst && mir_opt_extend_signed(op) == mir_opt_extend_signed(prev_op) && mir_opt_extend_rank(prev_op) < 99 && mir_opt_extend_rank(op) >= mir_opt_extend_rank(prev_op) {
                         stats.extend_removed += 1
+                        i += if skip { 2 } else { 1 }
                         continue
                     }
                 }
@@ -1300,6 +1411,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
         if insts[i] is MInst.VMov { dst, src } {
             if dst == src {
                 stats.self_movs_removed += 1
+                i += if skip { 2 } else { 1 }
                 continue
             }
             if kept > 0 {
@@ -1311,6 +1423,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
         if insts[i] is MInst.Mov { dst, src } {
             if dst == src {
                 stats.self_movs_removed += 1
+                i += if skip { 2 } else { 1 }
                 continue
             }
             if kept > 0 {
@@ -1319,8 +1432,28 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                 }
             }
         }
+        // A store immediately overwritten by an identical slot store is dead.
+        if kept > 0 {
+            if insts[i] is MInst.StoreSlot { width, slot, offset, .. } {
+                if insts[kept - 1] is MInst.StoreSlot { width: pw, slot: ps, offset: po, .. } {
+                    if ps == slot && po == offset && pw == width {
+                        kept -= 1
+                        stats.dead_insts_removed += 1
+                    }
+                }
+            }
+            if kept > 0 && insts[i] is MInst.VStoreSlot { slot, offset, .. } {
+                if insts[kept - 1] is MInst.VStoreSlot { slot: ps, offset: po, .. } {
+                    if ps == slot && po == offset {
+                        kept -= 1
+                        stats.dead_insts_removed += 1
+                    }
+                }
+            }
+        }
         if kept != i { insts.swap(kept, i) }
         kept += 1
+        i += if skip { 2 } else { 1 }
     }
 
     let written = 0u64
@@ -1400,7 +1533,8 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
 pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
     let n = f.blocks.len()
     for b in 0..n {
-        clean_allocated_block(mut f.blocks[b].insts, mut stats)
+        let term = f.blocks[b].term
+        clean_allocated_block(mut f.blocks[b].insts, mut stats, term)
     }
     if n > 1 {
         thread_empty_jumps(mut f)

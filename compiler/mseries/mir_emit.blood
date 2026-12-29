@@ -543,18 +543,31 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr,
     }
 }
 
+priv fn ends_in_direct_call(block: MBlock) -> bool {
+    let n = block.insts.len()
+    block.term is MTerm.Ret && n > 0 && block.insts[n - 1] is MInst.CallDirect { .. }
+}
+
 // MIR records only the saved GPRs. Preserve the low halves of written V8..V15
 // below all MIR slots, without changing any FP-relative address.
-priv fn frame_info(f: MirFunc) -> (Vec<Fpr>, Gpr) fails { A64Error } {
+priv fn frame_info(f: MirFunc) -> (Vec<Fpr>, Gpr, bool) fails { A64Error } {
     let saved: Vec<Fpr> = []
+    let allow_tail = f.outgoing_arg_bytes == 0
+    let direct_calls: u64 = 0
+    let tail_sites: u64 = 0
     // Darwin reserves 128 bytes below SP. Keep the negative slot offsets
     // unchanged and use the incoming SP for every slot access in a leaf.
-    let leaf = !f.has_calls && !f.has_stack_params && f.outgoing_arg_bytes == 0 &&
+    let leaf = !f.has_stack_params && f.outgoing_arg_bytes == 0 &&
         f.saved_gprs.is_empty() && f.frame_size <= 128
     for block in f.blocks {
         if block.term is MTerm.Trap { .. } { leaf = false }
+        if ends_in_direct_call(block) { tail_sites += 1 }
         for inst in block.insts {
             match inst {
+                // A pointer into this frame can reach a call in another block.
+                .AddrSlot { .. } => allow_tail = false
+                .CallDirect { .. } => direct_calls += 1
+                .CallIndirect { .. } | .TlvAddr { .. } => leaf = false
                 .LoadIdx { base, idx, .. } | .StoreIdx { base, idx, .. }
                 | .FLoadIdx { base, idx, .. } | .FStoreIdx { base, idx, .. }
                 | .VLoadIdx { base, idx, .. } | .VStoreIdx { base, idx, .. } => {
@@ -583,8 +596,11 @@ priv fn frame_info(f: MirFunc) -> (Vec<Fpr>, Gpr) fails { A64Error } {
             if n >= 8 && n <= 15 && !saved.contains(reg) { saved.push(reg) }
         }
     }
+    if f.has_calls || direct_calls > 0 {
+        leaf = leaf && allow_tail && tail_sites > 0 && direct_calls == tail_sites && f.slots.is_empty()
+    }
     let base: Gpr = if leaf && saved.is_empty() { .Sp } else { .X29 }
-    (saved, base)
+    (saved, base, allow_tail && tail_sites > 0)
 }
 
 priv fn invert_cond(c: Cond) -> Cond { cond_invert(c) }
@@ -649,13 +665,12 @@ priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) -> i64 {
     bytes.to_i64()
 }
 
-priv fn emit_epilogue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr) {
+priv fn emit_frame_restore(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr) {
     if slot_base is .X29 {
         emit_saves(mut b, f, doubles, true)
         if frame_bytes_below_fp(f, doubles) != 0 { a64_mov_sp(mut b, .Sp, .X29) }
         a64_ldp_x_post(mut b, .X29, .X30, .Sp, 16)
     }
-    a64_ret(mut b)
 }
 
 priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr, labels: Vec<A64Label>, next_block: Option<u32>) fails { A64Error } {
@@ -694,7 +709,10 @@ priv fn emit_term(mut b: A64Buf, term: MTerm, f: MirFunc, doubles: Vec<Fpr>, slo
                 a64_b(mut b, labels[else_bb.to_u64()])
             }
         }
-        .Ret => emit_epilogue(mut b, f, doubles, slot_base),
+        .Ret => {
+            emit_frame_restore(mut b, f, doubles, slot_base)
+            a64_ret(mut b)
+        }
         .Trap { kind, site } => {
             a64_mov_u64(mut b, .X0, kind.to_u64())
             a64_mov_u64(mut b, .X1, site)
@@ -710,7 +728,7 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         fail A64Error { msg: "Invalid MIR frame size" }
     }
     let b = a64_new()
-    let (doubles, slot_base) = frame_info(f)?
+    let (doubles, slot_base, allow_tail) = frame_info(f)?
     let below_fp: i64 = if slot_base is .X29 { emit_prologue(mut b, f, doubles) } else { 0 }
     let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
     for _block in f.blocks { labels.push(a64_label(mut b)) }
@@ -718,6 +736,17 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         let bid = f.blocks[bi].id
         if bid.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
         a64_bind(mut b, labels[bid.to_u64()])?
+        if allow_tail && ends_in_direct_call(f.blocks[bi]) {
+            let last = f.blocks[bi].insts.len() - 1
+            if f.blocks[bi].insts[last] is MInst.CallDirect { sym, .. } {
+                for i in 0..last {
+                    emit_inst(mut b, f.blocks[bi].insts[i], f.slots, slot_base, below_fp)?
+                }
+                emit_frame_restore(mut b, f, doubles, slot_base)
+                a64_b_sym(mut b, sym, 0)
+                continue
+            }
+        }
         for inst in f.blocks[bi].insts { emit_inst(mut b, inst, f.slots, slot_base, below_fp)? }
         let next_block: Option<u32> = if bi + 1 < f.blocks.len() {
             Option.Some(f.blocks[bi + 1].id)
