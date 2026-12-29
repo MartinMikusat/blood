@@ -164,6 +164,8 @@ pub struct TraceHitch {
     dur_ns: u64,
     flags: u8,
     depth: u16,
+    priv seq: u64 = 0u64,
+    priv is_auto: bool = false,
     pub culprits: Vec<TraceHitchCulprit>,
 }
 
@@ -465,6 +467,7 @@ pub fn trace_loss_total(loss: TraceLoss) -> u64 {
 
 // Split the product to keep floor((n - 1) * pct / 100) exact even for large groups.
 priv fn trace_percentile(sorted: Vec<u64>, pct: u64) -> u64 {
+    if sorted.len() == 0u64 { return 0u64 }
     let last = sorted.len() - 1u64
     sorted[(last / 100u64) * pct + (last % 100u64) * pct / 100u64]
 }
@@ -517,18 +520,19 @@ pub fn trace_aggregate(data: TraceFileData, filter: str) -> Vec<TraceSiteStat> {
 
 priv fn trace_hitch_overlaps(
     mut best: Map<str, u64>, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>,
-    hitch: TraceHitch, records: Vec<TraceRecord>,
+    hitch: TraceHitch, records: Vec<TraceRecord>, is_auto: bool,
 ) {
     let end_ns = trace_add_sat(hitch.start_ns, hitch.dur_ns)
     for rec in records.view_of() {
         if rec.tid != hitch.tid || rec.start_ns >= end_ns || rec.dur_ns == 0u64 { continue }
         if rec.kind != TRACE_REC_MANUAL_SPAN && rec.kind != TRACE_REC_AUTO_SPAN && rec.kind != TRACE_REC_ASYNC_INTERVAL { continue }
+        if hitch.seq != 0u64 && rec.seq == hitch.seq && is_auto == hitch.is_auto { continue }
         let rec_end = trace_add_sat(rec.start_ns, rec.dur_ns)
         let lo = if hitch.start_ns > rec.start_ns { hitch.start_ns } else { rec.start_ns }
         let hi = if end_ns < rec_end { end_ns } else { rec_end }
         if hi <= lo { continue }
         let (name, _cat) = trace_record_name(sites, catalog, rec)
-        if rec.start_ns == hitch.start_ns && rec.dur_ns == hitch.dur_ns && name == hitch.name { continue }
+        if hitch.seq == 0u64 && rec.start_ns == hitch.start_ns && rec.dur_ns == hitch.dur_ns && name == hitch.name { continue }
         let overlap = hi - lo
         if overlap > (best.lookup(name) ?? 0u64) { best.insert(name, overlap) }
     }
@@ -536,8 +540,8 @@ priv fn trace_hitch_overlaps(
 
 priv fn trace_hitch_culprits(data: TraceFileData, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>, hitch: TraceHitch) -> Vec<TraceHitchCulprit> {
     let best: Map<str, u64> = Map.new()
-    trace_hitch_overlaps(mut best, sites, catalog, hitch, data.manual_records)
-    trace_hitch_overlaps(mut best, sites, catalog, hitch, data.auto_records)
+    trace_hitch_overlaps(mut best, sites, catalog, hitch, data.manual_records, false)
+    trace_hitch_overlaps(mut best, sites, catalog, hitch, data.auto_records, true)
     let out: Vec<TraceHitchCulprit> = []
     for name in best.keys_view() {
         out.push(TraceHitchCulprit { name: name.clone(), overlap_ns: best.lookup(name) ?? 0u64 })
@@ -553,28 +557,30 @@ priv fn trace_hitch_culprits(data: TraceFileData, sites: Map<u32, (str, str)>, c
 
 priv fn trace_collect_hitches(
     mut out: Vec<TraceHitch>, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>,
-    records: Vec<TraceRecord>, filter: str,
+    records: Vec<TraceRecord>, filter: str, is_auto: bool,
 ) {
     for rec in records.view_of() {
         if rec.flags & TRACE_FLAG_HITCH == 0u8 { continue }
         let (name, _cat) = trace_record_name(sites, catalog, rec)
         if !trace_name_matches(name, filter) { continue }
-        out.push(TraceHitch { name, tid: rec.tid, start_ns: rec.start_ns, dur_ns: rec.dur_ns, flags: rec.flags, depth: rec.depth, culprits: [] })
+        out.push(TraceHitch { name, tid: rec.tid, start_ns: rec.start_ns, dur_ns: rec.dur_ns, flags: rec.flags, depth: rec.depth, seq: rec.seq, is_auto, culprits: [] })
     }
 }
 
-/// Deadline/hitch records sorted by `dur_ns` descending.
-pub fn trace_hitches(data: TraceFileData, filter: str) -> Vec<TraceHitch> {
+/// Deadline/hitch records sorted by `dur_ns` descending; culprits are computed only for the top
+/// `limit` hitches (`0` = default 15) so large hitch-heavy captures stay bounded.
+pub fn trace_hitches(data: TraceFileData, filter: str, limit: u64 = 15u64) -> Vec<TraceHitch> {
     let sites = trace_site_lookup(data)
     let catalog = trace_catalog_lookup(data)
     let out: Vec<TraceHitch> = []
-    trace_collect_hitches(mut out, sites, catalog, data.manual_records, filter)
-    trace_collect_hitches(mut out, sites, catalog, data.auto_records, filter)
-    for i in 0..out.len() {
+    trace_collect_hitches(mut out, sites, catalog, data.manual_records, filter, false)
+    trace_collect_hitches(mut out, sites, catalog, data.auto_records, filter, true)
+    out.sort_by(|a: TraceHitch, b: TraceHitch| -> std.Ordering { b.dur_ns.cmp(a.dur_ns) })
+    let cap = trace_cap(out.len(), limit)
+    for i in 0..cap {
         let culprits = trace_hitch_culprits(data, sites, catalog, out[i])
         out[i].culprits = move culprits
     }
-    out.sort_by(|a: TraceHitch, b: TraceHitch| -> std.Ordering { b.dur_ns.cmp(a.dur_ns) })
     move out
 }
 
@@ -687,7 +693,7 @@ priv fn trace_hex_id(data: TraceFileData) -> str {
 /// Default TTY summary: header, loss banner (when any loss > 0), top spans, hitches.
 pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
     let stats = trace_aggregate(data, filter)
-    let hitches = trace_hitches(data, filter)
+    let hitches = trace_hitches(data, filter, limit)
     let loss_total: u64 = trace_loss_total(data.loss)
     let text = "trace: pid=${data.header.pid} clock_domain=${data.header.clock_domain} sections=${data.header.section_count} records=${data.manual_records.len() + data.auto_records.len()}\n"
     if trace_missing_auto_catalog(data) {
@@ -723,7 +729,7 @@ pub fn render_trace_text(data: TraceFileData, filter: str, limit: u64) -> str {
 /// Compact agent-friendly `--json` (`schema_version: 1`).
 pub fn render_trace_json(data: TraceFileData, filter: str, limit: u64) -> str {
     let stats = trace_aggregate(data, filter)
-    let hitches = trace_hitches(data, filter)
+    let hitches = trace_hitches(data, filter, limit)
     let flows = trace_flows(data)
     let overlaps = trace_overlaps(data)
     let out = std.bytes.Bytes.new()
@@ -901,9 +907,197 @@ priv fn trace_folded_add(mut keys: Vec<(u64, str)>, mut totals: Vec<u64>, mut by
     }
 }
 
+/// One matched span delta row for trace-to-trace comparison.
+pub struct TraceCompareRow {
+    pub name: str,
+    pub cat: str,
+    pub base_count: u64,
+    pub cand_count: u64,
+    pub base_total_ns: u64,
+    pub cand_total_ns: u64,
+    pub delta_total_ns: i64,
+    pub base_p95_ns: u64,
+    pub cand_p95_ns: u64,
+    pub delta_p95_ns: i64,
+    pub base_max_ns: u64,
+    pub cand_max_ns: u64,
+    pub delta_max_ns: i64,
+    pub base_hitches: u64,
+    pub cand_hitches: u64,
+}
+
+/// Capture-level totals plus span delta rows for trace-to-trace comparison.
+pub struct TraceCompareReport {
+    pub rows: Vec<TraceCompareRow>,
+    pub base_hitch_total: u64,
+    pub cand_hitch_total: u64,
+    pub base_loss_total: u64,
+    pub cand_loss_total: u64,
+}
+
+priv fn trace_diff_i64(cur: u64, prev: u64) -> i64 {
+    let lim: u64 = 9223372036854775807u64
+    if cur >= prev {
+        let d = cur - prev
+        if d > lim { lim.to_i64() } else { d.to_i64() }
+    } else {
+        let d = prev - cur
+        if d > lim { -(lim.to_i64()) } else { -(d.to_i64()) }
+    }
+}
+
+priv fn trace_signed_i64(v: i64) -> str {
+    if v >= 0i64 { "+$v" } else { "$v" }
+}
+
+priv fn trace_pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn trace_pad_left(s: str, width: u64) -> str {
+    let out = ""
+    if s.len() < width {
+        for _i in 0..(width - s.len()) { out.push(" ") }
+    }
+    out.push(s)
+    out
+}
+
+/// Matches base and candidate spans by `(name, cat)`, sorted by `|delta_total_ns|` descending.
+pub fn trace_compare(base: TraceFileData, cand: TraceFileData, filter: str, limit: u64) -> TraceCompareReport {
+    let base_stats = trace_aggregate(base, filter)
+    let cand_stats = trace_aggregate(cand, filter)
+    let rows: Vec<TraceCompareRow> = []
+    let by_key: Map<str, u64> = Map.new()
+    let base_hitch_total: u64 = 0u64
+    let cand_hitch_total: u64 = 0u64
+    for b in base_stats.view_of() {
+        base_hitch_total += b.hitch_count
+        let key = "${b.name.len()}:${b.name}${b.cat.len()}:${b.cat}"
+        by_key.insert(key, rows.len())
+        rows.push(TraceCompareRow {
+            name: b.name.clone(), cat: b.cat.clone(),
+            base_count: b.count, cand_count: 0u64,
+            base_total_ns: b.total_ns, cand_total_ns: 0u64, delta_total_ns: 0i64,
+            base_p95_ns: b.p95_ns, cand_p95_ns: 0u64, delta_p95_ns: 0i64,
+            base_max_ns: b.max_ns, cand_max_ns: 0u64, delta_max_ns: 0i64,
+            base_hitches: b.hitch_count, cand_hitches: 0u64,
+        })
+    }
+    for c in cand_stats.view_of() {
+        cand_hitch_total += c.hitch_count
+        let key = "${c.name.len()}:${c.name}${c.cat.len()}:${c.cat}"
+        match by_key.lookup(key) {
+            .Some(idx) => {
+                rows[idx].cand_count = c.count
+                rows[idx].cand_total_ns = c.total_ns
+                rows[idx].cand_p95_ns = c.p95_ns
+                rows[idx].cand_max_ns = c.max_ns
+                rows[idx].cand_hitches = c.hitch_count
+            }
+            .None => {
+                by_key.insert(key, rows.len())
+                rows.push(TraceCompareRow {
+                    name: c.name.clone(), cat: c.cat.clone(),
+                    base_count: 0u64, cand_count: c.count,
+                    base_total_ns: 0u64, cand_total_ns: c.total_ns, delta_total_ns: 0i64,
+                    base_p95_ns: 0u64, cand_p95_ns: c.p95_ns, delta_p95_ns: 0i64,
+                    base_max_ns: 0u64, cand_max_ns: c.max_ns, delta_max_ns: 0i64,
+                    base_hitches: 0u64, cand_hitches: c.hitch_count,
+                })
+            }
+        }
+    }
+    for i in 0..rows.len() {
+        rows[i].delta_total_ns = trace_diff_i64(rows[i].cand_total_ns, rows[i].base_total_ns)
+        rows[i].delta_p95_ns = trace_diff_i64(rows[i].cand_p95_ns, rows[i].base_p95_ns)
+        rows[i].delta_max_ns = trace_diff_i64(rows[i].cand_max_ns, rows[i].base_max_ns)
+    }
+    rows.sort_by(|a: TraceCompareRow, b: TraceCompareRow| -> std.Ordering {
+        let da = if a.delta_total_ns < 0i64 { -a.delta_total_ns } else { a.delta_total_ns }
+        let db = if b.delta_total_ns < 0i64 { -b.delta_total_ns } else { b.delta_total_ns }
+        let by_delta = db.cmp(da)
+        if !(by_delta is std.Ordering.Equal) { return by_delta }
+        a.name.cmp(b.name)
+    })
+    let keep = trace_cap(rows.len(), limit)
+    if keep < rows.len() { rows.truncate(keep) }
+    TraceCompareReport {
+        rows,
+        base_hitch_total,
+        cand_hitch_total,
+        base_loss_total: trace_loss_total(base.loss),
+        cand_loss_total: trace_loss_total(cand.loss),
+    }
+}
+
+/// Aligned TTY delta table for `--trace-file candidate --compare baseline`.
+pub fn render_trace_compare_text(report: TraceCompareReport, baseline: str, candidate: str) -> str {
+    let hitch_delta = trace_diff_i64(report.cand_hitch_total, report.base_hitch_total)
+    let loss_delta = trace_diff_i64(report.cand_loss_total, report.base_loss_total)
+    let text = "trace compare: baseline=$baseline candidate=$candidate\n"
+    text.push("hitches: base=${report.base_hitch_total} cand=${report.cand_hitch_total} delta=${trace_signed_i64(hitch_delta)}\n")
+    text.push("loss: base=${report.base_loss_total} cand=${report.cand_loss_total} delta=${trace_signed_i64(loss_delta)}\n")
+    text.push("spans:\n")
+    text.push("  ${trace_pad_right("span", 24)} ${trace_pad_left("base_total", 12)} ${trace_pad_left("cand_total", 12)} ${trace_pad_left("delta", 12)} ${trace_pad_left("base_p95", 12)} ${trace_pad_left("cand_p95", 12)} hitches (base -> cand)\n")
+    for row in report.rows.view_of() {
+        let base_total_s = "${row.base_total_ns}"
+        let cand_total_s = "${row.cand_total_ns}"
+        let delta_s = trace_signed_i64(row.delta_total_ns)
+        let base_p95_s = "${row.base_p95_ns}"
+        let cand_p95_s = "${row.cand_p95_ns}"
+        text.push("  ${trace_pad_right(row.name, 24)} ${trace_pad_left(base_total_s, 12)} ${trace_pad_left(cand_total_s, 12)} ${trace_pad_left(delta_s, 12)} ${trace_pad_left(base_p95_s, 12)} ${trace_pad_left(cand_p95_s, 12)} ${row.base_hitches} -> ${row.cand_hitches}\n")
+    }
+    text
+}
+
+/// Compact agent-friendly `--json` (`schema_version: 1`) for trace comparison.
+pub fn render_trace_compare_json(report: TraceCompareReport, baseline: str, candidate: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema_version\":1,\"mode\":\"trace_compare\",\"baseline\":")
+    out.push_str(trace_js(baseline))
+    out.push_str(",\"candidate\":")
+    out.push_str(trace_js(candidate))
+    out.push_str(",\"hitches\":{\"baseline\":")
+    out.push_u64(report.base_hitch_total)
+    out.push_str(",\"candidate\":")
+    out.push_u64(report.cand_hitch_total)
+    out.push_str(",\"delta\":")
+    out.push_i64(trace_diff_i64(report.cand_hitch_total, report.base_hitch_total))
+    out.push_str("},\"loss\":{\"baseline\":")
+    out.push_u64(report.base_loss_total)
+    out.push_str(",\"candidate\":")
+    out.push_u64(report.cand_loss_total)
+    out.push_str("},\"spans\":[")
+    for i in 0..report.rows.len() {
+        if i > 0u64 { out.push_byte(',') }
+        out.push_str("{\"name\":${trace_js(report.rows[i].name)},\"cat\":${trace_js(report.rows[i].cat)},\"base_count\":${report.rows[i].base_count},\"cand_count\":${report.rows[i].cand_count},\"base_total_ns\":${report.rows[i].base_total_ns},\"cand_total_ns\":${report.rows[i].cand_total_ns},\"delta_total_ns\":${report.rows[i].delta_total_ns},\"base_p95_ns\":${report.rows[i].base_p95_ns},\"cand_p95_ns\":${report.rows[i].cand_p95_ns},\"delta_p95_ns\":${report.rows[i].delta_p95_ns},\"base_max_ns\":${report.rows[i].base_max_ns},\"cand_max_ns\":${report.rows[i].cand_max_ns},\"delta_max_ns\":${report.rows[i].delta_max_ns},\"base_hitches\":${report.rows[i].base_hitches},\"cand_hitches\":${report.rows[i].cand_hitches}}")
+    }
+    out.push_str("]}")
+    (try out.to_str()).ok() ?? "{}"
+}
+
 /// Standalone `blood profile --trace-file PATH` (store-free when no `ENTRY`, like `--profdata`).
 pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered needs { std.sys.Fs } {
-    if prof_sample_validate_req_for(req, 0u8, "") is .Some((_flag, why)) {
+    let is_trace_file = req.mode is ProfileMode.TraceFile { .. }
+    let compare_path: Option<str> = if is_trace_file {
+        match req.compare {
+            Option.Some(raw) => {
+                if trace_file_path_error(raw) is Option.Some(_want) {
+                    return prof_k2_error("invalid_request", "invalid --compare: expected a non-empty --compare path without NUL or control characters", fmt)
+                }
+                Option.Some(raw.clone())
+            }
+            Option.None => Option<str>.None,
+        }
+    } else {
+        req.compare.clone()
+    }
+    let check_req = req.clone()
+    if is_trace_file { check_req.compare = Option.None }
+    if prof_sample_validate_req_for(check_req, 0u8, "") is .Some((_flag, why)) {
         return prof_k2_error("invalid_request", why, fmt)
     }
     let (path, perfetto, folded): (str, Option<str>, Option<str>) = match req.mode {
@@ -917,6 +1111,21 @@ pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.Render
     let data: TraceFileData = match decode_trace_file(raw) {
         .Ok(v) => v,
         .Err(e) => return prof_k2_error("trace_decode_failed", trace_decode_error_text(e), fmt),
+    }
+    let limit: u64 = if req.limit_explicit { req.limit } else if req.limit == 0u64 { 15u64 } else { req.limit }
+    let (compare_report, baseline_label): (Option<TraceCompareReport>, str) = match compare_path {
+        Option.Some(base_path) => {
+            let base_raw: Vec<u8> = match (try std.sys.Fs.read(base_path)) {
+                .Ok(v) => v,
+                .Err(e) => return prof_k2_error("not_found", "cannot read --compare baseline '$base_path': ${blood.drive_core.io_error_text(e, base_path)}", fmt),
+            }
+            let base_data: TraceFileData = match decode_trace_file(base_raw) {
+                .Ok(v) => v,
+                .Err(e) => return prof_k2_error("trace_decode_failed", "baseline: ${trace_decode_error_text(e)}", fmt),
+            }
+            (Option.Some(trace_compare(base_data, data, req.filter, limit)), base_path)
+        }
+        Option.None => (Option<TraceCompareReport>.None, ""),
     }
     if perfetto is .Some(pp) {
         let bytes = trace_perfetto_bytes(data)
@@ -932,7 +1141,12 @@ pub fn profile_trace_file_standalone(req: ProfileRequest, fmt: blood.diag.Render
             .Err(e) => return prof_k2_error("io_failed", "cannot write --folded '$fp': ${blood.drive_core.io_error_text(e, fp)}", fmt),
         }
     }
-    let limit: u64 = if req.limit_explicit { req.limit } else if req.limit == 0u64 { 15u64 } else { req.limit }
+    if compare_report is Option.Some(report) {
+        return match fmt {
+            blood.diag.RenderFormat.Json => blood.diag.Rendered { text: "${render_trace_compare_json(report, baseline_label, path)}\n", code: 0u8 },
+            _ => blood.diag.Rendered { text: render_trace_compare_text(report, baseline_label, path), code: 0u8 },
+        }
+    }
     match fmt {
         blood.diag.RenderFormat.Json => blood.diag.Rendered { text: "${render_trace_json(data, req.filter, limit)}\n", code: 0u8 },
         _ => blood.diag.Rendered { text: render_trace_text(data, req.filter, limit), code: 0u8 },

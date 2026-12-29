@@ -146,8 +146,8 @@ priv fn trace_read_macho_uuid(base: u64, dst: u64) -> bool {
         let cmdsize = trace_read_u32_le(base, off + 4)
         if cmdsize < 8 || cmdsize > limit - off { return false }
         if cmd == 0x1b && cmdsize == 24 {
-            let lo = rt_load_u64(base + off, 8)
-            let hi = rt_load_u64(base + off, 16)
+            let lo = trace_read_u32_le(base + off, 8) | (trace_read_u32_le(base + off, 12) << 32)
+            let hi = trace_read_u32_le(base + off, 16) | (trace_read_u32_le(base + off, 20) << 32)
             if lo == 0 && hi == 0 { return false }
             rt_store_u64(dst, 0, lo)
             rt_store_u64(dst, 8, hi)
@@ -157,6 +157,85 @@ priv fn trace_read_macho_uuid(base: u64, dst: u64) -> bool {
         i = i + 1
     }
     false
+}
+
+/// Extract the Linux ELF64 `NT_GNU_BUILD_ID` (`PT_NOTE`, type 3, name
+/// `"GNU\0"`) at `base` into `dst` (`lo` at `dst`, `hi` at `dst + 8`),
+/// returning `false` without touching `dst` when `base` is not a plausible
+/// ELF64 little-endian image or carries no non-zero build ID. Pure and
+/// allocation-free: every read stays inside the bounded program-header and
+/// note-segment windows.
+priv fn trace_read_elf_build_id(base: u64, dst: u64) -> bool {
+    if base < 4096 || (base & 7u64) != 0u64 || dst < 4096 { return false }
+    if trace_read_u32_le(base, 0) != 0x464c457f { return false }
+    if rt_load_u8(base, 4) != 2u8 || rt_load_u8(base, 5) != 1u8 { return false }
+    let e_phoff = rt_load_u64(base, 32)
+    if e_phoff < 64 || e_phoff > 65536 || (e_phoff & 7u64) != 0u64 { return false }
+    let e_phentsize = trace_read_u32_le(base, 54) & 0xffffu64
+    let e_phnum = trace_read_u32_le(base, 56) & 0xffffu64
+    if e_phentsize < 56 || e_phentsize > 128 || e_phnum < 1 || e_phnum > 128 { return false }
+    // Lowest `PT_LOAD` `p_vaddr` is the load bias: `0` for PIE (`ET_DYN`),
+    // the link-time base (e.g. `0x400000`) for non-PIE (`ET_EXEC`).
+    let first_load_vaddr = 0u64
+    let have_load = false
+    let i = 0u64
+    while i < e_phnum {
+        let ph = base + e_phoff + i * e_phentsize
+        if trace_read_u32_le(ph, 0) == 1u64 {
+            let p_vaddr = rt_load_u64(ph, 16)
+            if !have_load || p_vaddr < first_load_vaddr {
+                first_load_vaddr = p_vaddr
+                have_load = true
+            }
+        }
+        i = i + 1
+    }
+    let j = 0u64
+    while j < e_phnum {
+        let ph = base + e_phoff + j * e_phentsize
+        if trace_read_u32_le(ph, 0) == 4u64 {
+            let p_vaddr = rt_load_u64(ph, 16)
+            let p_filesz = rt_load_u64(ph, 32)
+            if p_filesz >= 28 && p_filesz <= 65536 && p_vaddr >= first_load_vaddr
+                && p_vaddr - first_load_vaddr <= 268_435_456 {
+                let note_base = base + (p_vaddr - first_load_vaddr)
+                let off = 0u64
+                while off + 12 <= p_filesz {
+                    let namesz = trace_read_u32_le(note_base, off)
+                    let descsz = trace_read_u32_le(note_base, off + 4)
+                    let ntype = trace_read_u32_le(note_base, off + 8)
+                    if namesz > 4096 || descsz > 4096 { break }
+                    let name_aligned = ((namesz + 3u64) / 4u64) * 4u64
+                    let desc_aligned = ((descsz + 3u64) / 4u64) * 4u64
+                    let step = 12u64 + name_aligned + desc_aligned
+                    if step == 0 || off + step > p_filesz { break }
+                    if ntype == 3u64 && namesz == 4u64 && descsz >= 16u64 {
+                        if trace_read_u32_le(note_base, off + 12) == 0x00554e47u64 {
+                            let desc_off = off + 12 + name_aligned
+                            let lo = trace_read_u32_le(note_base, desc_off) | (trace_read_u32_le(note_base, desc_off + 4) << 32)
+                            let hi = trace_read_u32_le(note_base, desc_off + 8) | (trace_read_u32_le(note_base, desc_off + 12) << 32)
+                            if (lo | hi) != 0u64 {
+                                rt_store_u64(dst, 0, lo)
+                                rt_store_u64(dst, 8, hi)
+                                return true
+                            }
+                        }
+                    }
+                    off = off + step
+                }
+            }
+        }
+        j = j + 1
+    }
+    false
+}
+
+/// Extract the linked image build ID at `base` into `dst`: Mach-O `LC_UUID`
+/// on macOS, ELF64 `NT_GNU_BUILD_ID` on Linux, nothing elsewhere.
+priv fn trace_read_image_id(base: u64, dst: u64) -> bool {
+    if std.os.target_os() == 1u8 { trace_read_macho_uuid(base, dst) }
+    else if std.os.linux() { trace_read_elf_build_id(base, dst) }
+    else { false }
 }
 
 priv fn trace_hooks(g: u64) -> bool {
@@ -186,10 +265,8 @@ priv fn trace_hooks(g: u64) -> bool {
         let info = ProfDlInfo { words: [0u64; 4] }
         if provide { RtProfBacktrace } { RtProfBacktrace.call_dladdr(fp, cb, mut info) } != 0 {
             rt_store_u64(g, TG_BASE, info.words[1])
-            // `words[1]` is `dli_fbase`, the `mach_header_64` the linker loaded.
-            if std.os.target_os() == 1 {
-                let _ = trace_read_macho_uuid(info.words[1], g + TG_IMAGE)
-            }
+            // `words[1]` is `dli_fbase`, the image header the linker loaded.
+            let _ = trace_read_image_id(info.words[1], g + TG_IMAGE)
         }
     }
     true
@@ -248,7 +325,7 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
     let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
     if g == 0 { return 1 }
-    // Seed the `BTR1` fallback before `trace_hooks` so its Mach-O `LC_UUID`
+    // Seed the `BTR1` fallback before `trace_hooks` so its linked image ID
     // extraction (and the re-extraction below) layers on top instead of
     // being overwritten back to the fallback.
     if g != prev {
@@ -265,13 +342,8 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     let pid = raw_pid.to_u64()
     let mono = monotonic_ns()
     rt_store_u64(g, TG_PID, pid)
-    // `BTR1` fallback was seeded before `trace_hooks` above; on macOS prefer
-    // the real linked `LC_UUID` whenever `TG_BASE` still points at a valid
-    // `mach_header_64` (also covers reconfigure, where hooks do not rerun).
-    // `rt_trace_set_image_id` can still override `TG_IMAGE` afterwards.
-    if std.os.target_os() == 1 {
-        let _ = trace_read_macho_uuid(rt_load_u64(g, TG_BASE), g + TG_IMAGE)
-    }
+    // `TG_IMAGE` is seeded and populated once in `trace_hooks` when `g != prev`;
+    // re-configuring keeps any previously extracted or caller-installed image ID.
     rt_store_u64(g, TG_MONO, mono)
     rt_store_u64(g, TG_WALL, wall_ns().to_u64())
     rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())

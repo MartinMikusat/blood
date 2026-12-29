@@ -103,10 +103,10 @@ static inline os_signpost_id_t ui_signpost_id(os_log_t log, uint64_t flow_id) {
         sid = os_signpost_id_generate(log);
     }
     if (ui_signpost_id_reserved(sid)) {
-        // Fallback outside all three reserved constants so concurrent frames never alias EXCLUSIVE.
+        // Fallback in high-bit namespace outside all reserved constants and low monotonic flow_ids.
         static _Atomic uint64_t g_signpost_seq = 0uLL;
         uint64_t seq = atomic_fetch_add_explicit(&g_signpost_seq, 1uLL, memory_order_relaxed);
-        sid = (os_signpost_id_t)(1uLL + (seq & 0x0000FFFFFFFFFFFFuLL));
+        sid = (os_signpost_id_t)(0x8000000000000000uLL | (seq & 0x0000FFFFFFFFFFFFuLL));
     }
     return sid;
 }
