@@ -993,6 +993,8 @@ priv fn optp_rep_op(op: SsaOp, from: SsaVal, to: SsaVal, mut changed: bool) -> S
         }
         SsaOp.VecMovemask { src } => SsaOp.VecMovemask { src: optp_rep_val(src, from, to, mut changed) }
         SsaOp.VecShrImm { src, shift } => SsaOp.VecShrImm { src: optp_rep_val(src, from, to, mut changed), shift: shift }
+        SsaOp.VecShlImm { src, shift } => SsaOp.VecShlImm { src: optp_rep_val(src, from, to, mut changed), shift: shift }
+        SsaOp.VecRorImm { src, shift } => SsaOp.VecRorImm { src: optp_rep_val(src, from, to, mut changed), shift: shift }
         SsaOp.VecReduceAdd { src } => SsaOp.VecReduceAdd { src: optp_rep_val(src, from, to, mut changed) }
     }
 }
@@ -1085,7 +1087,7 @@ priv fn optp_op_mentions(op: SsaOp, from: SsaVal) -> bool {
         SsaOp.VecFma { mul_l, mul_r, add } => mul_l == from || mul_r == from || add == from
         SsaOp.VecSwizzle { src, table } => src == from || table == from
         SsaOp.VecMovemask { src } => src == from
-        SsaOp.VecShrImm { src, .. } => src == from
+        SsaOp.VecShrImm { src, .. } | SsaOp.VecShlImm { src, .. } | SsaOp.VecRorImm { src, .. } => src == from
         SsaOp.VecReduceAdd { src } => src == from
     }
 }
@@ -2322,6 +2324,42 @@ priv fn optp_dom_const_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     optp_dom_cse(mut f, tree, true, mut stats)
 }
 
+@derive(Copy, Eq, Hash)
+priv struct OptpBinKey {
+    priv code: u64
+    priv ty: u64
+    priv lhs: u64
+    priv rhs: u64
+}
+
+/// Pure integer `Bin` key for dominator-scoped CSE. Commutative ops sort
+/// their operands, so `a + b` and `b + a` share one key. Division,
+/// remainder, floating-point and comparison ops stay out: only the cheap
+/// integer ops whose duplicates actually spill in the backend.
+priv fn optp_dom_bin_key(inst: SsaInst) -> Option<OptpBinKey> {
+    let .Bin { op, lhs, rhs } = inst.op else { return Option.None }
+    let pure = match op {
+        SsaBinOp.Add => true
+        SsaBinOp.Sub => true
+        SsaBinOp.Mul => true
+        SsaBinOp.And => true
+        SsaBinOp.Or => true
+        SsaBinOp.Xor => true
+        SsaBinOp.Shl => true
+        SsaBinOp.ShrU => true
+        SsaBinOp.ShrS => true
+        _ => false
+    }
+    if !pure { return Option.None }
+    let a = lhs.id.to_u64()
+    let b = rhs.id.to_u64()
+    let swap = optp_bin_commutative(op) && a > b
+    .Some(OptpBinKey {
+        code: optp_bin_code(op), ty: optp_ty_ord(inst.ty),
+        lhs: if swap { b } else { a }, rhs: if swap { a } else { b }
+    })
+}
+
 priv fn optp_dom_key(inst: SsaInst, constants: bool) -> Option<OptpConstKey> {
     if inst.facts.invariant_load && inst.op is .Load { ptr, offset } && (offset == 0 || offset == 8) {
         return .Some(OptpConstKey {
@@ -2340,7 +2378,12 @@ priv fn optp_dom_cse(mut f: SsaFunc, tree: OptpDomTree, constants: bool, mut sta
     }
     let available: Map<OptpConstKey, SsaVal> = Map.new()
     let undo: Vec<OptpConstKey> = []
+    // Pure `Bin` duplicates (constants mode only): the scoped stack drops
+    // entries with their subtree, so only a dominating definition can hit.
+    let available_bin: Map<OptpBinKey, SsaVal> = Map.new()
+    let undo_bin: Vec<OptpBinKey> = []
     let mark: Vec<u64> = Vec.filled(n, 0)
+    let mark_bin: Vec<u64> = Vec.filled(n, 0)
     let count: u64 = 0
     for time in 1..events.len() {
         let b = events[time]
@@ -2349,20 +2392,37 @@ priv fn optp_dom_cse(mut f: SsaFunc, tree: OptpDomTree, constants: bool, mut sta
                 let key = undo.pop() ?? break
                 let _ = available.remove(key)
             }
+            while undo_bin.len() > mark_bin[b] {
+                let key = undo_bin.pop() ?? break
+                let _ = available_bin.remove(key)
+            }
             continue
         }
         mark[b] = undo.len()
+        mark_bin[b] = undo_bin.len()
         for i in 0..f.blocks[b].insts.len() {
             let .Some(dst) = f.blocks[b].insts[i].dst else { continue }
-            let .Some(key) = optp_dom_key(f.blocks[b].insts[i], constants) else { continue }
-            if available.lookup(key) is .Some(src) {
-                f.blocks[b].insts[i].op = .Copy { src: src }
-                f.blocks[b].insts[i].facts.invariant_load = false
-                stats.copy_propagated += 1
-                count += 1
-            } else {
-                available.insert(key, dst)
-                undo.push(key)
+            if optp_dom_key(f.blocks[b].insts[i], constants) is .Some(key) {
+                if available.lookup(key) is .Some(src) {
+                    f.blocks[b].insts[i].op = .Copy { src: src }
+                    f.blocks[b].insts[i].facts.invariant_load = false
+                    stats.copy_propagated += 1
+                    count += 1
+                } else {
+                    available.insert(key, dst)
+                    undo.push(key)
+                }
+            } else if constants {
+                let .Some(bkey) = optp_dom_bin_key(f.blocks[b].insts[i]) else { continue }
+                if available_bin.lookup(bkey) is .Some(src) {
+                    f.blocks[b].insts[i].op = .Copy { src: src }
+                    f.blocks[b].insts[i].facts.invariant_load = false
+                    stats.copy_propagated += 1
+                    count += 1
+                } else {
+                    available_bin.insert(bkey, dst)
+                    undo_bin.push(bkey)
+                }
             }
         }
     }
@@ -3625,6 +3685,46 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         }
         bi += 1
     }
+    // A BoundsCheck that still executes (not proved above) traps unless
+    // idx < len, so every path past it knows that fact. Walk the dominator
+    // tree with a scoped stack of live checks: a later check in the same
+    // block or a dominated block with idx <= a live d_idx against the same
+    // len is dead. Sibling subtrees pop their entries at the subtree exit.
+    let events: Vec<u64> = Vec.filled(2 * tree.rpo.len() + 1, n)
+    for b in tree.rpo {
+        events[tree.tin[b]] = b
+        events[tree.tout[b]] = b
+    }
+    let active: Vec<(SsaVal, SsaVal)> = []
+    let mark: Vec<u64> = Vec.filled(n, 0)
+    for time in 1..events.len() {
+        let b = events[time]
+        if time == tree.tout[b] {
+            while active.len() > mark[b] {
+                let _ = active.pop() ?? break
+            }
+            continue
+        }
+        mark[b] = active.len()
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i].facts.proved_bounds { continue }
+            if f.blocks[b].insts[i].op is SsaOp.BoundsCheck { idx, len, .. } {
+                let dup = false
+                for rel in active {
+                    if rel.1 == len
+                        && optp_le_holds(idx, rel.0, b, tree, le, le_nearest, ranges) {
+                        dup = true
+                    }
+                }
+                if dup {
+                    f.blocks[b].insts[i].facts.proved_bounds = true
+                    count += 1
+                } else {
+                    active.push((idx, len))
+                }
+            }
+        }
+    }
     count
 }
 
@@ -3990,6 +4090,20 @@ priv fn optp_u2_is_param(f: SsaFunc, bi: u64, v: SsaVal) -> bool {
     false
 }
 
+/// Whether an instruction counts toward the unroll size thresholds.
+/// Constants and copies are free to duplicate, and a proved BoundsCheck
+/// is a no-op the backend never emits, so none of them may push a small
+/// real body (Load/Add/Xor/...) over the 4x threshold.
+priv fn optp_u2_counts(op: SsaOp, proved_bounds: bool) -> bool {
+    match op {
+        SsaOp.ConstInt { .. } => false
+        SsaOp.ConstFloat { .. } => false
+        SsaOp.Copy { .. } => false
+        SsaOp.BoundsCheck { .. } => !proved_bounds
+        _ => true
+    }
+}
+
 /// Ops whose effects would be duplicated or reordered by cloning a body.
 priv fn optp_u2_banned(op: SsaOp) -> bool {
     match op {
@@ -4024,7 +4138,11 @@ priv fn optp_u2_info(f: SsaFunc, h: u64, preds: Vec<Vec<u64>>) -> Option<OptpUnr
     if h == 0 || h >= n { return Option.None }
     let p_count = f.blocks[h].params.len()
     let i_count = f.blocks[h].insts.len()
-    if p_count == 0 || p_count > 6 || i_count == 0 || i_count > 14 { return Option.None }
+    let eff_count: u64 = 0
+    for inst in f.blocks[h].insts {
+        if optp_u2_counts(inst.op.clone(), inst.facts.proved_bounds) { eff_count += 1 }
+    }
+    if p_count == 0 || p_count > 6 || eff_count == 0 || eff_count > 14 { return Option.None }
     let h_id = f.blocks[h].id
     let cond: SsaVal = SsaVal { id: 0 }
     let then_args: Vec<SsaVal> = []
@@ -4046,7 +4164,10 @@ priv fn optp_u2_info(f: SsaFunc, h: u64, preds: Vec<Vec<u64>>) -> Option<OptpUnr
     if else_i >= n { return Option.None }
     if else_args.len() != f.blocks[else_i].params.len() { return Option.None }
     for inst in f.blocks[h].insts {
-        if optp_u2_banned(inst.op.clone()) { return Option.None }
+        // A proved BoundsCheck never traps or emits code, so cloning it is
+        // safe; an unproved one still bans the loop.
+        let proved_bc = inst.facts.proved_bounds && inst.op is SsaOp.BoundsCheck { .. }
+        if !proved_bc && optp_u2_banned(inst.op.clone()) { return Option.None }
         if optp_op_mentions(inst.op, cond) { return Option.None }
     }
     for a in then_args {
@@ -4229,7 +4350,13 @@ priv fn optp_unroll_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
     let h_id = f.blocks[h].id
     let orig_params = f.blocks[h].params.clone()
     let orig_insts = f.blocks[h].insts.clone()
-    let width: u64 = if orig_insts.len() <= 12 && orig_params.len() <= 4 { 4 } else { 2 }
+    // 4x only for a tight body: at most 12 counted instructions (constants,
+    // copies and proved checks excluded) and at most 4 carried params.
+    let eff_count: u64 = 0
+    for inst in orig_insts {
+        if optp_u2_counts(inst.op.clone(), inst.facts.proved_bounds) { eff_count += 1 }
+    }
+    let width: u64 = if eff_count <= 12 && orig_params.len() <= 4 { 4 } else { 2 }
     // Calls are already excluded by eligibility. Keep costly bodies at two copies.
     for inst in orig_insts {
         match inst.op {

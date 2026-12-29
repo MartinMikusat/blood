@@ -289,7 +289,7 @@ priv fn dedup_same_stores(mut block: MBlock, mut stats: MirOptStats) {
             .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary
             | .CmpRR | .CmpRI | .CSet | .CSel
             | .FAlu | .FUnary | .FMovFromGpr | .FMovToGpr | .SCvtF | .FCvtToInt | .FCmp
-            | .VMov | .VDup | .VBin | .VFma | .VSwizzle | .VShrImm => {
+            | .VMov | .VDup | .VBin | .VFma | .VSwizzle | .VShrImm | .VShlImm | .VRorImm => {
                 if has_prev && mir_opt_writes_dst(inst, prev_base) { has_prev = false }
             }
             _ => { has_prev = false }
@@ -844,6 +844,91 @@ priv fn fold_indexed_mem(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStat
     }
 }
 
+priv fn mir_opt_is_sp_or_zr(r: MReg) -> bool {
+    if r is MReg.Phys { id } { return id == 31 || id == 32 }
+    false
+}
+
+// Find the same-block Add that defines `ptr` without any intervening write to
+// either operand. Used when the addend is not single-definition across the
+// function (e.g. a loop-carried base), so fold_indexed_mem left the address as
+// an explicit add.
+priv fn same_block_add_index(block: MBlock, use_i: u64, ptr: MReg) -> Option<(MReg, MReg)> {
+    let MReg.Virt { id: _ } = ptr else { return .None }
+    let j = use_i
+    let steps = 0u64
+    while j > 0 && steps < 64 {
+        j -= 1
+        steps += 1
+        let cand = block.insts[j]
+        if mir_opt_writes_dst(cand, ptr) {
+            let .AluRR { op: .Add, dst, lhs, rhs } = cand else { return .None }
+            if dst != ptr || lhs == ptr || rhs == ptr { return .None }
+            if mir_opt_is_sp_or_zr(lhs) || mir_opt_is_sp_or_zr(rhs) { return .None }
+            for k in (j + 1)..use_i {
+                let between = block.insts[k]
+                if mir_opt_writes_dst(between, lhs) || mir_opt_writes_dst(between, rhs) {
+                    return .None
+                }
+                if between is .CallDirect || between is .CallIndirect {
+                    if lhs is MReg.Phys { .. } || rhs is MReg.Phys { .. } { return .None }
+                }
+            }
+            return .Some((lhs, rhs))
+        }
+    }
+    .None
+}
+
+// Fold Add(base, idx) + Load/Store(base=tmp, offset=0) into unscaled indexed
+// memory ops. The add itself dies when its only use is the memory op.
+priv fn fold_add_indexed_mem(mut f: MirFunc, mut stats: MirOptStats) {
+    for b in 0..f.blocks.len() {
+        let n = f.blocks[b].insts.len()
+        for i in 0..n {
+            match f.blocks[b].insts[i] {
+                MInst.Load { width, dst, base, offset: 0 } => {
+                    if same_block_add_index(f.blocks[b], i, base) is .Some((a, idx)) {
+                        f.blocks[b].insts[i] = MInst.LoadIdx { width, dst, base: a, idx, scaled: false }
+                        stats.addr_folded += 1
+                    }
+                }
+                MInst.Store { width, src, base, offset: 0 } => {
+                    if same_block_add_index(f.blocks[b], i, base) is .Some((a, idx)) {
+                        f.blocks[b].insts[i] = MInst.StoreIdx { width, src, base: a, idx, scaled: false }
+                        stats.addr_folded += 1
+                    }
+                }
+                MInst.FLoad { dst, base, offset: 0, is_f32 } => {
+                    if same_block_add_index(f.blocks[b], i, base) is .Some((a, idx)) {
+                        f.blocks[b].insts[i] = MInst.FLoadIdx { dst, base: a, idx, scaled: false, is_f32 }
+                        stats.addr_folded += 1
+                    }
+                }
+                MInst.FStore { src, base, offset: 0, is_f32 } => {
+                    if same_block_add_index(f.blocks[b], i, base) is .Some((a, idx)) {
+                        f.blocks[b].insts[i] = MInst.FStoreIdx { src, base: a, idx, scaled: false, is_f32 }
+                        stats.addr_folded += 1
+                    }
+                }
+                MInst.VLoad { dst, base, offset: 0 } => {
+                    if same_block_add_index(f.blocks[b], i, base) is .Some((a, idx)) {
+                        f.blocks[b].insts[i] = MInst.VLoadIdx { dst, base: a, idx, scaled: false }
+                        stats.addr_folded += 1
+                    }
+                }
+                MInst.VStore { src, base, offset: 0 } => {
+                    if same_block_add_index(f.blocks[b], i, base) is .Some((a, idx)) {
+                        f.blocks[b].insts[i] = MInst.VStoreIdx { src, base: a, idx, scaled: false }
+                        stats.addr_folded += 1
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+}
+
 priv fn mir_opt_width_scale(width: MWidth) -> i64 {
     match width {
         .B1 => 1,
@@ -1347,6 +1432,75 @@ priv fn mir_opt_elim_zext(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptSta
     }
 }
 
+// Whether `inst` only observes the low `bits` bits of `tmp`, so an unsigned
+// extend to that width before it is redundant.
+priv fn narrow_consumer_ok(inst: MInst, tmp: MReg, bits: u8) -> bool {
+    let limit: u64 = if bits >= 32 { 0xffffffff } else if bits >= 16 { 0xffff } else { 0xff }
+    match inst {
+        MInst.AluRI { op, lhs, imm, .. } => op == MAluOp.And && lhs == tmp && imm <= limit,
+        MInst.Store { width, src, base, .. } => {
+            if src != tmp || base == tmp { return false }
+            match width {
+                .B1 => true,
+                .B2 => bits >= 16,
+                .B4 => bits >= 32,
+                .B8 => false,
+            }
+        }
+        MInst.StoreIdx { width, src, base, idx, .. } => {
+            if src != tmp || base == tmp || idx == tmp { return false }
+            match width {
+                .B1 => true,
+                .B2 => bits >= 16,
+                .B4 => bits >= 32,
+                .B8 => false,
+            }
+        }
+        MInst.StoreSlot { width, src, .. } => {
+            if src != tmp { return false }
+            match width {
+                .B1 => true,
+                .B2 => bits >= 16,
+                .B4 => bits >= 32,
+                .B8 => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+// A single-use unsigned extend feeding only a truncating consumer becomes a
+// plain copy, so copy propagation and regalloc remove it.
+priv fn mir_opt_elim_narrow_consumer(mut f: MirFunc, writes: Vec<u64>, uses: Vec<u64>, mut stats: MirOptStats) {
+    let nv = writes.len()
+    for b in 0..f.blocks.len() {
+        let n = f.blocks[b].insts.len()
+        for i in 0..n {
+            let MInst.Unary { op, dst, src } = f.blocks[b].insts[i] else { continue }
+            let bits: u8 = match op {
+                MUnaryOp.Uxtb => 8u8,
+                MUnaryOp.Uxth => 16u8,
+                MUnaryOp.Uxtw => 32u8,
+                _ => continue,
+            }
+            let .Virt { id } = dst else { continue }
+            let k = id.to_u64()
+            if k >= nv || writes[k] != 1 || uses[k] != 1 { continue }
+            let j = i + 1
+            while j < n {
+                if mir_opt_reads_reg(f.blocks[b].insts[j], dst) {
+                    if narrow_consumer_ok(f.blocks[b].insts[j], dst, bits) {
+                        f.blocks[b].insts[i] = MInst.Mov { dst: dst, src: src }
+                        stats.extend_removed += 1
+                    }
+                    break
+                }
+                j += 1
+            }
+        }
+    }
+}
+
 priv fn fold_constant_uses(mut block: MBlock, has_imm: Vec<bool>, immv: Vec<u64>, mut uses: Vec<u64>, mut stats: MirOptStats) {
     let zero = MReg.Phys { id: 32 }
     for i in 0..block.insts.len() {
@@ -1494,6 +1648,8 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
         }
     }
 
+    mir_opt_elim_narrow_consumer(mut f, writes, uses, mut stats)
+
     // Finish folding in every block before deciding whether a preheader
     // materialization still has any users.
     for b in 0..nb {
@@ -1605,6 +1761,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
 
     propagate_copies(mut f, writes, mut stats)
     fold_indexed_mem(mut f, writes, mut stats)
+    fold_add_indexed_mem(mut f, mut stats)
     // Recount after substitution so dead shifts lose their uses and raw indices gain them.
     let live_writes = Vec.filled(nv, 0u64)
     let live_uses = Vec.filled(nv, 0u64)
@@ -2227,6 +2384,59 @@ priv fn mir_opt_reachable(f: MirFunc, n: u64) -> Vec<bool> {
     reachable
 }
 
+priv fn cse_clear_imm(mut has_imm: Vec<bool>) {
+    for k in 0..has_imm.len() { has_imm[k] = false }
+}
+
+// Block-local CSE for physical MovImm: regalloc can rematerialize the same
+// constant into the same register when nothing clobbered it in between.
+priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
+    let has_imm = Vec.filled(33, false)
+    let imm_val = Vec.filled(33, 0u64)
+    for i in 0..insts.len() {
+        match insts[i] {
+            MInst.Nop => ()
+            MInst.MovImm { dst, imm } => {
+                if dst is MReg.Phys { id } {
+                    if id < 33 {
+                        let k = id.to_u64()
+                        if has_imm[k] && imm_val[k] == imm {
+                            insts[i] = MInst.Nop
+                            stats.dead_insts_removed += 1
+                            continue
+                        }
+                        has_imm[k] = true
+                        imm_val[k] = imm
+                        continue
+                    }
+                }
+                cse_clear_imm(mut has_imm)
+            }
+            MInst.CallDirect { .. } | MInst.CallIndirect { .. } => cse_clear_imm(mut has_imm)
+            MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } |
+            MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
+            MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
+            MInst.AtomicLoad { dst, .. } | MInst.AtomicAdd { dst, .. } | MInst.Load { dst, .. } |
+            MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
+            MInst.TlvAddr { dst, .. } | MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } |
+            MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => {
+                if dst is MReg.Phys { id } {
+                    if id < 33 { has_imm[id.to_u64()] = false }
+                }
+            }
+            MInst.CmpRR { .. } | MInst.CmpRI { .. } | MInst.StoreIdx { .. } |
+            MInst.AtomicStore { .. } | MInst.AtomicFence | MInst.Store { .. } |
+            MInst.StoreSlot { .. } | MInst.FMovFromGpr { .. } | MInst.FAlu { .. } |
+            MInst.FMAdd { .. } | MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.SCvtF { .. } |
+            MInst.FLoad { .. } | MInst.FStore { .. } | MInst.VLoad { .. } | MInst.VStore { .. } |
+            MInst.FLoadIdx { .. } | MInst.FStoreIdx { .. } | MInst.VLoadIdx { .. } |
+            MInst.VStoreIdx { .. } | MInst.VLoadSlot { .. } | MInst.VStoreSlot { .. } |
+            MInst.VMov { .. } | MInst.VDup { .. } | MInst.VBin { .. } | MInst.VFma { .. } |
+            MInst.VSwizzle { .. } | MInst.VShrImm { .. } | MInst.VShlImm { .. } | MInst.VRorImm { .. } => ()
+        }
+    }
+}
+
 /// Remove redundant moves, forward adjacent slot stores, thread empty jumps,
 /// merge identical empty traps and sink traps past the non-trap blocks.
 pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
@@ -2235,6 +2445,7 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
         let term = f.blocks[b].term
         dedup_same_stores(mut f.blocks[b], mut stats)
         clean_allocated_block(mut f.blocks[b].insts, mut stats, term)
+        cse_mov_imm(mut f.blocks[b].insts, mut stats)
     }
     if n > 1 {
         thread_empty_jumps(mut f)

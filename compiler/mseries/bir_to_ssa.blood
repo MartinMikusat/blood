@@ -51,6 +51,7 @@ priv struct B2sCtx {
     priv reg_slot_map: Vec<u32>
     priv non_direct_reg_count: u32
     priv static_str_regs: Vec<bool>
+    priv shift_counts: Vec<Option<u64>>
     priv static_str_lits: Map<u32, B2sStaticStr>
     /// Per register: the index of the local slot a copy-free `str` load reads, or `u32.MAX`.
     priv str_alias_slots: Vec<u32>
@@ -173,16 +174,13 @@ priv fn b2s_is_str_ty(ctx: B2sCtx, ty_idx: u64) -> bool {
     ctx.types[ty_idx] is compiler.BirTypeNode.Str
 }
 
-/// A register defined exactly once, by a `StrConst`, with `str` type: its value
-/// is a static `.rodata` literal (`cap == 0`), so retaining it is a no-op and
-/// dropping it can never free heap memory. Mirrors the LLVM backend's
-/// `is_static_str_reg` check; the single-def pre-scan over the whole function
-/// keeps this sound across every control-flow path and loop.
-priv fn b2s_static_str_regs(
+/// Share the single-definition scan between static string ownership and SIMD
+/// immediates. A second definition anywhere invalidates a constant, even in a loop.
+priv fn b2s_constant_regs(
     types: Vec<compiler.BirTypeNode>,
     reg_types: Vec<u32>,
     f: compiler.BirFunction,
-) -> Vec<bool> {
+) -> (Vec<bool>, Vec<Option<u64>>) {
     let def_counts: Vec<u32> = Vec.filled(reg_types.len(), 0u32)
     let str_const_defs: Vec<bool> = Vec.filled(reg_types.len(), false)
     for b in f.blocks {
@@ -203,12 +201,40 @@ priv fn b2s_static_str_regs(
         }
     }
     let out: Vec<bool> = Vec.with_capacity(reg_types.len())
+    let has_simd = false
     for i in 0..reg_types.len() {
         let ty = reg_types[i].to_u64()
+        if ty < types.len() && (types[ty] is compiler.BirTypeNode.Simd) { has_simd = true }
         out.push(def_counts[i] == 1 && str_const_defs[i] && ty < types.len()
             && (types[ty] is compiler.BirTypeNode.Str))
     }
-    out
+    if !has_simd { return (out, []) }
+    let counts: Vec<Option<u64>> = Vec.filled(reg_types.len(), Option.None)
+    let splats: Vec<(u32, u32)> = []
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                .Const { dst, value: .Scalar { scalar, bits } } => {
+                    let i = dst.to_u64()
+                    if i < counts.len() && def_counts[i] == 1 && !compiler.is_float(scalar) {
+                        counts[i] = Option.Some(compiler.canonical_scalar_bits(scalar, bits))
+                    }
+                }
+                .LaneSplat { dst, src, .. } => splats.push((dst, src))
+                _ => ()
+            }
+        }
+    }
+    // Block order need not put the scalar definition before its splat.
+    for pair in splats {
+        let i = pair.0.to_u64()
+        let j = pair.1.to_u64()
+        if i < counts.len() && j < counts.len() && def_counts[i] == 1 {
+            let count = counts[j]
+            counts[i] = count
+        }
+    }
+    (out, counts)
 }
 
 priv fn b2s_is_static_str_reg(ctx: B2sCtx, reg: u32) -> bool {
@@ -2023,6 +2049,19 @@ priv fn b2s_write(mut insts: Vec<SsaInst>, ty: SsaTy, ptr: SsaVal, offset: i64, 
 
 priv fn b2s_copy_bytes(mut insts: Vec<SsaInst>, mut next_val: u32, dst: SsaVal, src: SsaVal, size: u64) {
     if size == 0 { return }
+    if size == 16 || size == 32 {
+        // Preserve memmove semantics for partially overlapping ranges.
+        let ty = SsaTy.Vec128 { lane: SsaLane.U8 }
+        let lo = b2s_vec_load(mut insts, mut next_val, ty, src, 0)
+        if size == 32 {
+            let hi = b2s_vec_load(mut insts, mut next_val, ty, src, 16)
+            b2s_vec_store(mut insts, dst, 0, lo)
+            b2s_vec_store(mut insts, dst, 16, hi)
+        } else {
+            b2s_vec_store(mut insts, dst, 0, lo)
+        }
+        return
+    }
     let count = b2s_const_int(mut insts, mut next_val, .U64, size)
     b2s_call_void(mut insts, "memmove", [dst, src, count], true)
 }
@@ -2436,6 +2475,50 @@ priv fn b2s_vec_bin_invert(mut insts: Vec<SsaInst>, mut next_val: u32, vec_ty: S
     let one = b2s_const_int(mut insts, mut next_val, b2s_ssa_lane_ty(lane), 1)
     let ones = b2s_emit(mut insts, mut next_val, vec_ty, SsaOp.VecSplat { src: one }, SsaFacts {})
     b2s_emit(mut insts, mut next_val, vec_ty, SsaOp.VecBin { op: SsaVecBinOp.Xor, lhs: src, rhs: ones }, SsaFacts {})
+}
+
+priv fn b2s_try_vec_shift(
+    ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32,
+    vec_info: Option<(SsaTy, u64)>, op: compiler.BirBinOp, rhs: u32,
+    input: SsaVal, output: SsaVal,
+) -> bool {
+    if rhs.to_u64() >= ctx.shift_counts.len() { return false }
+    let .Some(count) = ctx.shift_counts[rhs.to_u64()] else { return false }
+    let .Some(info) = vec_info else { return false }
+    let (ty, chunks) = info
+    let SsaTy.Vec128 { lane } = ty else { return false }
+    match lane {
+        .U8 | .U16 | .U32 | .U64 => ()
+        _ => return false,
+    }
+    let bits = ssa_lane_size(lane) * 8
+    let amount = match op {
+        .RotateRight => count % bits,
+        .RotateLeft => (bits - count % bits) % bits,
+        .ShlWrap | .ShlInRange | .ShlChecked | .ShrWrap | .ShrInRange | .ShrChecked => {
+            // Keep the scalar bounds check whenever the count could trap.
+            if count >= bits { return false }
+            count
+        }
+        _ => return false,
+    }
+    if amount == 0 {
+        b2s_copy_bytes(mut insts, mut next_val, output, input, chunks * 16)
+        return true
+    }
+    let shift = amount.to_u32()
+    for c in 0..chunks {
+        let off = (c * 16).to_i64()
+        let src = b2s_vec_load(mut insts, mut next_val, ty, input, off)
+        let operation = match op {
+            .RotateLeft | .RotateRight => SsaOp.VecRorImm { src, shift },
+            .ShlWrap | .ShlInRange | .ShlChecked => SsaOp.VecShlImm { src, shift },
+            _ => SsaOp.VecShrImm { src, shift },
+        }
+        let val = b2s_emit(mut insts, mut next_val, ty, operation, SsaFacts {})
+        b2s_vec_store(mut insts, output, off, val)
+    }
+    true
 }
 
 priv fn b2s_vec_bin_chunks(
@@ -3803,8 +3886,12 @@ priv fn b2s_lower_op(
                 let csz = if ssz > 0 && ssz < sz { ssz } else { sz }
                 let dp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                 let sp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
-                let nb = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
-                b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dp, src: sp, len: nb }, SsaFacts {})
+                if csz == 16 || csz == 32 {
+                    b2s_copy_bytes(mut insts, mut next_val, dp, sp, csz)
+                } else {
+                    let nb = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
+                    b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Memcpy { dst: dp, src: sp, len: nb }, SsaFacts {})
+                }
                 if csz == 16 && sz == 24 {
                     let dst_slot = b2s_reg_slot(ctx, dst)?
                     b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
@@ -3859,13 +3946,14 @@ priv fn b2s_lower_op(
                 let n = parts.width.to_u64()
                 let rhs_is_simd = rhs.to_u64() < ctx.reg_types.len() && ctx.reg_types[rhs.to_u64()].to_u64() < ctx.types.len() && (compiler.lane_emit_parts(ctx.m, ctx.reg_types[rhs.to_u64()]) is Option.Some)
                 let lp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, lhs)?
+                let dp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                let vec_info = b2s_native_vec_info(ctx, operand_ty)
+                if !parts.bool_lane && b2s_try_vec_shift(ctx, mut insts, mut next_val, vec_info, op, rhs, lp, dp) { return }
                 let rp = if rhs_is_simd { b2s_slot_addr_reg(ctx, mut insts, mut next_val, rhs)? } else { lp }
                 let rv_scalar = if rhs_is_simd { lp } else { b2s_load_reg(ctx, mut insts, mut next_val, rhs)? }
-                let dp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                 let out_parts = b2s_lanes(ctx, ctx.reg_types[dst.to_u64()])?
                 let out_elem = if out_parts.bool_lane { SsaTy.Bool } else { b2s_scalar_ty(out_parts.scalar) }
                 let out_size = ssa_ty_size(out_elem)
-                let vec_info = b2s_native_vec_info(ctx, operand_ty)
                 let vec_map = b2s_vec_bin_map(op, parts.scalar)
                 let handled = if rhs_is_simd {
                     b2s_try_vec_bin(
@@ -6009,8 +6097,7 @@ priv fn b2s_lower_op(
             let parts = b2s_lanes(ctx, ty)?
             let elem = b2s_scalar_ty(parts.scalar)
             let out = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
-            let input = b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)?
-            let val = b2s_load_at(mut insts, mut next_val, elem, input, 0)
+            let val = b2s_load_reg(ctx, mut insts, mut next_val, src)?
             let vec_info = b2s_native_vec_info(ctx, ty)
             if vec_info is Option.Some(info) {
                 let (vec_ty, chunks) = info
@@ -6036,9 +6123,10 @@ priv fn b2s_lower_op(
             let parts = b2s_lanes(ctx, ty)?
             let elem = b2s_scalar_ty(parts.scalar)
             let a = b2s_slot_addr_reg(ctx, mut insts, mut next_val, lhs)?
-            let b = b2s_slot_addr_reg(ctx, mut insts, mut next_val, rhs)?
             let out = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
             let vec_info = b2s_native_vec_info(ctx, ty)
+            if !parts.bool_lane && b2s_try_vec_shift(ctx, mut insts, mut next_val, vec_info, op, rhs, a, out) { return }
+            let b = b2s_slot_addr_reg(ctx, mut insts, mut next_val, rhs)?
             let vec_map = b2s_vec_bin_map(op, parts.scalar)
             let handled = b2s_try_vec_bin(
                 ctx, mut insts, mut next_val, vec_info, vec_map, b2s_is_lane_cmp(op),
@@ -6250,7 +6338,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     let bir_slot_count = f.slots.len().to_u32()
     let (const_reg_syms, const_slot_syms) = b2s_const_alias_maps(f.clone(), consts.clone(), ty_table.clone())
     let f_for_direct = f.clone()
-    let static_str_regs = b2s_static_str_regs(types.clone(), f.reg_types.clone(), f.clone())
+    let (static_str_regs, shift_counts) = b2s_constant_regs(types.clone(), f.reg_types.clone(), f.clone())
     let ctx = B2sCtx {
         unit: fn_name.clone(),
         m,
@@ -6292,6 +6380,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         reg_slot_map: [],
         non_direct_reg_count: 0,
         static_str_regs,
+        shift_counts,
         static_str_lits: Map.new(),
         str_alias_slots: [],
     }

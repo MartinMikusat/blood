@@ -785,7 +785,8 @@ test "mir_opt stores zero from XZR and forwards slot loads as immediate zero" {
     verify_mir(f, true)?
     assert stats.store_load_forwarded == 2
     assert f.blocks[0].insts[3] is MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 0 }
-    assert f.blocks[0].insts[5] is MInst.MovImm { dst: MReg.Phys { id: 2 }, imm: 0 }
+    // The second forwarded `MovImm { dst: x2, imm: 0 }` is identical and CSE'd away.
+    assert f.blocks[0].insts[5] is MInst.Nop
 }
 
 test "mir_opt pre-ra folds CmpRI 0 and BrCond Eq into Cbz" {
@@ -1834,4 +1835,147 @@ test "mir_opt post-ra prunes unreachable empty jump trampolines" {
     assert f.blocks[0].term is MTerm.Br { target: 1 }
     assert f.blocks[1].term is MTerm.Ret
     verify_mir(f, true)?
+}
+
+test "mir_opt folds unscaled add plus load and store at zero offset" {
+    let f = mir_opt_t_func("unscaled_add_mem")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: x0, rhs: x1 },
+        MInst.Load { width: .B8, dst: MReg.Phys { id: 2 }, base: tmp, offset: 0 },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: x0, rhs: x1 },
+        MInst.Store { width: .B4, src: MReg.Phys { id: 2 }, base: tmp, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 2
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is .LoadIdx {
+        width: .B8, base: .Phys { id: 0 }, idx: .Phys { id: 1 }, scaled: false, ..
+    }
+    assert f.blocks[0].insts[1] is .StoreIdx {
+        width: .B4, base: .Phys { id: 0 }, idx: .Phys { id: 1 }, scaled: false, ..
+    }
+    verify_mir(f, false)?
+}
+
+test "mir_opt keeps add plus memory with a nonzero offset" {
+    let f = mir_opt_t_func("nonzero_add_mem")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.AluRR { op: .Add, dst: tmp, lhs: x0, rhs: x1 },
+        MInst.Load { width: .B8, dst: MReg.Phys { id: 2 }, base: tmp, offset: 8 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.addr_folded == 0
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[0] is .AluRR { op: .Add, .. }
+    assert f.blocks[0].insts[1] is .Load { offset: 8, .. }
+}
+
+test "mir_opt eliminates uxtw before a 32-bit mask and 32-bit store" {
+    let f = mir_opt_t_func("narrow_uxtw")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp, src: x0 },
+        MInst.AluRI { op: .And, dst: MReg.Phys { id: 1 }, lhs: tmp, imm: 0xff000000 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 1
+    assert f.blocks[0].insts[0] is .Mov { dst: .Virt { id: 0 }, src: .Phys { id: 0 } }
+
+    let g = mir_opt_t_func("narrow_uxtw_store")
+    g.next_vreg = 1
+    let tmp2 = MReg.Virt { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp2, src: x0 },
+        MInst.Store { width: .B4, src: tmp2, base: MReg.Phys { id: 1 }, offset: 0 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut stats2)
+    assert stats2.extend_removed == 1
+    assert g.blocks[0].insts[0] is .Mov { dst: .Virt { id: 0 }, src: .Phys { id: 0 } }
+}
+
+test "mir_opt keeps uxtw before a 64-bit store or wider mask" {
+    let f = mir_opt_t_func("keep_narrow_uxtw")
+    f.next_vreg = 1
+    let tmp = MReg.Virt { id: 0 }
+    let x0 = MReg.Phys { id: 0 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp, src: x0 },
+        MInst.Store { width: .B8, src: tmp, base: MReg.Phys { id: 1 }, offset: 0 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    assert stats.extend_removed == 0
+    assert f.blocks[0].insts[0] is .Unary { op: .Uxtw, .. }
+
+    let g = mir_opt_t_func("keep_wide_mask_uxtw")
+    g.next_vreg = 1
+    let tmp2 = MReg.Virt { id: 0 }
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.Unary { op: .Uxtw, dst: tmp2, src: x0 },
+        MInst.AluRI { op: .And, dst: MReg.Phys { id: 1 }, lhs: tmp2, imm: 0x100000000 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_pre_ra(mut g, mut stats2)
+    assert stats2.extend_removed == 0
+    assert g.blocks[0].insts[0] is .Unary { op: .Uxtw, .. }
+}
+
+test "mir_opt post-ra cse removes duplicate movimm in one block" {
+    let f = mir_opt_t_func("cse_movimm")
+    let x17 = MReg.Phys { id: 17 }
+    let x0 = MReg.Phys { id: 0 }
+    let x1 = MReg.Phys { id: 1 }
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+        MInst.AluRR { op: .Add, dst: x0, lhs: x0, rhs: x1 },
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed >= 1
+    assert f.blocks[0].insts[0] is MInst.MovImm { dst: .Phys { id: 17 }, .. }
+    assert f.blocks[0].insts[2] is MInst.Nop
+    verify_mir(f, true)?
+}
+
+test "mir_opt post-ra keeps movimm after a clobbering write or call" {
+    let x17 = MReg.Phys { id: 17 }
+    let x0 = MReg.Phys { id: 0 }
+    let f = mir_opt_t_func("keep_movimm_write")
+    f.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+        MInst.AluRR { op: .Add, dst: x17, lhs: x17, rhs: x0 },
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+    ], MTerm.Ret))
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.dead_insts_removed == 0
+    assert f.blocks[0].insts[2] is MInst.MovImm { dst: .Phys { id: 17 }, .. }
+    verify_mir(f, true)?
+
+    let g = mir_opt_t_func("keep_movimm_call")
+    g.blocks.push(mir_opt_t_block(0, [
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+        MInst.CallDirect { sym: "callee", arg_count: 0, has_ret: false },
+        MInst.MovImm { dst: x17, imm: 0x9e3779b185ebca87 },
+    ], MTerm.Ret))
+    let stats2 = MirOptStats {}
+    mir_optimize_post_ra(mut g, mut stats2)
+    assert stats2.dead_insts_removed == 0
+    assert g.blocks[0].insts[2] is MInst.MovImm { dst: .Phys { id: 17 }, .. }
+    verify_mir(g, true)?
 }
