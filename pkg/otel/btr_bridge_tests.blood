@@ -1,4 +1,4 @@
-/// Synthetic BTR1 and BTRM captures independent of the runtime recorder and compiler.
+/// Synthetic and runtime-written BTR1 and BTRM captures through the OTLP bridge.
 namespace otel;
 
 priv fn push_section(mut out: std.bytes.Bytes, kind: u32, size: u64) {
@@ -660,4 +660,101 @@ test "BTR1 renders a loss counter above the signed range as exact decimal text" 
     let exp = btr_to_otel(capture.view_of(), BtrExportConfig {})?
     assert exp.resource.attributes.contains(Attribute.str("blood.trace.loss.suppressed", "18446744073709551615"))
     assert exp.total_loss == std.u64.MAX
+}
+
+// === Section: Runtime captures (live_span_index) ===
+
+priv fn live_span_index(exp: BtrExport, name: str) -> u64 fails { NotFound } {
+    for i in 0..exp.spans.len() {
+        if exp.spans[i].name == name { return i }
+    }
+    fail NotFound {}
+}
+
+priv fn expect_live_round_trip(exp: BtrExport, count: u64) fails { std.json.Bad, Error } {
+    assert exp.spans.len() == count
+    assert exp.resource.attributes.contains(Attribute.str("service.name", "live-app"))
+    let json = encode_spans_json(exp.resource, exp.spans.view_of())
+    let doc = std.json.Doc.parse(json)?
+    assert json_span_count(doc) == .Some(count)
+    let wire = encode_spans_proto(exp.resource, exp.spans.view_of())
+    let decoded = decode_export_trace_request(wire.view_of())?
+    assert decoded.resource_spans.len() == 1u64
+    assert decoded.resource_spans[0].resource == exp.resource
+    assert decoded.resource_spans[0].scope_spans.len() == 1u64
+    assert decoded.resource_spans[0].scope_spans[0].spans == exp.spans
+}
+
+test "live BTR1 snapshot exports deadline, flow, GPU and counter records through OTLP" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("otel-live-btr")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let path = "$dir/live.btr"
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+
+        let work = std.perf.trace.Span.begin("live.work", "app")
+        std.perf.trace.Span.end(move work)
+        let frame = std.perf.trace.Span.begin_deadline("live.hitch", "ui", 1u64)
+        for i in 0..256u64 { let _ = std.u64.black_box(i) }
+        std.perf.trace.Span.end(move frame)
+        let fid = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("live.send", "net", fid)
+        let request = std.perf.trace.Span.begin_flow("live.flow_span", "net", fid)
+        std.perf.trace.Span.end(move request)
+        std.perf.trace.interval("live.gpu", "ui.gpu", std.perf.now_ns(), 5000u64, fid, 1u64, 2u64, true)
+        std.perf.trace.flow_end("live.done", "net", fid)
+        std.perf.trace.counter("live.queue", "metrics", 42u64)
+        assert std.perf.trace.flush()
+
+        let bytes = std.sys.Fs.read(path)?
+        let exp = btr_to_otel(bytes.view_of(), BtrExportConfig { service_name: "live-app" })?
+        let normal = live_span_index(exp, "live.work")?
+        let hitch = live_span_index(exp, "live.hitch")?
+        let flow = live_span_index(exp, "live.flow_span")?
+        let gpu = live_span_index(exp, "live.gpu")?
+        let queue = live_span_index(exp, "live.queue")?
+        assert exp.spans[hitch].attributes.contains(Attribute.bool("blood.trace.hitch", true))
+        assert exp.spans[hitch].status == SpanStatus.Error("deadline hitch")
+        assert exp.spans[gpu].attributes.contains(Attribute.bool("blood.trace.gpu", true))
+        let trace_id = exp.spans[flow].context.span.trace_id
+        assert exp.spans[normal].context.span.trace_id != trace_id
+        assert exp.spans[gpu].context.span.trace_id == trace_id
+        assert exp.spans[queue].attributes.contains(Attribute.int("blood.trace.value", 42))
+        expect_live_round_trip(exp, 7u64)?
+    }
+}
+
+test "live BTRM exports shared writes through OTLP before flush or stop" {
+    if std.os.target_os() >= 2u8 { return }
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("otel-live-btrm")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = td.path()
+        let path = "$dir/live.btrm"
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+
+        let fid = std.perf.trace.next_flow_id()
+        std.perf.trace.flow_start("live.mapped_start", "net", fid)
+        let work = std.perf.trace.Span.begin_flow("live.mapped", "app", fid)
+        std.perf.trace.Span.end(move work)
+        std.perf.trace.flow_end("live.mapped_end", "net", fid)
+        std.perf.trace.counter("live.mapped_cnt", "metrics", 42u64)
+
+        // Read while the MAP_SHARED writer is active, before any explicit flush.
+        let bytes = std.sys.Fs.read(path)?
+        let exp = btr_to_otel(bytes.view_of(), BtrExportConfig { service_name: "live-app" })?
+        let mapped = live_span_index(exp, "live.mapped")?
+        let start = live_span_index(exp, "live.mapped_start")?
+        let done = live_span_index(exp, "live.mapped_end")?
+        let counter = live_span_index(exp, "live.mapped_cnt")?
+        let trace_id = exp.spans[mapped].context.span.trace_id
+        assert exp.spans[start].context.span.trace_id == trace_id
+        assert exp.spans[done].context.span.trace_id == trace_id
+        assert exp.spans[counter].attributes.contains(Attribute.int("blood.trace.value", 42))
+        expect_live_round_trip(exp, 4u64)?
+    }
 }
