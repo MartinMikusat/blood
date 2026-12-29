@@ -7489,12 +7489,20 @@ uint64_t ui_metal_render_frame(
                 // site (leaving the caller to close the flow instead).
                 uint32_t close_site = trace_site_gpu != 0u ? trace_site_gpu : (trace_site_frame != 0u ? trace_site_frame : trace_site_encode);
                 bool claim = false;
+                uint32_t target = (done.status == MTLCommandBufferStatusCompleted) ? 1u : 2u;
                 if (close_site != 0u) {
-                    claim = astate == nil
-                        || atomic_exchange_explicit(&astate->offscreen_flow_closed[trace_ri], 1u, memory_order_acq_rel) == 0u;
+                    if (astate == nil) {
+                        claim = true;
+                    } else {
+                        // 3-state claim: 0=open, 1=closed clean, 2=closed dropped. Only the
+                        // CAS winner emits FLOW_END, so a dropped close here is not re-emitted
+                        // as a second dropped event by the waiting offscreen caller.
+                        uint32_t expected = 0u;
+                        claim = atomic_compare_exchange_strong_explicit(&astate->offscreen_flow_closed[trace_ri], &expected, target, memory_order_acq_rel, memory_order_acquire);
+                    }
                 }
                 if (claim) {
-                    uint8_t end_flags = done.status == MTLCommandBufferStatusCompleted
+                    uint8_t end_flags = target == 1u
                         ? (uint8_t)BLOOD_TRACE_FLAG_GPU
                         : (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED);
                     blood_trace_event_at_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns, trace_flow_id, trace_submission_id, trace_frame_id, end_flags, 0uLL);
@@ -7510,6 +7518,9 @@ uint64_t ui_metal_render_frame(
 #if !TARGET_OS_SIMULATOR
         if (has_presented_cb) {
             uint32_t trace_site_present = site_present_id;
+            uint32_t trace_pframe_site = site_frame_id;
+            uint32_t trace_pencode_site = site_encode_id;
+            uint32_t present_close_site = trace_site_present != 0u ? trace_site_present : (trace_pframe_site != 0u ? trace_pframe_site : trace_pencode_site);
             uint64_t trace_pflow_id = flow_id;
             uint64_t trace_psubmission_id = submission_id;
             uint64_t trace_pframe_id = frame_id;
@@ -7544,16 +7555,16 @@ uint64_t ui_metal_render_frame(
                     os_signpost_event_emit(poi, poi_id, "ui.metal.dropped_frame", "sub=%llu frame=%llu",
                                            (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
                 }
-                if (trace_pflow_id != 0uLL && trace_gen != 0uLL) {
+                if (trace_pflow_id != 0uLL && trace_gen != 0uLL && present_close_site != 0u) {
                     if (pt > 0.0) {
                         // arg0=sub, arg1=frame unchanged; lateness rides arg_meta.
-                        blood_trace_event_at_gen(trace_gen, trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, lateness_ns);
+                        blood_trace_event_at_gen(trace_gen, present_close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, lateness_ns);
                     } else if (trace_occluded) {
                         // Occluded windows report presentedTime <= 0 by design: close cleanly, no drop.
-                        blood_trace_event_at_gen(trace_gen, trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, 0uLL, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                        blood_trace_event_at_gen(trace_gen, present_close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, 0uLL, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
                     } else {
                         // Never presented while visible: dropped frame, flow still closes.
-                        blood_trace_event_at_gen(trace_gen, trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, 0uLL, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED), 0uLL);
+                        blood_trace_event_at_gen(trace_gen, present_close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, 0uLL, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED), 0uLL);
                     }
                 }
             }];
@@ -7595,24 +7606,23 @@ uint64_t ui_metal_render_frame(
             atomic_store(&m->offscreen_fresh, completed);
             if (!completed) {
                 // FLOW_START was emitted at frame start, so this branch may close the flow
-                // itself -- but exactly once: if addCompletedHandler: already fired (clean or
-                // failed command buffer) it claimed the flag and emitted FLOW_END before
-                // signaling done_sem, and a timeout landing in between must not lose the
-                // dropped-frame telemetry, so emit a dropped INSTANT (flow_id 0) instead of a
-                // second FLOW_END. On timeout it has not claimed, so claim here and emit the
-                // DROPPED FLOW_END. Only claim when a usable close site exists (gpu, falling
-                // back to frame then encode) so an exhausted site never consumes the claim.
+                // itself -- but exactly once, via the 3-state CAS (0=open, 1=clean, 2=dropped):
+                // winning 0->2 emits the DROPPED FLOW_END; losing to 1 (handler closed clean
+                // just before the timeout) emits a dropped INSTANT; losing to 2 means the
+                // handler already emitted the dropped FLOW_END, so emit nothing. Only claim
+                // when a usable close site exists (gpu, falling back to frame then encode).
                 uint32_t close_site = site_gpu_id != 0u ? site_gpu_id : (site_frame_id != 0u ? site_frame_id : site_encode_id);
-                bool already_closed = false;
                 if (astate != nil && trace_gen != 0uLL && close_site != 0u && flow_id != 0uLL) {
-                    if (atomic_exchange_explicit(&astate->offscreen_flow_closed[ri], 1u, memory_order_acq_rel) == 0u) {
+                    uint32_t expected = 0u;
+                    if (atomic_compare_exchange_strong_explicit(&astate->offscreen_flow_closed[ri], &expected, 2u, memory_order_acq_rel, memory_order_acquire)) {
                         blood_trace_event_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_FLOW_END, flow_id, submission_id, frame_id, (uint8_t)(BLOOD_TRACE_FLAG_GPU | BLOOD_TRACE_FLAG_DROPPED), 0uLL);
-                    } else {
-                        already_closed = true;
+                    } else if (expected == 1u) {
+                        // Completion handler closed clean just before this timeout fired:
+                        // the flow is already closed, so record the drop as an INSTANT.
+                        // expected == 2u means the handler already emitted the dropped
+                        // FLOW_END; emitting another event would double-count the drop.
+                        blood_trace_event_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
                     }
-                }
-                if (already_closed) {
-                    blood_trace_event_gen(trace_gen, close_site, (uint8_t)BLOOD_TRACE_REC_INSTANT, 0uLL, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_DROPPED, 0uLL);
                 }
                 ui_trace_frame_end(trace_gen, site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             } else {

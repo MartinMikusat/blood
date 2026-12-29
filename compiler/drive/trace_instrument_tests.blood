@@ -643,3 +643,74 @@ test "drive build: 120 Hz zero-deadline span flags a 12 ms frame as a WWDC hitch
         assert js.contains("\"peak_ratio_ns_per_s\":$expected_excess")
     }
 }
+
+priv const TI_FILTER_APP_SRC: str = """
+namespace app;
+
+@inline(never)
+priv fn heavy_work(n: u64) -> u64 {
+    let acc = 0u64
+    for i in 0..n {
+        acc = acc.wrapping_add(i.wrapping_mul(2654435761u64))
+        if acc % 7u64 == 0u64 { acc = acc.wrapping_mul(3u64).wrapping_add(1u64) }
+        let _ = std.u64.black_box(acc)
+    }
+    acc
+}
+
+pub fn main() -> u8 {
+    for i in 0..30u64 {
+        let _ = std.u64.black_box(heavy_work(10_000u64 + i))
+    }
+    let draw = std.perf.trace.Span.begin("draw", "ui.metal")
+    let task = std.perf.trace.Span.begin("run", "tasks")
+    let read = std.perf.trace.Span.begin("read", "io")
+    let _ = std.u64.black_box(heavy_work(10_000u64))
+    std.perf.trace.Span.end(move read)
+    std.perf.trace.Span.end(move task)
+    std.perf.trace.Span.end(move draw)
+    0u8
+}
+"""
+
+@timeout(secs: 120)
+test "drive build: BLOOD_TRACE_CAT filters manual spans and BLOOD_TRACE_MAX_RATE caps auto spans" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if std.os.target_os() >= 2u8 { return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (lib, id, mounted) = drive_stage_std(dir)?
+        ti_stage_app(dir, mounted, TI_FILTER_APP_SRC)?
+        let exe = "$dir/app-filter"
+        k2_build_expect_ok_std(dir, "$dir/db", Command.Build { entry: "app.main", out: exe.clone(), dev: false, trace_instrument: true }, mut lib, id)?
+
+        let cat_btr = "$dir/cat.btr"
+        let cat_cmd = std.sys.command(exe)
+        cat_cmd.env = .Some(["BLOOD_TRACE_OUT=$cat_btr", "BLOOD_TRACE_CAT=ui,tasks"])
+        let cat_out = std.sys.Process.run_status(cat_cmd)?
+        if blood.drive_core.exit_code(cat_out.status) != 0 { std.os.eprint(cat_out.stderr)? }
+        assert blood.drive_core.exit_code(cat_out.status) == 0
+        let .Some(cats) = ti_decode(cat_btr)? else { assert false; return }
+        assert ti_manual_span_meta(cats, "draw", "ui.metal") is .Some
+        assert ti_manual_span_meta(cats, "run", "tasks") is .Some
+        assert ti_manual_span_meta(cats, "read", "io") is .None
+        assert cats.loss.dropped_sites == 0u64
+
+        let rate_btr = "$dir/rate.btr"
+        let rate_cmd = std.sys.command(exe)
+        rate_cmd.env = .Some(["BLOOD_TRACE_OUT=$rate_btr", "BLOOD_TRACE_MIN_US=0", "BLOOD_TRACE_MAX_RATE=5"])
+        let rate_out = std.sys.Process.run_status(rate_cmd)?
+        if blood.drive_core.exit_code(rate_out.status) != 0 { std.os.eprint(rate_out.stderr)? }
+        assert blood.drive_core.exit_code(rate_out.status) == 0
+        let .Some(rate) = ti_decode(rate_btr)? else { assert false; return }
+        assert ti_manual_span_meta(rate, "read", "io") is .Some
+        let stats = trace_aggregate(rate, "heavy_work")
+        let recorded = 0u64
+        for st in stats.view_of() {
+            if st.name.contains("heavy_work") { recorded += st.count }
+        }
+        assert recorded >= 1u64
+        assert recorded <= 5u64
+        assert rate.loss.suppressed > 0u64
+    }
+}

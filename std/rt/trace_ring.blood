@@ -1045,7 +1045,8 @@ priv fn trace_from_env() -> u64 {
     let cats = provide { TraceSys } { TraceSys.env(rt_slice_ptr(b"BLOOD_TRACE_CAT\0")) }
     if cats != 0 {
         let len = 0u64
-        while len < CAT_FILTER_CAP && rt_load_u8(cats, len) != 0 { len += 1 }
+        // Probe one extra byte to distinguish an exact fit from a cut token.
+        while len <= CAT_FILTER_CAP && rt_load_u8(cats, len) != 0 { len += 1 }
         trace_set_cat_filter(g, cats, len)
     }
     g
@@ -1241,7 +1242,7 @@ priv fn trace_register(g: u64) -> u64 {
     trace_route(t, shared)
     // Keep the threshold in ns until the first sampled enter observes a published anchor.
     rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
-    rt_store_u64(t, TT_MAX_RATE, rt_load_u64(g, TG_MAX_RATE))
+    std.rt.atomic_store_at<u64>(t + TT_MAX_RATE, rt_load_u64(g, TG_MAX_RATE), .Relaxed)
     rt_store_u64(t, TT_TICK_FREQ, 0)
     if live != 0 {
         // Zero high water hides the previous owner's records before the slot changes hands.
@@ -1466,7 +1467,12 @@ pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
 }
 
 priv fn trace_set_cat_filter(g: u64, p: u64, n: u64) {
-    let len = if n > CAT_FILTER_CAP { CAT_FILTER_CAP } else { n }
+    let len = n
+    if len > CAT_FILTER_CAP {
+        // A partial component can widen the filter from ui.metal to all of ui.
+        len = CAT_FILTER_CAP
+        while len != 0 && rt_load_u8(p, len - 1) != 44u8 { len -= 1 }
+    }
     if len != 0 { rt_memcpy(g, TG_CAT_FILTER, p, 0, len) }
     rt_store_u64(g, TG_CAT_FILTER_LEN, len)
 }
@@ -1486,11 +1492,17 @@ pub fn rt_trace_test_set_max_rate(max_per_sec: u64) {
     defer trace_store(g + TG_REGISTRY, 0)
     if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return () }
     rt_store_u64(g, TG_MAX_RATE, max_per_sec)
-    let t = rt_trace_thread_ptr()
-    if t >= 4096 && trace_owns_registration(g, t) {
-        rt_store_u64(t, TT_MAX_RATE, max_per_sec)
-        rt_store_u64(t, TT_RATE_WIN_NS, 0)
-        rt_store_u64(t, TT_RATE_COUNT, 0)
+    // Only the owning thread may write its window and count.
+    let caller = rt_trace_thread_ptr()
+    let count = trace_load(g + TG_COUNT)
+    for i in 0..count {
+        let t = trace_load(g + TG_THREADS + i * 8)
+        if t == 0 || trace_load(t + TT_ALIVE) != 1 { continue }
+        std.rt.atomic_store_at<u64>(t + TT_MAX_RATE, max_per_sec, .Relaxed)
+        if t == caller && trace_owns_registration(g, t) {
+            rt_store_u64(t, TT_RATE_WIN_NS, 0)
+            rt_store_u64(t, TT_RATE_COUNT, 0)
+        }
     }
 }
 
@@ -2461,7 +2473,7 @@ priv fn trace_auto_exit_slow(g: u64, t: u64, fn_addr: u64, tick: u64, packed: u6
                     return ()
                 }
             }
-            let max_rate = rt_load_u64(t, TT_MAX_RATE)
+            let max_rate = std.rt.atomic_load_at<u64>(t + TT_MAX_RATE, .Relaxed)
             if max_rate != 0 {
                 let win = rt_load_u64(t, TT_RATE_WIN_NS)
                 let end_ns = start + dur
@@ -2811,6 +2823,19 @@ priv fn trace_flush_with_flags(g: u64, flags: u32) -> bool {
     trace_flush_locked(g, flags)
 }
 
+// Within one PID, the low word advances modulo 2^32 and skips zero.
+@overflow(wrap)
+priv fn trace_mark_crash_pending(g: u64, gen: u64) {
+    let p = g + TG_CRASH_PENDING
+    loop {
+        let cur = trace_load(p)
+        let newer = cur == 0 || (cur >> 32) != (gen >> 32)
+            || (cur != gen && ((gen - cur) & 0xffff_ffffu64) < 0x8000_0000u64)
+        if !newer || trace_claim(p, cur, gen) { return () }
+        spin_loop_hint()
+    }
+}
+
 priv fn trace_crash_pending(g: u64) -> bool {
     let pending = trace_load(g + TG_CRASH_PENDING)
     pending != 0 && pending == trace_load(g + TG_GEN)
@@ -2856,7 +2881,7 @@ pub fn rt_trace_flush_crash() {
         }
         let _ = std.rt.atomic_fetch_sub_at<u64>(g + TG_LIVE_PIN, 1, .Release)
         if trace_load(g + TG_OFF) == 0 && trace_load(g + TG_GEN) == gen {
-            trace_live_raise(g + TG_CRASH_PENDING, gen)
+            trace_mark_crash_pending(g, gen)
         }
         return ()
     }
