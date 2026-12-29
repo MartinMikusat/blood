@@ -465,6 +465,17 @@ priv fn release_if_dead(inst: MInst, mut uses: Vec<u64>) -> bool {
         MInst.MovImm { dst, .. } => is_dead_reg(dst, uses),
         MInst.CSet { dst, .. } => is_dead_reg(dst, uses),
         MInst.LoadSlot { dst, .. } => is_dead_reg(dst, uses),
+        MInst.Load { dst, base, .. } => {
+            if !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, base)
+            true
+        }
+        MInst.LoadIdx { dst, base, idx, .. } => {
+            if !is_dead_reg(dst, uses) { return false }
+            drop_use(mut uses, base)
+            drop_use(mut uses, idx)
+            true
+        }
         MInst.AddrSlot { dst, .. } => is_dead_reg(dst, uses),
         MInst.AddrSym { dst, .. } => is_dead_reg(dst, uses),
         MInst.Mov { dst, src } => {
@@ -1833,8 +1844,14 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
     if kept2 < insts.len() { insts.truncate(kept2) }
 }
 
+@derive(Copy, Eq, Hash)
+priv struct MirTrapKey {
+    priv kind: u8
+    priv site: u64
+}
+
 /// Remove redundant moves, forward adjacent slot stores, thread empty jumps,
-/// and sink trap blocks past the non-trap blocks.
+/// merge identical empty traps and sink traps past the non-trap blocks.
 pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
     let n = f.blocks.len()
     for b in 0..n {
@@ -1843,37 +1860,51 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
     }
     if n > 1 {
         thread_empty_jumps(mut f)
-        // A stable partition is already in place unless a hot block follows a trap.
+        // Even a cold suffix can contain duplicate traps.
         let saw_trap = false
         let moved = false
+        let empty_traps = 0u64
         for i in 1..n {
             if f.blocks[i].term is MTerm.Trap { .. } {
                 saw_trap = true
+                if f.blocks[i].insts.is_empty() { empty_traps += 1 }
             } else if saw_trap {
                 moved = true
-                break
             }
         }
-        if !moved { return }
+        if !moved && empty_traps < 2 { return }
         let order: Vec<u64> = Vec.with_capacity(n)
         order.push(0)
         for i in 1..n {
             let trap = match f.blocks[i].term { MTerm.Trap { .. } => true, _ => false }
             if !trap { order.push(i) }
         }
-        for i in 1..n {
-            let trap = match f.blocks[i].term { MTerm.Trap { .. } => true, _ => false }
-            if trap { order.push(i) }
-        }
         let remap = Vec.filled(n, 0u32)
         for ni in 0..order.len() { remap[order[ni]] = ni.to_u32() }
-        let out: Vec<MBlock> = Vec.with_capacity(n)
+        // Record final block IDs so all edges need only one layout remap.
+        let first: Map<MirTrapKey, u32> = Map.new()
+        for i in 1..n {
+            let MTerm.Trap { kind, site } = f.blocks[i].term else { continue }
+            let id = order.len().to_u32()
+            if empty_traps > 1 && f.blocks[i].insts.is_empty() {
+                let key = MirTrapKey { kind, site }
+                if first.lookup(key) is Option.Some(target) {
+                    remap[i] = target
+                    continue
+                }
+                first.insert(key, id)
+            }
+            remap[i] = id
+            order.push(i)
+        }
+        if !moved && order.len() == n { return }
+        let out: Vec<MBlock> = Vec.with_capacity(order.len())
         for ni in 0..order.len() {
             let old = order[ni]
             let trap = match f.blocks[old].term { MTerm.Trap { .. } => true, _ => false }
             let term = mir_opt_remap_term(f.blocks[old].term, remap)
             out.push(MBlock { id: ni.to_u32(), insts: std.mem.take(mut f.blocks[old].insts), term: term })
-            if trap && old != ni { stats.cold_traps_sunk += 1 }
+            if trap && old < ni { stats.cold_traps_sunk += 1 }
         }
         f.blocks = out
     }

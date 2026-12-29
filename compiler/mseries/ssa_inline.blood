@@ -649,7 +649,7 @@ priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
         || f.blocks[0].params.len() == 0
         || f.blocks[0].params.len() == f.params.len()
     let can_inline = f.abi == SsaAbi.Private && f.blocks.len() > 0
-        && entry_ok && inl_frame_bytes(f) <= 4096 && !self_rec
+        && total <= 140 && entry_ok && inl_frame_bytes(f) <= 4096 && !self_rec
         && !inl_is_cold_thunk(f.name)
     let has_loop = if can_inline { inl_has_loop(f) } else { false }
     InlCalleeSummary {
@@ -724,28 +724,30 @@ priv fn inl_loop_mask(f: SsaFunc) -> Vec<bool> {
 /// `(inlined, resume_bi, added_insts, site_bi, callee_idx)`. The scan resumes
 /// at the continuation block after a splice instead of block 0.
 priv fn inl_one_site(
-    mut funcs: Vec<SsaFunc>,
-    ci: u64,
+    mut caller: SsaFunc,
     start_bi: u64,
     name_to_idx: Map<str, u64>,
     summaries: Vec<InlCalleeSummary>,
     counts: Vec<u64>,
+    callee_slot: Vec<u64>,
+    callee_pool: Vec<SsaFunc>,
     caller_insts: u64,
     loop_mask: Vec<bool>,
     cold_mask: Vec<bool>,
 ) -> (bool, u64, u64, u64, u64) {
     let bi = start_bi
-    while bi < funcs[ci].blocks.len() {
+    while bi < caller.blocks.len() {
         let cold = bi < cold_mask.len() && cold_mask[bi]
         if !cold {
             let ii: u64 = 0
-            while ii < funcs[ci].blocks[bi].insts.len() {
-                if funcs[ci].blocks[bi].insts[ii].op is SsaOp.Call {
+            while ii < caller.blocks[bi].insts.len() {
+                if caller.blocks[bi].insts[ii].op is SsaOp.Call {
                     let (ok, added, ki) = inl_try_site(
-                        mut funcs, ci, bi, ii, name_to_idx, summaries, counts, caller_insts, loop_mask
+                        mut caller, bi, ii, name_to_idx, summaries, counts,
+                        callee_slot, callee_pool, caller_insts, loop_mask
                     )
                     if ok {
-                        let cont_idx = funcs[ci].blocks.len() - 1
+                        let cont_idx = caller.blocks.len() - 1
                         return (true, cont_idx, added, bi, ki)
                     }
                 }
@@ -757,40 +759,37 @@ priv fn inl_one_site(
     (false, start_bi, 0, start_bi, 0)
 }
 
-/// Inlines the call at `funcs[ci].blocks[bi].insts[ii]` when the callee fits
+/// Inlines the call at `caller.blocks[bi].insts[ii]` when the callee fits
 /// the hotness-weighted size, frame and recursion limits.
 priv fn inl_try_site(
-    mut funcs: Vec<SsaFunc>,
-    ci: u64,
+    mut caller: SsaFunc,
     bi: u64,
     ii: u64,
     name_to_idx: Map<str, u64>,
     summaries: Vec<InlCalleeSummary>,
     counts: Vec<u64>,
+    callee_slot: Vec<u64>,
+    callee_pool: Vec<SsaFunc>,
     caller_insts: u64,
     loop_mask: Vec<bool>,
 ) -> (bool, u64, u64) {
-    let call_dst: Option<SsaVal> = funcs[ci].blocks[bi].insts[ii].dst
-    let call_ty = funcs[ci].blocks[bi].insts[ii].ty
-    let sym: str = ""
-    let args_len: u64 = 0
-    match funcs[ci].blocks[bi].insts[ii].op {
-        SsaOp.Call { sym: s, args, is_c_abi } => {
-            if is_c_abi { return (false, 0, 0) }
-            sym = s.clone()
-            args_len = args.len()
+    let call_dst: Option<SsaVal> = caller.blocks[bi].insts[ii].dst
+    let call_ty = caller.blocks[bi].insts[ii].ty
+    let (ki, args_len) = match caller.blocks[bi].insts[ii].op {
+        SsaOp.Call { sym, args, is_c_abi } => {
+            if is_c_abi || sym == caller.name { return (false, 0, 0) }
+            let idx = match name_to_idx.lookup_str(sym) {
+                Option.Some(i) => i,
+                Option.None => return (false, 0, 0),
+            }
+            (idx, args.len())
         }
         _ => return (false, 0, 0)
     }
-    if sym == funcs[ci].name { return (false, 0, 0) }
-    let ki = match name_to_idx.lookup_str(sym) {
-        Option.Some(idx) => idx,
-        Option.None => return (false, 0, 0),
-    }
-    if ki >= funcs.len() || ki == ci || ki >= summaries.len() { return (false, 0, 0) }
-    if !summaries[ki].can_inline { return (false, 0, 0) }
-    if args_len != funcs[ki].params.len() { return (false, 0, 0) }
-    if inl_summary_calls_name(summaries, ki, funcs[ci].name) { return (false, 0, 0) }
+    let slot = callee_slot[ki]
+    if slot >= callee_pool.len() { return (false, 0, 0) }
+    if args_len != callee_pool[slot].params.len() { return (false, 0, 0) }
+    if inl_summary_calls_name(summaries, ki, caller.name) { return (false, 0, 0) }
     let in_loop = bi < loop_mask.len() && loop_mask[bi]
     let callee_hot = summaries[ki].hot_insts
     let callee_total = summaries[ki].total_insts
@@ -802,7 +801,7 @@ priv fn inl_try_site(
     // comparator-sized leaf. Exempt it from the normal caller-size cap,
     // while never inlining loops.
     let tiny_leaf = !has_loop && !summaries[ki].has_calls
-        && ((in_loop && callee_total <= 40 && summaries[ki].block_count <= 8)
+        && ((in_loop && callee_total <= 56 && summaries[ki].block_count <= 10)
             || (!in_loop && callee_total <= 28 && summaries[ki].block_count <= 6))
     if tiny_leaf {
         if caller_insts > 8000 { return (false, 0, 0) }
@@ -823,49 +822,44 @@ priv fn inl_try_site(
             if !small && !single { return (false, 0, 0) }
         }
     }
-    let call_args: Vec<SsaVal> = match funcs[ci].blocks[bi].insts[ii].op {
+    let call_args: Vec<SsaVal> = match caller.blocks[bi].insts[ii].op {
         SsaOp.Call { args, .. } => args.clone(),
         _ => []
     }
     let added = if callee_total > 0 { callee_total - 1 } else { 0 }
-    inl_splice(mut funcs, ci, bi, ii, ki, call_args, call_dst, call_ty)
+    inl_splice(mut caller, bi, ii, callee_pool[slot], call_args, call_dst, call_ty)
     (true, added, ki)
 }
 
 priv fn inl_splice(
-    mut funcs: Vec<SsaFunc>,
-    ci: u64,
+    mut caller: SsaFunc,
     bi: u64,
     ii: u64,
-    ki: u64,
+    callee: SsaFunc,
     args: Vec<SsaVal>,
     call_dst: Option<SsaVal>,
     call_ty: SsaTy,
 ) {
-    let callee = funcs[ki].clone()
     // Slot base: one past the largest caller slot id.
     let base_slot: u32 = 0
     let has_slot = false
     let sli: u64 = 0
-    while sli < funcs[ci].slots.len() {
-        let sid = funcs[ci].slots[sli].id.id
+    while sli < caller.slots.len() {
+        let sid = caller.slots[sli].id.id
         if !has_slot || sid >= base_slot {
             base_slot = sid + 1
             has_slot = true
         }
         sli += 1
     }
-    let csi: u64 = 0
-    while csi < callee.slots.len() {
-        let s = callee.slots[csi]
-        funcs[ci].slots.push(SsaSlot {
+    for s in callee.slots {
+        caller.slots.push(SsaSlot {
             id: SsaSlotId { id: base_slot + s.id.id },
             ty: s.ty,
             size: s.size,
             align: s.align,
             no_alias: s.no_alias
         })
-        csi += 1
     }
     // Value table sized over every callee val id.
     let table_size: u64 = 0
@@ -891,7 +885,7 @@ priv fn inl_splice(
         valid[old.id.to_u64()] = true
         k += 1
     }
-    let next_val: u32 = inl_next_val_of(funcs[ci])
+    let next_val: u32 = inl_next_val_of(caller)
     // Allocate a fresh caller val for every remaining callee definition.
     let cb: u64 = 0
     while cb < callee.blocks.len() {
@@ -916,7 +910,7 @@ priv fn inl_splice(
         cb += 1
     }
     // Fresh block ids for the cloned callee blocks, then the continuation.
-    let next_bb = inl_next_block_id(funcs[ci].blocks)
+    let next_bb = inl_next_block_id(caller.blocks)
     let new_ids: Vec<u32> = Vec.filled(callee.blocks.len(), 0)
     let nid: u32 = next_bb
     let bidx: u64 = 0
@@ -934,10 +928,10 @@ priv fn inl_splice(
     // the continuation block (no whole-caller clone).
     let entry_id = SsaBlockId { id: new_ids[0] }
     let orig_term = std.mem.replace<SsaTerm>(
-        mut funcs[ci].blocks[bi].term,
+        mut caller.blocks[bi].term,
         SsaTerm.Jump { target: entry_id, args: [] }
     )
-    let all_insts = std.mem.take(mut funcs[ci].blocks[bi].insts)
+    let all_insts = std.mem.take(mut caller.blocks[bi].insts)
     let suffix: Vec<SsaInst> = []
     let si = ii + 1
     while si < all_insts.len() {
@@ -945,28 +939,21 @@ priv fn inl_splice(
         si += 1
     }
     all_insts.truncate(ii)
-    funcs[ci].blocks[bi].insts = all_insts
-    // Cloned callee blocks (consume the one-shot callee copy).
+    caller.blocks[bi].insts = all_insts
+    // Remap directly from the immutable round snapshot.
     let cbi: u64 = 0
     while cbi < callee.blocks.len() {
-        let src_params = std.mem.take(mut callee.blocks[cbi].params)
         let new_params: Vec<SsaBlockParam> = []
         if cbi != 0 {
-            let pk: u64 = 0
-            while pk < src_params.len() {
-                let p = src_params[pk]
+            for p in callee.blocks[cbi].params {
                 new_params.push(SsaBlockParam {
                     val: inl_map_val(table, valid, p.val),
                     ty: p.ty
                 })
-                pk += 1
             }
         }
-        let src_insts = std.mem.take(mut callee.blocks[cbi].insts)
-        let new_insts: Vec<SsaInst> = []
-        let ik: u64 = 0
-        while ik < src_insts.len() {
-            let inst = std.mem.replace<SsaInst>(mut src_insts[ik], inl_placeholder_inst())
+        let new_insts: Vec<SsaInst> = Vec.with_capacity(callee.blocks[cbi].insts.len())
+        for inst in callee.blocks[cbi].insts {
             let new_dst: Option<SsaVal> = match inst.dst {
                 Option.Some(d) => Option.Some(inl_map_val(table, valid, d))
                 Option.None => Option.None
@@ -977,17 +964,12 @@ priv fn inl_splice(
                 op: inl_remap_op(inst.op, table, valid, base_slot),
                 facts: inst.facts
             })
-            ik += 1
         }
-        let src_term = std.mem.replace<SsaTerm>(
-            mut callee.blocks[cbi].term,
-            SsaTerm.Trap { kind: 0, site: 0 }
-        )
         let new_term = inl_remap_term(
-            src_term, callee.blocks, new_ids,
+            callee.blocks[cbi].term, callee.blocks, new_ids,
             table, valid, cont_id, has_dst,
         )
-        funcs[ci].blocks.push(SsaBlock {
+        caller.blocks.push(SsaBlock {
             id: SsaBlockId { id: new_ids[cbi] },
             params: new_params,
             insts: new_insts,
@@ -1003,172 +985,168 @@ priv fn inl_splice(
             Option.None => ()
         }
     }
-    funcs[ci].blocks.push(SsaBlock {
+    caller.blocks.push(SsaBlock {
         id: cont_id,
         params: cont_params,
         insts: suffix,
         term: orig_term
     })
-    funcs[ci].next_val = next_val
+    caller.next_val = next_val
 }
 
-/// Whole-program inliner: up to three rounds, stopping early when a round
-/// inlines nothing. Returns the total number of inlined call sites.
+priv const INL_SITE_LIMIT: u64 = 32
+
+priv struct InlJob {
+    priv func: SsaFunc
+    priv sites: u64 = 0
+    priv round_sites: u64 = 0
+    priv dirty: bool = false
+}
+
+priv fn inl_summarize_chunk(
+    base: u64, mut part: [InlCalleeSummary], jobs: Vec<InlJob>, counts: Vec<u64>, first: bool,
+) {
+    for j in 0..part.len() {
+        let ki = base + j
+        if counts[ki] > 0 && (first || jobs[ki].round_sites > 0) {
+            part[j] = inl_summarize(jobs[ki].func)
+        }
+    }
+}
+
+priv fn inl_has_candidate(
+    caller: SsaFunc, name_to_idx: Map<str, u64>, callee_slot: Vec<u64>,
+) -> bool {
+    for block in caller.blocks {
+        for inst in block.insts {
+            if inst.op is SsaOp.Call { sym, is_c_abi, .. } {
+                if !is_c_abi && sym != caller.name {
+                    if name_to_idx.lookup_str(sym) is Option.Some(ki) {
+                        if callee_slot[ki] < callee_slot.len() { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn inl_caller_chunk(
+    mut part: [InlJob], name_to_idx: Map<str, u64>, summaries: Vec<InlCalleeSummary>,
+    counts: Vec<u64>, callee_slot: Vec<u64>, callee_pool: Vec<SsaFunc>,
+) {
+    for j in 0..part.len() {
+        part[j].round_sites = 0
+        if !part[j].dirty || part[j].sites >= INL_SITE_LIMIT || inl_is_cold_thunk(part[j].func.name) { continue }
+        if !inl_has_candidate(part[j].func, name_to_idx, callee_slot) { continue }
+        let loop_mask = inl_loop_mask(part[j].func)
+        let cold_mask = inl_cold_mask(part[j].func.blocks)
+        let caller_insts = inl_count_insts(part[j].func)
+        let scan: u64 = 0
+        // The cumulative limit also bounds the work in any single round.
+        while part[j].sites < INL_SITE_LIMIT {
+            let (did, next_scan, added, site_bi, ki) = inl_one_site(
+                mut part[j].func, scan, name_to_idx, summaries, counts,
+                callee_slot, callee_pool, caller_insts, loop_mask, cold_mask,
+            )
+            if !did {
+                if scan == 0 { break }
+                scan = 0
+                continue
+            }
+            part[j].round_sites += 1
+            part[j].sites += 1
+            caller_insts += added
+            // Each splice appends exactly the frozen callee blocks and a continuation.
+            let site_loop = loop_mask[site_bi]
+            for cold in summaries[ki].cold_blocks {
+                cold_mask.push(cold)
+                loop_mask.push(false)
+            }
+            cold_mask.push(false)
+            loop_mask.push(site_loop)
+            scan = next_scan
+        }
+    }
+}
+
+/// Keep each caller in its original slot throughout all rounds. Only the
+/// read-only callee pool is shared between workers during splicing.
 priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) -> (u64, Vec<bool>) {
-    let name_to_idx = Map.with_capacity<str, u64>(funcs.len())
-    let ni: u64 = 0
-    while ni < funcs.len() {
-        name_to_idx.insert(funcs[ni].name.clone(), ni)
-        ni += 1
+    let n = funcs.len()
+    let chunk: u64 = if n >= 64 { ms_chunk_size(n) } else { 0 }
+    let name_to_idx = Map.with_capacity<str, u64>(n)
+    let jobs: Vec<InlJob> = Vec.with_capacity(n)
+    let input = std.mem.take(mut funcs)
+    for f in move input {
+        name_to_idx.insert(f.name.clone(), jobs.len())
+        jobs.push(InlJob { func: move f })
     }
-    let modified: Vec<bool> = Vec.filled(funcs.len(), false)
-    let sites_inlined: Vec<u64> = Vec.filled(funcs.len(), 0)
-    let summaries: Vec<InlCalleeSummary> = []
-    let smi0: u64 = 0
-    while smi0 < funcs.len() {
-        summaries.push(inl_empty_summary())
-        smi0 += 1
-    }
-    let prev_changed: Vec<bool> = Vec.filled(funcs.len(), false)
+    let summaries: Vec<InlCalleeSummary> = Vec.filled(n, inl_empty_summary())
     let total: u64 = 0
-    let round: u64 = 0
-    while round < 3 {
-        // O(total_insts) per-callee call-site count for this round.
-        let counts: Vec<u64> = Vec.filled(funcs.len(), 0)
-        let dirty_caller: Vec<bool> = Vec.filled(funcs.len(), false)
-        let fi: u64 = 0
-        while fi < funcs.len() {
-            if round > 0 && prev_changed[fi] { dirty_caller[fi] = true }
-            let bi: u64 = 0
-            while bi < funcs[fi].blocks.len() {
-                let ii: u64 = 0
-                while ii < funcs[fi].blocks[bi].insts.len() {
-                    match funcs[fi].blocks[bi].insts[ii].op {
-                        SsaOp.Call { sym, is_c_abi, .. } => {
-                            if !is_c_abi {
-                                if name_to_idx.lookup_str(sym) is Option.Some(ki) {
-                                    if ki < counts.len() {
-                                        counts[ki] += 1
-                                        if round > 0 && ki < prev_changed.len() && prev_changed[ki] {
-                                            dirty_caller[fi] = true
-                                        }
-                                    }
-                                }
+    for round in 0..3 {
+        let first = round == 0
+        let counts: Vec<u64> = Vec.filled(n, 0)
+        for ci in 0..n {
+            let dirty = first || jobs[ci].round_sites > 0
+            for block in jobs[ci].func.blocks {
+                for inst in block.insts {
+                    if inst.op is SsaOp.Call { sym, is_c_abi, .. } {
+                        if !is_c_abi {
+                            if name_to_idx.lookup_str(sym) is Option.Some(ki) {
+                                counts[ki] += 1
+                                if jobs[ki].round_sites > 0 { dirty = true }
                             }
                         }
-                        _ => ()
                     }
-                    ii += 1
                 }
-                bi += 1
             }
-            fi += 1
+            jobs[ci].dirty = dirty
         }
-        // Round 0 summarizes every called function; later rounds recompute
-        // only functions modified in the previous round.
-        let smi: u64 = 0
-        while smi < funcs.len() {
-            let need = if round == 0 {
-                smi < counts.len() && counts[smi] > 0
-            } else {
-                smi < prev_changed.len() && prev_changed[smi]
+        let sums: [InlCalleeSummary] = summaries.view_of_mut()
+        if chunk > 0 {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<InlCalleeSummary>(mut sums, chunk, |c: u64, mut part: [InlCalleeSummary]| -> () {
+                    inl_summarize_chunk(c * chunk, mut part, jobs, counts, first)
+                })
             }
-            if need {
-                summaries[smi] = inl_summarize(funcs[smi])
-            }
-            smi += 1
+        } else {
+            inl_summarize_chunk(0, mut sums, jobs, counts, first)
         }
-        // Per-caller eligibility: at least one non-C internal call whose
-        // callee summary allows inlining. Non-eligible callers skip all mask
-        // and CFG work in O(1).
-        let has_eligible_call: Vec<bool> = Vec.filled(funcs.len(), false)
-        let ei: u64 = 0
-        while ei < funcs.len() {
-            if round == 0 || (ei < dirty_caller.len() && dirty_caller[ei]) {
-                let found = false
-                let ebi: u64 = 0
-                while ebi < funcs[ei].blocks.len() && !found {
-                    let eii: u64 = 0
-                    while eii < funcs[ei].blocks[ebi].insts.len() {
-                        match funcs[ei].blocks[ebi].insts[eii].op {
-                            SsaOp.Call { sym, is_c_abi, .. } => {
-                                if !is_c_abi {
-                                    match name_to_idx.lookup_str(sym) {
-                                        Option.Some(ki) => {
-                                            if ki < summaries.len() && ki != ei
-                                                && summaries[ki].can_inline {
-                                                found = true
-                                            }
-                                        }
-                                        Option.None => ()
-                                    }
-                                }
-                            }
-                            _ => ()
-                        }
-                        if found { break }
-                        eii += 1
-                    }
-                    ebi += 1
-                }
-                has_eligible_call[ei] = found
+
+        // Slot n is absent. Freeze each called, eligible body once so a
+        // caller never observes another caller's edits from this round.
+        let callee_slot: Vec<u64> = Vec.filled(n, n)
+        let callee_pool: Vec<SsaFunc> = []
+        for ki in 0..n {
+            if counts[ki] > 0 && summaries[ki].can_inline {
+                callee_slot[ki] = callee_pool.len()
+                callee_pool.push(jobs[ki].func.clone())
             }
-            ei += 1
         }
-        let changed_this_round: Vec<bool> = Vec.filled(funcs.len(), false)
+        if callee_pool.len() == 0 { break }
+        let all: [InlJob] = jobs.view_of_mut()
+        if chunk > 0 {
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                std.tasks.par_for_chunks_mut<InlJob>(mut all, chunk, |_c: u64, mut part: [InlJob]| -> () {
+                    inl_caller_chunk(mut part, name_to_idx, summaries, counts, callee_slot, callee_pool)
+                })
+            }
+        } else {
+            inl_caller_chunk(mut all, name_to_idx, summaries, counts, callee_slot, callee_pool)
+        }
         let round_inlined: u64 = 0
-        let ci: u64 = 0
-        while ci < funcs.len() {
-            if ci < has_eligible_call.len() && has_eligible_call[ci]
-                && sites_inlined[ci] < 16 && !inl_is_cold_thunk(funcs[ci].name) {
-                let loop_mask = inl_loop_mask(funcs[ci])
-                let cold_mask = inl_cold_mask(funcs[ci].blocks)
-                let caller_insts: u64 = inl_count_insts(funcs[ci])
-                let scan: u64 = 0
-                let cap: u64 = 0
-                while cap < 16 && sites_inlined[ci] < 16 {
-                    let (did, next_scan, added, site_bi, ki) = inl_one_site(
-                        mut funcs, ci, scan, name_to_idx, summaries, counts, caller_insts, loop_mask, cold_mask
-                    )
-                    if !did {
-                        if scan == 0 { break }
-                        scan = 0
-                        continue
-                    }
-                    modified[ci] = true
-                    changed_this_round[ci] = true
-                    round_inlined += 1
-                    sites_inlined[ci] += 1
-                    cap += 1
-                    if added > 0 { caller_insts += added }
-                    let old_len = cold_mask.len()
-                    let new_len = funcs[ci].blocks.len()
-                    let appended = if new_len > old_len { new_len - old_len } else { 0 }
-                    let callee_blocks = if appended > 0 { appended - 1 } else { 0 }
-                    let site_loop = site_bi < loop_mask.len() && loop_mask[site_bi]
-                    let cb: u64 = 0
-                    while cb < callee_blocks {
-                        let cold_flag = ki < summaries.len()
-                            && cb < summaries[ki].cold_blocks.len()
-                            && summaries[ki].cold_blocks[cb]
-                        cold_mask.push(cold_flag)
-                        loop_mask.push(false)
-                        cb += 1
-                    }
-                    if appended > 0 {
-                        cold_mask.push(false)
-                        loop_mask.push(site_loop)
-                    }
-                    scan = next_scan
-                }
-            }
-            ci += 1
-        }
-        total += round_inlined
+        for job in jobs { round_inlined += job.round_sites }
         if round_inlined == 0 { break }
-        prev_changed = changed_this_round
-        round += 1
+        total += round_inlined
     }
+    let modified: Vec<bool> = Vec.with_capacity(n)
+    let output: Vec<SsaFunc> = Vec.with_capacity(n)
+    for job in move jobs {
+        modified.push(job.sites > 0)
+        output.push(move job.func)
+    }
+    funcs = move output
     (total, modified)
 }
 

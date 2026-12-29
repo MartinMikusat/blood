@@ -3490,6 +3490,475 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
     rotated
 }
 
+/// A single-block bottom-tested counted loop cleared for 2x unrolling.
+priv struct OptpUnrollInfo {
+    priv h: u64
+    priv iv_k: u64
+    priv limit: SsaVal
+    priv cond: SsaVal
+    priv guarded: bool
+}
+
+priv fn optp_u2_is_one(f: SsaFunc, v: SsaVal) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == v {
+                    if inst.op is SsaOp.ConstInt { val } {
+                        if val == 1 { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn optp_u2_def_op(f: SsaFunc, bi: u64, v: SsaVal) -> Option<SsaOp> {
+    for inst in f.blocks[bi].insts {
+        if inst.dst is Option.Some(dst) {
+            if dst == v { return Option.Some(inst.op.clone()) }
+        }
+    }
+    Option.None
+}
+
+priv fn optp_u2_ty_of(f: SsaFunc, v: SsaVal) -> Option<SsaTy> {
+    for p in f.params {
+        if p.val == v { return Option.Some(p.ty) }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val == v { return Option.Some(p.ty) }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == v { return Option.Some(inst.ty) }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn optp_u2_is_param(f: SsaFunc, bi: u64, v: SsaVal) -> bool {
+    for p in f.blocks[bi].params {
+        if p.val == v { return true }
+    }
+    false
+}
+
+/// Ops whose effects would be duplicated or reordered by cloning a body.
+priv fn optp_u2_banned(op: SsaOp) -> bool {
+    match op {
+        SsaOp.Call { .. } => true
+        SsaOp.CallIndirect { .. } => true
+        SsaOp.TlvAddr { .. } => true
+        SsaOp.Memcpy { .. } => true
+        SsaOp.BoundsCheck { .. } => true
+        SsaOp.CheckedAdd { .. } => true
+        SsaOp.CheckedSub { .. } => true
+        SsaOp.CheckedMul { .. } => true
+        SsaOp.ArenaSave => true
+        SsaOp.ArenaRestore { .. } => true
+        SsaOp.BlackBox { .. } => true
+        _ => false
+    }
+}
+
+/// Strict eligibility for a single-block self-loop `h`: small, clone-safe
+/// body, one `U64` unit-step induction parameter tested bottom-up against a
+/// loop-invariant limit, and no value defined in `h` used by any other block
+/// (exit values leave only through the `else_args` edge arguments).
+///
+/// `guarded` records that every outside predecessor reaches `h` only through
+/// a branch whose taken edge already proved `iv < limit` (the shape loop
+/// rotation produces), so the guard may subtract 1 from `limit` without a
+/// zero-trip check. Unguarded loops get that zero-trip check in the guard
+/// instead, which needs every exit argument to be a parameter or an outside
+/// value rather than a body result.
+priv fn optp_u2_info(f: SsaFunc, h: u64, preds: Vec<Vec<u64>>) -> Option<OptpUnrollInfo> {
+    let n = f.blocks.len()
+    if h == 0 || h >= n { return Option.None }
+    let p_count = f.blocks[h].params.len()
+    let i_count = f.blocks[h].insts.len()
+    if p_count == 0 || p_count > 6 || i_count == 0 || i_count > 14 { return Option.None }
+    let h_id = f.blocks[h].id
+    let cond: SsaVal = SsaVal { id: 0 }
+    let then_args: Vec<SsaVal> = []
+    let else_args: Vec<SsaVal> = []
+    let else_bb = h_id
+    match f.blocks[h].term.clone() {
+        SsaTerm.Branch { cond: c, then_bb: tb, then_args: ta, else_bb: eb, else_args: ea, .. } => {
+            cond = c
+            then_args = ta
+            else_args = ea
+            else_bb = eb
+            if tb != h_id || eb == h_id { return Option.None }
+        }
+        _ => return Option.None
+    }
+    if then_args.len() != p_count { return Option.None }
+    let id_to_idx = optp_block_indices(f)
+    let else_i = optp_block_index(id_to_idx, else_bb, n)
+    if else_i >= n { return Option.None }
+    if else_args.len() != f.blocks[else_i].params.len() { return Option.None }
+    for inst in f.blocks[h].insts {
+        if optp_u2_banned(inst.op.clone()) { return Option.None }
+        if optp_op_mentions(inst.op, cond) { return Option.None }
+    }
+    for a in then_args {
+        if a == cond { return Option.None }
+    }
+    for a in else_args {
+        if a == cond { return Option.None }
+    }
+    // The bottom test: `cond = next_iv < limit` with `limit` loop-invariant.
+    let limit: SsaVal = SsaVal { id: 0 }
+    let cond_lhs: SsaVal = SsaVal { id: 0 }
+    match optp_u2_def_op(f, h, cond) {
+        Option.Some(SsaOp.Bin { op: SsaBinOp.LtU, lhs, rhs }) => {
+            cond_lhs = lhs
+            limit = rhs
+        }
+        _ => return Option.None
+    }
+    if optp_val_defined_in_block(f, h, limit) { return Option.None }
+    match optp_u2_ty_of(f, limit) {
+        Option.Some(SsaTy.U64) => ()
+        _ => return Option.None
+    }
+    // The induction parameter: `next_iv = iv + 1` on the back edge.
+    let iv_k: u64 = p_count
+    let k: u64 = 0
+    while k < p_count && iv_k == p_count {
+        let param = f.blocks[h].params[k]
+        if param.ty == SsaTy.U64 && then_args[k] == cond_lhs {
+            match optp_u2_def_op(f, h, then_args[k]) {
+                Option.Some(SsaOp.Bin { op: SsaBinOp.Add, lhs, rhs }) => {
+                    let step = (lhs == param.val && optp_u2_is_one(f, rhs))
+                        || (rhs == param.val && optp_u2_is_one(f, lhs))
+                    if step {
+                        match optp_u2_ty_of(f, then_args[k]) {
+                            Option.Some(SsaTy.U64) => iv_k = k
+                            _ => ()
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+        k += 1
+    }
+    if iv_k == p_count { return Option.None }
+    // No value defined in `h` may be referenced from any other block.
+    let dv: u64 = 0
+    while dv < p_count + i_count {
+        let v: SsaVal = SsaVal { id: 0 }
+        if dv < p_count {
+            v = f.blocks[h].params[dv].val
+        } else if f.blocks[h].insts[dv - p_count].dst is Option.Some(d) {
+            v = d
+        }
+        if optp_val_defined_in_block(f, h, v) {
+            let bi: u64 = 0
+            while bi < n {
+                if bi != h {
+                    for inst in f.blocks[bi].insts {
+                        if optp_op_mentions(inst.op, v) { return Option.None }
+                    }
+                    if optp_term_mentions(f.blocks[bi].term, v) { return Option.None }
+                }
+                bi += 1
+            }
+        }
+        dv += 1
+    }
+    // Outside entries: at least one, none through a `Switch` (which carries
+    // no edge arguments), and each either proves `iv < limit` on its taken
+    // edge or leaves the loop `guarded` false.
+    let has_outside = false
+    let guarded = true
+    for p in preds[h] {
+        if p == h { continue }
+        has_outside = true
+        match f.blocks[p].term.clone() {
+            SsaTerm.Branch { cond: pc, then_bb: ptb, then_args: pta, else_bb: peb, .. } => {
+                let proved = ptb == h_id && peb != h_id && pta.len() == p_count
+                let entry_ok = proved
+                if proved {
+                    match optp_u2_def_op(f, p, pc) {
+                        Option.Some(SsaOp.Bin { op: SsaBinOp.LtU, lhs, rhs }) => {
+                            entry_ok = lhs == pta[iv_k] && rhs == limit
+                        }
+                        _ => entry_ok = false
+                    }
+                }
+                if !entry_ok { guarded = false }
+            }
+            SsaTerm.Switch { .. } => return Option.None
+            _ => guarded = false
+        }
+    }
+    if !has_outside { return Option.None }
+    if !guarded {
+        for a in else_args {
+            if optp_val_defined_in_block(f, h, a) && !optp_u2_is_param(f, h, a) {
+                return Option.None
+            }
+        }
+    }
+    Option.Some(OptpUnrollInfo { h: h, iv_k: iv_k, limit: limit, cond: cond, guarded: guarded })
+}
+
+priv fn optp_u2_map(copies: Vec<Option<SsaVal>>, v: SsaVal) -> SsaVal {
+    let changed = false
+    opt_subst_val(v, copies, mut changed)
+}
+
+/// Clones one iteration of `h`'s body: parameters map to `inputs`, every
+/// destination becomes a fresh value, and the instruction defining `skip`
+/// (the old bottom test) is dropped. Returns the cloned instructions plus
+/// the mapped back-edge and exit argument lists.
+priv fn optp_u2_clone_body(
+    mut f: SsaFunc, insts: Vec<SsaInst>, param_vals: Vec<SsaVal>, inputs: Vec<SsaVal>,
+    skip: SsaVal, then_args: Vec<SsaVal>, else_args: Vec<SsaVal>,
+) -> (Vec<SsaInst>, Vec<SsaVal>, Vec<SsaVal>) {
+    optp_refresh_next_val(mut f)
+    let size = optp_table_size(f)
+    let copies: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
+    let k: u64 = 0
+    while k < param_vals.len() {
+        copies[param_vals[k].id.to_u64()] = Option.Some(inputs[k])
+        k += 1
+    }
+    let out: Vec<SsaInst> = []
+    let ii: u64 = 0
+    while ii < insts.len() {
+        let src = insts[ii].clone()
+        let skip_inst = false
+        match src.dst {
+            Option.Some(d) => if d == skip { skip_inst = true }
+            Option.None => ()
+        }
+        if !skip_inst {
+            let ty = src.ty
+            let facts = src.facts
+            let changed = false
+            let new_op = opt_subst_op(src.op.clone(), copies, mut changed)
+            let new_dst: Option<SsaVal> = Option.None
+            match src.dst {
+                Option.Some(d) => {
+                    let nv = ssa_alloc_val(mut f)
+                    copies[d.id.to_u64()] = Option.Some(nv)
+                    new_dst = Option.Some(nv)
+                }
+                Option.None => ()
+            }
+            out.push(SsaInst { dst: new_dst, ty: ty, op: new_op, facts: facts })
+        }
+        ii += 1
+    }
+    let mapped_then: Vec<SsaVal> = []
+    for a in then_args { mapped_then.push(optp_u2_map(copies, a)) }
+    let mapped_else: Vec<SsaVal> = []
+    for a in else_args { mapped_else.push(optp_u2_map(copies, a)) }
+    (out, mapped_then, mapped_else)
+}
+
+priv fn optp_u2_block_params(mut f: SsaFunc, orig: Vec<SsaBlockParam>) -> Vec<SsaBlockParam> {
+    let out: Vec<SsaBlockParam> = []
+    for p in orig {
+        out.push(SsaBlockParam { val: ssa_alloc_val(mut f), ty: p.ty })
+    }
+    out
+}
+
+priv fn optp_u2_param_vals(params: Vec<SsaBlockParam>) -> Vec<SsaVal> {
+    let out: Vec<SsaVal> = []
+    for p in params { out.push(p.val) }
+    out
+}
+
+/// Rewrites the single-block loop at `info.h` in place. The original block
+/// keeps its id and parameters as the entry guard, so outside predecessors
+/// need no rewriting. The guard splits entries into a 2x unrolled loop
+/// (`u2`, reusing the head's slot under a fresh id) and a one-iteration
+/// tail. `u2` is the sole predecessor of `post_u2`, so the exit test there
+/// references `u2` values directly with no block parameters. The guard
+/// computes `limit - 1` only on entries where `iv < limit` already holds
+/// (proved by the caller, or by the guard's own zero-trip branch), so the
+/// subtraction never underflows, even at `limit == U64.MAX`.
+priv fn optp_u2_apply(mut f: SsaFunc, info: OptpUnrollInfo) {
+    let h = info.h
+    let h_id = f.blocks[h].id
+    let orig_params = f.blocks[h].params.clone()
+    let orig_insts = f.blocks[h].insts.clone()
+    let param_vals = optp_u2_param_vals(orig_params.clone())
+    let then_args: Vec<SsaVal> = []
+    let else_args: Vec<SsaVal> = []
+    let else_bb = h_id
+    match f.blocks[h].term.clone() {
+        SsaTerm.Branch { then_args: ta, else_args: ea, else_bb: eb, .. } => {
+            then_args = ta
+            else_args = ea
+            else_bb = eb
+        }
+        _ => ()
+    }
+    optp_refresh_next_val(mut f)
+    let next_id0 = ssa_next_block_id(f)
+    let u2_id = SsaBlockId { id: next_id0 }
+    let post_id = SsaBlockId { id: next_id0 + 1 }
+    let tail_id = SsaBlockId { id: next_id0 + 2 }
+    let guard2_id = SsaBlockId { id: next_id0 + 3 }
+    let p1 = optp_u2_block_params(mut f, orig_params.clone())
+    let pt = optp_u2_block_params(mut f, orig_params.clone())
+    let pg: Vec<SsaBlockParam> = []
+    if !info.guarded { pg = optp_u2_block_params(mut f, orig_params.clone()) }
+    let p1_vals = optp_u2_param_vals(p1.clone())
+    let pt_vals = optp_u2_param_vals(pt.clone())
+    let pg_vals = optp_u2_param_vals(pg.clone())
+    let (insts1, then1, _) = optp_u2_clone_body(
+        mut f, orig_insts.clone(), param_vals.clone(), p1_vals, info.cond, then_args.clone(), else_args.clone()
+    )
+    let (insts2, then2, else2) = optp_u2_clone_body(
+        mut f, orig_insts.clone(), param_vals.clone(), then1, info.cond, then_args.clone(), else_args.clone()
+    )
+    let (insts_t, _, else_t) = optp_u2_clone_body(
+        mut f, orig_insts.clone(), param_vals.clone(), pt_vals, info.cond, then_args.clone(), else_args.clone()
+    )
+    // The guard owns `limit - 1` for `u2`; unguarded entries first take a
+    // zero-trip branch straight to the original exit.
+    let lim_m1: SsaVal = SsaVal { id: 0 }
+    let guard_insts: Vec<SsaInst> = []
+    let guard_term = SsaTerm.Trap { kind: 0, site: 0 }
+    let guard2_insts: Vec<SsaInst> = []
+    let guard2_term = SsaTerm.Trap { kind: 0, site: 0 }
+    if info.guarded {
+        let one = ssa_alloc_val(mut f)
+        guard_insts.push(SsaInst {
+            dst: Option.Some(one), ty: SsaTy.U64, op: SsaOp.ConstInt { val: 1 }, facts: SsaFacts {}
+        })
+        let lm1 = ssa_alloc_val(mut f)
+        guard_insts.push(SsaInst {
+            dst: Option.Some(lm1), ty: SsaTy.U64,
+            op: SsaOp.Bin { op: SsaBinOp.Sub, lhs: info.limit, rhs: one }, facts: SsaFacts {}
+        })
+        lim_m1 = lm1
+        let has_two = ssa_alloc_val(mut f)
+        guard_insts.push(SsaInst {
+            dst: Option.Some(has_two), ty: SsaTy.Bool,
+            op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: param_vals[info.iv_k], rhs: lm1 }, facts: SsaFacts {}
+        })
+        guard_term = SsaTerm.Branch {
+            cond: has_two, then_bb: u2_id, then_args: param_vals.clone(),
+            else_bb: tail_id, else_args: param_vals.clone(), cold_else: false
+        }
+    } else {
+        let has_any = ssa_alloc_val(mut f)
+        guard_insts.push(SsaInst {
+            dst: Option.Some(has_any), ty: SsaTy.Bool,
+            op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: param_vals[info.iv_k], rhs: info.limit }, facts: SsaFacts {}
+        })
+        guard_term = SsaTerm.Branch {
+            cond: has_any, then_bb: guard2_id, then_args: param_vals.clone(),
+            else_bb: else_bb, else_args: else_args.clone(), cold_else: false
+        }
+        let one = ssa_alloc_val(mut f)
+        guard2_insts.push(SsaInst {
+            dst: Option.Some(one), ty: SsaTy.U64, op: SsaOp.ConstInt { val: 1 }, facts: SsaFacts {}
+        })
+        let lm1 = ssa_alloc_val(mut f)
+        guard2_insts.push(SsaInst {
+            dst: Option.Some(lm1), ty: SsaTy.U64,
+            op: SsaOp.Bin { op: SsaBinOp.Sub, lhs: info.limit, rhs: one }, facts: SsaFacts {}
+        })
+        lim_m1 = lm1
+        let has_two = ssa_alloc_val(mut f)
+        guard2_insts.push(SsaInst {
+            dst: Option.Some(has_two), ty: SsaTy.Bool,
+            op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: pg_vals[info.iv_k], rhs: lm1 }, facts: SsaFacts {}
+        })
+        guard2_term = SsaTerm.Branch {
+            cond: has_two, then_bb: u2_id, then_args: pg_vals.clone(),
+            else_bb: tail_id, else_args: pg_vals.clone(), cold_else: false
+        }
+    }
+    let u2_insts: Vec<SsaInst> = []
+    for inst in move insts1 { u2_insts.push(move inst) }
+    for inst in move insts2 { u2_insts.push(move inst) }
+    let u2_cond = ssa_alloc_val(mut f)
+    u2_insts.push(SsaInst {
+        dst: Option.Some(u2_cond), ty: SsaTy.Bool,
+        op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: then2[info.iv_k], rhs: lim_m1 }, facts: SsaFacts {}
+    })
+    let has_rem = ssa_alloc_val(mut f)
+    let post_insts: Vec<SsaInst> = [SsaInst {
+        dst: Option.Some(has_rem), ty: SsaTy.Bool,
+        op: SsaOp.Bin { op: SsaBinOp.LtU, lhs: then2[info.iv_k], rhs: info.limit }, facts: SsaFacts {}
+    }]
+    f.blocks[h] = SsaBlock { id: h_id, params: orig_params.clone(), insts: guard_insts, term: guard_term }
+    if !info.guarded {
+        f.blocks.push(SsaBlock { id: guard2_id, params: pg, insts: guard2_insts, term: guard2_term })
+    }
+    f.blocks.push(SsaBlock {
+        id: u2_id, params: p1, insts: u2_insts,
+        term: SsaTerm.Branch {
+            cond: u2_cond, then_bb: u2_id, then_args: then2.clone(),
+            else_bb: post_id, else_args: [], cold_else: false
+        }
+    })
+    f.blocks.push(SsaBlock {
+        id: post_id, params: [], insts: post_insts,
+        term: SsaTerm.Branch {
+            cond: has_rem, then_bb: tail_id, then_args: then2.clone(),
+            else_bb: else_bb, else_args: else2, cold_else: false
+        }
+    })
+    f.blocks.push(SsaBlock {
+        id: tail_id, params: pt, insts: insts_t,
+        term: SsaTerm.Jump { target: else_bb, args: else_t }
+    })
+}
+
+/// 2x-unrolls at most four small single-block counted loops per function,
+/// then cleans up the duplicated constants and dead tests. Runs after loop
+/// rotation, which produces the guarded bottom-tested shape this pass wants.
+priv fn optp_unroll_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let unrolled: u64 = 0
+    let go = true
+    while go && unrolled < 4 {
+        let n = f.blocks.len()
+        let id_to_idx = optp_block_indices(f)
+        let succs = optp_succs(f, id_to_idx)
+        let preds = optp_preds_from(n, succs)
+        let found: Option<OptpUnrollInfo> = Option.None
+        let h: u64 = 1
+        while h < n && found is Option.None {
+            match optp_u2_info(f, h, preds.clone()) {
+                Option.Some(info) => found = Option.Some(info)
+                Option.None => ()
+            }
+            h += 1
+        }
+        match found {
+            Option.Some(info) => {
+                optp_u2_apply(mut f, info)
+                unrolled += 1
+            }
+            Option.None => go = false
+        }
+    }
+    if unrolled > 0 {
+        ssa_optimize(mut f, true, mut stats)
+        let _ = ssa_simplify_cfg(mut f, mut stats)
+        let _ = ssa_local_cse(mut f, mut stats)
+        ssa_optimize(mut f, true, mut stats)
+        let _ = ssa_simplify_cfg(mut f, mut stats)
+    }
+    unrolled
+}
+
 /// Runs the full Stage 2 optimization pipeline when `optimize` is set.
 pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
     ssa_run_opt_pipeline_post(mut f, optimize, false, mut stats)
@@ -3521,5 +3990,6 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
     }
     // Last, because bounds proofs and LICM match top-tested loops.
     let _ = optp_invert_simple_loops(mut f, mut stats)
+    let _ = optp_unroll_counted_loops(mut f, mut stats)
     ssa_order_blocks_for_loops(mut f)
 }
