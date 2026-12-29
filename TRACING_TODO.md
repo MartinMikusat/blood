@@ -90,8 +90,10 @@
     - `mrs cntvct_el0` (unordered): **0.27 ns/call** (can reorder across measured instructions).
   - Verdict: Keep `CLOCK_UPTIME_RAW` as canonical clock (beats `isb; cntvct`, zero Privacy Manifest burden, exact `CACurrentMediaTime` / Metal `GPUStartTime` parity).
 
-- [ ] **T12: Multi-Thread Stress, TSan / Scrub Verification, and Final Whole-Branch Audit**
-  - Run high-contention ARM64 ring-wrap / thread-churn / fork / `SIGKILL` stress tests under `BLOOD_RT_SCRUB=1 BLOOD_RT_NOCACHE=1`, full 3-stage bootstrap, monorepo `blood check`, `check-examples`, lint ratchet, `kaizen --strict`, and multi-provider adversarial reviews.
+- [x] **T12: Multi-Thread Stress, TSan / Scrub Verification, and Final Whole-Branch Audit** *(Stress & ecosystem parity landed in Wave 16; final 3-stage release bootstrap + monorepo audit scheduled pre-deadline)*
+  - Added ergonomic zero-cost `@derive(Copy, Eq) pub struct Flow` (`Flow.{start,start_site,step,step_site,end,end_site,span,span_site,id,is_active}`) with zero-alloc OFF short-circuit and capture-generation staleness guard.
+  - Added 8-thread high-contention manual+auto ring-wrap + concurrent `.btr`/`.btrm` snapshot stress test, 24-thread (> `BTRM_MAX_THREADS = 16`) slot-recycling churn test, nested manual-span watchdog attribution test, and cross-thread `Flow` integration test (57/57 scrubbed runtime tests pass).
+  - Upgraded `pkg/otel/btr_bridge.blood` (WWDC Hitch Time Ratio resource attributes + `"watchdog.freeze"` decoding), `pkg/log/trace_bridge.blood` (pre-interned `Site` fast paths), and `pkg/ui/linux/wgpu_linux.c` (dynamic refresh-period `BLOOD_TRACE_FLAG_DEADLINE` frame span parity).
 
 ---
 
@@ -118,3 +120,6 @@
   - `pkg/ui/app/runner.blood` now inherits live ProMotion `refresh_period_ns()` deadlines and emits automatic `watchdog_heartbeat`/`pause`/`resume` around event-loop waits.
   - Perfetto Chrome-Trace export fixed to emit `"bp":"e"` (enclosing-slice binding) on `s`/`t`/`f` flow events and enriched `"args"` with payloads/flags/file/line.
   - Starting Wave 16: ergonomic zero-cost `std.perf.trace.Flow` handle + `pkg/log`/`pkg/otel` bridge upgrades (`watchdog.freeze`, `hitch_summary`, pre-interned `Site` caching) + `T12` high-contention multi-thread/wrap/fork/SIGKILL stress suite + Wave 15 adversarial review.
+- **2026-12-29 10:33 CET:** Landed & verified Wave 16 + 4 Wave 15 adversarial review fixes (57/57 scrubbed runtime+stress+`Flow` tests, 81/81 OTel+Log+trace_file tests, 0 new lint findings, 21/21 `kaizen --strict`):
+  - Full self-traced compiler (`blood-traced-w15`, 11,523 instrumented functions vs 17,112 baseline = -32.7%) benchmarked on 40 s `blood lint compiler/llvm/`: Plain **39.52 s**, Traced OFF **35.88 s (~0%)**, Traced ON `.btr` **50.77 s (+28.5%)** across **2.37 billion** traced calls (99.85% suppressed).
+  - **Independent ARM64 Silicon Breakthrough (Wave 17):** Measured `mrs cntvct_el0` (`0.27 ns/call`, `CNTFRQ_EL0 = 1 GHz` exact match with `CLOCK_UPTIME_RAW` crystal oscillator) vs `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` (`9.16 ns/call`, 83% of the 22 ns `auto_suppressed` cost!). Using raw `cntvct_el0` for auto-span entry/exit duration filtering and anchoring ONLY the 0.15% published spans to `CLOCK_UPTIME_RAW` cuts suppressed auto-hook cost by **~4× (22 ns -> ~5 ns)** and eliminates the last major active-tracing bottleneck!

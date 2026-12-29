@@ -362,6 +362,36 @@ test "paused watchdog ignores a stale heartbeat until resumed" {
     }
 }
 
+test "watchdog reports the outer manual span after the inner span closes" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_watchdog_nested_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "freeze.btr"), 0)
+        defer rt_trace_test_disable()
+        let outer = rt_trace_intern_site("outer.frame", "ui")
+        let inner = rt_trace_intern_site("inner.layout", "ui")
+        let freeze = rt_trace_intern_site("watchdog.freeze", "watchdog")
+        assert outer != 0 && inner != 0 && outer != inner
+        rt_trace_watchdog_heartbeat()
+        let frame = rt_trace_manual_begin(outer, 0, 0, 0, TRACE_FLAG_NONE)
+        let layout = rt_trace_manual_begin(inner, 0, 0, 0, TRACE_FLAG_NONE)
+        assert frame != 0 && layout != 0
+        rt_trace_manual_end(inner, layout, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        let t = rt_trace_thread_ptr()
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 1
+        let entered = monotonic_ns()
+        while monotonic_ns() <= entered {}
+        assert rt_trace_watchdog_poll(1, true)
+        // The inner span occupies the first record and the freeze occupies the second.
+        let slot = trace_load(t + TT_MANUAL_PTR) + 64
+        assert (trace_load(slot + 24) & 0xffff_ffffu64) == freeze.to_u64()
+        assert trace_load(slot + 48) == outer.to_u64()
+        rt_trace_manual_end(outer, frame, 0, 0, 0, TRACE_FLAG_NONE, 0)
+        assert trace_load(t + TT_ACTIVE_DEPTH) == 0
+    }
+}
+
 test "watchdog freeze reports the active auto frame without a manual span" {
     if std.os.target_os() >= 2 { return }
     provide { std.sys.Host } {
@@ -601,6 +631,127 @@ test "trace ring wrap stress records overwritten count with zero torn records" {
         assert parsed.seq_ok
         assert parsed.overwritten == 904
         assert parsed.incomplete == 0
+    }
+}
+
+priv linear struct TraceTestWriter {
+    priv ready: std.sync.Shared<std.sync.Latch>
+    priv site: u32
+    priv wrap: bool
+}
+
+priv fn trace_test_publish(move writer: TraceTestWriter) -> bool {
+    let TraceTestWriter { ready, site, wrap } = move writer
+    rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+    // Finish registration before the first snapshot tries to claim the registry.
+    ready.with(|gate: std.sync.Latch| { gate.arrive_and_wait() })
+    std.sync.Shared.release(move ready)
+    if wrap {
+        for i: u64 in 0..6000 {
+            if i != 0 { rt_trace_manual_event(site, TRACE_REC_INSTANT, 0, i, 0, TRACE_FLAG_NONE, 0) }
+            rt_trace_auto_enter(0x40120)
+            rt_trace_auto_exit(0x40120)
+        }
+    }
+    rt_trace_thread_ptr() >= 4096
+}
+
+priv fn trace_test_wave(site: u32, wrap: bool) -> bool needs { std.sys.Threads } {
+    let ready = std.sync.Shared.new(std.sync.Latch.new(9))
+    let handles = Vec.new_linear<std.sys.Thread<bool>>()
+    let ok = true
+    for _i: u64 in 0..8 {
+        let writer = TraceTestWriter { ready: ready.share(), site, wrap }
+        match std.sys.Thread.spawn(move writer, trace_test_publish) {
+            .Ok(h) => handles.push_linear(move h),
+            .Err(err) => {
+                let std.sys.Thread.SpawnError { arg, .. } = move err
+                let TraceTestWriter { ready: child, .. } = move arg
+                std.sync.Shared.release(move child)
+                ready.with(|gate: std.sync.Latch| { gate.count_down() })
+                ok = false
+            },
+        }
+    }
+    ready.with(|gate: std.sync.Latch| { gate.arrive_and_wait() })
+    std.sync.Shared.release(move ready)
+    if wrap {
+        for _i: u64 in 0..10 { ok = rt_trace_flush_now() && ok }
+    }
+    for h in move handles { ok = std.sys.Thread.join(move h) && ok }
+    ok
+}
+
+test "concurrent snapshots preserve wrapped manual and automatic rings in both formats" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("btr_wrap_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        defer rt_trace_test_disable()
+        let path = std.path.join(td.path(), "wrap.btr")
+        assert rt_trace_test_enable(path, 0)
+        let site = rt_trace_intern_site("wrap.snapshot", "worker")
+        assert site != 0
+        assert trace_test_wave(site, true)
+        assert rt_trace_flush_now()
+        let parsed = trace_test_parse(std.sys.Fs.read(path)?)
+        assert parsed.walk_ok && parsed.seq_ok && parsed.incomplete == 0
+        assert parsed.manual_records == 8 * TT_MANUAL_SLOTS
+        assert parsed.auto_records == 8 * 6000
+        assert parsed.overwritten == 8 * (6000 - TT_MANUAL_SLOTS)
+
+        let live = std.path.join(td.path(), "wrap.btrm")
+        assert rt_trace_test_enable(live, 0)
+        let live_site = rt_trace_intern_site("wrap.live", "worker")
+        assert live_site != 0
+        assert trace_test_wave(live_site, true)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(live)?
+        assert bytes.len() == BTRM_FILE_BYTES && trace_test_rd64(bytes, 0) == BTRM_MAGIC
+        assert trace_test_rd64(bytes, BTRM_THREAD_COUNT) == 8
+        assert trace_test_rd64(bytes, BTRM_DROPPED_THREADS) == 0
+        // Live slots account for wrap through high water. Retired loss only changes on reuse.
+        let overwritten = 0u64
+        for i: u64 in 0..8 {
+            let slot = BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE
+            let manual = trace_test_rd64(bytes, slot + BTRM_SLOT_MANUAL_HW)
+            let auto_count = trace_test_rd64(bytes, slot + BTRM_SLOT_AUTO_HW)
+            assert manual == 6000 && auto_count == 6000
+            overwritten += (manual - BTRM_MANUAL_CAP) + (auto_count - BTRM_AUTO_CAP)
+            let last = slot + BTRM_SLOT_MANUAL + ((manual - 1) % BTRM_MANUAL_CAP) * 64
+            assert trace_test_rd64(bytes, last) == manual
+            assert trace_test_rd32(bytes, last + 24) == live_site
+            assert trace_test_rd64(bytes, last + 40) == 5999
+            let last_auto = slot + BTRM_SLOT_AUTO + ((auto_count - 1) % BTRM_AUTO_CAP) * 32
+            assert trace_test_rd64(bytes, last_auto) == auto_count
+        }
+        assert overwritten > 0
+    }
+}
+
+test "live thread churn recycles retired slots without dropping writers" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let td = std.r#test.TempDir.with_prefix("btrm_churn_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "churn.btrm")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let site = rt_trace_intern_site("churn.live", "worker")
+        assert site != 0
+        for _wave: u64 in 0..3 { assert trace_test_wave(site, false) }
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_test_rd64(bytes, 0) == BTRM_MAGIC
+        assert trace_test_rd64(bytes, BTRM_DROPPED_THREADS) == 0
+        assert trace_test_rd64(bytes, BTRM_THREAD_COUNT) == BTRM_MAX_THREADS
+        assert trace_test_rd64(bytes, BTRM_RETIRED_OVERWRITTEN) == 24 - BTRM_MAX_THREADS
+        for i: u64 in 0..BTRM_MAX_THREADS {
+            let slot = BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE
+            assert trace_test_rd64(bytes, slot + BTRM_SLOT_ALIVE) == 0
+            assert trace_test_rd64(bytes, slot + BTRM_SLOT_MANUAL_HW) == 1
+            assert trace_test_rd32(bytes, slot + BTRM_SLOT_MANUAL + 24) == site
+        }
     }
 }
 
@@ -1427,18 +1578,19 @@ test "trace global and thread layouts have unique aligned fields" {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }
     }
-    let thread: [u64; 58] = [
+    let thread: [u64; 60] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
         TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
         TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8, TT_SUPPRESSED_PTR, 8,
         TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
-        TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8,
+        TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8,
         TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
     ]
-    trace_test_assert_layout(thread[0..58], TT_BYTES)
+    trace_test_assert_layout(thread[0..60], TT_BYTES)
     assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
-    assert TT_AUTO_DEPTH + 8 <= TT_MANUAL_STACK && TT_MANUAL_STACK + TT_MANUAL_STACK_CAP * 16 <= TT_STACK
+    assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_MANUAL_STACK
+    assert TT_MANUAL_STACK + TT_MANUAL_STACK_CAP * 16 <= TT_STACK
     // Registration zeroes everything below `TT_STATS`, so the cursors must stay there.
     assert TT_REG_GEN < TT_STATS && TT_MANUAL_NEXT < TT_STATS && TT_AUTO_NEXT < TT_STATS
     assert BTRM_CATALOG_OFF == 135_168

@@ -134,6 +134,7 @@ priv const TT_OVERFLOW_PTR: u64 = 256
 priv const TT_MIN_CACHE: u64 = 264
 priv const TT_ACTIVE_DEPTH: u64 = 288
 priv const TT_AUTO_DEPTH: u64 = 296
+priv const TT_ACTIVE_SEQ: u64 = 304
 // 16-entry manual active-span stack (`{ site_id: u64, start_ns: u64 }`), preserving outer spans
 // when nested inner spans close before the watchdog samples.
 priv const TT_MANUAL_STACK: u64 = 320
@@ -781,10 +782,11 @@ priv fn trace_retire(t: u64) {
     let owner = rt_load_u64(t, TT_OWNER)
     let slot = rt_load_u64(t, TT_LIVE_SLOT)
     // A forked child inherits the parent's shared pages but must not write to them.
-    if slot != 0 && trace_mapping(trace_load(root_at(ROOT_TRACE_STATE))) == owner {
+    let same_mapping = owner >= 4096 && trace_mapping(trace_load(root_at(ROOT_TRACE_STATE))) == owner
+    if slot != 0 && same_mapping {
         trace_store(slot + BTRM_SLOT_ALIVE, 0)
     }
-    if owner >= 4096 && trace_claim(owner + TG_WD_THREAD, t, 0) {
+    if same_mapping && trace_claim(owner + TG_WD_THREAD, t, 0) {
         std.rt.atomic_store_at<u64>(owner + TG_WD_AWAKE, 0, .Release)
     }
     trace_store(t + TT_ALIVE, 0)
@@ -1075,6 +1077,7 @@ priv fn trace_register(g: u64) -> u64 {
     rt_store_u64(t, TT_MIN_CACHE, rt_load_u64(g, TG_MIN))
     std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, 0, .Relaxed)
     std.rt.atomic_store_at<u64>(t + TT_AUTO_DEPTH, 0, .Relaxed)
+    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, 0, .Relaxed)
     if live != 0 {
         // Zero high water hides the previous owner's records before the slot changes hands.
         trace_store(shared + BTRM_SLOT_MANUAL_HW, 0)
@@ -1418,29 +1421,34 @@ pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, f
     let start = monotonic_ns()
     let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
     if depth < TT_MANUAL_STACK_CAP {
+        let seq = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_SEQ, .Relaxed)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 1, .Release)
         let slot = t + TT_MANUAL_STACK + depth * 16
-        std.rt.atomic_store_at<u64>(slot, site_id.to_u64(), .Relaxed)
-        std.rt.atomic_store_at<u64>(slot + 8, start, .Relaxed)
+        std.rt.atomic_store_at<u64>(slot, site_id.to_u64(), .Release)
+        std.rt.atomic_store_at<u64>(slot + 8, start, .Release)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_SEQ, seq + 2, .Release)
+    } else {
+        std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
     }
-    std.rt.atomic_store_at<u64>(t + TT_ACTIVE_DEPTH, depth + 1, .Release)
     start
 }
 
 /// Reset the capture's watchdog, critical count, peak ratio and rolling window.
 priv fn trace_hitch_reset(g: u64) {
-    trace_store(g + TG_WD_AWAKE, 0)
-    trace_store(g + TG_WD_HEARTBEAT_NS, 0)
-    trace_store(g + TG_WD_THREAD, 0)
-    trace_store(g + TG_WD_FREEZES, 0)
     let locked = false
     let tries = 0u64
-    while tries < 1024 {
+    while tries < 100_000 {
         if trace_claim(g + TG_HITCH_LOCK, 0, 1) {
             locked = true
             break
         }
         tries = tries + 1
     }
+    trace_store(g + TG_WD_AWAKE, 0)
+    trace_store(g + TG_WD_HEARTBEAT_NS, 0)
+    trace_store(g + TG_WD_THREAD, 0)
+    trace_store(g + TG_WD_FREEZES, 0)
     if locked {
         trace_store(g + TG_HITCH_CRITICALS, 0)
         trace_store(g + TG_HITCH_RATIO_PEAK_NS, 0)
@@ -1632,30 +1640,47 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
         || !trace_claim_dump(g, now) { return false }
     let active_site = 0u64
     let start = 0u64
-    let md = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_DEPTH, .Acquire)
-    if md > 0 {
-        let idx = if md > TT_MANUAL_STACK_CAP { TT_MANUAL_STACK_CAP - 1 } else { md - 1 }
-        let mslot = wt + TT_MANUAL_STACK + idx * 16
-        active_site = std.rt.atomic_load_at<u64>(mslot, .Relaxed)
-        start = std.rt.atomic_load_at<u64>(mslot + 8, .Relaxed)
+    let attempt = 0u64
+    while attempt < 4 {
+        let s1 = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_SEQ, .Acquire)
+        if (s1 & 1) == 0 {
+            let md = std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_DEPTH, .Acquire)
+            let cand_site = 0u64
+            let cand_start = 0u64
+            if md > 0 {
+                let idx = if md > TT_MANUAL_STACK_CAP { TT_MANUAL_STACK_CAP - 1 } else { md - 1 }
+                let mslot = wt + TT_MANUAL_STACK + idx * 16
+                cand_site = std.rt.atomic_load_at<u64>(mslot, .Acquire)
+                cand_start = std.rt.atomic_load_at<u64>(mslot + 8, .Acquire)
+            }
+            if std.rt.atomic_load_at<u64>(wt + TT_ACTIVE_SEQ, .Acquire) == s1 {
+                active_site = cand_site
+                start = cand_start
+                break
+            }
+        }
+        attempt = attempt + 1
     }
     if active_site == 0 {
         let auto_depth = std.rt.atomic_load_at<u64>(wt + TT_AUTO_DEPTH, .Acquire)
         if auto_depth > 0 && auto_depth <= 256 {
             let frame = wt + TT_STACK + (auto_depth - 1) * 16
-            let fn_addr = std.rt.atomic_load_at<u64>(frame, .Relaxed)
-            let auto_start = std.rt.atomic_load_at<u64>(frame + 8, .Relaxed)
-            if fn_addr != 0 {
+            let fn_addr = std.rt.atomic_load_at<u64>(frame, .Acquire)
+            let auto_start = std.rt.atomic_load_at<u64>(frame + 8, .Acquire)
+            if fn_addr != 0 && std.rt.atomic_load_at<u64>(wt + TT_AUTO_DEPTH, .Acquire) == auto_depth {
                 active_site = trace_auto_rel(g, fn_addr) | TRACE_WATCHDOG_AUTO_BIT
                 start = auto_start
             }
         }
     }
+    let stall_ns = now - hb
     let dur = if start != 0 && now >= start { now - start } else { 0u64 }
     trace_publish(t, now, 0, site, TRACE_REC_INSTANT, TRACE_FLAG_HITCH, tls_get(TLS_TRACE_DEPTH),
-        0, now - hb, active_site, dur)
+        0, stall_ns, active_site, dur)
     let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_WD_FREEZES, 1, .Relaxed)
+    let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
     let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_CRITICALS, 1, .Relaxed)
+    let _ = trace_hitch_add(g, now, stall_ns)
     trace_hitch_dump(g)
     true
 }
