@@ -79,8 +79,9 @@ test "high register pressure spills the tail and reloads through scratch registe
     let f = fixture("pressure")
     f.next_vreg = 21
     let insts: Vec<MInst> = []
+    // Non-constant defs on purpose: single-def MovImm constants rematerialize instead of spilling.
     for v in 0..20 {
-        insts.push(MInst.MovImm { dst: MReg.Virt { id: v.to_u32() }, imm: v })
+        insts.push(MInst.AddrSym { dst: MReg.Virt { id: v.to_u32() }, sym: "pressure" })
     }
     insts.push(MInst.MovImm { dst: MReg.Virt { id: 20 }, imm: 0 })
     for v in 0..20 {
@@ -208,13 +209,18 @@ test "call-crossing intervals spill rather than taking caller-saved registers" {
     f.blocks.push(mk_block(0, insts, MTerm.Ret))
     mir_regalloc_linear(mut f)
     verify_mir(f, true)?
-    // Only 10 callee-saved GPRs exist, so at least 2 must spill; none of the 12 MovImm may land in X9..X15.
-    assert f.slots.len() >= 2
+    // Only 10 callee-saved GPRs exist, so at least 2 cannot stay in registers; but every
+    // value is a single-def MovImm constant, so those rematerialize into X16/X17 at their
+    // uses instead of taking spill slots, and no MovImm may land in X9..X15.
+    assert f.slots.is_empty()
+    let remat_uses: u32 = 0
     for inst in f.blocks[0].insts {
         if inst is MInst.MovImm { dst: MReg.Phys { id }, .. } {
             assert id < 9 || id > 15
+            if id == 16 || id == 17 { remat_uses += 1 }
         }
     }
+    assert remat_uses >= 2
 }
 
 test "disjoint slots reuse frame space even when declared out of program order" {
@@ -462,4 +468,90 @@ test "hot loop slot packs below the cold large slot in the frame" {
     assert f.slots[0].offset == -1048
     assert f.slots[0].offset < f.slots[1].offset
     assert f.frame_size % 16 == 0
+}
+
+test "spilled MovImm constants rematerialize at uses including Cbz" {
+    let f = fixture("remat_cbz")
+    f.next_vreg = 12
+    let insts: Vec<MInst> = []
+    for i in 0u32..12u32 {
+        insts.push(MInst.MovImm { dst: MReg.Virt { id: i }, imm: i.to_u64() + 1 })
+    }
+    insts.push(MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false })
+    for i in 0u32..11u32 {
+        insts.push(MInst.AluRR { op: MAluOp.Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: i } })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Cbz { reg: MReg.Virt { id: 11 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.is_empty()
+    assert count_slot_access(f, 0) == 0
+    let scratch_uses: u32 = 0
+    let saw_cbz_const: bool = false
+    for inst in f.blocks[0].insts {
+        if inst is MInst.MovImm { dst: MReg.Phys { id }, imm } {
+            if id == 16 || id == 17 {
+                scratch_uses += 1
+                if imm == 12 { saw_cbz_const = true }
+            }
+        }
+    }
+    assert scratch_uses >= 2
+    assert saw_cbz_const
+}
+
+test "a redefined MovImm constant is not rematerialized and spills" {
+    let f = fixture("remat_multi_def")
+    f.next_vreg = 12
+    let insts: Vec<MInst> = []
+    for i in 0u32..12u32 {
+        insts.push(MInst.MovImm { dst: MReg.Virt { id: i }, imm: i.to_u64() + 1 })
+    }
+    for i in 0u32..12u32 {
+        insts.push(MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: i }, lhs: MReg.Virt { id: i }, imm: 1 })
+    }
+    insts.push(MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false })
+    for i in 0u32..12u32 {
+        insts.push(MInst.AluRR { op: MAluOp.Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: i } })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() >= 2
+    assert count_slot_access(f, 0) >= 2
+}
+
+test "FPR FMov and VMov copies coalesce onto their source register" {
+    let f = fixture("fpr_coalesce")
+    f.next_vfreg = 6
+    f.blocks.push(mk_block(0, [
+        MInst.FMovFromGpr { dst: MFReg.Virt { id: 0 }, src: MReg.Phys { id: 0 }, is_f32: false },
+        MInst.FUnary { op: MFUnaryOp.FMov, dst: MFReg.Virt { id: 1 }, src: MFReg.Virt { id: 0 }, is_f32: false },
+        MInst.FAlu { op: MFAluOp.FAdd, dst: MFReg.Virt { id: 2 }, lhs: MFReg.Virt { id: 1 }, rhs: MFReg.Virt { id: 1 }, is_f32: false },
+        MInst.FMovToGpr { dst: MReg.Phys { id: 0 }, src: MFReg.Virt { id: 2 }, is_f32: false },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.VLoad { dst: MFReg.Virt { id: 3 }, base: MReg.Phys { id: 0 }, offset: 0 },
+        MInst.VMov { dst: MFReg.Virt { id: 4 }, src: MFReg.Virt { id: 3 } },
+        MInst.VBin { op: MVecBinOp.Add, lane: MLane.F64, dst: MFReg.Virt { id: 5 }, lhs: MFReg.Virt { id: 4 }, rhs: MFReg.Virt { id: 4 } },
+        MInst.VStore { src: MFReg.Virt { id: 5 }, base: MReg.Phys { id: 0 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    let fmov_self: bool = false
+    for inst in f.blocks[0].insts {
+        if inst is MInst.FUnary { op: MFUnaryOp.FMov, dst, src, .. } {
+            if dst == src { fmov_self = true }
+        }
+    }
+    assert fmov_self
+    let vmov_self: bool = false
+    for inst in f.blocks[1].insts {
+        if inst is MInst.VMov { dst, src } {
+            if dst == src { vmov_self = true }
+        }
+    }
+    assert vmov_self
 }

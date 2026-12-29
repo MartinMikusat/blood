@@ -1129,12 +1129,124 @@ priv fn fold_redundant_extends_allocated(mut insts: Vec<MInst>, mut stats: MirOp
     }
 }
 
+priv fn slot_cache_clear_all(mut has_slot: Vec<bool>) {
+    for p in 0..has_slot.len() {
+        has_slot[p] = false
+    }
+}
+
+priv fn slot_cache_clear_reg(mut has_slot: Vec<bool>, id: u32) {
+    let k = id.to_u64()
+    if k < has_slot.len() { has_slot[k] = false }
+}
+
+priv fn slot_cache_clear_slot(mut has_slot: Vec<bool>, slot_id: Vec<u32>, slot: u32) {
+    for p in 0..has_slot.len() {
+        if has_slot[p] && slot_id[p] == slot { has_slot[p] = false }
+    }
+}
+
+priv fn slot_cache_clear_scratch(mut has_slot: Vec<bool>) {
+    has_slot[16] = false
+    has_slot[17] = false
+}
+
+priv fn slot_cache_off_direct(offset: i64, scale: i64) -> bool {
+    (offset >= -256 && offset <= 255) || (offset >= 0 && offset < 4096 * scale && offset % scale == 0)
+}
+
 // Compact moves before forwarding so newly adjacent slot accesses are visible.
 // Moves created by forwarding must not participate in the first pass.
 priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
     fold_redundant_extends_allocated(mut insts, mut stats)
+    let has_slot: Vec<bool> = Vec.filled(33, false)
+    let slot_id: Vec<u32> = Vec.filled(33, 0u32)
+    let slot_off: Vec<i64> = Vec.filled(33, 0i64)
+    let slot_w: Vec<MWidth> = Vec.filled(33, MWidth.B8)
     let kept = 0u64
     for i in 0..insts.len() {
+        if insts[i] is MInst.Nop { continue }
+        if insts[i] is MInst.Mov { dst, src } && dst == src {
+            stats.self_movs_removed += 1
+            continue
+        }
+        if insts[i] is MInst.VMov { dst, src } && dst == src {
+            stats.self_movs_removed += 1
+            continue
+        }
+        match insts[i] {
+            MInst.LoadSlot { width, dst, slot, offset } => {
+                if dst is MReg.Phys { id } {
+                    let k = id.to_u64()
+                    if k < 33 && has_slot[k] && slot_id[k] == slot && slot_off[k] == offset && slot_w[k] == width {
+                        stats.store_load_forwarded += 1
+                        continue
+                    }
+                    // A deep frame slot outside immediate range may use X16/X17 during emission.
+                    slot_cache_clear_scratch(mut has_slot)
+                    if k < 33 {
+                        has_slot[k] = true
+                        slot_id[k] = slot
+                        slot_off[k] = offset
+                        slot_w[k] = width
+                    }
+                }
+            }
+            MInst.StoreSlot { width, src, slot, offset } => {
+                slot_cache_clear_slot(mut has_slot, slot_id, slot)
+                slot_cache_clear_scratch(mut has_slot)
+                if width == MWidth.B8 {
+                    if src is MReg.Phys { id } {
+                        let k = id.to_u64()
+                        if id < 31 && id != 16 && id != 17 && k < 33 {
+                            has_slot[k] = true
+                            slot_id[k] = slot
+                            slot_off[k] = offset
+                            slot_w[k] = width
+                        }
+                    }
+                }
+            }
+            MInst.Store { .. } | MInst.FStore { .. } | MInst.VStore { .. } |
+            MInst.StoreIdx { .. } | MInst.FStoreIdx { .. } | MInst.VStoreIdx { .. } |
+            MInst.VStoreSlot { .. } | MInst.CallDirect { .. } | MInst.CallIndirect { .. } |
+            MInst.TlvAddr { .. } => {
+                slot_cache_clear_all(mut has_slot)
+            }
+            MInst.Load { width, dst, offset, .. } => {
+                let sc: i64 = match width { .B1 => 1, .B2 => 2, .B4 => 4, .B8 => 8 }
+                if !slot_cache_off_direct(offset, sc) { slot_cache_clear_scratch(mut has_slot) }
+                if dst is MReg.Phys { id } { slot_cache_clear_reg(mut has_slot, id) }
+            }
+            MInst.FLoad { offset, is_f32, .. } => {
+                let sc: i64 = if is_f32 { 4 } else { 8 }
+                if !slot_cache_off_direct(offset, sc) { slot_cache_clear_scratch(mut has_slot) }
+            }
+            MInst.VLoad { offset, .. } => {
+                if !slot_cache_off_direct(offset, 16) { slot_cache_clear_scratch(mut has_slot) }
+            }
+            MInst.VLoadSlot { .. } => slot_cache_clear_scratch(mut has_slot),
+            MInst.CmpRI { imm, .. } => {
+                if imm >= 4096 { slot_cache_clear_scratch(mut has_slot) }
+            }
+            MInst.AluRI { op, dst, imm, .. } => {
+                if !mir_opt_imm_fits(op, imm) { slot_cache_clear_scratch(mut has_slot) }
+                if dst is MReg.Phys { id } { slot_cache_clear_reg(mut has_slot, id) }
+            }
+            MInst.VMovemask { dst, .. } => {
+                slot_cache_clear_scratch(mut has_slot)
+                if dst is MReg.Phys { id } { slot_cache_clear_reg(mut has_slot, id) }
+            }
+            MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
+            MInst.MSub { dst, .. } | MInst.Unary { dst, .. } |
+            MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
+            MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
+            MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } |
+            MInst.VReduceAdd { dst, .. } => {
+                if dst is MReg.Phys { id } { slot_cache_clear_reg(mut has_slot, id) }
+            }
+            _ => ()
+        }
         if insts[i] is MInst.Unary { op, dst, src } {
             if dst == src && mir_opt_extend_rank(op) < 99 && kept > 0 {
                 if insts[kept - 1] is MInst.Unary { op: prev_op, dst: prev_dst, .. } {
@@ -1178,8 +1290,9 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
         written += 1
         i += 1
         if i == kept { break }
-        // Only B8 forwards to a plain Mov: a narrower load zero-extends, which a
-        // full-register Mov would not reproduce.
+        // B8 forwards to a plain Mov; narrower widths forward to the zero-extend a
+        // narrow load would have performed (kept even for dst == src, where the
+        // extension is still required).
         if insts[written - 1] is MInst.VStoreSlot { src, slot, offset } {
             if insts[i] is MInst.VLoadSlot { dst, slot: next_slot, offset: next_offset } {
                 if slot == next_slot && offset == next_offset {
@@ -1192,12 +1305,23 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                 }
             }
         }
-        if insts[written - 1] is MInst.StoreSlot { width: .B8, src, slot, offset } {
-            if insts[i] is MInst.LoadSlot { width: .B8, dst, slot: next_slot, offset: next_offset } {
-                if slot == next_slot && offset == next_offset {
+        if insts[written - 1] is MInst.StoreSlot { width, src, slot, offset } {
+            if insts[i] is MInst.LoadSlot { width: next_width, dst, slot: next_slot, offset: next_offset } {
+                if slot == next_slot && offset == next_offset && width == next_width {
                     stats.store_load_forwarded += 1
-                    if dst != src {
-                        insts[written] = MInst.Mov { dst: dst, src: src }
+                    if width == MWidth.B8 {
+                        if dst != src {
+                            insts[written] = MInst.Mov { dst: dst, src: src }
+                            written += 1
+                        }
+                    } else if width == MWidth.B1 {
+                        insts[written] = MInst.Unary { op: MUnaryOp.Uxtb, dst: dst, src: src }
+                        written += 1
+                    } else if width == MWidth.B2 {
+                        insts[written] = MInst.Unary { op: MUnaryOp.Uxth, dst: dst, src: src }
+                        written += 1
+                    } else {
+                        insts[written] = MInst.Unary { op: MUnaryOp.Uxtw, dst: dst, src: src }
                         written += 1
                     }
                     i += 1
@@ -1206,6 +1330,26 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats) {
         }
     }
     if written < insts.len() { insts.truncate(written) }
+    // Forwarding may have created zero-extends a preceding fold can now collapse.
+    fold_redundant_extends_allocated(mut insts, mut stats)
+    let kept2 = 0u64
+    for i in 0..insts.len() {
+        if insts[i] is MInst.Mov { dst, src } {
+            if dst == src {
+                stats.self_movs_removed += 1
+                continue
+            }
+        }
+        if insts[i] is MInst.VMov { dst, src } {
+            if dst == src {
+                stats.self_movs_removed += 1
+                continue
+            }
+        }
+        if kept2 != i { insts.swap(kept2, i) }
+        kept2 += 1
+    }
+    if kept2 < insts.len() { insts.truncate(kept2) }
 }
 
 /// Remove redundant moves, forward adjacent slot stores, thread empty jumps,

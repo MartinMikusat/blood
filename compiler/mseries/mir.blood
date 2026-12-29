@@ -1826,6 +1826,8 @@ priv struct RegScan {
     priv weight_f: Vec<u64> = []
     priv cur_w: u64 = 1
     priv movs: Vec<(u32, u32)> = []
+    /// GPR-style copy pairs for FPRs: `(dst, src)` from `FUnary { op: .FMov }` and `VMov`.
+    priv fmovs: Vec<(u32, u32)> = []
     /// Per-FPR-virtual `is_vec` flag: set when any `MInst.V*` defines or uses it.
     priv is_vec_f: Vec<bool> = []
 }
@@ -1835,6 +1837,9 @@ priv struct RegScan {
 priv struct RegMap {
     priv phys: Vec<u32> = []
     priv slot: Vec<u32> = []
+    /// Single-def `MovImm` virtuals that lost allocation: never spilled, re-emitted at each use.
+    priv remat: Vec<bool> = []
+    priv remat_imm: Vec<u64> = []
 }
 
 priv fn gpr_def(mut s: RegScan, r: MReg, pos: u32) {
@@ -2045,9 +2050,14 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     fpr_use(mut s, mul_r, at)
                     fpr_use(mut s, add, at)
                 }
-                MInst.FUnary { dst, src, .. } => {
+                MInst.FUnary { op, dst, src, .. } => {
                     fpr_def(mut s, dst, at)
                     fpr_use(mut s, src, at)
+                    if op == MFUnaryOp.FMov {
+                        if dst is MFReg.Virt { id: d } {
+                            if src is MFReg.Virt { id: sid } { s.fmovs.push((d, sid)) }
+                        }
+                    }
                 }
                 MInst.FCmp { lhs, rhs, .. } => {
                     fpr_use(mut s, lhs, at)
@@ -2082,6 +2092,9 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 MInst.VMov { dst, src } => {
                     vec_def(mut s, dst, at)
                     vec_use(mut s, src, at)
+                    if dst is MFReg.Virt { id: d } {
+                        if src is MFReg.Virt { id: sid } { s.fmovs.push((d, sid)) }
+                    }
                 }
                 MInst.VDup { dst, src, .. } => {
                     vec_def(mut s, dst, at)
@@ -2263,6 +2276,20 @@ priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
             let w = if v < s.weight_f.len() { s.weight_f[v] } else { 0u64 }
             let is_vec = v < s.is_vec_f.len() && s.is_vec_f[v]
             out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w, is_vec: is_vec })
+        }
+    }
+    for mi in 0..s.fmovs.len() {
+        let (d, src) = s.fmovs[mi]
+        let dk = d.to_u64()
+        let sk = src.to_u64()
+        if dk >= s.seen_f.len() || sk >= s.seen_f.len() || !s.seen_f[sk] { continue }
+        let ok = s.hi_f[sk] <= s.lo_f[dk]
+        for oi in 0..out.len() {
+            if out[oi].vreg == d {
+                out[oi].hint_vreg = src
+                out[oi].hint_ok = ok
+                break
+            }
         }
     }
     out
@@ -2447,15 +2474,44 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
     ivs
 }
 
+/// Single-def `MovImm` virtuals (by `RegScan.defs`), mapped to their constant: a spilled one
+/// is rematerialized at each use instead of taking a spill slot.
+priv fn const_remat_info(f: MirFunc, defs: Vec<u32>) -> (Vec<bool>, Vec<u64>) {
+    let n = f.next_vreg.to_u64()
+    let valid: Vec<bool> = Vec.filled(n, false)
+    let vals: Vec<u64> = Vec.filled(n, 0u64)
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            if f.blocks[b].insts[i] is MInst.MovImm { dst: MReg.Virt { id }, imm } {
+                let k = id.to_u64()
+                if k < n && k < defs.len() && defs[k] == 1 {
+                    valid[k] = true
+                    vals[k] = imm
+                }
+            }
+        }
+    }
+    (valid, vals)
+}
+
 /// Turns the allocation into a lookup table, reusing non-overlapping 8-byte spill slots.
-priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>) -> RegMap {
-    let m = RegMap { phys: Vec.filled(count, 0u32), slot: Vec.filled(count, NO_SLOT) }
+/// A spilled `remat_valid` virtual takes no slot: it is marked rematerializable instead.
+priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>, remat_valid: Vec<bool>, remat_imm: Vec<u64>) -> RegMap {
+    let m = RegMap {
+        phys: Vec.filled(count, 0u32), slot: Vec.filled(count, NO_SLOT),
+        remat: Vec.filled(count, false), remat_imm: Vec.filled(count, 0u64),
+    }
     let spill_sid: Vec<u32> = []
     let spill_end: Vec<u32> = []
     let spill_sz: Vec<u64> = []
     for i in 0..ivs.len() {
         let at = ivs[i].vreg.to_u64()
         if ivs[i].spill {
+            if at < remat_valid.len() && at < remat_imm.len() && remat_valid[at] {
+                m.remat[at] = true
+                m.remat_imm[at] = remat_imm[at]
+                continue
+            }
             let need_sz = if ivs[i].is_vec { 16 } else { 8 }
             let found: u64 = spill_end.len()
             for j in 0..spill_end.len() {
@@ -2491,12 +2547,21 @@ priv fn width_of(is_f32: bool) -> MWidth { if is_f32 { MWidth.B4 } else { MWidth
 
 /// The register an operand is rewritten to: the allocated physical register, the spill scratch for
 /// its operand position, or itself when it is already physical.
+priv fn reg_is_remat(m: RegMap, id: u32) -> bool {
+    let k = id.to_u64()
+    k < m.remat.len() && m.remat[k]
+}
+
 priv fn gpr_of(m: RegMap, r: MReg, idx: u32) -> MReg {
     match r {
         MReg.Phys { id } => MReg.Phys { id: id },
         MReg.Virt { id } => {
-            let s = m.slot[id.to_u64()]
-            if s != NO_SLOT { MReg.Phys { id: gpr_scratch(idx) } } else { MReg.Phys { id: m.phys[id.to_u64()] } }
+            let k = id.to_u64()
+            if reg_is_remat(m, id) || m.slot[k] != NO_SLOT {
+                MReg.Phys { id: gpr_scratch(idx) }
+            } else {
+                MReg.Phys { id: m.phys[k] }
+            }
         }
     }
 }
@@ -2544,7 +2609,12 @@ priv fn RewriteBlock.push(mut out: RewriteBlock, move inst: MInst) {
 /// The reload that puts a spilled read into its scratch register.
 priv fn gpr_load(m: RegMap, r: MReg, idx: u32, mut out: RewriteBlock) {
     if r is MReg.Virt { id } {
-        let s = m.slot[id.to_u64()]
+        let k = id.to_u64()
+        if reg_is_remat(m, id) {
+            out.push(MInst.MovImm { dst: MReg.Phys { id: gpr_scratch(idx) }, imm: m.remat_imm[k] })
+            return
+        }
+        let s = m.slot[k]
         if s != NO_SLOT {
             out.push(MInst.LoadSlot { width: MWidth.B8, dst: MReg.Phys { id: gpr_scratch(idx) }, slot: s, offset: 0 })
         }
@@ -2606,7 +2676,7 @@ priv fn vec_store(m: RegMap, r: MFReg, mut out: RewriteBlock) {
 
 priv fn gpr_spilled(m: RegMap, r: MReg) -> bool {
     let MReg.Virt { id } = r else { return false }
-    m.slot[id.to_u64()] != NO_SLOT
+    m.slot[id.to_u64()] != NO_SLOT || reg_is_remat(m, id)
 }
 
 /// Rewrites one block into physical registers. Spilled reads use distinct scratch
@@ -2620,8 +2690,13 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
         let inst = std.mem.replace(mut out.insts[i], MInst.Nop)
         match move inst {
             MInst.MovImm { dst, imm } => {
-                out.push(MInst.MovImm { dst: gpr_of(gm, dst, 0), imm: imm })
-                gpr_store(gm, dst, mut out)
+                if dst is MReg.Virt { id } && reg_is_remat(gm, id) {
+                    // Rematerialized at each use: the definition itself is dropped entirely.
+                    out.push(MInst.Nop)
+                } else {
+                    out.push(MInst.MovImm { dst: gpr_of(gm, dst, 0), imm: imm })
+                    gpr_store(gm, dst, mut out)
+                }
             }
             MInst.Mov { dst, src } => {
                 gpr_load(gm, src, 0, mut out)
@@ -2928,6 +3003,7 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
 /// callee-saved registers it took in `saved_gprs`, and lays the frame out over the final slots.
 pub fn mir_regalloc_linear(mut f: MirFunc) {
     let s = scan_func(f)
+    let (remat_valid, remat_imm) = const_remat_info(f, s.defs)
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
     // Dense independent namespaces: an integer-only function (next_vfreg == 0) skips
     // FPR interval construction, allocation, and spill mapping entirely.
@@ -2944,8 +3020,8 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
     }
     f.saved_gprs = saved
     f.has_calls = s.real_calls > 0
-    let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots)
-    let fm: RegMap = if has_fpr { build_map(fdone, f.next_vfreg.to_u64(), mut f.slots) } else { RegMap {} }
+    let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots, remat_valid, remat_imm)
+    let fm: RegMap = if has_fpr { build_map(fdone, f.next_vfreg.to_u64(), mut f.slots, [], []) } else { RegMap {} }
     let scan = analyze_slot_lives(f, true, gm, has_fpr, fm)
     for b in 0..f.blocks.len() {
         rewrite_block(mut f, b, gm, fm)

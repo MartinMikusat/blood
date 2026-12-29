@@ -123,7 +123,7 @@ test "ARM64 indexed memory encodes Xm and the access-size shift" {
         0xBC67_78A3, 0xBC27_78A3, 0xFC67_78A3, 0xFC27_78A3, 0x3CE7_78A3, 0x3CA7_78A3,
     ]
     let b = a64_new()
-    for inst in insts { emit_inst(mut b, inst, [], .X29)? }
+    for inst in insts { emit_inst(mut b, inst, [], .X29, 0)? }
     assert b.code.len() == expected.len() * 4
     for i in 0..expected.len() {
         assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
@@ -151,13 +151,13 @@ test "ARM64 indexed store with three spills completes the address before loading
         let gm = RegMap { phys: [0, 0, 0], slot: [0, 1, 2] }
         rewrite_block(mut f, 0, gm, RegMap {})
         verify_mir(f, true)?
-        let expected: Vec<u32> = [0xF85F_83B0, 0xF85F_03B1]
+        let expected: Vec<u32> = [0xF940_0FF0, 0xF940_0BF1]
         if scaled { expected.push(0xD37D_F231) }
         expected.push(0x8B11_0210)
-        expected.push(0xF85E_83B1)
-        expected.push(0xF800_0211)
+        expected.push(0xF940_07F1)
+        expected.push(0xF900_0211)
         let b = a64_new()
-        for inst in f.blocks[0].insts { emit_inst(mut b, inst, f.slots, .X29)? }
+        for inst in f.blocks[0].insts { emit_inst(mut b, inst, f.slots, .X29, 32)? }
         assert b.code.len() == expected.len() * 4
         for i in 0..expected.len() {
             assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
@@ -183,7 +183,7 @@ test "ARM64 integer conversions select S or D registers" {
     ]
     let b = a64_new()
     for i in 0..insts.len() {
-        emit_inst(mut b, insts[i], [], .X29)?
+        emit_inst(mut b, insts[i], [], .X29, 0)?
         assert std.bytes.load_u32_le(b.code.view_of(), i * 4) == expected[i]
     }
 }
@@ -282,6 +282,71 @@ test "Darwin leaves address the last red zone slot through SP and frame larger s
     f.slots[0].offset = -144
     let framed = mir_emit_func(f)?
     assert std.bytes.load_u32_le(framed.code.view_of(), 0) == 0xA9BF_7BFD
+}
+
+test "deep scalar and vector slots each use one SP-relative instruction" {
+    let x = MReg.Phys { id: 0 }
+    let v = MFReg.Phys { id: 0 }
+    let insts: Vec<MInst> = []
+    for width in [MWidth.B1, MWidth.B2, MWidth.B4, MWidth.B8] {
+        insts.push(MInst.StoreSlot { width, src: x, slot: 0, offset: 0 })
+        insts.push(MInst.LoadSlot { width, dst: x, slot: 0, offset: 0 })
+    }
+    insts.push(MInst.VStoreSlot { src: v, slot: 0, offset: 0 })
+    insts.push(MInst.VLoadSlot { dst: v, slot: 0, offset: 0 })
+    insts.push(MInst.AddrSlot { dst: x, slot: 0, offset: 0 })
+    let f = MirFunc {
+        name: "deep_slots", exported: false,
+        blocks: [MBlock { id: 0, insts, term: MTerm.Ret }],
+        slots: [MSlot { id: 0, size: 16, align: 16, offset: -768 }],
+        next_vreg: 0, next_vfreg: 0, frame_size: 1024, saved_gprs: [], has_calls: true,
+    }
+    let emitted = mir_emit_func(f)?
+    // X29 - 768 = SP + 256. The prologue and epilogue each take three words.
+    let expected: Vec<u32> = [
+        0x3904_03E0, 0x3944_03E0, 0x7902_03E0, 0x7942_03E0,
+        0xB901_03E0, 0xB941_03E0, 0xF900_83E0, 0xF940_83E0,
+        0x3D80_43E0, 0x3DC0_43E0, 0x9104_03E0,
+    ]
+    assert emitted.code.len() == 24 + expected.len() * 4
+    for i in 0..expected.len() {
+        assert std.bytes.load_u32_le(emitted.code.view_of(), 12 + i * 4) == expected[i]
+    }
+}
+
+test "native deep slots account for saved registers and outgoing arguments" {
+    if !apple_silicon() { return }
+    let a = MReg.Phys { id: 19 }
+    let b = MReg.Phys { id: 20 }
+    let result = MReg.Phys { id: 0 }
+    let f = MirFunc {
+        name: "user_entry", exported: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: a, imm: 19 },
+                MInst.MovImm { dst: b, imm: 23 },
+                MInst.FMovFromGpr { dst: .Phys { id: 8 }, src: a, is_f32: false },
+                MInst.FMovFromGpr { dst: .Phys { id: 9 }, src: b, is_f32: false },
+                MInst.StoreSlot { width: .B8, src: a, slot: 0, offset: 0 },
+                MInst.StoreSlot { width: .B4, src: b, slot: 1, offset: 0 },
+                // Read through X29 too, so matching errors in both slot accesses cannot cancel.
+                MInst.Load { width: .B8, dst: result, base: .Phys { id: 29 }, offset: -600 },
+                MInst.LoadSlot { width: .B8, dst: b, slot: 0, offset: 0 },
+                MInst.LoadSlot { width: .B4, dst: a, slot: 1, offset: 0 },
+                MInst.AluRR { op: .Add, dst: result, lhs: result, rhs: b },
+                MInst.AluRR { op: .Add, dst: result, lhs: result, rhs: a },
+            ],
+        }],
+        slots: [
+            MSlot { id: 0, size: 8, align: 8, offset: -600 },
+            MSlot { id: 1, size: 4, align: 4, offset: -900 },
+        ],
+        next_vreg: 0, next_vfreg: 0, frame_size: 1536, saved_gprs: [19, 20],
+        has_calls: true, outgoing_arg_bytes: 32,
+    }
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 61 }
 }
 
 test "byte movemask maps every boolean lane to its own bit with spill registers" {

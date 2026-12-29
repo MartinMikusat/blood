@@ -135,8 +135,21 @@ priv fn offset_address(mut b: A64Buf, dst: Gpr, base: Gpr, offset: i64) {
     }
 }
 
+priv fn fits_scaled_offset(offset: i64, scale: i64) -> bool {
+    offset >= 0 && offset < 4096 * scale && offset % scale == 0
+}
+
+// SP stays at X29 - below_fp throughout the body. Red-zone offsets already use SP.
+priv fn slot_addr_base(slot_base: Gpr, below_fp: i64, fp_off: i64, scale: i64) -> (Gpr, i64) {
+    if slot_base is .X29 {
+        let sp_off = below_fp + fp_off
+        if fits_scaled_offset(sp_off, scale) { return (Gpr.Sp, sp_off) }
+    }
+    (slot_base, fp_off)
+}
+
 priv fn memory_base(mut b: A64Buf, base: Gpr, offset: i64, scale: i64, keep: Gpr) -> (Gpr, u32) {
-    if offset >= 0 && offset < 4096 * scale && offset % scale == 0 {
+    if fits_scaled_offset(offset, scale) {
         return (base, offset.to_u32())
     }
     let tmp: Gpr = if keep is .X16 || (base is .X16 && keep != Gpr.X17) { .X17 } else { .X16 }
@@ -145,7 +158,8 @@ priv fn memory_base(mut b: A64Buf, base: Gpr, offset: i64, scale: i64, keep: Gpr
 }
 
 priv fn emit_memory(mut b: A64Buf, w: MWidth, r: Gpr, base: Gpr, offset: i64, store: bool) {
-    if offset >= -256 && offset <= 255 {
+    let scale = width_bytes(w).to_i64()
+    if offset >= -256 && offset <= 255 && !fits_scaled_offset(offset, scale) {
         let n = offset.to_i32()
         match w {
             .B1 => if store { a64_sturb(mut b, r, base, n) } else { a64_ldurb(mut b, r, base, n) }
@@ -155,7 +169,6 @@ priv fn emit_memory(mut b: A64Buf, w: MWidth, r: Gpr, base: Gpr, offset: i64, st
         }
         return
     }
-    let scale: i64 = match w { .B1 => 1, .B2 => 2, .B4 => 4, .B8 => 8 }
     // A reload into X17 can follow a reload into X16 for the same instruction.
     let keep: Gpr = if store { r } else if r is .X17 { .X16 } else { .Xzr }
     let (addr, n) = memory_base(mut b, base, offset, scale, keep)
@@ -228,7 +241,7 @@ priv fn select_float_width(mut b: A64Buf, single: bool) {
 /// multiple of 16 in range, unscaled `ldur/stur q` for `-256..255`, and
 /// otherwise the address is materialized into the X16 scratch first.
 priv fn emit_vec_memory(mut b: A64Buf, r: Fpr, base: Gpr, offset: i64, store: bool) {
-    if offset >= 0 && offset % 16 == 0 && offset < 65536 {
+    if fits_scaled_offset(offset, 16) {
         if store { a64_str_q_imm(mut b, r, base, offset.to_u32()) }
         else { a64_ldr_q_imm(mut b, r, base, offset.to_u32()) }
         return
@@ -364,7 +377,7 @@ priv fn emit_vec_reduce_add(mut b: A64Buf, dst: Gpr, src: Fpr, lane: MLane) {
     a64_fmov_x_d(mut b, dst, .V30)
 }
 
-priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr) fails { A64Error } {
+priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr, below_fp: i64) fails { A64Error } {
     match inst {
         .MovImm { dst, imm } => a64_mov_u64(mut b, physical(dst)?, imm)
         .Mov { dst, src } => a64_mov_x(mut b, physical(dst)?, physical(src)?)
@@ -437,13 +450,16 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr)
         .Load { width, dst, base, offset } => emit_memory(mut b, width, physical(dst)?, physical(base)?, offset, false)
         .Store { width, src, base, offset } => emit_memory(mut b, width, physical(src)?, physical(base)?, offset, true)
         .LoadSlot { width, dst, slot, offset } => {
-            emit_memory(mut b, width, physical(dst)?, slot_base, slots[slot.to_u64()].offset + offset, false)
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, width_bytes(width).to_i64())
+            emit_memory(mut b, width, physical(dst)?, base, off, false)
         }
         .StoreSlot { width, src, slot, offset } => {
-            emit_memory(mut b, width, physical(src)?, slot_base, slots[slot.to_u64()].offset + offset, true)
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, width_bytes(width).to_i64())
+            emit_memory(mut b, width, physical(src)?, base, off, true)
         }
         .AddrSlot { dst, slot, offset } => {
-            offset_address(mut b, physical(dst)?, slot_base, slots[slot.to_u64()].offset + offset)
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, 1)
+            offset_address(mut b, physical(dst)?, base, off)
         }
         .AddrSym { dst, sym } => emit_address(mut b, physical(dst)?, sym)
         .TlvAddr { dst, sym } => {
@@ -493,10 +509,12 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr)
         .VLoad { dst, base, offset } => emit_vec_memory(mut b, float_reg(dst)?, physical(base)?, offset, false)
         .VStore { src, base, offset } => emit_vec_memory(mut b, float_reg(src)?, physical(base)?, offset, true)
         .VLoadSlot { dst, slot, offset } => {
-            emit_vec_memory(mut b, float_reg(dst)?, slot_base, slots[slot.to_u64()].offset + offset, false)
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, 16)
+            emit_vec_memory(mut b, float_reg(dst)?, base, off, false)
         }
         .VStoreSlot { src, slot, offset } => {
-            emit_vec_memory(mut b, float_reg(src)?, slot_base, slots[slot.to_u64()].offset + offset, true)
+            let (base, off) = slot_addr_base(slot_base, below_fp, slots[slot.to_u64()].offset + offset, 16)
+            emit_vec_memory(mut b, float_reg(src)?, base, off, true)
         }
         .VMov { dst, src } => {
             let d = float_reg(dst)?
@@ -610,7 +628,7 @@ priv fn frame_bytes_below_fp(f: MirFunc, doubles: Vec<Fpr>) -> u64 {
     align_up(depth + doubles.len() * 8 + f.outgoing_arg_bytes, 16)
 }
 
-priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
+priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) -> i64 {
     a64_stp_x_pre(mut b, .X29, .X30, .Sp, -16)
     a64_mov_sp(mut b, .X29, .Sp)
     let bytes = frame_bytes_below_fp(f, doubles)
@@ -628,6 +646,7 @@ priv fn emit_prologue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>) {
         }
     }
     emit_saves(mut b, f, doubles, false)
+    bytes.to_i64()
 }
 
 priv fn emit_epilogue(mut b: A64Buf, f: MirFunc, doubles: Vec<Fpr>, slot_base: Gpr) {
@@ -692,14 +711,14 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
     }
     let b = a64_new()
     let (doubles, slot_base) = frame_info(f)?
-    if slot_base is .X29 { emit_prologue(mut b, f, doubles) }
+    let below_fp: i64 = if slot_base is .X29 { emit_prologue(mut b, f, doubles) } else { 0 }
     let labels: Vec<A64Label> = Vec.with_capacity(f.blocks.len())
     for _block in f.blocks { labels.push(a64_label(mut b)) }
     for bi in 0..f.blocks.len() {
         let bid = f.blocks[bi].id
         if bid.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
         a64_bind(mut b, labels[bid.to_u64()])?
-        for inst in f.blocks[bi].insts { emit_inst(mut b, inst, f.slots, slot_base)? }
+        for inst in f.blocks[bi].insts { emit_inst(mut b, inst, f.slots, slot_base, below_fp)? }
         let next_block: Option<u32> = if bi + 1 < f.blocks.len() {
             Option.Some(f.blocks[bi + 1].id)
         } else {
