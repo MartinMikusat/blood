@@ -1,0 +1,692 @@
+/// Loop versioning for multi-slice bounds checks: clone a small counted
+/// loop, mark the clone's `BoundsCheck`s on the induction variable proved,
+/// and guard the preheader edge with `limit <= len` for every distinct
+/// invariant length. The original loop stays untouched, so a failed guard
+/// traps exactly as before and no check is ever speculated.
+namespace blood.mseries
+
+priv struct LoopVerCandidate {
+    priv pre: u64
+    priv header: u64
+    priv exit_blk: u64
+    priv limit: SsaVal
+    priv lens: Vec<SsaVal>
+    priv matched: u64
+    priv aliases: Vec<bool>
+    priv in_loop: Vec<bool>
+}
+
+/// Versions at most four small natural loops per function. Returns the
+/// number of loops versioned; `stats.bounds_proved_elided` grows by the
+/// number of checks marked proved in each fast clone.
+pub fn ssa_version_loop_bounds(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let versioned: u64 = 0
+    while versioned < 4 {
+        if !loopver_try_version(mut f, mut stats) { break }
+        versioned += 1
+    }
+    versioned
+}
+
+priv fn loopver_try_version(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
+    let n = f.blocks.len()
+    if n < 3 { return false }
+    let id_to_idx = optp_block_indices(f)
+    let succs = optp_succs(f, id_to_idx)
+    let preds = optp_preds_from(n, succs)
+    if !optp_may_have_loop(preds) { return false }
+    let tree = optp_dom(n, succs, preds)
+    optp_refresh_next_val(mut f)
+    let size = optp_table_size(f)
+    let def_blk: Vec<u64> = Vec.filled(size, n)
+    let copy_src: Vec<u32> = Vec.filled(size, 0)
+    let copy_ok: Vec<bool> = Vec.filled(size, false)
+    for bi in 0..n {
+        for p in f.blocks[bi].params {
+            let vi = p.val.id.to_u64()
+            if vi < size { def_blk[vi] = bi }
+        }
+        for inst in f.blocks[bi].insts {
+            if inst.dst is Option.Some(dst) {
+                let vi = dst.id.to_u64()
+                if vi < size {
+                    def_blk[vi] = bi
+                    if inst.op is SsaOp.Copy { src } {
+                        copy_src[vi] = src.id
+                        copy_ok[vi] = true
+                    }
+                }
+            }
+        }
+    }
+    for h in tree.rpo.clone() {
+        if h == 0 || preds[h].len() != 2 || !tree.reachable[h] { continue }
+        let collected = optp_natural_loop(f, h, preds, tree, false)
+        let .Some(info) = collected else { continue }
+        let cand = loopver_candidate(f, h, info.0, info.1, def_blk, copy_src, copy_ok, tree)
+        let .Some(cand) = cand else { continue }
+        let esc = loopver_check_escapes(f, cand.header, cand.exit_blk, cand.in_loop.clone(), def_blk, preds, succs, tree)
+        if !esc.0 { continue }
+        return loopver_apply(mut f, mut stats, cand, id_to_idx, esc.1)
+    }
+    false
+}
+
+priv fn loopver_invariant(
+    v: SsaVal, pre: u64, in_loop: Vec<bool>, def_blk: Vec<u64>, tree: OptpDomTree,
+) -> bool {
+    let i = v.id.to_u64()
+    if i >= def_blk.len() { return true }
+    let db = def_blk[i]
+    if db >= tree.n { return true }
+    if db >= in_loop.len() || in_loop[db] { return false }
+    optp_dominates(tree, db, pre)
+}
+
+priv fn loopver_resolve_copy(v0: SsaVal, copy_src: Vec<u32>, copy_ok: Vec<bool>) -> SsaVal {
+    let v = v0
+    let steps: u64 = 0
+    while steps <= copy_src.len() {
+        let i = v.id.to_u64()
+        if i >= copy_src.len() || !copy_ok[i] { return v }
+        v = SsaVal { id: copy_src[i] }
+        steps += 1
+    }
+    v
+}
+
+priv fn loopver_ty_of(f: SsaFunc, v: SsaVal) -> Option<SsaTy> {
+    for p in f.params {
+        if p.val == v { return Option.Some(p.ty) }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val == v { return Option.Some(p.ty) }
+        }
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == v { return Option.Some(inst.ty) }
+            }
+        }
+    }
+    Option.None
+}
+
+priv fn loopver_is_one(f: SsaFunc, v: SsaVal) -> bool {
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == v && inst.op is SsaOp.ConstInt { val } {
+                    return val == 1
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn loopver_is_alias(v: SsaVal, aliases: Vec<bool>, copy_src: Vec<u32>, copy_ok: Vec<bool>) -> bool {
+    let i = loopver_resolve_copy(v, copy_src, copy_ok).id.to_u64()
+    i < aliases.len() && aliases[i]
+}
+
+priv fn loopver_edge_arg_alias(
+    f: SsaFunc, src: u64, target: SsaBlockId, k: u64, aliases: Vec<bool>,
+    copy_src: Vec<u32>, copy_ok: Vec<bool>,
+) -> bool {
+    match f.blocks[src].term.clone() {
+        SsaTerm.Jump { target: tb, args } => {
+            tb == target && args.len() > k && loopver_is_alias(args[k], aliases, copy_src, copy_ok)
+        }
+        SsaTerm.Branch { then_bb, then_args, else_bb, else_args, .. } => {
+            let ok = true
+            let matched = false
+            if then_bb == target {
+                matched = true
+                if !(then_args.len() > k && loopver_is_alias(then_args[k], aliases, copy_src, copy_ok)) { ok = false }
+            }
+            if else_bb == target {
+                matched = true
+                if !(else_args.len() > k && loopver_is_alias(else_args[k], aliases, copy_src, copy_ok)) { ok = false }
+            }
+            matched && ok
+        }
+        _ => false
+    }
+}
+
+/// Values equal to the induction variable at every entry to their block:
+/// the header parameter, plus in-loop block parameters whose every
+/// incoming edge passes an alias. A parameter fed by anything else on any
+/// edge is not an alias, so a check through it is never marked proved.
+priv fn loopver_iv_aliases(
+    f: SsaFunc, iv: SsaVal, h: u64, in_loop: Vec<bool>, size: u64,
+    copy_src: Vec<u32>, copy_ok: Vec<bool>,
+) -> Vec<bool> {
+    let aliases: Vec<bool> = Vec.filled(size, false)
+    let ii = iv.id.to_u64()
+    if ii < size { aliases[ii] = true }
+    let n = f.blocks.len()
+    let id_to_idx = optp_block_indices(f)
+    let succs = optp_succs(f, id_to_idx)
+    let preds = optp_preds_from(n, succs)
+    let changed = true
+    while changed {
+        changed = false
+        for ti in 0..n {
+            if !in_loop[ti] || ti == h || preds[ti].is_empty() { continue }
+            let target_id = f.blocks[ti].id
+            for k in 0..f.blocks[ti].params.len() {
+                let pv = f.blocks[ti].params[k].val
+                let pi = pv.id.to_u64()
+                if pi >= size || aliases[pi] { continue }
+                let all_alias = true
+                for s in preds[ti].clone() {
+                    // A predecessor that cannot pass this argument (a
+                    // switch edge into a parameterized block) fails closed
+                    // through the length check in the edge test.
+                    if f.blocks[ti].params.len() > k
+                        && !loopver_edge_arg_alias(f, s, target_id, k, aliases, copy_src, copy_ok) {
+                        all_alias = false
+                    }
+                }
+                if all_alias {
+                    aliases[pi] = true
+                    changed = true
+                }
+            }
+        }
+    }
+    aliases
+}
+
+priv fn loopver_is_one_step(
+    f: SsaFunc, arg: SsaVal, aliases: Vec<bool>, copy_src: Vec<u32>, copy_ok: Vec<bool>,
+) -> bool {
+    let stepped = loopver_resolve_copy(arg, copy_src, copy_ok)
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(dst) {
+                if dst == stepped {
+                    match inst.op {
+                        SsaOp.Bin { op: bop, lhs, rhs } => {
+                            if bop != SsaBinOp.Add { return false }
+                            if loopver_is_alias(lhs, aliases, copy_src, copy_ok) && loopver_is_one(f, rhs) { return true }
+                            if loopver_is_alias(rhs, aliases, copy_src, copy_ok) && loopver_is_one(f, lhs) { return true }
+                            return false
+                        }
+                        SsaOp.CheckedAdd { lhs, rhs, .. } => {
+                            if loopver_is_alias(lhs, aliases, copy_src, copy_ok) && loopver_is_one(f, rhs) { return true }
+                            if loopver_is_alias(rhs, aliases, copy_src, copy_ok) && loopver_is_one(f, lhs) { return true }
+                            return false
+                        }
+                        _ => return false
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn loopver_candidate(
+    f: SsaFunc, h: u64, pre: u64, in_loop: Vec<bool>, def_blk: Vec<u64>,
+    copy_src: Vec<u32>, copy_ok: Vec<bool>, tree: OptpDomTree,
+) -> Option<LoopVerCandidate> {
+    let n = f.blocks.len()
+    let loop_blocks: u64 = 0
+    let loop_insts: u64 = 0
+    for bi in 0..n {
+        if in_loop[bi] {
+            loop_blocks += 1
+            loop_insts += f.blocks[bi].insts.len()
+        }
+    }
+    if loop_blocks == 0 || loop_blocks > 4 || loop_insts > 48 { return Option.None }
+    let .Branch { cond, then_bb, else_bb, .. } = f.blocks[h].term.clone() else { return Option.None }
+    let id_to_idx = optp_block_indices(f)
+    let then_i = optp_block_index(id_to_idx, then_bb, n)
+    let else_i = optp_block_index(id_to_idx, else_bb, n)
+    if then_i >= n || else_i >= n { return Option.None }
+    let then_in = in_loop[then_i]
+    let else_in = in_loop[else_i]
+    if then_in == else_in { return Option.None }
+    let exit_i = if then_in { else_i } else { then_i }
+    if exit_i == pre || optp_dominates(tree, exit_i, h) { return Option.None }
+    // The in-loop edge of the header test implies `iv < limit`; read the
+    // comparison operands in whichever orientation the branch gives them.
+    let pair: Option<(SsaVal, SsaVal)> = .None
+    for inst in f.blocks[h].insts {
+        if inst.dst is Option.Some(dst) {
+            if dst == cond && inst.op is SsaOp.Bin { op: bop, lhs, rhs } {
+                if bop == SsaBinOp.LtU && then_in {
+                    pair = .Some((lhs, rhs))
+                } else if bop == SsaBinOp.GeU && !then_in {
+                    pair = .Some((lhs, rhs))
+                } else if bop == SsaBinOp.GtU && then_in {
+                    pair = .Some((rhs, lhs))
+                } else if bop == SsaBinOp.LeU && !then_in {
+                    pair = .Some((rhs, lhs))
+                }
+            }
+        }
+    }
+    let .Some(pair) = pair else { return Option.None }
+    let iv = pair.0
+    let limit = pair.1
+    let iv_k: u64 = 0
+    let iv_found = false
+    for pi in 0..f.blocks[h].params.len() {
+        if f.blocks[h].params[pi].val == iv {
+            iv_k = pi
+            iv_found = true
+        }
+    }
+    if !iv_found { return Option.None }
+    if loopver_ty_of(f, iv) != .Some(SsaTy.U64) { return Option.None }
+    if loopver_ty_of(f, limit) != .Some(SsaTy.U64) { return Option.None }
+    if !loopver_invariant(limit, pre, in_loop, def_blk, tree) { return Option.None }
+    // Every back edge must step the induction variable by exactly one.
+    let aliases = loopver_iv_aliases(f, iv, h, in_loop, def_blk.len(), copy_src, copy_ok)
+    let header_id = f.blocks[h].id
+    let backs: u64 = 0
+    for bi in 0..n {
+        if !in_loop[bi] { continue }
+        let edge_arg: Option<SsaVal> = .None
+        match f.blocks[bi].term.clone() {
+            SsaTerm.Jump { target, args } => {
+                if target == header_id && args.len() > iv_k { edge_arg = .Some(args[iv_k]) }
+            }
+            SsaTerm.Branch { then_bb: tb, then_args: ta, else_bb: eb, else_args: ea, .. } => {
+                if tb == header_id && ta.len() > iv_k { edge_arg = .Some(ta[iv_k]) }
+                if eb == header_id && ea.len() > iv_k { edge_arg = .Some(ea[iv_k]) }
+            }
+            _ => ()
+        }
+        if edge_arg is Option.Some(arg) {
+            backs += 1
+            if !loopver_is_one_step(f, arg, aliases, copy_src, copy_ok) { return Option.None }
+        }
+    }
+    if backs == 0 { return Option.None }
+    // Collect the distinct invariant lengths of unproved in-loop checks.
+    // Skip the header `h` itself: `iv < limit` only holds *after* taking
+    // the header's in-loop edge, never before the header test executes.
+    let lens: Vec<SsaVal> = []
+    let matched: u64 = 0
+    for bi in 0..n {
+        if !in_loop[bi] || bi == h { continue }
+        for inst in f.blocks[bi].insts {
+            if inst.facts.proved_bounds { continue }
+            if inst.op is SsaOp.BoundsCheck { idx, len, .. } {
+                if !loopver_is_alias(idx, aliases, copy_src, copy_ok) { continue }
+                if !loopver_invariant(len, pre, in_loop, def_blk, tree) { continue }
+                matched += 1
+                if !lens.contains(len) { lens.push(len) }
+            }
+        }
+    }
+    if matched == 0 || lens.is_empty() || lens.len() > 6 { return Option.None }
+    Option.Some(LoopVerCandidate {
+        pre: pre, header: h, exit_blk: exit_i, limit: limit, lens: lens, matched: matched,
+        aliases: aliases, in_loop: in_loop.clone()
+    })
+}
+
+/// Checks whether any value defined inside the loop is used outside it.
+/// Returns `(ok, escaping_header_param_indices)`:
+/// - Non-header-param values used outside reject the loop (`ok = false`).
+/// - Header params used outside are promotable into exit block params when
+///   `exit_i` is the loop's sole exit block, `preds[exit_i] == [h]`, and
+///   every outside use is in a block dominated by `exit_i`.
+priv fn loopver_check_escapes(
+    f: SsaFunc, h: u64, exit_i: u64, in_loop: Vec<bool>, def_blk: Vec<u64>,
+    preds: Vec<Vec<u64>>, succs: Vec<Vec<u64>>, tree: OptpDomTree,
+) -> (bool, Vec<u64>) {
+    let n = f.blocks.len()
+    let h_params = f.blocks[h].params.len()
+    let esc_flags: Vec<bool> = Vec.filled(h_params, false)
+    let any_esc = false
+    for bi in 0..n {
+        if in_loop[bi] { continue }
+        let uses: Vec<SsaVal> = []
+        for inst in f.blocks[bi].insts {
+            for u in ssa_op_uses(inst.op.clone()) { uses.push(u) }
+        }
+        match f.blocks[bi].term.clone() {
+            SsaTerm.Jump { args, .. } => {
+                for a in args { uses.push(a) }
+            }
+            SsaTerm.Branch { cond, then_args, else_args, .. } => {
+                uses.push(cond)
+                for a in then_args { uses.push(a) }
+                for a in else_args { uses.push(a) }
+            }
+            SsaTerm.Switch { discr, .. } => uses.push(discr)
+            SsaTerm.Return { val } => {
+                if val is Option.Some(v) { uses.push(v) }
+            }
+            SsaTerm.Trap { .. } => ()
+        }
+        for u in uses {
+            if !loopver_defined_in_loop(u, in_loop, def_blk, n) { continue }
+            let matched_param = false
+            for pi in 0..h_params {
+                if f.blocks[h].params[pi].val == u {
+                    if !optp_dominates(tree, exit_i, bi) { return (false, []) }
+                    esc_flags[pi] = true
+                    any_esc = true
+                    matched_param = true
+                    break
+                }
+            }
+            if !matched_param { return (false, []) }
+        }
+    }
+    let out_params: Vec<u64> = []
+    if !any_esc { return (true, out_params) }
+    // Escaping header params can only be promoted through `exit_i` when
+    // `exit_i` is reached solely from `h` and no other in-loop block exits.
+    if preds[exit_i].len() != 1 || preds[exit_i][0] != h { return (false, []) }
+    for bi in 0..n {
+        if !in_loop[bi] || bi == h { continue }
+        for s in succs[bi] {
+            if !in_loop[s] { return (false, []) }
+        }
+    }
+    for pi in 0..h_params {
+        if esc_flags[pi] { out_params.push(pi) }
+    }
+    (true, out_params)
+}
+
+priv fn loopver_defined_in_loop(v: SsaVal, in_loop: Vec<bool>, def_blk: Vec<u64>, n: u64) -> bool {
+    let i = v.id.to_u64()
+    i < def_blk.len() && def_blk[i] < n && in_loop[def_blk[i]]
+}
+
+priv fn loopver_remap_val(v: SsaVal, map: Vec<SsaVal>) -> SsaVal {
+    let i = v.id.to_u64()
+    if i < map.len() { map[i] } else { v }
+}
+
+priv fn loopver_remap_args(args: Vec<SsaVal>, map: Vec<SsaVal>) -> Vec<SsaVal> {
+    let out: Vec<SsaVal> = []
+    for a in args { out.push(loopver_remap_val(a, map)) }
+    out
+}
+
+priv fn loopver_remap_op(op: SsaOp, map: Vec<SsaVal>) -> SsaOp {
+    match op {
+        SsaOp.ConstInt { val } => SsaOp.ConstInt { val: val }
+        SsaOp.ConstFloat { bits } => SsaOp.ConstFloat { bits: bits }
+        SsaOp.ConstSymAddr { sym } => SsaOp.ConstSymAddr { sym: sym.clone() }
+        SsaOp.SlotAddr { slot } => SsaOp.SlotAddr { slot: slot }
+        SsaOp.SlotLoad { slot, offset } => SsaOp.SlotLoad { slot: slot, offset: offset }
+        SsaOp.SlotStore { slot, offset, val } => SsaOp.SlotStore {
+            slot: slot, offset: offset, val: loopver_remap_val(val, map)
+        }
+        SsaOp.TlvAddr { sym } => SsaOp.TlvAddr { sym: sym.clone() }
+        SsaOp.ArenaSave => SsaOp.ArenaSave
+        SsaOp.Copy { src } => SsaOp.Copy { src: loopver_remap_val(src, map) }
+        SsaOp.Bin { op: bop, lhs, rhs } => SsaOp.Bin { op: bop, lhs: loopver_remap_val(lhs, map), rhs: loopver_remap_val(rhs, map) }
+        SsaOp.Un { op: uop, src } => SsaOp.Un { op: uop, src: loopver_remap_val(src, map) }
+        SsaOp.Cast { op: cop, src } => SsaOp.Cast { op: cop, src: loopver_remap_val(src, map) }
+        SsaOp.Select { cond, then_v, else_v } => SsaOp.Select {
+            cond: loopver_remap_val(cond, map), then_v: loopver_remap_val(then_v, map), else_v: loopver_remap_val(else_v, map)
+        }
+        SsaOp.Load { ptr, offset } => SsaOp.Load { ptr: loopver_remap_val(ptr, map), offset: offset }
+        SsaOp.Store { ptr, offset, val } => SsaOp.Store {
+            ptr: loopver_remap_val(ptr, map), offset: offset, val: loopver_remap_val(val, map)
+        }
+        SsaOp.Call { sym, args, is_c_abi } => SsaOp.Call { sym: sym.clone(), args: loopver_remap_args(args, map), is_c_abi: is_c_abi }
+        SsaOp.CallIndirect { callee, args, is_c_abi } => SsaOp.CallIndirect {
+            callee: loopver_remap_val(callee, map), args: loopver_remap_args(args, map), is_c_abi: is_c_abi
+        }
+        SsaOp.Memcpy { dst, src, len } => SsaOp.Memcpy {
+            dst: loopver_remap_val(dst, map), src: loopver_remap_val(src, map), len: loopver_remap_val(len, map)
+        }
+        SsaOp.BlackBox { src } => SsaOp.BlackBox { src: loopver_remap_val(src, map) }
+        SsaOp.BoundsCheck { idx, len, site, trap_kind } => SsaOp.BoundsCheck {
+            idx: loopver_remap_val(idx, map), len: loopver_remap_val(len, map), site: site, trap_kind: trap_kind
+        }
+        SsaOp.CheckedAdd { lhs, rhs, signed, site } => SsaOp.CheckedAdd {
+            lhs: loopver_remap_val(lhs, map), rhs: loopver_remap_val(rhs, map), signed: signed, site: site
+        }
+        SsaOp.CheckedSub { lhs, rhs, signed, site } => SsaOp.CheckedSub {
+            lhs: loopver_remap_val(lhs, map), rhs: loopver_remap_val(rhs, map), signed: signed, site: site
+        }
+        SsaOp.CheckedMul { lhs, rhs, signed, site } => SsaOp.CheckedMul {
+            lhs: loopver_remap_val(lhs, map), rhs: loopver_remap_val(rhs, map), signed: signed, site: site
+        }
+        SsaOp.SliceLen { slice_ptr } => SsaOp.SliceLen { slice_ptr: loopver_remap_val(slice_ptr, map) }
+        SsaOp.SliceData { slice_ptr } => SsaOp.SliceData { slice_ptr: loopver_remap_val(slice_ptr, map) }
+        SsaOp.StrLen { str_ptr } => SsaOp.StrLen { str_ptr: loopver_remap_val(str_ptr, map) }
+        SsaOp.ArenaRestore { mark } => SsaOp.ArenaRestore { mark: loopver_remap_val(mark, map) }
+        SsaOp.VecLoad { ptr, offset } => SsaOp.VecLoad { ptr: loopver_remap_val(ptr, map), offset: offset }
+        SsaOp.VecStore { ptr, offset, val } => SsaOp.VecStore {
+            ptr: loopver_remap_val(ptr, map), offset: offset, val: loopver_remap_val(val, map)
+        }
+        SsaOp.VecSplat { src } => SsaOp.VecSplat { src: loopver_remap_val(src, map) }
+        SsaOp.VecBin { op: vop, lhs, rhs } => SsaOp.VecBin {
+            op: vop, lhs: loopver_remap_val(lhs, map), rhs: loopver_remap_val(rhs, map)
+        }
+        SsaOp.VecFma { mul_l, mul_r, add } => SsaOp.VecFma {
+            mul_l: loopver_remap_val(mul_l, map), mul_r: loopver_remap_val(mul_r, map), add: loopver_remap_val(add, map)
+        }
+        SsaOp.VecSwizzle { src, table } => SsaOp.VecSwizzle {
+            src: loopver_remap_val(src, map), table: loopver_remap_val(table, map)
+        }
+        SsaOp.VecMovemask { src } => SsaOp.VecMovemask { src: loopver_remap_val(src, map) }
+        SsaOp.VecShrImm { src, shift } => SsaOp.VecShrImm { src: loopver_remap_val(src, map), shift: shift }
+        SsaOp.VecShlImm { src, shift } => SsaOp.VecShlImm { src: loopver_remap_val(src, map), shift: shift }
+        SsaOp.VecRorImm { src, shift } => SsaOp.VecRorImm { src: loopver_remap_val(src, map), shift: shift }
+        SsaOp.VecReduceAdd { src } => SsaOp.VecReduceAdd { src: loopver_remap_val(src, map) }
+    }
+}
+
+priv fn loopver_remap_block(
+    id: SsaBlockId, id_to_idx: Vec<u64>, fast_ids: Vec<SsaBlockId>, in_loop: Vec<bool>, n: u64,
+) -> SsaBlockId {
+    let i = optp_block_index(id_to_idx, id, n)
+    if i < n && in_loop[i] { fast_ids[i] } else { id }
+}
+
+priv fn loopver_remap_term(
+    term: SsaTerm, map: Vec<SsaVal>, id_to_idx: Vec<u64>, fast_ids: Vec<SsaBlockId>,
+    in_loop: Vec<bool>, n: u64,
+) -> SsaTerm {
+    match term {
+        SsaTerm.Jump { target, args } => SsaTerm.Jump {
+            target: loopver_remap_block(target, id_to_idx, fast_ids, in_loop, n),
+            args: loopver_remap_args(args, map)
+        }
+        SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+            SsaTerm.Branch {
+                cond: loopver_remap_val(cond, map),
+                then_bb: loopver_remap_block(then_bb, id_to_idx, fast_ids, in_loop, n),
+                then_args: loopver_remap_args(then_args, map),
+                else_bb: loopver_remap_block(else_bb, id_to_idx, fast_ids, in_loop, n),
+                else_args: loopver_remap_args(else_args, map),
+                cold_else: cold_else
+            }
+        }
+        SsaTerm.Switch { discr, cases, default_bb } => {
+            let new_cases: Vec<(u64, SsaBlockId)> = []
+            for case in cases {
+                new_cases.push((case.0, loopver_remap_block(case.1, id_to_idx, fast_ids, in_loop, n)))
+            }
+            SsaTerm.Switch {
+                discr: loopver_remap_val(discr, map),
+                cases: new_cases,
+                default_bb: loopver_remap_block(default_bb, id_to_idx, fast_ids, in_loop, n)
+            }
+        }
+        SsaTerm.Return { val } => SsaTerm.Return {
+            val: match val {
+                Option.Some(v) => Option.Some(loopver_remap_val(v, map))
+                Option.None => Option.None
+            }
+        }
+        SsaTerm.Trap { kind, site } => SsaTerm.Trap { kind: kind, site: site }
+    }
+}
+
+priv fn loopver_apply(
+    mut f: SsaFunc, mut stats: SsaOptStats, cand: LoopVerCandidate, id_to_idx: Vec<u64>,
+    esc_params: Vec<u64>,
+) -> bool {
+    let n = f.blocks.len()
+    let in_loop = cand.in_loop.clone()
+    optp_refresh_next_val(mut f)
+    // Promote any escaping header params into exit block params before cloning
+    // so both fast and slow headers pass their own values cleanly into exit.
+    if !esc_params.is_empty() {
+        let rsize = optp_table_size(f)
+        let renames: Vec<Option<SsaVal>> = Vec.filled(rsize, Option.None)
+        let promoted: Vec<SsaVal> = []
+        for pi in esc_params {
+            let p = f.blocks[cand.header].params[pi]
+            let fresh = ssa_alloc_val(mut f)
+            f.blocks[cand.exit_blk].params.push(SsaBlockParam { val: fresh, ty: p.ty })
+            let vi = p.val.id.to_u64()
+            if vi < rsize { renames[vi] = Option.Some(fresh) }
+            promoted.push(p.val)
+        }
+        let exit_id = f.blocks[cand.exit_blk].id
+        match f.blocks[cand.header].term.clone() {
+            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else } => {
+                let ta = then_args.clone()
+                let ea = else_args.clone()
+                if then_bb == exit_id {
+                    for pv in promoted.clone() { ta.push(pv) }
+                } else if else_bb == exit_id {
+                    for pv in promoted.clone() { ea.push(pv) }
+                }
+                f.blocks[cand.header].term = SsaTerm.Branch {
+                    cond, then_bb, then_args: ta, else_bb, else_args: ea, cold_else
+                }
+            }
+            _ => return false
+        }
+        for bi in 0..n {
+            if !in_loop[bi] { optp_rename_block(mut f, bi, renames.clone()) }
+        }
+    }
+    let copy_size = optp_table_size(f)
+    let copy_src: Vec<u32> = Vec.filled(copy_size, 0)
+    let copy_ok: Vec<bool> = Vec.filled(copy_size, false)
+    for blk in f.blocks.clone() {
+        for inst in blk.insts {
+            if inst.dst is Option.Some(dst) {
+                let vi = dst.id.to_u64()
+                if vi < copy_size && inst.op is SsaOp.Copy { src } {
+                    copy_src[vi] = src.id
+                    copy_ok[vi] = true
+                }
+            }
+        }
+    }
+    let header_id = f.blocks[cand.header].id
+    let init_args: Vec<SsaVal> = match f.blocks[cand.pre].term.clone() {
+        SsaTerm.Jump { args, .. } => args
+        _ => return false
+    }
+    let loop_blocks: Vec<u64> = []
+    let orig_blocks: Vec<SsaBlock> = []
+    for bi in 0..n {
+        if in_loop[bi] {
+            loop_blocks.push(bi)
+            orig_blocks.push(f.blocks[bi].clone())
+        }
+    }
+    optp_refresh_next_val(mut f)
+    let size = optp_table_size(f)
+    let next_block: u32 = ssa_next_block_id(f)
+    let fast_ids: Vec<SsaBlockId> = Vec.filled(n, SsaBlockId { id: 0 })
+    for pos in 0..loop_blocks.len() {
+        fast_ids[loop_blocks[pos]] = SsaBlockId { id: next_block }
+        next_block += 1
+    }
+    // Fresh values for every parameter and instruction defined in the loop;
+    // values defined outside keep their identity in the map.
+    let map: Vec<SsaVal> = Vec.with_capacity(size)
+    for i in 0..size { map.push(SsaVal { id: i.to_u32() }) }
+    for blk in orig_blocks.clone() {
+        for p in blk.params {
+            let fresh = ssa_alloc_val(mut f)
+            let oi = p.val.id.to_u64()
+            if oi < map.len() { map[oi] = fresh }
+        }
+        for inst in blk.insts {
+            if inst.dst is Option.Some(dst) {
+                let fresh = ssa_alloc_val(mut f)
+                let oi = dst.id.to_u64()
+                if oi < map.len() { map[oi] = fresh }
+            }
+        }
+    }
+    let fast_blocks: Vec<SsaBlock> = []
+    for pos in 0..orig_blocks.len() {
+        let blk = orig_blocks[pos].clone()
+        let bi = loop_blocks[pos]
+        let params_out: Vec<SsaBlockParam> = []
+        for p in blk.params {
+            params_out.push(SsaBlockParam { val: loopver_remap_val(p.val, map), ty: p.ty })
+        }
+        let insts_out: Vec<SsaInst> = []
+        for inst in blk.insts.clone() {
+            let facts = inst.facts
+            if bi != cand.header && inst.op is SsaOp.BoundsCheck { idx, len, .. } {
+                if cand.lens.contains(len) && loopver_is_alias(idx, cand.aliases.clone(), copy_src, copy_ok) {
+                    facts.proved_bounds = true
+                }
+            }
+            let dst_out: Option<SsaVal> = match inst.dst {
+                Option.Some(dst) => Option.Some(loopver_remap_val(dst, map))
+                Option.None => Option.None
+            }
+            insts_out.push(SsaInst {
+                dst: dst_out, ty: inst.ty, op: loopver_remap_op(inst.op.clone(), map), facts: facts
+            })
+        }
+        fast_blocks.push(SsaBlock {
+            id: fast_ids[bi],
+            params: params_out,
+            insts: insts_out,
+            term: loopver_remap_term(blk.term.clone(), map, id_to_idx, fast_ids.clone(), in_loop.clone(), n)
+        })
+    }
+    // Guard in the preheader: `ok = limit <= L_1 && ...` on the cold edge.
+    let ok: Option<SsaVal> = .None
+    for lenv in cand.lens.clone() {
+        let cmp = ssa_alloc_val(mut f)
+        f.blocks[cand.pre].insts.push(SsaInst {
+            dst: .Some(cmp), ty: .Bool, facts: SsaFacts {},
+            op: .Bin { op: .LeU, lhs: cand.limit, rhs: lenv }
+        })
+        if ok is Option.None {
+            ok = .Some(cmp)
+        } else {
+            let prev = ok ?? SsaVal { id: 0 }
+            let both = ssa_alloc_val(mut f)
+            f.blocks[cand.pre].insts.push(SsaInst {
+                dst: .Some(both), ty: .Bool, facts: SsaFacts {},
+                op: .Bin { op: .And, lhs: prev, rhs: cmp }
+            })
+            ok = .Some(both)
+        }
+    }
+    let .Some(ok_val) = ok else { return false }
+    f.blocks[cand.pre].term = SsaTerm.Branch {
+        cond: ok_val,
+        then_bb: fast_ids[cand.header],
+        then_args: init_args.clone(),
+        else_bb: header_id,
+        else_args: init_args,
+        cold_else: true
+    }
+    for blk in move fast_blocks { f.blocks.push(move blk) }
+    stats.bounds_proved_elided += cand.matched
+    true
+}

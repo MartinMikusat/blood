@@ -436,6 +436,87 @@ test "vector FMA preserves dying multipliers while seeding the destination" {
     }
 }
 
+test "private clobbers exclude restored registers and include both register banks" {
+    let f = fixture("writes")
+    f.saved_gprs.push(19)
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: .Phys { id: 2 }, imm: 1 },
+        MInst.MovImm { dst: .Phys { id: 19 }, imm: 2 },
+        MInst.FMovFromGpr { dst: .Phys { id: 8 }, src: .Phys { id: 2 }, is_f32: false },
+        MInst.FMovFromGpr { dst: .Phys { id: 3 }, src: .Phys { id: 4 }, is_f32: true },
+        MInst.VMov { dst: .Phys { id: 17 }, src: .Phys { id: 16 } },
+    ], MTerm.Ret))
+    let scratch = (3u64 << 16) | (7u64 << 61)
+    let expected = scratch | (1u64 << 2) | (1u64 << 35) | (1u64 << 49)
+    assert mir_compute_clobbers(f, Map.new()) == expected
+    // A full vector write would destroy the upper half even with a D save.
+    f.blocks[0].insts.push(.VMov { dst: .Phys { id: 8 }, src: .Phys { id: 16 } })
+    assert mir_compute_clobbers(f, Map.new()) == (expected | (1u64 << 40))
+}
+
+priv fn mir_ipra_caller() -> MirFunc {
+    let f = fixture("caller")
+    f.next_vreg = 1
+    f.next_vfreg = 1
+    let x = MReg.Virt { id: 0 }
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: x, imm: 7 },
+        MInst.VDup { dst: v, src: x, lane: .U32 },
+        MInst.CallDirect { sym: "leaf", arg_count: 0, has_ret: false },
+        MInst.Store { width: .B8, src: x, base: .Phys { id: 20 }, offset: 0 },
+        MInst.VStore { src: v, base: .Phys { id: 20 }, offset: 16 },
+    ], MTerm.Ret))
+    f
+}
+
+test "a private leaf leaves a caller register and a full vector live without spills" {
+    let leaf = fixture("leaf")
+    leaf.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: .Phys { id: 0 }, imm: 1 },
+        MInst.MovImm { dst: .Phys { id: 1 }, imm: 2 },
+    ], MTerm.Ret))
+    let masks: Map<str, u64> = Map.new()
+    let leaf_mask = mir_compute_clobbers(leaf, masks)
+    masks.insert("leaf", leaf_mask)
+    let f = mir_ipra_caller()
+    mir_regalloc_linear_with_clobbers(mut f, masks)
+    verify_mir(f, true)?
+    assert f.saved_gprs.is_empty()
+    assert f.slots.is_empty()
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Phys { id: 9 }, .. }
+    assert f.blocks[0].insts[1] is .VDup { dst: .Phys { id: 16 }, .. }
+    assert f.blocks[0].insts[3] is .Store { src: .Phys { id: 9 }, .. }
+    assert f.blocks[0].insts[4] is .VStore { src: .Phys { id: 16 }, .. }
+    let expected = leaf_mask | (1u64 << 9) | (1u64 << 48) | (1u64 << 30)
+    assert mir_compute_clobbers(f, masks) == expected
+}
+
+test "a private call blocks only the registers its body destroys" {
+    let masks: Map<str, u64> = Map.new()
+    masks.insert("leaf", (1u64 << 9) | (1u64 << 48))
+    let f = mir_ipra_caller()
+    mir_regalloc_linear_with_clobbers(mut f, masks)
+    verify_mir(f, true)?
+    assert f.saved_gprs.is_empty()
+    assert f.slots.is_empty()
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Phys { id: 10 }, .. }
+    assert f.blocks[0].insts[1] is .VDup { dst: .Phys { id: 17 }, .. }
+}
+
+test "an unknown callee still requires a saved integer and a full vector spill" {
+    let masks: Map<str, u64> = Map.new()
+    masks.insert("other", 0)
+    let f = mir_ipra_caller()
+    mir_regalloc_linear_with_clobbers(mut f, masks)
+    verify_mir(f, true)?
+    assert f.saved_gprs.len() == 1
+    assert gpr_id(dest_gpr(f, 0, 0)) == f.saved_gprs[0]
+    assert f.slots.len() == 1
+    assert f.slots[0].size == 16
+    assert mir_compute_clobbers(f, masks) == (MIR_FULL_CALL_CLOBBERS | (1u64 << 30))
+}
+
 test "a vector live across a direct call spills and reloads all 128 bits" {
     let f = fixture("vector_call")
     f.next_vfreg = 1
@@ -554,7 +635,7 @@ test "a spilled vector FMA shares its result scratch with the addend" {
 }
 
 priv fn allocate_one_gpr(f: MirFunc) -> Vec<MInterval> {
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     let ivs = gpr_intervals(mut scan, f.next_vreg.to_u64())
     let used: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
     let pool: [u32; 1] = [9]
@@ -617,7 +698,7 @@ test "coalescing rechecks the store rewritten by an earlier accumulator update" 
         MInst.Store { width: .B8, src: t1, base: .Phys { id: 2 }, offset: 0 },
         MInst.Mov { dst: acc, src: t2 },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert dest_gpr(f, 0, 0) == acc
     assert f.blocks[0].insts[1] is .Nop
@@ -642,7 +723,7 @@ test "integer accumulator updates coalesce across independent comparisons and co
         MInst.Mov { dst: sum, src: next_sum },
         MInst.Mov { dst: count, src: next_count },
     ], MTerm.Br { target: 0 }))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert dest_gpr(f, 0, 0) == sum
     assert dest_gpr(f, 0, 2) == count
@@ -666,7 +747,7 @@ test "integer updates preserve intervening writes and rewrite terminator uses" {
         MInst.Mov { dst: acc, src: second },
     ], MTerm.Cbnz { reg: second, then_bb: 0, else_bb: 1 }))
     f.blocks.push(mk_block(1, [], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert f.blocks[0].insts[2] is .Mov
     assert dest_gpr(f, 0, 3) == acc
@@ -692,7 +773,7 @@ test "a two-step unrolled accumulator folds the trailing copy into the accumulat
     f.blocks.push(mk_block(1, [
         MInst.Store { width: .B8, src: t2, base: v1, offset: 0 },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert dest_gpr(f, 0, 1) == acc
     assert f.blocks[0].insts[3] is .Nop
@@ -715,7 +796,7 @@ test "an unrolled induction step folds the trailing copy into the index" {
     f.blocks.push(mk_block(1, [
         MInst.CmpRR { lhs: t, rhs: limit },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert dest_gpr(f, 0, 1) == i
     assert f.blocks[0].insts[3] is .Nop
@@ -737,7 +818,7 @@ test "an update whose producer ignores a still-live accumulator keeps the copy" 
         MInst.CmpRR { lhs: acc, rhs: other },
         MInst.Mov { dst: acc, src: t2 },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert dest_gpr(f, 0, 1) == t2
     assert f.blocks[0].insts[3] is .Mov
@@ -759,7 +840,7 @@ test "floating updates cross integer comparisons but preserve reads of the old a
         MInst.FCmp { lhs: acc, rhs: x, is_f32: false },
         MInst.FUnary { op: .FMov, dst: acc, src: second, is_f32: false },
     ], MTerm.Br { target: 0 }))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_fupdates(mut f, mut scan)
     assert f.blocks[0].insts[0] is .FAlu { dst: .Virt { id: 0 }, .. }
     assert f.blocks[0].insts[2] is .Nop
@@ -783,7 +864,7 @@ test "floating coalescing rechecks the compare rewritten by an earlier accumulat
         MInst.FCmp { lhs: t1, rhs: x, is_f32: false },
         MInst.FUnary { op: .FMov, dst: acc, src: t2, is_f32: false },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_fupdates(mut f, mut scan)
     // Folding t1 makes the compare read acc, so t2 must stay separate.
     assert f.blocks[0].insts[0] is .FAlu { dst: .Virt { id: 0 }, .. }
@@ -814,7 +895,7 @@ test "integer accumulator updates coalesce into loop exit reads" {
         MInst.Mov { dst: exit_acc, src: tmp },
         MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 0 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 }, .. }
     assert f.blocks[1].insts[1] is .CmpRR { lhs: .Virt { id: 0 }, .. }
@@ -846,7 +927,7 @@ test "integer updates reject exit blocks with multiple predecessors" {
         MInst.Mov { dst: exit_acc, src: tmp },
         MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 2 }, .. }
     assert f.blocks[1].insts[2] is .Mov
@@ -875,7 +956,7 @@ test "integer updates reject exit blocks that redefine the accumulator before re
         MInst.Mov { dst: exit_acc, src: tmp },
         MInst.Mov { dst: MReg.Phys { id: 0 }, src: exit_acc },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     assert f.blocks[1].insts[0] is .AluRR { dst: .Virt { id: 2 }, .. }
     assert f.blocks[1].insts[2] is .Mov
@@ -891,7 +972,7 @@ test "a back edge extends a loop-carried interval across the whole body" {
     let body: Vec<MInst> = [MInst.AluRI { op: MAluOp.Add, dst: MReg.Virt { id: 1 }, lhs: MReg.Virt { id: 0 }, imm: 1 }]
     f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: MReg.Virt { id: 1 }, then_bb: 1, else_bb: 2 }))
     f.blocks.push(mk_block(2, [], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     let ivs = gpr_intervals(mut scan, f.next_vreg.to_u64())
     let v0_start: u32 = 0
     let v0_end: u32 = 0
@@ -1487,7 +1568,7 @@ test "fast dead-accumulator update extends acc interval to cover intervening liv
         MInst.Mov { dst: MReg.Phys { id: 0 }, src: out_ptr },
         MInst.Mov { dst: MReg.Phys { id: 1 }, src: out_len },
     ], MTerm.Ret))
-    let scan = scan_func(f)
+    let scan = scan_func(f, Map.new())
     coalesce_updates(mut f, mut scan)
     // out_ptr (4) folded into inst 3; its live range must now start at or before end's last use (inst 4).
     assert scan.lo[4] <= scan.lo[3]

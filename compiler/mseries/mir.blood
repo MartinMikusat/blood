@@ -218,8 +218,7 @@ pub enum MInst {
     AddrSlot { dst: MReg, slot: u32, offset: i64 }
     AddrSym { dst: MReg, sym: str }
     TlvAddr { dst: MReg, sym: str }
-    /// Arguments arrive in `X0..X7`, the result in `X0`; clobbers `X0..X17` and `V0..V7`,
-    /// `V16..V31`, so every live interval crossing it takes a callee-saved register.
+    /// Direct calls use the ABI clobbers unless the private body is known.
     CallDirect { sym: str, arg_count: u32, has_ret: bool }
     CallIndirect { target: MReg, arg_count: u32, has_ret: bool }
     FMovFromGpr { dst: MFReg, src: MReg, is_f32: bool }
@@ -441,7 +440,7 @@ priv const NO_SLOT: u32 = std.u32.MAX
 priv const REG_TABLE: u32 = 64
 /// Prefer registers outside the argument bank unless a copy can disappear.
 priv const CALLER_GPRS: [u32; 16] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8]
-/// `X19..X28`: callee-saved, the only registers a value crossing a call may take.
+/// `X19..X28`: preserved across all calls.
 priv const CALLEE_GPRS: [u32; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
 /// Reserve V29..V31 for spills. Scalars and vectors share the same bank.
 priv const CALLER_FPRS: [u32; 21] = [
@@ -1995,8 +1994,6 @@ priv struct MInterval {
     priv vreg: u32 = 0
     priv start: u32 = 0
     priv end: u32 = 0
-    /// The value is live across a call (or a TLS address), so it prefers a callee-saved register.
-    priv crosses: bool = false
     priv phys: u32 = 0
     priv spill: bool = false
     priv weight: u64 = 0
@@ -2039,9 +2036,59 @@ priv fn fixed_float_copy(mut s: RegScan, at: u32, dst: MFReg, src: MFReg) {
     if dst is .Phys { id: p } && src is .Virt { id: v } { fixed_copy(mut s, at, v, p) }
 }
 
-priv fn fixed_call(mut s: RegScan, at: u32, argc: u32, abi: bool) {
+/// Low bits index X0..X31, high bits index V0..V31.
+pub const MIR_FULL_CALL_CLOBBERS: u64 = 0xFFFF_00FF_0003_FFFF
+priv const MIR_CALL_SCRATCH: u64 = (1u64 << 16) | (1u64 << 17)
+priv const MIR_LINK_REGISTER: u64 = 1u64 << 30
+
+priv fn direct_call_clobbers(sym: str, callee_clobbers: Map<str, u64>) -> u64 {
+    match callee_clobbers.lookup_str(sym) {
+        .Some(mask) => mask | MIR_CALL_SCRATCH | MIR_LINK_REGISTER
+        .None => MIR_FULL_CALL_CLOBBERS
+    }
+}
+
+/// Summarize allocated instructions after post-RA optimization. Include the
+/// emitter's reserved address and SIMD temporaries even in a leaf.
+pub fn mir_compute_clobbers(f: MirFunc, callee_clobbers: Map<str, u64>) -> u64 {
+    let mask = MIR_CALL_SCRATCH | (7u64 << 61)
+    if f.has_calls { mask |= MIR_LINK_REGISTER }
+    // `emit_prologue` emits `mov x9, bytes; bl ___chkstk_darwin` when the stack
+    // frame below FP exceeds 16 KiB (accounting conservatively for saved D8..D15
+    // and alignment); that call clobbers every caller-saved register + LR.
+    let max_below_fp = f.frame_size + 64 + f.outgoing_arg_bytes + 15
+    if f.frame_size > 16384 || max_below_fp > 16384 {
+        mask |= MIR_FULL_CALL_CLOBBERS | MIR_LINK_REGISTER
+    }
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst {
+                .CallDirect { sym, .. } => mask |= direct_call_clobbers(sym, callee_clobbers)
+                .CallIndirect | .TlvAddr => mask |= MIR_FULL_CALL_CLOBBERS
+                _ => ()
+            }
+            if mir_gpr_destination(inst) is .Some(.Phys { id }) && id < 32 {
+                mask |= 1u64 << id.to_u64()
+            }
+            if mir_fpr_destination(inst) is .Some((dst, vector)) {
+                // frame_info restores D8..D15 only.
+                if dst is .Phys { id } && id < 32 && (vector || id < 8 || id > 15) {
+                    mask |= 1u64 << (32 + id.to_u64())
+                }
+            }
+        }
+    }
+    for id in f.saved_gprs {
+        if id < 32 { mask &= ~(1u64 << id.to_u64()) }
+    }
+    mask & ~((1u64 << 29) | (1u64 << 31))
+}
+
+priv fn fixed_call(mut s: RegScan, at: u32, argc: u32, abi: bool, clobbers: u64) {
     let i = at.to_u64() / 2
-    s.fixed[i].clobbers = 0xFFFF_00FF_0003_FFFF
+    s.last_call = at
+    s.has_calls = true
+    s.fixed[i].clobbers = clobbers
     if abi {
         // MIR counts arguments without distinguishing register classes.
         let count = if argc < 8 { argc.to_u64() } else { 8u64 }
@@ -2117,13 +2164,22 @@ priv fn fixed_liveness(mut s: RegScan, f: MirFunc, starts: Vec<u32>) {
     let i = n
     while i > 1 {
         i -= 1
-        s.occupied[i] = s.occupied[2 * i] | s.occupied[2 * i + 1]
+        let mask = fixed_interior(s, 2 * i) | fixed_interior(s, 2 * i + 1)
+        s.occupied[i] = mask
     }
+}
+
+/// Leaves retain plain operand occupancy for endpoint queries. Interior
+/// instructions also block every register destroyed by the call.
+priv fn fixed_interior(s: RegScan, node: u64) -> u64 {
+    let n = s.fixed.len()
+    if node < n { return s.occupied[node] }
+    s.occupied[node] | s.fixed[node - n].clobbers
 }
 
 /// Virtual intervals are half-open for each other. Against fixed operands
 /// include both endpoint instructions, except the matching copy itself.
-priv fn constrain_fixed(s: RegScan, move iv: MInterval, shift: u64) -> MInterval {
+priv fn constrain_fixed(s: RegScan, move iv: MInterval, shift: u64, first_def: u32) -> MInterval {
     let n = s.fixed.len()
     let first = iv.start.to_u64() / 2
     let last = iv.end.to_u64() / 2
@@ -2140,11 +2196,15 @@ priv fn constrain_fixed(s: RegScan, move iv: MInterval, shift: u64) -> MInterval
         iv.hint_phys = z.copy_phys
     }
     let mask = if first == last { head & tail } else { head | tail }
+    // A loop live-in crosses a call at the header. A TLV result starts
+    // after its resolver, and a dying indirect target ends before BLR.
+    if iv.start < first_def { mask |= a.clobbers }
+    if last != first && (iv.end & 1) != 0 { mask |= z.clobbers }
     let l = n + first + 1
     let r = n + last
     while l < r {
-        if (l & 1) != 0 { mask |= s.occupied[l]; l += 1 }
-        if (r & 1) != 0 { r -= 1; mask |= s.occupied[r] }
+        if (l & 1) != 0 { mask |= fixed_interior(s, l); l += 1 }
+        if (r & 1) != 0 { r -= 1; mask |= fixed_interior(s, r) }
         l /= 2
         r /= 2
     }
@@ -2172,8 +2232,8 @@ priv struct RegScan {
     priv defs_f: Vec<u32> = []
     priv first_def_f: Vec<u32> = []
     priv first_use_f: Vec<u32> = []
-    priv calls: Vec<u32> = []
-    priv real_calls: u32 = 0
+    priv last_call: u32 = 0
+    priv has_calls: bool = false
     priv backs: Vec<(u32, u32)> = []
     priv weight: Vec<u64> = []
     priv weight_f: Vec<u64> = []
@@ -2290,13 +2350,13 @@ priv fn update_index(s: RegScan, def: u32, dst_end: u32, at: u32, i: u64) -> Opt
     // Bound the window that coalescing rechecks after earlier rewrites.
     if def >= at || at - def > 32 || dst_end > def + 1 { return .None }
     let distance = (at - def).to_u64() / 2
-    if distance > i || (!s.calls.is_empty() && s.calls[s.calls.len() - 1] > def) { return .None }
+    if distance > i || s.last_call > def { return .None }
     Option.Some(i - distance)
 }
 
 /// Walks every block and instruction once, recording each virtual register's first and last
 /// position, def counts, the call positions, and the back edges.
-priv fn scan_func(f: MirFunc) -> RegScan {
+priv fn scan_func(f: MirFunc, callee_clobbers: Map<str, u64>) -> RegScan {
     let nv = f.next_vreg.to_u64()
     let nf = f.next_vfreg.to_u64()
     let s = RegScan {
@@ -2434,20 +2494,14 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 MInst.StoreSlot { src, .. } => gpr_use(mut s, src, at)
                 MInst.TlvAddr { dst, .. } => {
                     // The TLV resolver runs through BLR X16 and overwrites LR.
-                    s.real_calls += 1
-                    s.calls.push(at)
-                    fixed_call(mut s, at, 0, false)
+                    fixed_call(mut s, at, 0, false, MIR_FULL_CALL_CLOBBERS)
                     gpr_def(mut s, dst, at)
                 }
-                MInst.CallDirect { arg_count, .. } => {
-                    s.real_calls += 1
-                    s.calls.push(at)
-                    fixed_call(mut s, at, arg_count, true)
+                MInst.CallDirect { sym, arg_count, .. } => {
+                    fixed_call(mut s, at, arg_count, true, direct_call_clobbers(sym, callee_clobbers))
                 }
                 MInst.CallIndirect { target, arg_count, .. } => {
-                    s.real_calls += 1
-                    s.calls.push(at)
-                    fixed_call(mut s, at, arg_count, true)
+                    fixed_call(mut s, at, arg_count, true, MIR_FULL_CALL_CLOBBERS)
                     gpr_use(mut s, target, at)
                 }
                 MInst.FMovFromGpr { dst, src, .. } => {
@@ -2649,19 +2703,6 @@ priv fn extend_loops(mut s: RegScan, is_fpr: bool) {
     }
 }
 
-/// A call at the loop header clobbers live-ins, but can define its own result at `lo`.
-priv fn has_call_between(calls: Vec<u32>, lo: u32, hi: u32, live_in: bool) -> bool {
-    let n = calls.len()
-    if n == 0 { return false }
-    let l: u64 = 0
-    let r: u64 = n
-    while l < r {
-        let mid = l + (r - l) / 2
-        if calls[mid] < lo || (!live_in && calls[mid] == lo) { l = mid + 1 } else { r = mid }
-    }
-    l < n && calls[l] < hi
-}
-
 priv fn subst_gpr(r: MReg, from: MReg, to: MReg) -> MReg {
     if r == from { to } else { r }
 }
@@ -2694,16 +2735,21 @@ priv fn gpr_reads_in_inst(inst: MInst, r: MReg) -> bool {
     }
 }
 
-priv fn gpr_writes_in_inst(inst: MInst, r: MReg) -> bool {
+priv fn mir_gpr_destination(inst: MInst) -> Option<MReg> {
     match inst {
         MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. }
         | MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } | MInst.Ubfx { dst, .. } | MInst.CSet { dst, .. }
         | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } | MInst.AtomicLoad { dst, .. } | MInst.AtomicAdd { dst, .. }
         | MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. }
         | MInst.TlvAddr { dst, .. } | MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. }
-        | MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => dst == r,
-        _ => false,
+        | MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => .Some(dst)
+        _ => .None
     }
+}
+
+priv fn gpr_writes_in_inst(inst: MInst, r: MReg) -> bool {
+    let .Some(dst) = mir_gpr_destination(inst) else { return false }
+    dst == r
 }
 
 priv fn term_reads_gpr(term: MTerm, r: MReg) -> bool {
@@ -2812,14 +2858,21 @@ priv fn fpr_reads_in_inst(inst: MInst, r: MFReg) -> bool {
     }
 }
 
-priv fn fpr_writes_in_inst(inst: MInst, r: MFReg) -> bool {
+/// The flag distinguishes a full vector write from a scalar write.
+priv fn mir_fpr_destination(inst: MInst) -> Option<(MFReg, bool)> {
     match inst {
-        MInst.FMovFromGpr { dst, .. } | MInst.FAlu { dst, .. } | MInst.FMAdd { dst, .. } | MInst.FUnary { dst, .. }
-        | MInst.SCvtF { dst, .. } | MInst.FLoad { dst, .. } | MInst.VLoad { dst, .. } | MInst.FLoadIdx { dst, .. }
-        | MInst.VLoadIdx { dst, .. } | MInst.VLoadSlot { dst, .. } | MInst.VMov { dst, .. } | MInst.VDup { dst, .. }
-        | MInst.VBin { dst, .. } | MInst.VFma { dst, .. } | MInst.VSwizzle { dst, .. } | MInst.VShrImm { dst, .. } | MInst.VShlImm { dst, .. } | MInst.VRorImm { dst, .. } => dst == r,
-        _ => false,
+        .FMovFromGpr { dst, .. } | .FAlu { dst, .. } | .FMAdd { dst, .. } | .FUnary { dst, .. }
+        | .SCvtF { dst, .. } | .FLoad { dst, .. } | .FLoadIdx { dst, .. } => .Some((dst, false))
+        .VLoad { dst, .. } | .VLoadIdx { dst, .. } | .VLoadSlot { dst, .. } | .VMov { dst, .. }
+        | .VDup { dst, .. } | .VBin { dst, .. } | .VFma { dst, .. } | .VSwizzle { dst, .. }
+        | .VShrImm { dst, .. } | .VShlImm { dst, .. } | .VRorImm { dst, .. } => .Some((dst, true))
+        _ => .None
     }
+}
+
+priv fn fpr_writes_in_inst(inst: MInst, r: MFReg) -> bool {
+    let .Some((dst, _)) = mir_fpr_destination(inst) else { return false }
+    dst == r
 }
 
 priv fn block_mentions_fpr(blk: MBlock, r: MFReg) -> bool {
@@ -3166,7 +3219,6 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     let vreg_to_out: Vec<u64> = Vec.filled(count, count)
     for v in 0..count {
         if s.seen[v] {
-            let crosses = has_call_between(s.calls, s.lo[v], s.hi[v], s.lo[v] < s.first_def[v])
             let w = if v < s.weight.len() { s.weight[v] } else { 0u64 }
             if s.defs[v] == 1 && s.remat_cand[v] {
                 // `AddrSlot`/`AddrSym` (no recorded imm) and 1-instruction `MovImm`s are
@@ -3181,8 +3233,8 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
                 }
             }
             vreg_to_out[v] = out.len()
-            let iv = MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses, weight: w }
-            out.push(constrain_fixed(s, iv, 0))
+            let iv = MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], weight: w }
+            out.push(constrain_fixed(s, iv, 0, s.first_def[v]))
         }
     }
     for mi in 0..s.movs.len() {
@@ -3210,12 +3262,11 @@ priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
     let vreg_to_out: Vec<u64> = Vec.filled(count, count)
     for v in 0..count {
         if s.seen_f[v] {
-            let crosses = has_call_between(s.calls, s.lo_f[v], s.hi_f[v], s.lo_f[v] < s.first_def_f[v])
             let w = if v < s.weight_f.len() { s.weight_f[v] } else { 0u64 }
             let is_vec = v < s.is_vec_f.len() && s.is_vec_f[v]
             vreg_to_out[v] = out.len()
-            let iv = MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w, is_vec: is_vec }
-            out.push(constrain_fixed(s, iv, 32))
+            let iv = MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], weight: w, is_vec: is_vec }
+            out.push(constrain_fixed(s, iv, 32, s.first_def_f[v]))
         }
     }
     for mi in 0..s.fmovs.len() {
@@ -3296,18 +3347,15 @@ priv fn reg_in_pool(reg: u32, pool: [u32]) -> bool {
     false
 }
 
-/// Callee-saved ONLY for an interval that crosses a call (a caller-saved register would be
-/// clobbered by the callee); caller-saved first otherwise, falling back to callee-saved.
+/// Prefer caller-saved registers left free by fixed operands and crossed calls.
 priv fn pick_free(free: Vec<bool>, caller: [u32], callee: [u32], iv: MInterval, source: u32) -> Option<u32> {
     for reg in [iv.hint_phys, source] {
         if reg == NO_SLOT || !free[reg.to_u64()] || !fixed_free(iv, reg) { continue }
-        if (!iv.crosses && reg_in_pool(reg, caller)) || (!iv.is_vec && reg_in_pool(reg, callee)) {
+        if reg_in_pool(reg, caller) || (!iv.is_vec && reg_in_pool(reg, callee)) {
             return .Some(reg)
         }
     }
-    if !iv.crosses {
-        if first_free(free, caller, iv) is .Some(reg) { return .Some(reg) }
-    }
+    if first_free(free, caller, iv) is .Some(reg) { return .Some(reg) }
     if iv.is_vec { return .None }
     first_free(free, callee, iv)
 }
@@ -3345,11 +3393,6 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             }
         }
         active.truncate(w)
-        // No register preserves a full 128-bit value across an AAPCS64 call.
-        if ivs[i].is_vec && ivs[i].crosses {
-            ivs[i].spill = true
-            continue
-        }
         let source = NO_SLOT
         if any_hint && ivs[i].hint_ok && ivs[i].hint_vreg != NO_SLOT && ivs[i].hint_vreg != ivs[i].vreg {
             let hv = ivs[i].hint_vreg.to_u64()
@@ -3374,7 +3417,6 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
                 let cand = active[k]
                 if !fixed_free(ivs[i], ivs[cand].phys) { continue }
                 if ivs[i].is_vec && !reg_in_pool(ivs[cand].phys, caller) { continue }
-                if ivs[i].crosses && !reg_in_pool(ivs[cand].phys, callee) { continue }
                 if ivs[cand].weight < worst_w || (ivs[cand].weight == worst_w && ivs[cand].end > worst_end) {
                     worst_w = ivs[cand].weight
                     worst_end = ivs[cand].end
@@ -4043,7 +4085,12 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
 /// Assigns every virtual register a physical one, spilling what does not fit, records the
 /// callee-saved registers it took in `saved_gprs`, and lays the frame out over the final slots.
 pub fn mir_regalloc_linear(mut f: MirFunc) {
-    let s = scan_func(f)
+    mir_regalloc_linear_with_clobbers(mut f, Map.new())
+}
+
+/// Only pass summaries for private functions with known emitted bodies.
+pub fn mir_regalloc_linear_with_clobbers(mut f: MirFunc, callee_clobbers: Map<str, u64>) {
+    let s = scan_func(f, callee_clobbers)
     coalesce_updates(mut f, mut s)
     coalesce_fupdates(mut f, mut s)
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
@@ -4061,7 +4108,7 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
         if gused[id.to_u64()] { saved.push(id) }
     }
     f.saved_gprs = saved
-    f.has_calls = s.real_calls > 0
+    f.has_calls = s.has_calls
     let remat = const_remat_info(f, s.defs, gdone)
     let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots, move remat)
     let fm: RegMap = if has_fpr { build_map(fdone, f.next_vfreg.to_u64(), mut f.slots, RegMap {}) } else { RegMap {} }

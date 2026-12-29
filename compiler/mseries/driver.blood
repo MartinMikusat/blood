@@ -98,6 +98,7 @@ priv struct MsEdgeSummary {
     priv name: str
     priv exported: bool
     priv edges: Vec<str>
+    priv clobbers: Option<u64> = .None
 }
 
 /// Same reachability walk as [[ms_live_mask]], over [[MsEdgeSummary]]s only.
@@ -569,6 +570,11 @@ priv fn ms_func_to_mir(move f: SsaFunc, optimize: bool, pre_opted: bool, defined
 }
 
 priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>, telemetry: MsTelemetry) -> (MsEmitSlot, MsEdgeSummary) {
+    ms_emit_func_with_clobbers(move f, optimize, pre_opted, defined, telemetry, Map.new())
+}
+
+priv fn ms_emit_func_with_clobbers(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: Map<str, bool>, telemetry: MsTelemetry,
+    callee_clobbers: Map<str, u64>) -> (MsEmitSlot, MsEdgeSummary) {
     let dump = ""
     let (mir_opt, summary, calls, stats, lower_err) = ms_func_to_mir(move f, optimize, pre_opted, defined, telemetry.dump_filter, mut dump)
     let mir_stats = MirOptStats {}
@@ -584,13 +590,16 @@ priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: 
     }
     if optimize { mir_optimize_pre_ra(mut mir, mut mir_stats) }
     if !dump.is_empty() { ms_push_mir_summary(mut dump, "pre-RA", mir, mir_count_insts(mir)) }
-    mir_regalloc_linear(mut mir)
+    mir_regalloc_linear_with_clobbers(mut mir, callee_clobbers)
     if optimize { mir_optimize_post_ra(mut mir, mut mir_stats) }
     try { verify_mir(mir, true)? } catch {
         MirVerifyError { func, msg } => return (MsEmitSlot.Err { msg: "${func}: ${msg}", stats, mir_stats }, summary)
     }
     let mf = try { mir_emit_func(mir)? } catch {
         A64Error { msg } => return (MsEmitSlot.Err { msg, stats, mir_stats }, summary)
+    }
+    if optimize && !summary.exported {
+        summary.clobbers = .Some(mir_compute_clobbers(mir, callee_clobbers))
     }
     let metric: Option<MsFuncMetric> = .None
     if telemetry.hot_n > 0 || !dump.is_empty() {
@@ -608,14 +617,15 @@ priv fn ms_emit_func(move f: SsaFunc, optimize: bool, pre_opted: bool, defined: 
     (MsEmitSlot.Ok { mf, calls, stats, mir_stats, dump, metric }, summary)
 }
 
-priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, bool>, telemetry: MsTelemetry) {
+priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, bool>, telemetry: MsTelemetry,
+    callee_clobbers: Map<str, u64>) {
     for j in 0..part.len() {
         // Take the `SsaFunc` out of the job so it drops inside
         // `ms_emit_func` rather than lingering in the job until the join.
         let taken = std.mem.replace(mut part[j].func, Option.None)
         match move taken {
             Option.Some(f) => {
-                let (output, summary) = ms_emit_func(move f, optimize, part[j].pre_opted, defined, telemetry)
+                let (output, summary) = ms_emit_func_with_clobbers(move f, optimize, part[j].pre_opted, defined, telemetry, callee_clobbers)
                 part[j].output = output
                 part[j].summary = Option.Some(summary)
             }
@@ -627,55 +637,126 @@ priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, b
     }
 }
 
-priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
-    mut stats: SsaOptStats, mut call_syms: Vec<str>, mut mir_stats: MirOptStats, mut fn_count_live: u64,
-    telemetry: MsTelemetry) -> Vec<MachoFunc> fails { MSeriesBuildError } {
-    let summaries: Vec<MsEdgeSummary> = Vec.filled(funcs.len(), MsEdgeSummary { name: "", exported: false, edges: [] })
-    let slots: Vec<MsEmitSlot> = Vec.filled(funcs.len(), MsEmitSlot.Empty)
-    // Pop from the tail to avoid shifting the remaining SSA. Restore source
-    // order before resolving cross-wave edges, imports and errors.
-    while !funcs.is_empty() {
-        let n = if funcs.len() < 4096 { funcs.len() } else { 4096 }
-        let base = funcs.len() - n
-        let chunk = ms_chunk_size(n)
-        let jobs: Vec<MsEmitJob> = Vec.filled(n, MsEmitJob {})
-        let slot_for: Vec<u64> = []
-        if chunk > 0 {
-            let weights: Vec<u64> = Vec.with_capacity(n)
-            for i in 0..n { weights.push(ms_func_weight(funcs[base + i])) }
-            let order = ms_balanced_order(weights, chunk)
-            // Invert the job-to-function permutation in the weight buffer.
-            slot_for = move weights
-            for slot in 0..n { slot_for[order[slot]] = slot }
+/// Count one dependency per private direct call. Removing a callee releases
+/// all its call sites together. Cycles and their remaining callers share the
+/// last layer, so no recursive edge can see a partial summary.
+priv fn ms_emit_layers(funcs: Vec<SsaFunc>, optimize: bool) -> Vec<Vec<u64>> {
+    let n = funcs.len()
+    let layers: Vec<Vec<u64>> = []
+    let ready: Vec<u64> = []
+    if !optimize {
+        for i in 0..n { ready.push(i) }
+        layers.push(move ready)
+        return layers
+    }
+    let local = Map.with_capacity<str, u64>(n)
+    let callers: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let remaining: Vec<u64> = Vec.filled(n, 0u64)
+    for i in 0..n {
+        callers.push([])
+        if !funcs[i].exported { local.insert(funcs[i].name.clone(), i) }
+    }
+    for i in 0..n {
+        for block in funcs[i].blocks {
+            for inst in block.insts {
+                if inst.op is .Call { sym, .. } {
+                    if local.lookup_str(sym) is .Some(target) {
+                        callers[target].push(i)
+                        remaining[i] += 1
+                    }
+                }
+            }
         }
-        while funcs.len() > base {
-            let orig = funcs.len() - 1
-            let slot = if chunk > 0 { slot_for[orig - base] } else { orig - base }
-            let f = funcs.pop() ?? fail ms_build_fail("missing function to emit")
-            jobs[slot].func = Option.Some(move f)
-            jobs[slot].pre_opted = pre_opted[orig]
-            jobs[slot].orig_idx = orig
+        if remaining[i] == 0 { ready.push(i) }
+    }
+    while !ready.is_empty() {
+        let next_layer: Vec<u64> = []
+        for target in ready {
+            for caller in callers[target] {
+                remaining[caller] -= 1
+                if remaining[caller] == 0 { next_layer.push(caller) }
+            }
+        }
+        layers.push(std.mem.replace(mut ready, move next_layer))
+    }
+    for i in 0..n {
+        if remaining[i] != 0 { ready.push(i) }
+    }
+    if !ready.is_empty() { layers.push(move ready) }
+    layers
+}
+
+priv fn ms_emit_layer(layer: Vec<u64>, mut pending: Vec<Option<SsaFunc>>, costs: Vec<u64>, pre_opted: Vec<bool>,
+    optimize: bool, defined: Map<str, bool>, telemetry: MsTelemetry, callee_clobbers: Map<str, u64>,
+    mut summaries: Vec<MsEdgeSummary>, mut slots: Vec<MsEmitSlot>) fails { MSeriesBuildError } {
+    let base: u64 = 0
+    while base < layer.len() {
+        let left = layer.len() - base
+        let n = if left < 4096 { left } else { 4096 }
+        let chunk = ms_chunk_size(n)
+        let weights: Vec<u64> = Vec.with_capacity(n)
+        if chunk > 0 {
+            for i in 0..n {
+                weights.push(costs[layer[base + i]])
+            }
+        }
+        let order = ms_balanced_order(weights, chunk)
+        let jobs: Vec<MsEmitJob> = Vec.with_capacity(n)
+        for slot in 0..n {
+            let index = if chunk > 0 { order[slot] } else { slot }
+            let orig = layer[base + index]
+            let func = std.mem.replace(mut pending[orig], Option.None)
+            jobs.push(MsEmitJob { func: move func, pre_opted: pre_opted[orig], orig_idx: orig })
         }
         let all: [MsEmitJob] = jobs.view_of_mut()
         if chunk > 0 {
             provide { std.tasks.Tasks = std.tasks.PoolTasks } {
                 std.tasks.par_for_chunks_mut<MsEmitJob>(mut all, chunk, |_c: u64, mut part: [MsEmitJob]| -> () {
-                    ms_emit_chunk(mut part, optimize, defined, telemetry)
+                    ms_emit_chunk(mut part, optimize, defined, telemetry, callee_clobbers)
                 })
             }
         } else {
-            ms_emit_chunk(mut all, optimize, defined, telemetry)
+            ms_emit_chunk(mut all, optimize, defined, telemetry, callee_clobbers)
         }
         for job in move jobs {
             let orig = job.orig_idx
             match move job.summary {
-                Option.Some(sum) => { summaries[orig] = move sum }
-                Option.None => fail ms_build_fail("missing function edge summary")
+                .Some(sum) => { summaries[orig] = move sum }
+                .None => fail ms_build_fail("missing function edge summary")
             }
             slots[orig] = move job.output
         }
+        base += n
     }
-    let _ = move funcs
+}
+
+priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
+    mut stats: SsaOptStats, mut call_syms: Vec<str>, mut mir_stats: MirOptStats, mut fn_count_live: u64,
+    telemetry: MsTelemetry) -> Vec<MachoFunc> fails { MSeriesBuildError } {
+    let summaries: Vec<MsEdgeSummary> = Vec.filled(funcs.len(), MsEdgeSummary { name: "", exported: false, edges: [] })
+    let slots: Vec<MsEmitSlot> = Vec.filled(funcs.len(), MsEmitSlot.Empty)
+    let layers = ms_emit_layers(funcs, optimize)
+    let pending: Vec<Option<SsaFunc>> = Vec.with_capacity(funcs.len())
+    let costs: Vec<u64> = Vec.with_capacity(funcs.len())
+    for f in move funcs {
+        costs.push(ms_func_weight(f))
+        pending.push(.Some(move f))
+    }
+    let callee_clobbers: Map<str, u64> = Map.new()
+    for layer in move layers {
+        ms_emit_layer(layer, mut pending, costs, pre_opted, optimize, defined, telemetry, callee_clobbers,
+            mut summaries, mut slots)?
+        if optimize {
+            for i in layer {
+                if summaries[i].clobbers is .Some(mask) {
+                    callee_clobbers.insert(summaries[i].name.clone(), mask)
+                }
+            }
+        }
+    }
+    let _ = move costs
+    let _ = move pending
+    let _ = move callee_clobbers
     // The final pipeline can remove edges. Count every pass, but link only live results.
     let live = ms_live_mask_edges(move summaries, entry_sym)
     for li in 0..live.len() {

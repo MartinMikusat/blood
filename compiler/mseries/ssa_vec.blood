@@ -1,0 +1,419 @@
+namespace blood.mseries
+
+// A pair names the low and high halves of a four-element iteration.
+@derive(Copy)
+priv struct VectorPair {
+    priv lo: SsaVal
+    priv hi: SsaVal
+}
+
+priv struct ReductionPlan {
+    priv iv: u64
+    priv acc: u64
+    priv limit: SsaVal
+    priv input: SsaVal
+    priv combine: SsaVecBinOp
+    priv needed: Vec<bool>
+    priv bases: Vec<Option<SsaVal>>
+}
+
+priv fn reduction_word(ty: SsaTy) -> bool {
+    ty == .U64 || ty == .I64
+}
+
+priv fn reduction_bin(op: SsaBinOp) -> Option<SsaVecBinOp> {
+    match op {
+        .Add => .Some(.Add)
+        .Sub => .Some(.Sub)
+        .Mul => .Some(.Mul)
+        .And => .Some(.And)
+        .Or => .Some(.Or)
+        .Xor => .Some(.Xor)
+        _ => .None
+    }
+}
+
+priv fn reduction_resolve_copy(f: SsaFunc, h: u64, v0: SsaVal) -> SsaVal {
+    let v = v0
+    let steps: u64 = 0
+    while steps < 8 {
+        if optp_u2_def_op(f, h, v) is .Some(.Copy { src }) {
+            v = src
+            steps += 1
+        } else {
+            break
+        }
+    }
+    v
+}
+
+priv fn reduction_base(
+    f: SsaFunc, h: u64, ptr0: SsaVal, j: SsaVal, constants: Vec<Option<u64>>,
+) -> Option<SsaVal> {
+    let ptr = reduction_resolve_copy(f, h, ptr0)
+    let .Some(.Bin { op: .Add, lhs, rhs }) = optp_u2_def_op(f, h, ptr) else { return .None }
+    let base = reduction_resolve_copy(f, h, lhs)
+    let scale = reduction_resolve_copy(f, h, rhs)
+    if optp_val_defined_in_block(f, h, base) {
+        let tmp = base
+        base = scale
+        scale = tmp
+    }
+    if optp_val_defined_in_block(f, h, base) { return .None }
+    let .Some(base_ty) = optp_u2_ty_of(f, base) else { return .None }
+    let .Some(ptr_ty) = optp_u2_ty_of(f, ptr) else { return .None }
+    if base_ty != .Ptr && !reduction_word(base_ty) { return .None }
+    if ptr_ty != .Ptr && !reduction_word(ptr_ty) { return .None }
+    let .Some(scale_ty) = optp_u2_ty_of(f, scale) else { return .None }
+    if !reduction_word(scale_ty) { return .None }
+    let .Some(.Bin { op, lhs: a0, rhs: b0 }) = optp_u2_def_op(f, h, scale) else { return .None }
+    let a = reduction_resolve_copy(f, h, a0)
+    let b = reduction_resolve_copy(f, h, b0)
+    if op == .Shl && a == j && optp_const_eq(opt_const_of(constants, b), 3) { return .Some(base) }
+    if op == .Mul {
+        if a == j && optp_const_eq(opt_const_of(constants, b), 8) { return .Some(base) }
+        if b == j && optp_const_eq(opt_const_of(constants, a), 8) { return .Some(base) }
+    }
+    .None
+}
+
+// The scalar unroller's size limits do not apply here. Only the updated
+// index, reduction and unchanged values may leave through the exit edge.
+priv fn plan_reduction(
+    f: SsaFunc, h: u64, constants: Vec<Option<u64>>,
+) -> Option<ReductionPlan> {
+    let .Branch { cond, then_args, else_args, .. } = f.blocks[h].term.clone() else { return .None }
+    let params = f.blocks[h].params.clone()
+    if then_args.len() != params.len() { return .None }
+    let .Some(.Bin { op: .LtU, lhs: next, rhs: limit }) = optp_u2_def_op(f, h, cond) else { return .None }
+    if optp_val_defined_in_block(f, h, limit) { return .None }
+    let .Some(.U64) = optp_u2_ty_of(f, limit) else { return .None }
+    let .Some(.U64) = optp_u2_ty_of(f, next) else { return .None }
+    let .Some(.Bin { op: .Add, lhs, rhs }) = optp_u2_def_op(f, h, next) else { return .None }
+    let iv = params.len()
+    let acc = params.len()
+    for k in 0..params.len() {
+        let p = params[k]
+        if then_args[k] == p.val { continue }
+        if then_args[k] == next && p.ty == .U64 {
+            let unit = (p.val == lhs && optp_const_eq(opt_const_of(constants, rhs), 1))
+                || (p.val == rhs && optp_const_eq(opt_const_of(constants, lhs), 1))
+            if !unit || iv < params.len() { return .None }
+            iv = k
+        } else {
+            if !reduction_word(p.ty) || acc < params.len() { return .None }
+            acc = k
+        }
+    }
+    if iv == params.len() || acc == params.len() { return .None }
+    let update = then_args[acc]
+    let .Some(ty) = optp_u2_ty_of(f, update) else { return .None }
+    if ty != params[acc].ty { return .None }
+    let .Some(.Bin { op, lhs: a, rhs: b }) = optp_u2_def_op(f, h, update) else { return .None }
+    if op != .Add && op != .Xor { return .None }
+    let .Some(combine) = reduction_bin(op) else { return .None }
+    let seed = params[acc].val
+    if a != seed && b != seed { return .None }
+    let input = if a == seed { b } else { a }
+    for v in else_args {
+        if v == next || v == update { continue }
+        if optp_val_defined_in_block(f, h, v) && !optp_u2_is_param(f, h, v) { return .None }
+        if v == seed || v == params[iv].val { return .None }
+    }
+
+    let size = constants.len()
+    let outside: Vec<bool> = Vec.filled(size, false)
+    for bi in 0..f.blocks.len() {
+        if bi == h { continue }
+        for inst in f.blocks[bi].insts { opt_collect_op(inst.op, mut outside) }
+        opt_collect_term(f.blocks[bi].term, mut outside)
+    }
+    for p in params {
+        if outside[p.val.id.to_u64()] { return .None }
+    }
+
+    // Walk the expression DAG backwards once. Loads terminate the lane
+    // expression because their address calculation stays scalar.
+    let needed: Vec<bool> = Vec.filled(size, false)
+    let bases: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
+    opt_mark_used(input, mut needed)
+    let i = f.blocks[h].insts.len()
+    while i > 0 {
+        i -= 1
+        let .Some(d) = f.blocks[h].insts[i].dst else { return .None }
+        let di = d.id.to_u64()
+        if outside[di] { return .None }
+        let word = reduction_word(f.blocks[h].insts[i].ty)
+        if needed[di] && !word { return .None }
+        match f.blocks[h].insts[i].op {
+            .ConstInt => ()
+            .Copy { src } => if needed[di] { opt_mark_used(src, mut needed) }
+            .Load { ptr, offset } => {
+                if !word || offset > std.i64.MAX - 16 { return .None }
+                let .Some(base) = reduction_base(f, h, ptr, params[iv].val, constants) else { return .None }
+                bases[di] = .Some(base)
+            }
+            .Bin { op: bin, lhs: l, rhs: r } => {
+                if d == cond { continue }
+                if bin == .Shl || bin == .ShrU {
+                    let .Some(amount) = opt_const_of(constants, r) else { return .None }
+                    if amount >= 64 { return .None }
+                } else {
+                    if reduction_bin(bin) is .None { return .None }
+                    if needed[di] { opt_mark_used(r, mut needed) }
+                }
+                if needed[di] { opt_mark_used(l, mut needed) }
+            }
+            _ => return .None
+        }
+    }
+    if needed[seed.id.to_u64()] || needed[cond.id.to_u64()] { return .None }
+    .Some(ReductionPlan { iv, acc, limit, input, combine, needed, bases })
+}
+
+priv fn emit_lanes(mut out: Vec<SsaInst>, mut next: u32, op: SsaOp) -> SsaVal {
+    ssa_emit(mut out, mut next, .Vec128 { lane: .U64 }, op, SsaFacts {})
+}
+
+priv fn combine_lanes(
+    mut out: Vec<SsaInst>, mut next: u32, op: SsaVecBinOp, lhs: SsaVal, rhs: SsaVal,
+) -> SsaVal {
+    emit_lanes(mut out, mut next, .VecBin { op, lhs, rhs })
+}
+
+priv fn shift_lanes(
+    mut out: Vec<SsaInst>, mut next: u32, op: SsaBinOp, src: SsaVal, shift: u32,
+) -> SsaVal {
+    if shift == 0 { return src }
+    if op == .Shl { return emit_lanes(mut out, mut next, .VecShlImm { src, shift }) }
+    emit_lanes(mut out, mut next, .VecShrImm { src, shift })
+}
+
+priv fn broadcast_word(mut setup: Vec<SsaInst>, mut next: u32, src: SsaVal) -> VectorPair {
+    let v = emit_lanes(mut setup, mut next, .VecSplat { src })
+    VectorPair { lo: v, hi: v }
+}
+
+// General U64 multiply uses lane extraction in the emitter. Keep x*3
+// entirely in SIMD registers with a shift and an add.
+priv fn widen_binary(
+    mut body: Vec<SsaInst>, mut next: u32, op: SsaBinOp, lhs: SsaVal, rhs: SsaVal,
+    values: Vec<Option<VectorPair>>, constants: Vec<Option<u64>>,
+) -> Option<VectorPair> {
+    let .Some(l) = values[lhs.id.to_u64()] else { return .None }
+    if op == .Shl || op == .ShrU {
+        let .Some(n) = opt_const_of(constants, rhs) else { return .None }
+        let lo = shift_lanes(mut body, mut next, op, l.lo, n.to_u32())
+        let hi = shift_lanes(mut body, mut next, op, l.hi, n.to_u32())
+        return .Some(VectorPair { lo, hi })
+    }
+    let .Some(r) = values[rhs.id.to_u64()] else { return .None }
+    let .Some(bin) = reduction_bin(op) else { return .None }
+    let left_three = optp_const_eq(opt_const_of(constants, lhs), 3)
+    if op == .Mul && (left_three || optp_const_eq(opt_const_of(constants, rhs), 3)) {
+        let x = if left_three { r } else { l }
+        let twice_lo = shift_lanes(mut body, mut next, .Shl, x.lo, 1)
+        let twice_hi = shift_lanes(mut body, mut next, .Shl, x.hi, 1)
+        let lo = combine_lanes(mut body, mut next, .Add, twice_lo, x.lo)
+        let hi = combine_lanes(mut body, mut next, .Add, twice_hi, x.hi)
+        return .Some(VectorPair { lo, hi })
+    }
+    let lo = combine_lanes(mut body, mut next, bin, l.lo, r.lo)
+    let hi = combine_lanes(mut body, mut next, bin, l.hi, r.hi)
+    .Some(VectorPair { lo, hi })
+}
+
+priv fn apply_reduction(
+    mut f: SsaFunc, h: u64, plan: ReductionPlan, constants: Vec<Option<u64>>,
+) -> bool {
+    let .Branch { cond, then_args, else_bb, else_args, cold_else, .. } = f.blocks[h].term.clone() else { return false }
+    let params = f.blocks[h].params.clone()
+    let inputs = optp_u2_param_vals(params)
+    let start = inputs[plan.iv]
+    let seed = inputs[plan.acc]
+    let ty = params[plan.acc].ty
+    let next = constants.len().to_u32()
+    let guard: Vec<SsaInst> = []
+    let setup: Vec<SsaInst> = []
+    let body: Vec<SsaInst> = []
+    let post: Vec<SsaInst> = []
+    let any = ssa_bin(mut guard, mut next, .Bool, .LtU, start, plan.limit)
+    let group = ssa_const_int(mut guard, mut next, .U64, 4)
+    let last = ssa_bin(mut setup, mut next, .U64, .Sub, plan.limit, group)
+    let zero = ssa_const_int(mut setup, mut next, .U64, 0)
+    let zeros = broadcast_word(mut setup, mut next, zero).lo
+    let j = SsaVal { id: next }
+    let acc0 = SsaVal { id: next + 1 }
+    let acc1 = SsaVal { id: next + 2 }
+    next += 3
+    let values: Vec<Option<VectorPair>> = Vec.filled(constants.len(), Option.None)
+    if plan.needed[start.id.to_u64()] {
+        // ZIP1 of two broadcasts builds [0, 1] without a stack temporary.
+        let one = ssa_const_int(mut setup, mut next, .U64, 1)
+        let two = ssa_const_int(mut setup, mut next, .U64, 2)
+        let ones = broadcast_word(mut setup, mut next, one).lo
+        let twos = broadcast_word(mut setup, mut next, two).lo
+        let first = combine_lanes(mut setup, mut next, .Zip1, zeros, ones)
+        let second = combine_lanes(mut setup, mut next, .Add, first, twos)
+        let index = emit_lanes(mut body, mut next, .VecSplat { src: j })
+        let lo = combine_lanes(mut body, mut next, .Add, index, first)
+        let hi = combine_lanes(mut body, mut next, .Add, index, second)
+        values[start.id.to_u64()] = .Some(VectorPair { lo, hi })
+    }
+    for i in 0..values.len() {
+        if !plan.needed[i] || values[i] is .Some { continue }
+        let v = SsaVal { id: i.to_u32() }
+        if optp_u2_def_op(f, h, v) is .Some { continue }
+        let .Some(word) = optp_u2_ty_of(f, v) else { return false }
+        if !reduction_word(word) { return false }
+        values[i] = .Some(broadcast_word(mut setup, mut next, v))
+    }
+    let three = ssa_const_int(mut setup, mut next, .U64, 3)
+    let bytes = ssa_bin(mut body, mut next, .U64, .Shl, j, three)
+    for inst in f.blocks[h].insts {
+        let .Some(d) = inst.dst else { return false }
+        let di = d.id.to_u64()
+        if !plan.needed[di] { continue }
+        match inst.op {
+            .ConstInt { val } => {
+                let c = ssa_const_int(mut setup, mut next, inst.ty, val)
+                values[di] = .Some(broadcast_word(mut setup, mut next, c))
+            }
+            .Copy { src } => {
+                let pair = values[src.id.to_u64()]
+                values[di] = pair
+            }
+            .Load { offset, .. } => {
+                let .Some(base) = plan.bases[di] else { return false }
+                let addr = ssa_bin(mut body, mut next, .Ptr, .Add, base, bytes)
+                let lo = emit_lanes(mut body, mut next, .VecLoad { ptr: addr, offset })
+                let hi = emit_lanes(mut body, mut next, .VecLoad { ptr: addr, offset: offset + 16 })
+                values[di] = .Some(VectorPair { lo, hi })
+            }
+            .Bin { op, lhs, rhs } => {
+                let .Some(pair) = widen_binary(mut body, mut next, op, lhs, rhs, values, constants) else { return false }
+                values[di] = .Some(pair)
+            }
+            _ => return false
+        }
+    }
+    let .Some(pair) = values[plan.input.id.to_u64()] else { return false }
+    let lo = combine_lanes(mut body, mut next, plan.combine, acc0, pair.lo)
+    let hi = combine_lanes(mut body, mut next, plan.combine, acc1, pair.hi)
+    let end = ssa_bin(mut body, mut next, .U64, .Add, j, group)
+    let again = ssa_bin(mut body, mut next, .Bool, .LeU, end, last)
+    let lanes = combine_lanes(mut post, mut next, plan.combine, lo, hi)
+    let scalar_op = SsaBinOp.Add
+    if plan.combine == .Xor {
+        // [x,y] XOR [y,y] leaves [x XOR y,0], so ADDP extracts the result.
+        let high = combine_lanes(mut post, mut next, .Zip2, lanes, lanes)
+        lanes = combine_lanes(mut post, mut next, .Xor, lanes, high)
+        scalar_op = .Xor
+    }
+    let reduced = ssa_emit(mut post, mut next, ty, .VecReduceAdd { src: lanes }, SsaFacts {})
+    let result = ssa_bin(mut post, mut next, ty, scalar_op, seed, reduced)
+    let more = ssa_bin(mut post, mut next, .Bool, .LtU, end, plan.limit)
+    let carried = inputs.clone()
+    carried[plan.iv] = end
+    carried[plan.acc] = result
+    let done: Vec<SsaVal> = []
+    for arg in else_args {
+        if arg == then_args[plan.iv] {
+            done.push(end)
+        } else if arg == then_args[plan.acc] {
+            done.push(result)
+        } else {
+            done.push(arg)
+        }
+    }
+
+    // Commit only after every operand has a valid widening. Keep the old
+    // header parameters so all outside entries retain their original edges.
+    f.next_val = next
+    let id = ssa_next_block_id(f)
+    let check_id = SsaBlockId { id }
+    let setup_id = SsaBlockId { id: id + 1 }
+    let body_id = SsaBlockId { id: id + 2 }
+    let post_id = SsaBlockId { id: id + 3 }
+    let tail_id = SsaBlockId { id: id + 4 }
+    let check: Vec<SsaInst> = []
+    let full = optp_has_group(mut f, mut check, plan.limit, start, group)
+    let tail_params = optp_u2_block_params(mut f, params)
+    let original = std.mem.take(mut f.blocks[h].insts)
+    let (tail, back, exit_args) = optp_u2_clone_body(
+        mut f, original, inputs, optp_u2_param_vals(tail_params), cond, then_args, else_args
+    )
+    let repeat = ssa_bin(mut tail, mut f.next_val, .Bool, .LtU, back[plan.iv], plan.limit)
+    // An unguarded do-while still executes its first scalar iteration.
+    // Rotated zero-trip loops bypass this header at their original entry.
+    f.blocks[h].insts = guard
+    f.blocks[h].term = .Branch {
+        cond: any, then_bb: check_id, then_args: [],
+        else_bb: tail_id, else_args: inputs.clone(), cold_else: false
+    }
+    f.blocks.push(SsaBlock {
+        id: check_id, params: [], insts: check,
+        term: .Branch {
+            cond: full, then_bb: setup_id, then_args: [],
+            else_bb: tail_id, else_args: inputs, cold_else: false
+        }
+    })
+    f.blocks.push(SsaBlock {
+        id: setup_id, params: [], insts: setup,
+        term: .Jump { target: body_id, args: [start, zeros, zeros] }
+    })
+    let vec_ty = SsaTy.Vec128 { lane: .U64 }
+    f.blocks.push(SsaBlock {
+        id: body_id, params: [
+            SsaBlockParam { val: j, ty: .U64 },
+            SsaBlockParam { val: acc0, ty: vec_ty },
+            SsaBlockParam { val: acc1, ty: vec_ty }
+        ], insts: body,
+        term: .Branch {
+            cond: again, then_bb: body_id, then_args: [end, lo, hi],
+            else_bb: post_id, else_args: [], cold_else: false
+        }
+    })
+    f.blocks.push(SsaBlock {
+        id: post_id, params: [], insts: post,
+        term: .Branch {
+            cond: more, then_bb: tail_id, then_args: carried,
+            else_bb, else_args: done, cold_else
+        }
+    })
+    f.blocks.push(SsaBlock {
+        id: tail_id, params: tail_params, insts: tail,
+        term: .Branch {
+            cond: repeat, then_bb: tail_id, then_args: back,
+            else_bb, else_args: exit_args, cold_else
+        }
+    })
+    true
+}
+
+/// Widen bottom-tested unit-stride word reductions after loop rotation.
+/// Inspect only original headers so the scalar remainder stays scalar.
+pub fn ssa_vectorize_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let n = f.blocks.len()
+    if n < 2 { return 0 }
+    let count: u64 = 0
+    for h in 1..n {
+        if f.blocks[h].params.len() < 2 { continue }
+        let .Branch { then_bb, else_bb, .. } = f.blocks[h].term else { continue }
+        if then_bb != f.blocks[h].id || else_bb == then_bb { continue }
+        let preds = optp_preds_from(f.blocks.len(), optp_succs(f, optp_block_indices(f)))
+        if preds[h].len() < 2 { continue }
+        let constants: Vec<Option<u64>> = Vec.filled(opt_table_size(f), Option.None)
+        for block in f.blocks {
+            for inst in block.insts {
+                if inst.dst is .Some(d) && inst.op is .ConstInt { val } {
+                    constants[d.id.to_u64()] = .Some(val)
+                }
+            }
+        }
+        let .Some(plan) = plan_reduction(f, h, constants) else { continue }
+        if apply_reduction(mut f, h, plan, constants) { count += 1 }
+    }
+    if count > 0 { opt_dce(mut f, mut stats) }
+    count
+}

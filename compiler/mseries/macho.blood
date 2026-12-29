@@ -400,6 +400,109 @@ priv struct FuncOrder {
     priv idx: u64
 }
 
+/// Cold paths stay off the hot entry pages: slow paths, traps, drops, panics.
+priv fn macho_func_is_cold(name: str) -> bool {
+    name.contains("_slow") || name.contains("trap") || name.contains("_drop") || name.contains("panic")
+}
+
+/// First index whose function name matches `sym` under [[norm_sym]], if any.
+priv fn macho_find_func(slots: Vec<Option<MachoFunc>>, sym: str) -> Option<u64> {
+    let target: str = norm_sym(sym)
+    for i in 0..slots.len() {
+        match slots[i] {
+            Option.Some(f) => {
+                if norm_sym(f.name) == target { return Option.Some(i) }
+            }
+            Option.None => ()
+        }
+    }
+    Option.None
+}
+
+// Hot-chain layout: entry first, then a deterministic preorder DFS over
+// Branch26 edges visiting non-cold callees first so hot caller/helper chains
+// sit adjacent in `__text`, then remaining non-cold functions in input order,
+// then all cold functions last. Callees are pushed in reverse edge order so
+// the first-listed callee is visited first.
+priv fn order_funcs_hot_chain(move funcs: Vec<MachoFunc>, entry_sym: str) -> Vec<MachoFunc> {
+    let n: u64 = funcs.len()
+    if n == 0 { return funcs }
+    let slots: Vec<Option<MachoFunc>> = Vec.filled<Option<MachoFunc>>(n, Option.None)
+    let si: u64 = 0
+    for f in move funcs {
+        slots[si] = Option.Some(move f)
+        si += 1
+    }
+    let cold: Vec<bool> = Vec.filled(n, false)
+    for i in 0..n {
+        match slots[i] {
+            Option.Some(f) => { cold[i] = macho_func_is_cold(f.name) }
+            Option.None => ()
+        }
+    }
+    let start: u64 = match macho_find_func(slots, entry_sym) {
+        Option.Some(idx) => idx,
+        Option.None => 0,
+    }
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    visited[start] = true
+    order.push(start)
+    let stack: Vec<u64> = []
+    stack.push(start)
+    while !stack.is_empty() {
+        let cur: u64 = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let callees: Vec<u64> = []
+        match slots[cur] {
+            Option.Some(f) => {
+                for r in f.relocs {
+                    if r.kind != .Branch26 { continue }
+                    match macho_find_func(slots, r.symbol) {
+                        Option.Some(t) => {
+                            if cold[t] || visited[t] { continue }
+                            let dup = false
+                            for c in callees {
+                                if c == t { dup = true }
+                            }
+                            if !dup { callees.push(t) }
+                        }
+                        Option.None => ()
+                    }
+                }
+            }
+            Option.None => ()
+        }
+        for t in callees { visited[t] = true; order.push(t) }
+        let ci: u64 = callees.len()
+        while ci > 0 {
+            ci -= 1
+            stack.push(callees[ci])
+        }
+    }
+    for i in 0..n {
+        if !visited[i] && !cold[i] {
+            visited[i] = true
+            order.push(i)
+        }
+    }
+    for i in 0..n {
+        if !visited[i] {
+            visited[i] = true
+            order.push(i)
+        }
+    }
+    let out: Vec<MachoFunc> = Vec.with_capacity(slots.len())
+    for idx in order {
+        let taken: Option<MachoFunc> = std.mem.replace(mut slots[idx], Option.None)
+        match move taken {
+            Option.Some(f) => out.push(move f),
+            Option.None => ()
+        }
+    }
+    out
+}
+
 priv const BRANCH_ISLAND_LIMIT: u64 = 120 * 1024 * 1024
 
 priv struct IslandBranch {
@@ -631,6 +734,11 @@ priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64)
             Option.None => ()
         }
     }
+    let any_oversized = false
+    for f in funcs {
+        if f.code.len() >= 64 * 1024 * 1024 { any_oversized = true }
+    }
+    if funcs.len() > 2 && !any_oversized { funcs = order_funcs_hot_chain(move funcs, entry_sym) }
     let data: Vec<MachoData> = inp.data
     data.sort_by(|a: MachoData, b: MachoData| -> Ordering { std.Ord.cmp(a.name, b.name) })
     let bss: Vec<MachoBss> = inp.bss

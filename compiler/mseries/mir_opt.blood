@@ -22,6 +22,8 @@ pub struct MirOptStats {
     pub ubfx_fused: u64 = 0,
     pub extend_removed: u64 = 0,
     pub mem_pairs_grouped: u64 = 0,
+    pub loop_imms_hoisted: u64 = 0,
+    pub bool_chains_folded: u64 = 0,
 }
 
 priv fn mir_opt_w(mut writes: Vec<u64>, r: MReg) {
@@ -232,7 +234,9 @@ priv fn flags_live_after(insts: Vec<MInst>, at: u64, term: MTerm) -> bool {
             _ => ()
         }
     }
-    term is .BrCond
+    // Conservatively treat flags as live across non-terminating block exits
+    // unless overwritten in the same block; Ret/Trap never read NZCV.
+    !(term is .Ret || term is .Trap)
 }
 
 // Cmp + CSet(cond, tmp) + ... + CmpRI(tmp, 0) + CSel(ne/eq, t, f) selects
@@ -311,6 +315,107 @@ priv fn fuse_cset_csel(mut block: MBlock, uses: Vec<u64>, mut stats: MirOptStats
         block.insts[cmp_at] = MInst.Nop
         stats.cbz_folded += 1
         i = sel_at + 1
+    }
+}
+
+priv fn mir_opt_known_imm(r: MReg, val: u64, has_imm: Vec<bool>, immv: Vec<u64>) -> bool {
+    match r {
+        .Phys { id } => id == 32 && val == 0,
+        .Virt { id } => {
+            let k = id.to_u64()
+            k < has_imm.len() && has_imm[k] && immv[k] == val
+        }
+    }
+}
+
+priv fn mir_opt_known_bool(r: MReg, has_imm: Vec<bool>, immv: Vec<u64>, boolv: Vec<bool>) -> bool {
+    if mir_opt_known_imm(r, 0, has_imm, immv) || mir_opt_known_imm(r, 1, has_imm, immv) { return true }
+    match r {
+        .Virt { id } => {
+            let k = id.to_u64()
+            k < boolv.len() && boolv[k]
+        }
+        _ => false,
+    }
+}
+
+// `b` is already a 0|1 boolean, so `CmpRI(b, 0)` followed by a conditional
+// select between boolean constants or a boolean register is a plain
+// move/and/xor on `b`; the zero test itself is redundant. The select's
+// condition maps to (when-true, when-false) arms first, then Eq swaps them.
+priv fn fold_bool_chain(mut block: MBlock, has_imm: Vec<bool>, immv: Vec<u64>, boolv: Vec<bool>, mut stats: MirOptStats) {
+    let n = block.insts.len()
+    if n < 2 { return }
+    let i = 0u64
+    while i < n {
+        let .CmpRI { lhs: b, imm: 0 } = block.insts[i] else {
+            i += 1
+            continue
+        }
+        if !mir_opt_known_bool(b, has_imm, immv, boolv) {
+            i += 1
+            continue
+        }
+        let sel_at = n
+        let j = i + 1
+        while j < n {
+            let cur = block.insts[j]
+            if cur is MInst.CSel { .. } {
+                sel_at = j
+                break
+            }
+            if !mir_opt_preserves_flags(cur) { break }
+            if mir_opt_reads_reg(cur, b) || mir_opt_writes_dst(cur, b) { break }
+            j += 1
+        }
+        if sel_at >= n {
+            i += 1
+            continue
+        }
+        let .CSel { dst, cond, lhs, rhs } = block.insts[sel_at] else {
+            i += 1
+            continue
+        }
+        if cond != MCond.Ne && cond != MCond.Eq {
+            i += 1
+            continue
+        }
+        let wt: MReg = if cond == MCond.Ne { lhs } else { rhs }
+        let wf: MReg = if cond == MCond.Ne { rhs } else { lhs }
+        let arm_clobbered = false
+        let k = i + 1
+        while k < sel_at {
+            if mir_opt_writes_dst(block.insts[k], wt) || mir_opt_writes_dst(block.insts[k], wf) { arm_clobbered = true }
+            k += 1
+        }
+        if arm_clobbered {
+            i += 1
+            continue
+        }
+        let replacement: Option<MInst> = if mir_opt_known_imm(wt, 1, has_imm, immv) && mir_opt_known_imm(wf, 0, has_imm, immv) {
+            Option.Some(MInst.Mov { dst: dst, src: b })
+        } else if mir_opt_known_imm(wt, 0, has_imm, immv) && mir_opt_known_imm(wf, 1, has_imm, immv) {
+            Option.Some(MInst.AluRR { op: .Xor, dst: dst, lhs: b, rhs: wf })
+        } else if wt == b && mir_opt_known_imm(wf, 0, has_imm, immv) {
+            Option.Some(MInst.Mov { dst: dst, src: b })
+        } else if mir_opt_known_bool(wt, has_imm, immv, boolv) && mir_opt_known_imm(wf, 0, has_imm, immv) {
+            Option.Some(MInst.AluRR { op: .And, dst: dst, lhs: wt, rhs: b })
+        } else {
+            Option.None
+        }
+        match move replacement {
+            Option.Some(repl) => {
+                if flags_live_after(block.insts, sel_at, block.term) {
+                    i += 1
+                    continue
+                }
+                block.insts[i] = MInst.Nop
+                block.insts[sel_at] = repl
+                stats.bool_chains_folded += 1
+            }
+            Option.None => ()
+        }
+        i += 1
     }
 }
 
@@ -1083,18 +1188,6 @@ priv fn single_temp(id: u32, writes: Vec<u64>, uses: Vec<u64>) -> bool {
     k < writes.len() && writes[k] == 1 && uses[k] == 1
 }
 
-// Removing the second compare also changes the flags after the select.
-priv fn flags_used_after(insts: Vec<MInst>, at: u64, branch: bool) -> bool {
-    for j in (at + 1)..insts.len() {
-        match insts[j] {
-            .CSet | .CSel => return true
-            .CmpRR | .TstRR | .CmpRI | .FCmp => return false
-            _ => ()
-        }
-    }
-    branch
-}
-
 priv fn select_condition(insts: Vec<MInst>, kept: u64, test_cond: MCond, uses: Vec<u64>) -> Option<MCond> {
     if kept < 3 || !sets_compare_flags(insts[kept - 3]) { return .None }
     let .CSet { dst, cond } = insts[kept - 2] else { return .None }
@@ -1113,7 +1206,7 @@ priv fn select_condition(insts: Vec<MInst>, kept: u64, test_cond: MCond, uses: V
 // (`docs/guide/language.md`), reserving `MInst.FMAdd` for explicit fused operations.
 priv fn fuse_adjacent(
     mut insts: Vec<MInst>, writes: Vec<u64>, uses: Vec<u64>,
-    branch: bool, mut stats: MirOptStats,
+    term: MTerm, mut stats: MirOptStats,
 ) {
     let kept = 0u64
     for i in 0..insts.len() {
@@ -1121,7 +1214,7 @@ priv fn fuse_adjacent(
             match insts[i] {
                 .CSel { dst, cond, lhs, rhs } => {
                     if select_condition(insts, kept, cond, uses) is .Some(c) {
-                        if !flags_used_after(insts, i, branch) {
+                        if !flags_live_after(insts, i, term) {
                             kept -= 2
                             insts[kept] = MInst.CSel { dst, cond: c, lhs, rhs }
                             kept += 1
@@ -2167,6 +2260,154 @@ priv fn lower_constant_divisions(mut f: MirFunc, has_imm: Vec<bool>, immv: Vec<u
     }
 }
 
+priv fn mir_opt_pos_of(id: u32, pos: Vec<u64>) -> u64 {
+    let k = id.to_u64()
+    if k < pos.len() { return pos[k] }
+    std.u64.MAX
+}
+
+priv fn mir_opt_term_targets(term: MTerm, pos: Vec<u64>) -> Vec<u64> {
+    let targets: Vec<u64> = []
+    match term {
+        MTerm.Br { target } => {
+            let p = mir_opt_pos_of(target, pos)
+            if p != std.u64.MAX { targets.push(p) }
+        }
+        MTerm.BrCond { then_bb, else_bb, .. } => {
+            let a = mir_opt_pos_of(then_bb, pos)
+            if a != std.u64.MAX { targets.push(a) }
+            let b = mir_opt_pos_of(else_bb, pos)
+            if b != std.u64.MAX { targets.push(b) }
+        }
+        MTerm.Cbz { then_bb, else_bb, .. } | MTerm.Cbnz { then_bb, else_bb, .. } |
+        MTerm.Tbz { then_bb, else_bb, .. } | MTerm.Tbnz { then_bb, else_bb, .. } => {
+            let a = mir_opt_pos_of(then_bb, pos)
+            if a != std.u64.MAX { targets.push(a) }
+            let b = mir_opt_pos_of(else_bb, pos)
+            if b != std.u64.MAX { targets.push(b) }
+        }
+        _ => ()
+    }
+    targets
+}
+
+priv fn mir_opt_contains(list: Vec<u64>, v: u64) -> bool {
+    for x in list {
+        if x == v { return true }
+    }
+    false
+}
+
+// Constant-division lowering materializes multi-instruction magic constants
+// inside loop bodies, where they are rebuilt on every iteration. A single-
+// definition MovImm above 16 bits is pure and non-trapping, so moving it into
+// the unique unconditional outside predecessor of a simple loop header costs
+// nothing on non-loop paths and runs once instead of per iteration. At most
+// six constants are hoisted per loop to bound register pressure.
+priv fn hoist_loop_mov_imms(mut f: MirFunc, mut stats: MirOptStats) {
+    let nb = f.blocks.len()
+    if nb < 2 { return }
+    let hdr = nb
+    while hdr > 0 {
+        hdr -= 1
+        let pos: Vec<u64> = Vec.filled(nb, std.u64.MAX)
+        for bi in 0..nb {
+            let bid = f.blocks[bi].id.to_u64()
+            if bid < nb { pos[bid] = bi }
+        }
+        if f.blocks[hdr].id.to_u64() >= nb { continue }
+        if pos[f.blocks[hdr].id.to_u64()] != hdr { continue }
+        let succs: Vec<Vec<u64>> = Vec.with_capacity(nb)
+        let preds: Vec<Vec<u64>> = Vec.filled<Vec<u64>>(nb, [])
+        for bi in 0..nb {
+            let ss = mir_opt_term_targets(f.blocks[bi].term, pos)
+            succs.push(ss.clone())
+            for t in ss {
+                if !mir_opt_contains(preds[t], bi) { preds[t].push(bi) }
+            }
+        }
+        let backedges: Vec<u64> = []
+        for bi in 0..nb {
+            if bi >= hdr && mir_opt_contains(succs[bi], hdr) { backedges.push(bi) }
+        }
+        if backedges.is_empty() { continue }
+        let outside: Vec<u64> = []
+        for p in preds[hdr] {
+            if p < hdr { outside.push(p) }
+        }
+        if outside.len() != 1 { continue }
+        let pre = outside[0]
+        let MTerm.Br { target } = f.blocks[pre].term else { continue }
+        if pos[target.to_u64()] != hdr { continue }
+        let in_loop: Vec<bool> = Vec.filled(nb, false)
+        in_loop[hdr] = true
+        let stack: Vec<u64> = []
+        for b in backedges { stack.push(b) }
+        while !stack.is_empty() {
+            let cur = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if in_loop[cur] { continue }
+            in_loop[cur] = true
+            for p in preds[cur] {
+                if !in_loop[p] { stack.push(p) }
+            }
+        }
+        // Require a true natural loop with `pre` strictly dominating every loop
+        // block: no block other than `hdr` may have a predecessor outside
+        // `in_loop`, and `pre` itself must not be inside `in_loop` (nor block 0
+        // if `hdr == 0`).
+        if in_loop[pre] || in_loop[0] { continue }
+        let single_entry = true
+        for b in 0..nb {
+            if !in_loop[b] || b == hdr { continue }
+            for p in preds[b] {
+                if !in_loop[p] { single_entry = false }
+            }
+        }
+        if !single_entry { continue }
+        let nv = f.next_vreg.to_u64()
+        let writes: Vec<u64> = Vec.filled(nv, 0u64)
+        let uses: Vec<u64> = Vec.filled(nv, 0u64)
+        count_gprs(f, mut writes, mut uses)
+        let cand_blk: Vec<u64> = []
+        let cand_idx: Vec<u64> = []
+        let cand_dst: Vec<MReg> = []
+        let cand_imm: Vec<u64> = []
+        for b in 0..nb {
+            if !in_loop[b] { continue }
+            for i in 0..f.blocks[b].insts.len() {
+                if cand_dst.len() >= 6 { break }
+                if f.blocks[b].insts[i] is MInst.MovImm { dst: MReg.Virt { id }, imm } {
+                    let k = id.to_u64()
+                    if k < nv && writes[k] == 1 && imm > 65535 {
+                        cand_blk.push(b)
+                        cand_idx.push(i)
+                        cand_dst.push(MReg.Virt { id })
+                        cand_imm.push(imm)
+                    }
+                }
+            }
+        }
+        if cand_dst.is_empty() { continue }
+        for b in 0..nb {
+            if !in_loop[b] { continue }
+            let kept: Vec<MInst> = []
+            for i in 0..f.blocks[b].insts.len() {
+                let skip = false
+                for c in 0..cand_blk.len() {
+                    if cand_blk[c] == b && cand_idx[c] == i { skip = true }
+                }
+                if !skip { kept.push(std.mem.replace(mut f.blocks[b].insts[i], MInst.Nop)) }
+            }
+            f.blocks[b].insts = move kept
+        }
+        for c in 0..cand_dst.len() {
+            f.blocks[pre].insts.push(MInst.MovImm { dst: cand_dst[c], imm: cand_imm[c] })
+            stats.loop_imms_hoisted += 1
+        }
+    }
+}
+
 /// Fold single-definition constants across blocks, propagate single-definition
 /// copies, remove dead pure instructions, and branch directly on comparison
 /// flags when the boolean has no other use.
@@ -2322,14 +2563,40 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     }
     fuse_shifts(mut f, live_writes, mut live_uses, mut stats)
     remove_dead(mut f, mut live_uses, mut stats)
+    let boolv: Vec<bool> = Vec.filled(nv, false)
+    for _ in 0..2 {
+        for b in 0..nb {
+            for i in 0..f.blocks[b].insts.len() {
+                match f.blocks[b].insts[i] {
+                    MInst.CSet { dst: MReg.Virt { id }, .. } => {
+                        let k = id.to_u64()
+                        if k < nv && live_writes[k] == 1 { boolv[k] = true }
+                    }
+                    MInst.CSel { dst: MReg.Virt { id }, lhs, rhs, .. } => {
+                        let k = id.to_u64()
+                        let arms01 = (mir_opt_known_imm(lhs, 0, has_imm, immv) && mir_opt_known_imm(rhs, 1, has_imm, immv))
+                            || (mir_opt_known_imm(lhs, 1, has_imm, immv) && mir_opt_known_imm(rhs, 0, has_imm, immv))
+                        if k < nv && live_writes[k] == 1 && arms01 { boolv[k] = true }
+                    }
+                    MInst.Mov { dst: MReg.Virt { id }, src } => {
+                        let k = id.to_u64()
+                        if k < nv && live_writes[k] == 1 && mir_opt_known_bool(src, has_imm, immv, boolv) { boolv[k] = true }
+                    }
+                    _ => ()
+                }
+            }
+        }
+    }
     for b in 0..nb {
         fuse_and_branch(mut f.blocks[b], live_writes, live_uses)
-        let branch = f.blocks[b].term is .BrCond
-        fuse_adjacent(mut f.blocks[b].insts, live_writes, live_uses, branch, mut stats)
+        let term = f.blocks[b].term
+        fuse_adjacent(mut f.blocks[b].insts, live_writes, live_uses, term, mut stats)
         fuse_cset(mut f.blocks[b], live_uses)
+        fold_bool_chain(mut f.blocks[b], has_imm, immv, boolv, mut stats)
         fuse_cset_csel(mut f.blocks[b], live_uses, mut stats)
     }
     if has_division { lower_constant_divisions(mut f, has_imm, immv, mut live_uses) }
+    hoist_loop_mov_imms(mut f, mut stats)
 }
 
 // Resolve every destination against the same graph so the hop limit is
