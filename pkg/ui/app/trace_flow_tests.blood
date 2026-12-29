@@ -67,6 +67,37 @@ priv fn run_trace_turn(queued: u64, chained: bool) needs { ui.WindowHost } {
     assert r.live[0].trace_input_flow == 0u64 && r.live[0].trace_input_ns == 0u64
 }
 
+/// Runs one queued-message turn on an existing runner (for multi-turn cache assertions).
+priv fn run_one_traced_turn(mut r: ui.app.Runner<u64, u64>, seq: u64) needs { ui.WindowHost } {
+    r.pending_shell.push_back(PendingShell<u64>.Msg { seq, commit: .None, msg: 1u64 })
+    let state = 0u64
+    let alive = r.next(
+        mut state,
+        |_s, mut sh| { sh.window(1u64, "Flow", 100.0, 80.0) },
+        |_id, _s, mut _v| {},
+        |mut s, move msg, mut _cmds| { s += msg },
+    )
+    assert alive && state == 1u64 && !r.has_open_error(1u64)
+}
+
+/// Caches `cold` (all site IDs 0, as a full site table yields) for `gen` on `r`, then asserts a
+/// refresh for the same generation returns the cache unchanged instead of re-interning — a
+/// re-intern during an active capture would succeed and replace the 0 sites.
+priv fn cache_saturated_sites(mut r: ui.app.Runner<u64, u64>, gen: u64, cold: TraceUiSites) {
+    r.trace_sites = TraceUiSites {
+        gen
+        input_to_frame: cold.input_to_frame
+        input_update: cold.input_update
+        frame_step: cold.frame_step
+        update_lag: cold.update_lag
+    }
+    let sites = trace_ui_sites_refresh(mut r.trace_sites, gen)
+    r.trace_sites = sites
+    assert sites.gen == gen
+    assert sites.input_to_frame.raw() == 0u32 && sites.input_update.raw() == 0u32
+    assert sites.frame_step.raw() == 0u32 && sites.update_lag.raw() == 0u32
+}
+
 priv fn run_windowless_turn() needs { ui.WindowHost } {
     let r = ui.app.Runner.open_headless<u64, u64>(.Scale1x)
     defer r.close()
@@ -149,6 +180,22 @@ priv fn parse_flow_recs(data: [u8]) -> Vec<FlowRec> {
         section = limit
     }
     recs
+}
+
+/// Reads `dropped_sites` from the trailing loss section (kind 6, 40-byte payload).
+priv fn trace_dropped_sites(data: [u8]) -> u64 {
+    let section = 96u64
+    while section + 16 <= data.len() {
+        let payload = section + 16
+        let limit = payload + std.bytes.load_u64_le(data, section + 8)
+        assert limit <= data.len()
+        if std.bytes.load_u32_le(data, section) == 6u32 {
+            assert limit - payload >= 40u64
+            return std.bytes.load_u64_le(data, payload + 32)
+        }
+        section = limit
+    }
+    0u64
 }
 
 priv fn count_recs(recs: [FlowRec], site: u32, kind: u8) -> u64 {
@@ -428,5 +475,44 @@ test "frame deadline inherits the 120 Hz ProMotion refresh period" {
         let recs = parse_flow_recs(bytes.view_of())
         check_flows_closed(recs.view_of(), 1u64, 0u64)
         check_frame_deadline(recs.view_of(), 8_333_333u64)
+    }
+}
+
+test "a full site table caches the generation without re-interning or dropped sites" {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("blood-ui-sites-saturated")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "input.btr")
+        std.perf.trace.stop()
+        let r = ui.app.Runner.open_headless<u64, u64>(.Scale1x)
+        defer r.close()
+        let seq = push_trace_slot(mut r)
+        // Capture the all-zero sites while tracing is off, then cache them for the live
+        // generation: exactly what a refresh against a full 1024-entry site table yields.
+        let cold = r.trace_sites
+        assert cold.gen == 0u64
+        assert cold.input_to_frame.raw() == 0u32 && cold.input_update.raw() == 0u32
+        assert cold.frame_step.raw() == 0u32 && cold.update_lag.raw() == 0u32
+        assert std.perf.trace.start_to_path(path, 0)
+        defer std.perf.trace.stop()
+        let gen = std.perf.trace.generation()
+        assert gen != 0u64
+        cache_saturated_sites(mut r, gen, cold)
+
+        // Subsequent turns hit the cached generation: no re-intern (the 0 sites survive even
+        // though a live intern would now succeed) and no string-fallback records at site 0.
+        run_one_traced_turn(mut r, seq)
+        assert r.trace_sites.gen == gen
+        assert r.trace_sites.input_to_frame.raw() == 0u32 && r.trace_sites.frame_step.raw() == 0u32
+        run_one_traced_turn(mut r, seq)
+        assert r.trace_sites.gen == gen
+        assert r.trace_sites.input_update.raw() == 0u32 && r.trace_sites.update_lag.raw() == 0u32
+
+        assert std.perf.trace.flush()
+        let bytes = std.sys.Fs.read(path)?
+        assert trace_dropped_sites(bytes.view_of()) == 0u64
+        let recs = parse_flow_recs(bytes.view_of())
+        assert count_recs(recs.view_of(), 0u32, TRACE_REC_FLOW_START) == 0u64
+        assert count_recs(recs.view_of(), 0u32, TRACE_REC_MANUAL_SPAN) == 0u64
     }
 }

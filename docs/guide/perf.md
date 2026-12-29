@@ -21,10 +21,10 @@ Measure first: same machine, one change, interleaved old/new runs.
 
 ## Runtime tracing
 
-- **`std.perf.trace`:** `Site.intern`, `*_site` pre-interned helpers, `Span.{begin,begin_site,begin_flow,begin_deadline,end,end_with}`, `Flow.{start,step,end,span}`, `event`/`event_with`, `flow_{start,step,end}`, `interval`, `counter`, `flush`. `HitchMetrics`/`hitch_metrics()`, `set_refresh_period_ns`, `Watchdog.{start,stop}`, `watchdog_{heartbeat,pause,resume}`. `start_to_path`/`stop` (`needs { std.sys.Fs }`) toggle capture.
-- **Env knobs:** `BLOOD_TRACE_OUT=out.btr` snapshots on exit/hitch/crash; `out.btrm` is a `MAP_SHARED` live ring surviving `SIGKILL` (live-owned: `out.<pid>.btrm`). `BLOOD_TRACE_HITCH_MS=N` sets hitch dump threshold (default 100 ms, 30 s cooldown); `BLOOD_TRACE_MIN_US=N` drops auto spans under N µs (default 100; `0` = all); `BLOOD_TRACE_SIGNPOST=1` mirrors Metal frames to `os_signpost`.
-- **Compiler tracing:** `--trace-instrument` (`build`/`run`, macOS/Linux) adds post-inlining hooks, skips small leaves/`std.rt`, embeds a discardable auto-catalog (no DWARF/`dladdr`).
-- **Inspect traces:** `blood profile --trace-file PATH` renders TTY, `--json`, `--perfetto PATH`, `--folded PATH`, `--ndjson PATH`, or `--compare BASE`; auto-detects `.btr`/`.btrm`; offline report shows `WATCHDOG FREEZES:` and WWDC Hitch Time Ratio (`ms/s`). Bridges: `log.TraceBridge(min_level)` (`pkg/log`) mirrors spans + `min_event_level` events; `otel.btr_to_otel` (`pkg/otel`) exports OTel.
+- **`std.perf.trace`:** `Site.intern`, `*_site` helpers, `Span.{begin,begin_site,begin_flow,begin_deadline,end,end_with}`, `Flow.{start,step,end,span}`, `event`/`event_with`, `flow_{start,step,end}`, `interval`, `counter`, `flush`. `HitchMetrics`/`hitch_metrics()`, `set_refresh_period_ns`, `Watchdog.{start,stop}`, `watchdog_{heartbeat,pause,resume}`. `start_to_path`/`stop` (`needs { std.sys.Fs }`) toggle capture.
+- **Env knobs:** `BLOOD_TRACE_OUT=out.btr` snapshots on exit/hitch/crash; `out.btrm` is a `MAP_SHARED` live ring surviving `SIGKILL` (live-owned: `out.<pid>.btrm`). `BLOOD_TRACE_HITCH_MS=N` hitch dump threshold (default 100 ms, 30 s cooldown); `BLOOD_TRACE_MIN_US=N` drops auto spans under N µs (default 100; `0` = all); `BLOOD_TRACE_SIGNPOST=1` mirrors Metal frames to `os_signpost`.
+- **Compiler tracing:** `--trace-instrument` (`build`/`run`, macOS/Linux) adds post-inlining hooks, skips small leaves/`std.rt`, embeds a discardable catalog (no DWARF/`dladdr`).
+- **Inspect traces:** `blood profile --trace-file PATH` renders TTY, `--json`, `--perfetto`/`--folded`/`--ndjson` PATH, or `--compare BASE`; auto-detects `.btr`/`.btrm`; shows `WATCHDOG FREEZES:`, WWDC Hitch Time Ratio (`ms/s`), `std.tasks` automatic causal flows, per-thread/crash summaries. Bridges: `log.TraceBridge(min_level)` (`pkg/log`) mirrors spans + `min_event_level` events; `otel.btr_to_otel` (`pkg/otel`) exports.
 
 ## Benchmarks
 

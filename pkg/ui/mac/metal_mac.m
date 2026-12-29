@@ -7366,15 +7366,18 @@ uint64_t ui_metal_render_frame(
             if (done.status == MTLCommandBufferStatusCompleted) {
                 CFTimeInterval gs = done.GPUStartTime;
                 CFTimeInterval ge = done.GPUEndTime;
+                CFTimeInterval ke = done.kernelEndTime;
                 if (gs > 0.0 && ge >= gs) {
                     uint64_t gs_ns = (uint64_t)(gs * 1e9);
                     uint64_t dur_ns = (uint64_t)((ge - gs) * 1e9);
+                    uint64_t queue_delay_ns = (ke > 0.0 && gs > ke) ? (uint64_t)((gs - ke) * 1e9) : 0uLL;
                     end_ts_ns = gs_ns + dur_ns;
                     if (trace_current) {
-                        ui_trace_interval(trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                        ui_trace_interval(trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, queue_delay_ns);
                     }
-                    if (sp) os_signpost_event_emit(sp, spid, "ui.metal.gpu_exec", "gpu_ns=%llu sub=%llu frame=%llu",
-                                                   (unsigned long long)dur_ns, (unsigned long long)trace_submission_id,
+                    if (sp) os_signpost_event_emit(sp, spid, "ui.metal.gpu_exec", "gpu_ns=%llu queue_ns=%llu sub=%llu frame=%llu",
+                                                   (unsigned long long)dur_ns, (unsigned long long)queue_delay_ns,
+                                                   (unsigned long long)trace_submission_id,
                                                    (unsigned long long)trace_frame_id);
                 }
             }

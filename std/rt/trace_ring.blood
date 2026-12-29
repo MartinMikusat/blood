@@ -688,8 +688,8 @@ priv fn trace_drop(g: u64, at: u64, at_live: u64) {
     if live != 0 { trace_live_raise(live + at_live, v) }
 }
 
-/// Publish interned site `idx`, whose private entry is `p`. Only the thread that won the
-/// index slot calls this, so each shared entry has one writer.
+/// Publish interned site `idx`, whose private entry is `p`. Only the thread that inserted the
+/// site calls this, holding `TG_REGISTRY`, so each shared entry has one writer.
 priv fn trace_live_site(live: u64, idx: u64, p: u64) {
     let entry = live + BTRM_SITES_OFF + idx * 128
     let lengths = rt_load_u64(p, 16)
@@ -1122,29 +1122,42 @@ priv fn trace_clear_thread(t: u64) {
     rt_store_u64(t, TT_OVERFLOW_ADDR, 0)
 }
 
+/// Count a thread the active capture `g` cannot register, and stop it from retrying until the next
+/// capture. The caller holds `TG_REGISTRY`, so the denial names the capture that refused it.
+priv fn trace_deny(g: u64) -> u64 {
+    trace_drop(g, TG_DROPPED_THREADS, BTRM_DROPPED_THREADS)
+    tls_set(TLS_TRACE_GEN, std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire))
+    tls_set(TLS_TRACE_STATE, 1)
+    0
+}
+
+/// Claim a slot for the calling thread, or return `0`. Refusing because the capture stopped leaves
+/// TLS alone, so the thread can register once a capture is active again.
 priv fn trace_register(g: u64) -> u64 {
     while !trace_claim(g + TG_REGISTRY, 0, 1) { spin_loop_hint() }
     defer trace_store(g + TG_REGISTRY, 0)
+    // Teardown clears the slots under this lock, so a stop seen here can no longer be missed.
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return 0 }
     let count = trace_load(g + TG_COUNT)
     let live = trace_load(g + TG_LIVE_BASE)
     let idx = count
     if count == (if live != 0 { BTRM_MAX_THREADS } else { 256u64 }) {
         idx = 0
         while idx < count {
-            let old = trace_load(g + TG_THREADS + idx * 8)
-            if trace_load(old + TT_ALIVE) == 0 { break }
+            let t = trace_load(g + TG_THREADS + idx * 8)
+            if t != 0 && trace_load(t + TT_ALIVE) == 0 { break }
             idx = idx + 1
         }
-        if idx == count { return 0 }
+        if idx == count { return trace_deny(g) }
     }
     let slot = g + TG_THREADS + idx * 8
     let spare = g + TG_SPARES + idx * 8
     let old = if idx < count { trace_load(slot) } else { rt_load_u64(spare, 0) }
     let t = if old == 0 { trace_map(TT_BYTES) } else { old }
-    if t == 0 { return 0 }
+    if t == 0 { return trace_deny(g) }
     if !trace_bind(g, t) {
         if idx == count { rt_store_u64(spare, 0, t) }
-        return 0
+        return trace_deny(g)
     }
     if idx < count {
         // Both retained and previously overwritten records disappear with this slot.
@@ -1183,6 +1196,10 @@ priv fn trace_register(g: u64) -> u64 {
     }
     let reg_gen = trace_inc(g + TG_REG_SEQ)
     std.rt.atomic_store_at<u64>(t + TT_REG_GEN, reg_gen, .Release)
+    // Cache the generation under the lock: a restart may hand the slot to another thread after it.
+    tls_set(TLS_TRACE_GEN, reg_gen)
+    // A flag left by the previous owner would make every later teardown treat this slot as stalled.
+    std.rt.atomic_store_at<u64>(t + TT_IN_FLIGHT, 0, .Release)
     trace_store(t + TT_ALIVE, 1)
     trace_store(slot, t)
     if idx == count { trace_store(g + TG_COUNT, count + 1) }
@@ -1197,15 +1214,9 @@ priv fn trace_thread(g: u64) -> u64 {
         tls_set(TLS_TRACE_STATE, 0)
     }
     let t = trace_register(g)
-    if t == 0 {
-        trace_drop(g, TG_DROPPED_THREADS, BTRM_DROPPED_THREADS)
-        tls_set(TLS_TRACE_GEN, std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire))
-        tls_set(TLS_TRACE_STATE, 1)
-        return 0
-    }
+    if t == 0 { return 0 }
     tls_set(TLS_TRACE_DEPTH, 0)
     tls_set(TLS_TRACE_STACK, t + TT_STACK)
-    tls_set(TLS_TRACE_GEN, std.rt.atomic_load_at<u64>(t + TT_REG_GEN, .Relaxed))
     tls_set(TLS_TRACE_STATE, t)
     t
 }
@@ -1278,6 +1289,18 @@ priv fn trace_disable() -> bool {
     // A concurrent start may have reactivated the mapping while this thread waited.
     trace_store(g + TG_OFF, 1)
     trace_store(root_at(ROOT_TRACE_STATE), g | 1)
+    // Lock order is `TG_BUSY`, then `TG_REGISTRY`. A thread registering or interning a site may
+    // still write the tables cleared below, so on a timeout reclaim nothing and leave it to a retry.
+    tries = 0
+    while !trace_claim(g + TG_REGISTRY, 0, 1) {
+        tries += 1
+        if tries >= 100_000 {
+            trace_store(g + TG_OFF, TRACE_OFF_PENDING)
+            return false
+        }
+        spin_loop_hint()
+    }
+    defer trace_store(g + TG_REGISTRY, 0)
     let quiet = trace_quiesce(g)
     let i = 0u64
     while i < 256 {
@@ -1438,8 +1461,27 @@ priv fn trace_hash(h: u64, p: u64, n: u64) -> u64 {
     v
 }
 
-// Reserve private storage first. Publishing a fully initialized pointer with
-// one CAS lets contenders compare bytes without waiting for another writer.
+/// Probe for a site without locking. Returns its index and `true`, the first empty index and
+/// `false`, or `MAX_MANUAL_SITES` and `false` when the table is full.
+@overflow(wrap)
+priv fn trace_site_find(g: u64, hash: u64, lengths: u64, np: u64, nn: u64, cp: u64, cn: u64) -> (u64, bool) {
+    let i = 0u64
+    while i < MAX_MANUAL_SITES {
+        let idx = (hash + i) & 1023
+        let p = trace_load(g + TG_INDEX + idx * 8)
+        if p == 0 { return (idx, false) }
+        if rt_load_u64(p, 8) == hash && rt_load_u64(p, 16) == lengths
+            && (nn == 0 || rt_memcmp(p + 24, np, nn) == 0)
+            && (cn == 0 || rt_memcmp(p + 88, cp, cn) == 0) {
+            return (idx, true)
+        }
+        i = i + 1
+    }
+    (MAX_MANUAL_SITES, false)
+}
+
+// Reserve private storage first. The caller holds `TG_REGISTRY` and publishes the pointer only
+// once the entry is complete, so lock-free lookups never compare partial bytes.
 @overflow(wrap)
 priv fn trace_candidate(g: u64, hash: u64) -> u64 {
     let i = 0u64
@@ -1465,37 +1507,34 @@ priv fn trace_intern(expected_gen: u64, np: u64, nn: u64, cp: u64, cn: u64) -> u
     }
     let hash = trace_hash(trace_hash(14695981039346656037u64, np, nn), cp, cn)
     let lengths = nn | (cn << 16)
-    let i = 0u64
-    while i < MAX_MANUAL_SITES {
-        let idx = (hash + i) & 1023
-        let slot = g + TG_INDEX + idx * 8
-        let p = trace_load(slot)
-        if p == 0 {
-            let fresh = trace_candidate(g, hash)
-            if fresh == 0 { break }
-            rt_store_u64(fresh, 8, hash)
-            rt_store_u64(fresh, 16, lengths)
-            if nn != 0 { rt_memcpy(fresh, 24, np, 0, nn) }
-            if cn != 0 { rt_memcpy(fresh, 88, cp, 0, cn) }
-            if trace_claim(slot, 0, fresh) {
-                let live = trace_load(g + TG_LIVE_BASE)
-                if live != 0 { trace_live_site(live, idx, fresh) }
-                return (idx + 1).to_u32()
-            }
-            trace_store(fresh, 0)
-            p = trace_load(slot)
-        }
-        if rt_load_u64(p, 8) == hash && rt_load_u64(p, 16) == lengths
-            && (nn == 0 || rt_memcmp(p + 24, np, nn) == 0)
-            && (cn == 0 || rt_memcmp(p + 88, cp, cn) == 0) {
-            let live = trace_load(g + TG_LIVE_BASE)
-            if live != 0 { trace_live_site_wait(live, idx) }
-            return (idx + 1).to_u32()
-        }
-        i = i + 1
+    let (hit, known) = trace_site_find(g, hash, lengths, np, nn, cp, cn)
+    if known {
+        let live = trace_load(g + TG_LIVE_BASE)
+        if live != 0 { trace_live_site_wait(live, hit) }
+        return (hit + 1).to_u32()
     }
-    trace_drop(g, TG_DROPPED, BTRM_DROPPED_SITES)
-    0
+    // Insert under the lock teardown holds while it clears the table. Never take `TG_BUSY` here:
+    // the watchdog interns while holding it.
+    while !trace_claim(g + TG_REGISTRY, 0, 1) { spin_loop_hint() }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 { return 0 }
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
+    // Another thread may have inserted the site while this one waited.
+    let (idx, found) = trace_site_find(g, hash, lengths, np, nn, cp, cn)
+    if found { return (idx + 1).to_u32() }
+    let fresh = if idx == MAX_MANUAL_SITES { 0u64 } else { trace_candidate(g, hash) }
+    if fresh == 0 {
+        trace_drop(g, TG_DROPPED, BTRM_DROPPED_SITES)
+        return 0
+    }
+    rt_store_u64(fresh, 8, hash)
+    rt_store_u64(fresh, 16, lengths)
+    if nn != 0 { rt_memcpy(fresh, 24, np, 0, nn) }
+    if cn != 0 { rt_memcpy(fresh, 88, cp, 0, cn) }
+    trace_store(g + TG_INDEX + idx * 8, fresh)
+    let live = trace_load(g + TG_LIVE_BASE)
+    if live != 0 { trace_live_site(live, idx, fresh) }
+    (idx + 1).to_u32()
 }
 
 pub fn rt_trace_intern_site(name: str, cat: str) -> u32 {
@@ -1559,6 +1598,8 @@ priv fn trace_manual_begin_gen(expected_gen: u64, site_id: u32) -> u64 {
     if t < 4096 { t = trace_thread(g) }
     if t == 0 || !trace_writer_enter(g, t) { return 0 }
     defer trace_writer_leave(t)
+    // Registration may have waited across a restart. Teardown now waits for this writer.
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
     let start = monotonic_ns()
     let depth = std.rt.atomic_load_at<u64>(t + TT_ACTIVE_DEPTH, .Relaxed)
     if depth < TT_MANUAL_STACK_CAP {
@@ -1859,6 +1900,8 @@ priv fn trace_manual_gen(expected_gen: u64, site: u32, kind: u8, start: u64, dur
     if t < 4096 { t = trace_thread(g) }
     if t == 0 || !trace_writer_enter(g, t) { return () }
     defer trace_writer_leave(t)
+    // Registration may have waited across a restart. Teardown now waits for this writer.
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return () }
     let ts = start
     let elapsed = dur
     let out_flags = flags
@@ -2001,17 +2044,10 @@ pub fn rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64 = 0, tick:
         g = stopped
     }
     // Even an image without descriptors can supply the hardware clock.
-    if tick_freq > 0 && tick_freq <= 18_000_000_000 {
-        // Anchor before publishing the frequency, which lets `trace_cache_tick_freq` claim its own.
-        if anchor_ns != 0 && std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire) == 0
-            && trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) {
-            std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, anchor_ns, .Release)
-        }
-        std.rt.atomic_store_at<u64>(g + TG_TICK_FREQ, tick_freq, .Release)
-    }
+    let has_clock = tick_freq > 0 && tick_freq <= 18_000_000_000
     // An unresolved weak section must stay pending while stopped.
-    if start == end { return active }
-    if start == 0 || end < start || ((end - start) & 15u64) != 0u64 { return false }
+    if start == end && !has_clock { return active }
+    if start != end && (start == 0 || end < start || ((end - start) & 15u64) != 0u64) { return false }
     let count = (end - start) / 16
     let low = 0u64
     let i = 0u64
@@ -2021,10 +2057,22 @@ pub fn rt_trace_register_catalog(start: u64, end: u64, tick_freq: u64 = 0, tick:
         if low == 0 || fn_addr < low { low = fn_addr }
         i = i + 1
     }
-    if low == 0 { return false }
+    if start != end && low == 0 { return false }
     // Non-blocking: the compiler enter hook retries on `false`, so never spin behind a flush.
     if !trace_claim(g + TG_BUSY, 0, 1) { return false }
     defer trace_store(g + TG_BUSY, 0)
+    if has_clock {
+        // A restart resets both anchor words under `TG_BUSY`, so publish them under it too, and
+        // only for a running capture. Anchor before publishing the frequency, which lets
+        // `trace_cache_tick_freq` claim its own.
+        if active && trace_load(g + TG_OFF) == 0 && anchor_ns != 0
+            && std.rt.atomic_load_at<u64>(g + TG_TICK_BASE_NS, .Acquire) == 0
+            && trace_claim(g + TG_TICK_BASE_TICKS, 0, tick) {
+            std.rt.atomic_store_at<u64>(g + TG_TICK_BASE_NS, anchor_ns, .Release)
+        }
+        std.rt.atomic_store_at<u64>(g + TG_TICK_FREQ, tick_freq, .Release)
+    }
+    if start == end { return active }
     std.rt.atomic_store_at<u64>(g + TG_TEXT_LOAD, low, .Release)
     std.rt.atomic_store_at<u64>(g + TG_CATALOG_START, start, .Release)
     std.rt.atomic_store_at<u64>(g + TG_CATALOG_END, end, .Release)
