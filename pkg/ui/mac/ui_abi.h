@@ -126,14 +126,11 @@ bool     ui_metal_reload_shaders_async(UiMetal *m, const uint8_t *msl_src, uint6
 uint64_t ui_metal_shader_reload_status(UiMetal *m, uint8_t *msg_out, uint64_t msg_cap);
 uint64_t ui_metal_dropped_frames(UiMetal *m);
 uint64_t ui_metal_dropped_quads(UiMetal *m);
-#define BLOOD_TRACE_REC_INSTANT        3u
 #define BLOOD_TRACE_REC_FLOW_START     4u
 #define BLOOD_TRACE_REC_FLOW_STEP      5u
 #define BLOOD_TRACE_REC_FLOW_END       6u
-#define BLOOD_TRACE_REC_ASYNC_INTERVAL 7u
 #define BLOOD_TRACE_FLAG_NONE          0u
 #define BLOOD_TRACE_FLAG_DEADLINE      1u
-#define BLOOD_TRACE_FLAG_HITCH         2u
 #define BLOOD_TRACE_FLAG_GPU           8u
 #if defined(__APPLE__)
 extern uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) __attribute__((visibility("hidden")));

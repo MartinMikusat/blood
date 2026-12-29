@@ -49,7 +49,6 @@ UI_LINUX_DEP_LIB("wgpu_native");
 #define BLOOD_TRACE_REC_FLOW_START 4u
 #define BLOOD_TRACE_REC_FLOW_END   6u
 #define BLOOD_TRACE_FLAG_NONE      0u
-#define BLOOD_TRACE_FLAG_DEADLINE  1u
 #define BLOOD_TRACE_FLAG_GPU       8u
 __attribute__((weak, visibility("hidden")))
 uint32_t blood_trace_intern(uint64_t name_ptr, uint64_t name_len, uint64_t cat_ptr, uint64_t cat_len) {

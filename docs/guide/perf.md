@@ -22,7 +22,7 @@ Measure first: same machine, one change, old and new runs interleaved.
 ## Runtime tracing
 
 - **`std.perf.trace`:** `Site.intern`, `Span.{begin,begin_site,begin_flow,begin_deadline,end,end_with}`, `event`/`event_with`, `flow_{start,step,end}`, `interval`, `counter`, `flush`. `start_to_path`/`stop` (`needs { std.sys.Fs }`) toggle capture.
-- **Env knobs:** `BLOOD_TRACE_OUT=out.btr` snapshots on exit/hitch/crash; `out.btrm` is a `MAP_SHARED` live ring surviving `SIGKILL`. If a live process owns `out.btrm`, writes `out.<pid>.btrm` (path to stderr). `BLOOD_TRACE_HITCH_MS=N` sets hitch threshold (default 100 ms, 30 s cooldown); `BLOOD_TRACE_SIGNPOST=1` mirrors `pkg/ui` Metal frames to Apple `os_signpost`.
+- **Env knobs:** `BLOOD_TRACE_OUT=out.btr` snapshots on exit/hitch/crash; `out.btrm` is a `MAP_SHARED` live ring surviving `SIGKILL` (if live-owned, writes `out.<pid>.btrm`). `BLOOD_TRACE_HITCH_MS=N` sets env deadline-span hitch dump threshold (default 100 ms, 30 s cooldown); `BLOOD_TRACE_SIGNPOST=1` mirrors Metal frames to `os_signpost`.
 - **Compiler tracing:** `blood build --trace-instrument` / `blood run --trace-instrument` (macOS/Linux) add selective post-inlining hooks, skip small leaves/`std.rt`, embed a discardable auto-catalog (no DWARF/`dladdr`).
 - **Inspect traces:** `blood profile --trace-file PATH` renders TTY, `--json`, `--perfetto PATH`, `--folded PATH`, or `--compare BASE` A/B diff; auto-detects `.btr`/`.btrm`. Bridges: `log.TraceBridge(min_level)` (`pkg/log`) mirrors `std.Log` spans and warn/error events; `otel.btr_to_otel` (`pkg/otel`) exports OTel.
 
