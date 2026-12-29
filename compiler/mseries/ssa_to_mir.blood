@@ -157,7 +157,7 @@ priv fn lmir_slot_index(st: LmirState, id: SsaSlotId) -> u32 {
     st.slot_idx_by_id[id.id.to_u64()]
 }
 
-/// Emits one register-to-register move; FPR-to-FPR goes through a fresh GPR temp.
+/// Emits one register-to-register move; preserving the source precision.
 priv fn lmir_emit_copy(mut insts: Vec<MInst>, mut st: LmirState, dst: LmirReg, src: LmirReg) {
     if dst == src { return }
     // A Vec128 copy (including block-param and call-argument moves) is one
@@ -995,9 +995,25 @@ priv fn lmir_trampoline(mut tramps: Vec<MBlock>, mut st: LmirState, mut pairs: V
     id
 }
 
+// Running back-edge copies on the exit path is safe only when the old
+// parameters are dead there and the comparison still sees its original input.
+priv fn lmir_can_inline_back_edge(f: SsaFunc, cur: u64, cond: SsaVal, else_args: Vec<SsaVal>) -> bool {
+    for p in f.blocks[cur].params {
+        if p.val == cond || else_args.contains(p.val) { return false }
+        for b in 0..f.blocks.len() {
+            if b == cur { continue }
+            if cfg_term_uses(f.blocks[b].term, p.val) { return false }
+            for inst in f.blocks[b].insts {
+                if cfg_op_uses(inst.op, p.val) { return false }
+            }
+        }
+    }
+    true
+}
+
 /// Lowers one SSA terminator, appending any edge trampolines to `tramps`.
-priv fn lmir_lower_term(mut insts: Vec<MInst>, mut st: LmirState, mut tramps: Vec<MBlock>, f: SsaFunc, block_idx_by_id: Vec<u64>, term: SsaTerm) -> MTerm {
-    match term {
+priv fn lmir_lower_term(mut insts: Vec<MInst>, mut st: LmirState, mut tramps: Vec<MBlock>, f: SsaFunc, block_idx_by_id: Vec<u64>, cur: u64) -> MTerm {
+    match f.blocks[cur].term {
         SsaTerm.Jump { target, args } => {
             let idx = block_idx_by_id[target.id.to_u64()]
             let pairs = lmir_edge_pairs(st, f.blocks[idx].params, args)
@@ -1005,15 +1021,20 @@ priv fn lmir_lower_term(mut insts: Vec<MInst>, mut st: LmirState, mut tramps: Ve
             MTerm.Br { target: idx.to_u32() }
         }
         SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, .. } => {
-            insts.push(MInst.CmpRI { lhs: MReg.Virt { id: cond.id }, imm: 0 })
             let then_idx = block_idx_by_id[then_bb.id.to_u64()].to_u32()
             let else_idx = block_idx_by_id[else_bb.id.to_u64()].to_u32()
             let then_target = if then_args.is_empty() {
                 then_idx
             } else {
                 let pairs = lmir_edge_pairs(st, f.blocks[then_idx.to_u64()].params, then_args)
-                lmir_trampoline(mut tramps, mut st, mut pairs, then_idx)
+                if then_idx.to_u64() == cur && lmir_can_inline_back_edge(f, cur, cond, else_args) {
+                    lmir_parallel_moves(mut insts, mut st, mut pairs)
+                    then_idx
+                } else {
+                    lmir_trampoline(mut tramps, mut st, mut pairs, then_idx)
+                }
             }
+            insts.push(MInst.CmpRI { lhs: MReg.Virt { id: cond.id }, imm: 0 })
             let else_target = if else_args.is_empty() {
                 else_idx
             } else {
@@ -1032,11 +1053,13 @@ priv fn lmir_lower_term(mut insts: Vec<MInst>, mut st: LmirState, mut tramps: Ve
         }
         SsaTerm.Return { val } => {
             if val is Option.Some(v) {
-                if ssa_ty_is_float(lmir_ty_of(st, v)) {
-                    let is_f32 = lmir_ty_of(st, v) == SsaTy.F32
-                    let tmp = lmir_fresh_gpr(mut st, SsaTy.I64)
-                    insts.push(MInst.FMovToGpr { dst: tmp, src: MFReg.Virt { id: v.id }, is_f32: is_f32 })
-                    insts.push(MInst.FMovFromGpr { dst: MFReg.Phys { id: 0 }, src: tmp, is_f32: is_f32 })
+                let ty = lmir_ty_of(st, v)
+                if ssa_ty_is_float(ty) {
+                    insts.push(MInst.FUnary {
+                        op: .FMov, dst: MFReg.Phys { id: 0 }, src: MFReg.Virt { id: v.id }, is_f32: ty == SsaTy.F32,
+                    })
+                } else if ssa_ty_is_vec(ty) {
+                    insts.push(MInst.VMov { dst: MFReg.Phys { id: 0 }, src: MFReg.Virt { id: v.id } })
                 } else {
                     insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: v.id } })
                 }
@@ -1158,7 +1181,7 @@ pub fn ssa_lower_to_mir(f: SsaFunc) -> MirFunc fails { SsaVerifyError } {
         for inst in f.blocks[bi].insts {
             lmir_lower_inst(mut insts, mut st, inst)
         }
-        let term = lmir_lower_term(mut insts, mut st, mut tramps, f, block_idx_by_id, f.blocks[bi].term)
+        let term = lmir_lower_term(mut insts, mut st, mut tramps, f, block_idx_by_id, bi)
         blocks.push(MBlock { id: bi.to_u32(), insts: insts, term: term })
         bi += 1
     }

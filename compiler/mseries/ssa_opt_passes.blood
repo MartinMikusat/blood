@@ -1348,7 +1348,57 @@ priv fn optp_drop_write_only_slots(mut f: SsaFunc, drop_wo: Vec<bool>) {
     }
 }
 
+/// Whether `ty` is an aggregate small enough to live in one scalar register.
+priv fn optp_small_agg(ty: SsaTy) -> bool {
+    match ty {
+        SsaTy.Agg { size, .. } => size == 1 || size == 2 || size == 4 || size == 8
+        _ => false
+    }
+}
+
+/// Folds one access of type `ty` into the scalar type seen so far for slot `k`.
+priv fn optp_note_agg_ty(mut seen: Vec<SsaTy>, mut mixed: Vec<bool>, k: u64, ty: SsaTy) {
+    if !optp_slot_scalar(ty) || (seen[k] != SsaTy.Unit && seen[k] != ty) { mixed[k] = true }
+    else { seen[k] = ty }
+}
+
+/// The single scalar type every reachable access of each slot in `want` uses,
+/// or `Unit` when accesses disagree, are not scalar, or overrun the slot.
+priv fn optp_agg_slot_types(mut f: SsaFunc, want: Vec<bool>, reachable: Vec<bool>) -> Vec<SsaTy> {
+    optp_refresh_next_val(mut f)
+    let types = sroa_type_table(f)
+    let seen: Vec<SsaTy> = Vec.filled(want.len(), SsaTy.Unit)
+    let mixed: Vec<bool> = Vec.filled(want.len(), false)
+    for bi in 0..f.blocks.len() {
+        if !reachable[bi] { continue }
+        for inst in f.blocks[bi].insts {
+            match inst.op {
+                SsaOp.SlotLoad { slot, .. } => {
+                    let k = slot.id.to_u64()
+                    if k < want.len() && want[k] { optp_note_agg_ty(mut seen, mut mixed, k, inst.ty) }
+                }
+                SsaOp.SlotStore { slot, val, .. } => {
+                    let k = slot.id.to_u64()
+                    if k < want.len() && want[k] {
+                        optp_note_agg_ty(mut seen, mut mixed, k, sroa_ty_of(types, val))
+                        // An explicit store type must agree with its value.
+                        if inst.ty != SsaTy.Unit { optp_note_agg_ty(mut seen, mut mixed, k, inst.ty) }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for slot in f.slots {
+        let k = slot.id.id.to_u64()
+        if mixed[k] || ssa_ty_size(seen[k]) > ssa_ty_size(slot.ty) { seen[k] = SsaTy.Unit }
+    }
+    seen
+}
+
 /// Scalar slot promotion (mem2reg). Returns the number of promoted slots.
+/// A 1/2/4/8-byte aggregate slot promotes too when every access is at offset
+/// zero with one scalar type; that type stands in for the aggregate.
 pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.slots.len() == 0 { return 0 }
     if f.blocks.len() == 0 { return 0 }
@@ -1415,6 +1465,17 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
         }
         bi += 1
     }
+    // Only pay for the value-type scan when a small aggregate could promote.
+    let want_agg: Vec<bool> = Vec.filled(max_sid, false)
+    let any_agg = false
+    for slot in f.slots {
+        let k = slot.id.id.to_u64()
+        if optp_small_agg(slot.ty) && !taken[k] && !bad_off[k] && reads[k] + writes[k] > 0 {
+            want_agg[k] = true
+            any_agg = true
+        }
+    }
+    let agg_ty: Vec<SsaTy> = if any_agg { optp_agg_slot_types(mut f, want_agg, reachable) } else { [] }
     let slots = f.slots.clone()
     let promoted: u64 = 0
     // O(1) promotion membership: one flag per slot id instead of a linear
@@ -1434,7 +1495,8 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     for slot in slots {
         let sid = slot.id
         let k = sid.id.to_u64()
-        if !optp_slot_scalar(slot.ty) { continue }
+        let ty = if k < want_agg.len() && want_agg[k] { agg_ty[k] } else { slot.ty }
+        if !optp_slot_scalar(ty) { continue }
         if k >= max_sid || taken[k] || bad_off[k] { continue }
         if reads[k] == 0 && writes[k] == 0 { continue }
         if reads[k] == 0 {
@@ -1444,13 +1506,15 @@ pub fn ssa_promote_slots(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             promote_mask[k] = true
         } else if !multi_blk[k] && only_blk[k] < n {
             sb_slot[k] = true
-            sb_ty[k] = slot.ty
+            sb_ty[k] = ty
             sb_blk_has[only_blk[k]] = true
             any_sb = true
             promoted += 1
             promote_mask[k] = true
         } else {
-            multi_slots.push(slot)
+            multi_slots.push(SsaSlot {
+                id: sid, ty: ty, size: slot.size, align: slot.align, no_alias: slot.no_alias
+            })
         }
     }
     if any_drop_wo { optp_drop_write_only_slots(mut f, drop_wo) }
@@ -2862,12 +2926,30 @@ priv fn optp_rotate_edge(
     }
 }
 
+/// Rewrites the operands of block `bi` through `renames`; definitions stay put.
+priv fn optp_rename_block(mut f: SsaFunc, bi: u64, renames: Vec<Option<SsaVal>>) {
+    for ii in 0..f.blocks[bi].insts.len() {
+        if opt_op_uses_copy(f.blocks[bi].insts[ii].op, renames) {
+            let changed = false
+            let new_op = opt_subst_op(f.blocks[bi].insts[ii].op, renames, mut changed)
+            if changed { f.blocks[bi].insts[ii].op = new_op }
+        }
+    }
+    if opt_term_uses_copy(f.blocks[bi].term, renames) {
+        let changed = false
+        let new_term = opt_subst_term(f.blocks[bi].term, renames, mut changed)
+        if changed { f.blocks[bi].term = new_term }
+    }
+}
+
 /// Rotates `while` loops into guarded bottom-tested loops: the header's test
 /// moves onto the entry and latch edges, and the header keeps its params but
 /// falls straight into the body. Returns the number of loops rotated.
 ///
-/// Values defined in the header must not escape past the exit edge except
-/// through its arguments, because the exit is no longer dominated by the header.
+/// The exit is no longer dominated by the header, so header values may leave
+/// only through the exit edge's arguments. When the header is the exit's sole
+/// predecessor, a header param read by blocks the exit dominates gets a fresh
+/// exit param to carry it. Any other escaping use leaves the loop alone.
 priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let n = f.blocks.len()
     if n < 4 { return 0 }
@@ -2880,9 +2962,12 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
     }
     if shaped.is_empty() { return 0 }
     let tree = optp_dom(n, succs, preds)
-    // Candidates as (header, body, entry predecessor, latch).
+    // Candidates as (header, exit, entry predecessor, latch).
     let cands: Vec<(u64, u64, u64, u64)> = []
+    // The header above each loop body and each single-predecessor exit. Those
+    // are disjoint sibling subtrees of the header in the dominator tree.
     let header_of: Vec<u64> = Vec.filled(n, n)
+    let is_exit: Vec<bool> = Vec.filled(n, false)
     for h in shaped {
         if f.blocks[h].term is SsaTerm.Branch { then_bb, else_bb, .. } {
             let body = optp_block_index(id_to_idx, then_bb, n)
@@ -2897,7 +2982,11 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
             if !optp_dominates(tree, body, latch) || !tree.reachable[pre] { continue }
             if optp_dominates(tree, h, pre) || exit == latch || exit == pre { continue }
             header_of[body] = h
-            cands.push((h, body, pre, latch))
+            if preds[exit].len() == 1 && preds[exit][0] == h {
+                header_of[exit] = h
+                is_exit[exit] = true
+            }
+            cands.push((h, exit, pre, latch))
         }
     }
     if cands.is_empty() { return 0 }
@@ -2909,6 +2998,8 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
     let counts: Vec<u32> = Vec.filled(size, 0)
     let mark: Vec<u32> = Vec.filled(size, 0)
     let local: Vec<u32> = Vec.filled(size, 0)
+    // Header params read in the subtree of their loop's exit.
+    let escapes: Vec<bool> = Vec.filled(size, false)
     let is_header: Vec<bool> = Vec.filled(n, false)
     for c in cands { is_header[c.0] = true }
     let enter: Vec<u64> = Vec.filled(2 * n + 1, n)
@@ -2960,6 +3051,7 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
             for p in f.blocks[header_of[done]].params {
                 let vi = p.val.id.to_u64()
                 local[vi] += counts[vi] - mark[vi]
+                if is_exit[done] && counts[vi] != mark[vi] { escapes[vi] = true }
             }
         }
     }
@@ -2980,6 +3072,44 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
         if ok { ready.push(c) }
     }
     if ready.is_empty() { return 0 }
+    // Give each escaping header param an exit param, then rename its uses in
+    // the exit's subtree. This runs before any rotation reads an edge argument.
+    let exit_val: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
+    let renames: Vec<bool> = Vec.filled(n, false)
+    let any_rename = false
+    for c in ready {
+        for pi in 0..f.blocks[c.0].params.len() {
+            let p = f.blocks[c.0].params[pi]
+            let vi = p.val.id.to_u64()
+            if !escapes[vi] { continue }
+            let v = ssa_alloc_val(mut f)
+            exit_val[vi] = Option.Some(v)
+            f.blocks[c.1].params.push(SsaBlockParam { val: v, ty: p.ty })
+            renames[c.1] = true
+            any_rename = true
+        }
+    }
+    if any_rename {
+        let active: Vec<Option<SsaVal>> = Vec.filled(size, Option.None)
+        let depth: u64 = 0
+        for t in 1..(2 * n + 1) {
+            let b = enter[t]
+            if b < n {
+                if renames[b] {
+                    depth += 1
+                    for p in f.blocks[header_of[b]].params {
+                        active[p.val.id.to_u64()] = exit_val[p.val.id.to_u64()]
+                    }
+                }
+                if depth > 0 { optp_rename_block(mut f, b, active) }
+            }
+            let done = leave[t]
+            if done < n && renames[done] {
+                depth -= 1
+                for p in f.blocks[header_of[done]].params { active[p.val.id.to_u64()] = Option.None }
+            }
+        }
+    }
     let map: Vec<SsaVal> = Vec.with_capacity(size)
     for i in 0..size { map.push(SsaVal { id: i.to_u32() }) }
     let rotated: u64 = 0
@@ -2988,8 +3118,14 @@ priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 
         let old = std.mem.replace(mut f.blocks[h].term, SsaTerm.Trap { kind: 0, site: 0 })
         match move old {
             SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else: _ } => {
-                optp_rotate_edge(mut f, c.2, h, cond, else_bb, else_args, mut map)
-                optp_rotate_edge(mut f, c.3, h, cond, else_bb, else_args, mut map)
+                let out_args: Vec<SsaVal> = Vec.with_capacity(else_args.len() + f.blocks[h].params.len())
+                for a in else_args { out_args.push(a) }
+                // Same order as the exit params appended above.
+                for p in f.blocks[h].params {
+                    if exit_val[p.val.id.to_u64()] is Option.Some(_) { out_args.push(p.val) }
+                }
+                optp_rotate_edge(mut f, c.2, h, cond, else_bb, out_args, mut map)
+                optp_rotate_edge(mut f, c.3, h, cond, else_bb, out_args, mut map)
                 f.blocks[h].insts.truncate(0)
                 f.blocks[h].term = SsaTerm.Jump { target: then_bb, args: then_args }
                 rotated += 1

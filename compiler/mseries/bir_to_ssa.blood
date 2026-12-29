@@ -47,6 +47,7 @@ priv struct B2sCtx {
     priv direct_vals: Vec<Option<SsaVal>>
     priv reg_slot_map: Vec<u32>
     priv non_direct_reg_count: u32
+    priv static_str_regs: Vec<bool>
 }
 
 priv fn b2s_fail(ctx: B2sCtx, msg: str) fails { BirLowerError } {
@@ -158,6 +159,50 @@ priv fn b2s_bir_slot_index(ctx: B2sCtx, id: u32) -> u32 fails { BirLowerError } 
 priv fn b2s_is_str_ty(ctx: B2sCtx, ty_idx: u64) -> bool {
     if ty_idx >= ctx.types.len() { return false }
     ctx.types[ty_idx] is compiler.BirTypeNode.Str
+}
+
+/// A register defined exactly once, by a `StrConst`, with `str` type: its value
+/// is a static `.rodata` literal (`cap == 0`), so retaining it is a no-op and
+/// dropping it can never free heap memory. Mirrors the LLVM backend's
+/// `is_static_str_reg` check; the single-def pre-scan over the whole function
+/// keeps this sound across every control-flow path and loop.
+priv fn b2s_static_str_regs(
+    types: Vec<compiler.BirTypeNode>,
+    reg_types: Vec<u32>,
+    f: compiler.BirFunction,
+) -> Vec<bool> {
+    let def_counts: Vec<u32> = Vec.filled(reg_types.len(), 0u32)
+    let str_const_defs: Vec<bool> = Vec.filled(reg_types.len(), false)
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                compiler.BirOp.StrConst { dst, .. } => {
+                    if dst.to_u64() < str_const_defs.len() { str_const_defs[dst.to_u64()] = true }
+                }
+                _ => ()
+            }
+            let (d1, d2) = compiler.op_defs(inst.op)
+            if d1 is .Some(r) {
+                if r.to_u64() < def_counts.len() { def_counts[r.to_u64()] += 1 }
+            }
+            if d2 is .Some(r) {
+                if r.to_u64() < def_counts.len() { def_counts[r.to_u64()] += 1 }
+            }
+        }
+    }
+    let out: Vec<bool> = Vec.with_capacity(reg_types.len())
+    for i in 0..reg_types.len() {
+        let ty = reg_types[i].to_u64()
+        out.push(def_counts[i] == 1 && str_const_defs[i] && ty < types.len()
+            && (types[ty] is compiler.BirTypeNode.Str))
+    }
+    out
+}
+
+priv fn b2s_is_static_str_reg(ctx: B2sCtx, reg: u32) -> bool {
+    let i = reg.to_u64()
+    i < ctx.static_str_regs.len() && ctx.static_str_regs[i]
+        && i < ctx.reg_types.len() && b2s_is_str_ty(ctx, ctx.reg_types[i].to_u64())
 }
 
 priv fn b2s_is_view_str_ty(ctx: B2sCtx, ty_idx: u64) -> bool {
@@ -3276,7 +3321,9 @@ priv fn b2s_end_reg(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32,
     if !b2s_own_reg(mut ctx, reg) { return }
     let ptr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?
     let ty = ctx.reg_types[reg.to_u64()]
-    if !transferred { b2s_call_drop(mut ctx, mut insts, mut next_val, ty, ptr)? }
+    // A static `.rodata` literal has `cap == 0`: dropping it is a guaranteed
+    // no-op, so skip the call (the zeroing below still runs).
+    if !transferred && !b2s_is_static_str_reg(ctx, reg) { b2s_call_drop(mut ctx, mut insts, mut next_val, ty, ptr)? }
     b2s_zero(mut insts, mut next_val, ptr, ssa_ty_size(b2s_ty(ctx, ty)?))
 }
 
@@ -3310,7 +3357,7 @@ priv fn b2s_finish_field(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val:
     if !ctx.counted { return }
     if ctx.movable.contains(reg) && b2s_own_reg(mut ctx, reg) {
         ctx.moved.push(reg)
-    } else {
+    } else if !b2s_is_static_str_reg(ctx, reg) {
         let ty = ctx.reg_types[reg.to_u64()]
         b2s_call_retain(mut ctx, mut insts, mut next_val, ty, ptr)?
     }
@@ -3499,7 +3546,8 @@ priv fn b2s_lower_op(
                     let dst_slot = b2s_reg_slot(ctx, dst)?
                     b2s_store_slot_const(mut insts, mut next_val, dst_slot, 16, 0)
                 }
-                if inst.ownership is Option.Some(compiler.OwnershipOp.CopyReg { src: compiler.BirValueUse.Acquire, .. }) {
+                if inst.ownership is Option.Some(compiler.OwnershipOp.CopyReg { src: compiler.BirValueUse.Acquire, .. })
+                    && !(b2s_is_static_str_reg(ctx, src) && b2s_is_str_ty(ctx, ctx.reg_types[dst.to_u64()].to_u64())) {
                     let bir_ty = ctx.reg_types[dst.to_u64()]
                     b2s_call_retain(mut ctx, mut insts, mut next_val, bir_ty, dp)?
                 }
@@ -3507,7 +3555,7 @@ priv fn b2s_lower_op(
                 let val = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)?
                 b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, val)?
             }
-            if ctx.counted && sz == 8 && inst.ownership is .Some(.CopyReg { src: .Acquire, .. }) && b2s_own_reg(mut ctx, dst) {
+            if ctx.counted && sz == 8 && inst.ownership is .Some(.CopyReg { src: .Acquire, .. }) && b2s_own_reg(mut ctx, dst) && !b2s_is_static_str_reg(ctx, src) {
                 let ptr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                 let ty = ctx.reg_types[dst.to_u64()]
                 b2s_call_retain(mut ctx, mut insts, mut next_val, ty, ptr)?
@@ -3674,6 +3722,9 @@ priv fn b2s_lower_op(
             let root_idx = b2s_bir_slot_index(ctx, place.root)?
             let root_borrowed = root_idx.to_u64() < ctx.slot_borrowed.len() && ctx.slot_borrowed[root_idx.to_u64()]
             let unowned_store = !ctx.counted || root_borrowed || !compiler.owns_buf(ctx.m, pt, mut ctx.memo)
+            // Static `.rodata` literals (`cap == 0`) need no retain on store and
+            // cannot alias the old heap value being replaced.
+            let src_static_str = b2s_is_static_str_reg(ctx, src) && b2s_is_str_ty(ctx, pt.to_u64())
             if slot_aliased {
                 ()
             } else if !unowned_store && inst.ownership is .Some(.Replace { src: use_src, .. }) {
@@ -3681,7 +3732,7 @@ priv fn b2s_lower_op(
                 let indirect = src_is_view && sz == 8 && psz > 8
                 let sp = if indirect { b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)? }
                     else { b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)? }
-                let tmp = b2s_staged_copy(mut ctx, mut insts, mut next_val, pt, sp, if indirect { psz } else { sz }, use_src is .Acquire)?
+                let tmp = b2s_staged_copy(mut ctx, mut insts, mut next_val, pt, sp, if indirect { psz } else { sz }, (use_src is .Acquire) && !src_static_str)?
                 b2s_call_drop(mut ctx, mut insts, mut next_val, pt, dp)?
                 b2s_copy_bytes(mut insts, mut next_val, dp, tmp, psz)
             } else if !unowned_store && inst.ownership is Option.None {
@@ -3702,11 +3753,11 @@ priv fn b2s_lower_op(
                     }
                     if take {
                         ctx.moved.push(src)
-                    } else {
+                    } else if !src_static_str {
                         b2s_call_retain(mut ctx, mut insts, mut next_val, pt, dp)?
                     }
                 } else {
-                    let tmp = b2s_staged_copy(mut ctx, mut insts, mut next_val, pt, sp, copy_sz, !take)?
+                    let tmp = b2s_staged_copy(mut ctx, mut insts, mut next_val, pt, sp, copy_sz, !take && !src_static_str)?
                     b2s_call_drop(mut ctx, mut insts, mut next_val, pt, dp)?
                     b2s_copy_bytes(mut insts, mut next_val, dp, tmp, psz)
                     if take { ctx.moved.push(src) }
@@ -3731,7 +3782,7 @@ priv fn b2s_lower_op(
                     | Option.Some(compiler.OwnershipOp.Replace { src: compiler.BirValueUse.Acquire, .. }) => true,
                     _ => false,
                 }
-                if needs_retain {
+                if needs_retain && !src_static_str {
                     b2s_call_retain(mut ctx, mut insts, mut next_val, pt, dp)?
                 }
             } else if sz > 0 {
@@ -3749,7 +3800,7 @@ priv fn b2s_lower_op(
                     b2s_push_void(mut insts, SsaTy.Unit, SsaOp.Store { ptr, offset: 0, val }, SsaFacts {})
                 }
             }
-            if ctx.counted && psz == 8 && inst.ownership is .Some(.Fill { src: .Acquire, .. }) && compiler.owns_buf(ctx.m, pt, mut ctx.memo) {
+            if ctx.counted && psz == 8 && inst.ownership is .Some(.Fill { src: .Acquire, .. }) && compiler.owns_buf(ctx.m, pt, mut ctx.memo) && !src_static_str {
                 let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 b2s_call_retain(mut ctx, mut insts, mut next_val, pt, ptr)?
             }
@@ -5909,6 +5960,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     let bir_slot_count = f.slots.len().to_u32()
     let (const_reg_syms, const_slot_syms) = b2s_const_alias_maps(f.clone(), consts.clone(), ty_table.clone())
     let f_for_direct = f.clone()
+    let static_str_regs = b2s_static_str_regs(types.clone(), f.reg_types.clone(), f.clone())
     let ctx = B2sCtx {
         unit: fn_name.clone(),
         m,
@@ -5949,6 +6001,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         direct_vals: [],
         reg_slot_map: [],
         non_direct_reg_count: 0,
+        static_str_regs,
     }
     let analyzed_direct = b2s_analyze_direct_regs(mut ctx, f_for_direct)
     ctx.direct_regs = analyzed_direct

@@ -867,7 +867,8 @@ test "mseries loop rotation maps permuted header params simultaneously" {
     assert else_args.len() == 1 && else_args[0].id == 3
 }
 
-test "mseries skips loop rotation when the exit reads a header param by dominance" {
+/// The sum loop with its exit returning the header's `sum` by dominance.
+priv fn optp_t_sum_loop_by_dominance() -> SsaFunc {
     let f = optp_t_sum_loop()
     f.blocks[1].term = .Branch {
         cond: SsaVal { id: 5 },
@@ -879,14 +880,135 @@ test "mseries skips loop rotation when the exit reads a header param by dominanc
     }
     f.blocks[3].params = []
     f.blocks[3].term = .Return { val: Option.Some(SsaVal { id: 4 }) }
+    f
+}
+
+test "mseries rotates a loop whose exit reads a header param by dominance" {
+    let f = optp_t_sum_loop_by_dominance()
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 1
+    verify_ssa_func(f, true)?
+    assert f.blocks.len() == 3
+    // The exit gained one param: zero from the guard, the new sum from the latch.
+    let .Branch { else_args: guard_exit, .. } = f.blocks[0].term else { assert false }
+    assert guard_exit.len() == 1 && guard_exit[0].id == 1
+    let .Branch { else_args, .. } = f.blocks[1].term else { assert false }
+    assert else_args.len() == 1 && else_args[0].id == 6
+    assert f.blocks[2].params.len() == 1
+    let .Return { val: .Some(ret) } = f.blocks[2].term else { assert false }
+    assert ret == f.blocks[2].params[0].val
+}
+
+test "mseries skips loop rotation when a block the exit does not dominate reads a header param" {
+    let f = optp_t_sum_loop_by_dominance()
+    // The body can break to block 4, which the exit also reaches.
+    f.blocks[3].term = .Jump { target: SsaBlockId { id: 4 }, args: [] }
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 4 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 4 }) }
+    })
+    f.blocks.push(SsaBlock {
+        id: SsaBlockId { id: 5 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 7 }, SsaVal { id: 6 }] }
+    })
+    // The break tests its own value, so `sum` is the only escaping header value.
+    f.blocks[2].insts.push(optp_t_inst(9, SsaTy.Bool, SsaOp.Bin {
+        op: SsaBinOp.LtU, lhs: SsaVal { id: 6 }, rhs: SsaVal { id: 0 }
+    }))
+    f.blocks[2].term = .Branch {
+        cond: SsaVal { id: 9 },
+        then_bb: SsaBlockId { id: 5 },
+        then_args: [],
+        else_bb: SsaBlockId { id: 4 },
+        else_args: [],
+        cold_else: false
+    }
+    f.next_val = 10
     verify_ssa_func(f, true)?
     let stats = SsaOptStats {}
     let rotated = optp_invert_simple_loops(mut f, mut stats)
     assert rotated == 0
-    assert f.blocks.len() == 4
+    assert f.blocks.len() == 6
     assert f.blocks[1].insts.len() == 1
     assert f.blocks[1].term is SsaTerm.Branch { .. }
-    assert f.blocks[2].term is SsaTerm.Jump { .. }
+    assert f.blocks[3].params.is_empty()
+    verify_ssa_func(f, true)?
+}
+
+/// One arm of `optp_t_agg_diamond`: stores a `U8` constant and joins at block 3.
+priv fn optp_t_agg_arm(id: u32) -> SsaBlock {
+    SsaBlock {
+        id: SsaBlockId { id: id },
+        params: [],
+        insts: [
+            optp_t_inst(id, SsaTy.U8, SsaOp.ConstInt { val: id.to_u64() }),
+            optp_t_void(SsaTy.Unit, SsaOp.SlotStore { slot: SsaSlotId { id: 0 }, offset: 0, val: SsaVal { id: id } })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 3 }, args: [] }
+    }
+}
+
+/// A byte slot of type `Agg` written on both arms of a branch and read at the join.
+priv fn optp_t_agg_diamond(load_ty: SsaTy) -> SsaFunc {
+    let slot = SsaSlotId { id: 0 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 0 },
+            then_bb: SsaBlockId { id: 1 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 2 },
+            else_args: [],
+            cold_else: false
+        }
+    }
+    let join = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [],
+        insts: [optp_t_inst(3, load_ty, SsaOp.SlotLoad { slot: slot, offset: 0 })],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 3 }) }
+    }
+    SsaFunc {
+        name: "agg_diamond",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Bool }],
+        ret_ty: load_ty,
+        slots: [optp_t_slot(0, SsaTy.Agg { size: 1, align: 1 })],
+        blocks: [entry, optp_t_agg_arm(1), optp_t_agg_arm(2), join],
+        next_val: 4
+    }
+}
+
+test "mseries promotes a small aggregate slot with one scalar access type" {
+    let f = optp_t_agg_diamond(SsaTy.U8)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 1
+    assert optp_t_count_slot_ops(f) == 0
+    assert f.slots.is_empty()
+    assert f.blocks[3].params.len() == 1
+    assert f.blocks[3].params[0].ty == SsaTy.U8
+    verify_ssa_func(f, true)?
+}
+
+test "mseries keeps a small aggregate slot with mixed access types in memory" {
+    let f = optp_t_agg_diamond(SsaTy.I8)
+    let stats = SsaOptStats {}
+    let promoted = ssa_promote_slots(mut f, mut stats)
+    assert promoted == 0
+    assert optp_t_count_slot_ops(f) == 3
+    assert f.slots.len() == 1
     verify_ssa_func(f, true)?
 }
 

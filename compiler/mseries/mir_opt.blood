@@ -499,83 +499,94 @@ priv fn remove_dead(mut f: MirFunc, mut uses: Vec<u64>, mut stats: MirOptStats) 
 priv enum IndexDef {
     Other
     Sum { left: u32, right: u32 }
-    Shift { input: u32, amount: u64 }
+    Shift { input: u32, amount: u64, stable: bool, block_id: u32, def_i: u64 }
 }
 
 priv fn single_write(id: u32, writes: Vec<u64>) -> bool {
     id.to_u64() < writes.len() && writes[id.to_u64()] == 1
 }
 
-// Shift entries certify single definitions for both the offset and its input.
-priv fn natural_index(defs: Vec<IndexDef>, idx: MReg, shift: u64) -> Option<MReg> {
+priv fn mir_opt_inst_writes_vreg(inst: MInst, id: u32) -> bool {
+    mir_opt_writes_dst(inst, MReg.Virt { id })
+}
+
+// A loop parameter can change on the back edge. Its shifted value is reusable
+// only until the next write, even if an intervening add captured the offset.
+priv fn natural_index(defs: Vec<IndexDef>, block: MBlock, use_i: u64, idx: MReg, shift: u64) -> Option<MReg> {
     let .Virt { id } = idx else { return .None }
     if shift == 0 || id.to_u64() >= defs.len() { return .None }
-    let .Shift { input, amount } = defs[id.to_u64()] else { return .None }
+    let .Shift { input, amount, stable, block_id, def_i } = defs[id.to_u64()] else { return .None }
     if amount != shift { return .None }
+    if !stable {
+        if block.id != block_id || def_i >= use_i { return .None }
+        for j in (def_i + 1)..use_i {
+            if mir_opt_inst_writes_vreg(block.insts[j], input) { return .None }
+        }
+    }
     .Some(MReg.Virt { id: input })
 }
 
 // Only single-definition virtual operands remain stable from the add to
 // every memory use. Preserve the byte offset when neither shift matches.
-priv fn indexed_operands(defs: Vec<IndexDef>, ptr: MReg, shift: u64) -> Option<(MReg, MReg, bool)> {
+priv fn indexed_operands(defs: Vec<IndexDef>, block: MBlock, use_i: u64, ptr: MReg, shift: u64) -> Option<(MReg, MReg, bool)> {
     let .Virt { id } = ptr else { return .None }
     if id.to_u64() >= defs.len() { return .None }
     let .Sum { left, right } = defs[id.to_u64()] else { return .None }
     let a = MReg.Virt { id: left }
     let b = MReg.Virt { id: right }
-    if natural_index(defs, b, shift) is .Some(raw) && raw != ptr { return .Some((a, raw, true)) }
-    if natural_index(defs, a, shift) is .Some(raw) && raw != ptr { return .Some((b, raw, true)) }
+    if natural_index(defs, block, use_i, b, shift) is .Some(raw) && raw != ptr { return .Some((a, raw, true)) }
+    if natural_index(defs, block, use_i, a, shift) is .Some(raw) && raw != ptr { return .Some((b, raw, true)) }
     .Some((a, b, false))
 }
 
-priv fn indexed_mem(inst: MInst, defs: Vec<IndexDef>) -> Option<MInst> {
-    match inst {
+priv fn indexed_mem(block: MBlock, use_i: u64, defs: Vec<IndexDef>) -> Option<MInst> {
+    match block.insts[use_i] {
         .LoadIdx { width, dst, base, idx, scaled: false } => {
-            let .Some(raw) = natural_index(defs, idx, width_shift(width)) else { return .None }
+            let .Some(raw) = natural_index(defs, block, use_i, idx, width_shift(width)) else { return .None }
             .Some(MInst.LoadIdx { width, dst, base, idx: raw, scaled: true })
         }
         .StoreIdx { width, src, base, idx, scaled: false } => {
-            let .Some(raw) = natural_index(defs, idx, width_shift(width)) else { return .None }
+            let .Some(raw) = natural_index(defs, block, use_i, idx, width_shift(width)) else { return .None }
             .Some(MInst.StoreIdx { width, src, base, idx: raw, scaled: true })
         }
         .FLoadIdx { dst, base, is_f32, idx, scaled: false } => {
-            let .Some(raw) = natural_index(defs, idx, width_shift(width_of(is_f32))) else { return .None }
+            let .Some(raw) = natural_index(defs, block, use_i, idx, width_shift(width_of(is_f32))) else { return .None }
             .Some(MInst.FLoadIdx { dst, base, is_f32, idx: raw, scaled: true })
         }
         .FStoreIdx { src, base, is_f32, idx, scaled: false } => {
-            let .Some(raw) = natural_index(defs, idx, width_shift(width_of(is_f32))) else { return .None }
+            let .Some(raw) = natural_index(defs, block, use_i, idx, width_shift(width_of(is_f32))) else { return .None }
             .Some(MInst.FStoreIdx { src, base, is_f32, idx: raw, scaled: true })
         }
         .VLoadIdx { dst, base, idx, scaled: false } => {
-            let .Some(raw) = natural_index(defs, idx, 4) else { return .None }
+            let .Some(raw) = natural_index(defs, block, use_i, idx, 4) else { return .None }
             .Some(MInst.VLoadIdx { dst, base, idx: raw, scaled: true })
         }
         .VStoreIdx { src, base, idx, scaled: false } => {
-            let .Some(raw) = natural_index(defs, idx, 4) else { return .None }
+            let .Some(raw) = natural_index(defs, block, use_i, idx, 4) else { return .None }
             .Some(MInst.VStoreIdx { src, base, idx: raw, scaled: true })
         }
         .Load { width, dst, base: ptr, offset: 0 } => {
-            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width)) else { return .None }
+            let .Some((base, idx, scaled)) = indexed_operands(defs, block, use_i, ptr, width_shift(width)) else { return .None }
             .Some(MInst.LoadIdx { width, dst, base, idx, scaled })
         }
         .Store { width, src, base: ptr, offset: 0 } => {
-            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width)) else { return .None }
+            let .Some((base, idx, scaled)) = indexed_operands(defs, block, use_i, ptr, width_shift(width)) else { return .None }
             .Some(MInst.StoreIdx { width, src, base, idx, scaled })
         }
         .FLoad { dst, base: ptr, offset: 0, is_f32 } => {
-            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width_of(is_f32))) else { return .None }
+            let .Some((base, idx, scaled)) = indexed_operands(defs, block, use_i, ptr, width_shift(width_of(is_f32))) else { return .None }
             .Some(MInst.FLoadIdx { dst, base, idx, scaled, is_f32 })
         }
         .FStore { src, base: ptr, offset: 0, is_f32 } => {
-            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width_of(is_f32))) else { return .None }
+            let .Some((base, idx, scaled)) = indexed_operands(defs, block, use_i, ptr, width_shift(width_of(is_f32))) else { return .None }
             .Some(MInst.FStoreIdx { src, base, idx, scaled, is_f32 })
         }
         .VLoad { dst, base: ptr, offset: 0 } => {
-            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, 4) else { return .None }
+            let .Some((base, idx, scaled)) = indexed_operands(defs, block, use_i, ptr, 4) else { return .None }
             .Some(MInst.VLoadIdx { dst, base, idx, scaled })
         }
         .VStore { src, base: ptr, offset: 0 } => {
-            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, 4) else { return .None }
+            let .Some((base, idx, scaled)) = indexed_operands(defs, block, use_i, ptr, 4) else { return .None }
             .Some(MInst.VStoreIdx { src, base, idx, scaled })
         }
         _ => .None
@@ -586,8 +597,8 @@ priv fn fold_indexed_mem(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStat
     let defs = Vec.filled(writes.len(), IndexDef.Other)
     let found = false
     for block in f.blocks {
-        for inst in block.insts {
-            match inst {
+        for i in 0..block.insts.len() {
+            match block.insts[i] {
                 .AluRR { op: .Add, dst: .Virt { id }, lhs: .Virt { id: left }, rhs: .Virt { id: right } } => {
                     if id == left || id == right || !single_write(id, writes) ||
                         !single_write(left, writes) || !single_write(right, writes) { continue }
@@ -595,8 +606,10 @@ priv fn fold_indexed_mem(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStat
                     found = true
                 }
                 .AluRI { op: .Lsl, dst: .Virt { id }, lhs: .Virt { id: input }, imm } => {
-                    if id != input && single_write(id, writes) && single_write(input, writes) {
-                        defs[id.to_u64()] = IndexDef.Shift { input, amount: imm }
+                    if id != input && single_write(id, writes) && input.to_u64() < writes.len() && writes[input.to_u64()] > 0 {
+                        defs[id.to_u64()] = IndexDef.Shift {
+                            input, amount: imm, stable: single_write(input, writes), block_id: block.id, def_i: i,
+                        }
                         found = true
                     }
                 }
@@ -607,7 +620,7 @@ priv fn fold_indexed_mem(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStat
     if !found { return }
     for b in 0..f.blocks.len() {
         for i in 0..f.blocks[b].insts.len() {
-            let folded = indexed_mem(f.blocks[b].insts[i], defs)
+            let folded = indexed_mem(f.blocks[b], i, defs)
             if move folded is .Some(replacement) {
                 f.blocks[b].insts[i] = move replacement
                 stats.addr_folded += 1
@@ -1267,15 +1280,19 @@ priv fn mir_opt_reads_phys(inst: MInst, id: u32) -> bool {
 }
 
 priv fn mir_opt_writes_phys(inst: MInst, id: u32) -> bool {
+    if inst is .CallDirect || inst is .CallIndirect { return id == 16 || id == 17 }
+    mir_opt_writes_dst(inst, MReg.Phys { id })
+}
+
+priv fn mir_opt_writes_dst(inst: MInst, reg: MReg) -> bool {
     match inst {
-        MInst.CallDirect { .. } | MInst.CallIndirect { .. } => id == 16 || id == 17,
         MInst.MovImm { dst, .. } | MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } |
         MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
         MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
         MInst.Load { dst, .. } | MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } |
         MInst.AddrSym { dst, .. } | MInst.TlvAddr { dst, .. } | MInst.FMovToGpr { dst, .. } |
         MInst.FCvtToInt { dst, .. } | MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => {
-            mir_opt_reg_is(dst, id)
+            dst == reg
         }
         _ => false,
     }
