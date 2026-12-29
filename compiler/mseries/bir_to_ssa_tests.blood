@@ -615,18 +615,20 @@ test "CellLoad of owning buf zeroes the source cell" {
     }
     let data: Vec<SsaData> = []
     let func = lower_unit_input_to_ssa(input, "b2s.cell_load_owning", false, mut data)?
+    let vec_offsets: Vec<i64> = []
     let offsets: Vec<i64> = []
     for b in func.blocks {
         for inst in b.insts {
             if inst.op is .Call { sym, .. } { assert sym != "memset" }
+            if inst.op is .VecStore { offset, .. } { vec_offsets.push(offset) }
             if inst.op is .Store { offset, .. } {
                 assert inst.ty == SsaTy.U64
                 offsets.push(offset)
             }
         }
     }
-    assert offsets.len() == 3
-    assert offsets[0] == 0 && offsets[1] == 8 && offsets[2] == 16
+    assert vec_offsets.len() == 1 && vec_offsets[0] == 0
+    assert offsets.len() == 1 && offsets[0] == 16
 }
 
 @derive(Copy)
@@ -740,16 +742,24 @@ test "Replace stages an acquired buffer before dropping and overwriting the old 
     assert stored
 }
 
-test "small clears store exact widths and leave the large clear to memset" {
-    for size in [0u64, 1u64, 7u64, 15u64, 24u64, 63u64, 64u64, 65u64] {
+test "small clears use NEON VecStore chunks with exact-width tails and leave the large clear to memset" {
+    for size in [0u64, 1u64, 7u64, 15u64, 16u64, 24u64, 63u64, 64u64, 65u64, 96u64, 128u64, 129u64] {
         let insts: Vec<SsaInst> = []
         let next = 1u32
         b2s_zero(mut insts, mut next, SsaVal { id: 0 }, size)
         let written = 0u64
         let calls = 0u64
+        let splats = 0u64
         let zeros: Vec<u32> = []
+        let splat_vals: Vec<u32> = []
         for inst in insts {
             if inst.op is .ConstInt { val: 0 } && inst.dst is .Some(v) { zeros.push(v.id) }
+            if inst.op is .VecSplat { .. } { splats += 1 }
+            if inst.op is .VecSplat { .. } && inst.dst is .Some(v) { splat_vals.push(v.id) }
+            if inst.op is .VecStore { ptr, offset, val } {
+                assert ptr.id == 0 && offset == written.to_i64() && splat_vals.contains(val.id)
+                written += 16
+            }
             if inst.op is .Store { ptr, offset, val } {
                 assert ptr.id == 0 && offset == written.to_i64() && zeros.contains(val.id)
                 let left = size - written
@@ -759,8 +769,45 @@ test "small clears store exact widths and leave the large clear to memset" {
             }
             if inst.op is .Call { sym, .. } { assert sym == "memset"; calls += 1 }
         }
-        if size <= 64 { assert calls == 0 && written == size }
-        else { assert calls == 1 && written == 0 }
+        if size <= 128 {
+            assert calls == 0 && written == size
+            if size >= 16 { assert splats == 1 }
+        } else { assert calls == 1 && written == 0 && splats == 0 }
+    }
+}
+
+priv fn b2s_array_repeat_fn(scalar: compiler.BirScalar, len: u32, name: str) -> SsaFunc fails { compiler.BodyGap, BirLowerError } {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar },
+        compiler.BirTypeNode.Array { elem: 1, len },
+    ]
+    let insts: Vec<compiler.BirInst> = [
+        compiler.BirInst { origin: Option.None, op: compiler.BirOp.Const { dst: 0, value: compiler.BirLiteral.Scalar { scalar, bits: 7 } }, body_start: 0, body_len: 0 },
+        compiler.BirInst { origin: Option.None, op: compiler.BirOp.MakeArrayRepeat { dst: 1, elem_ty: 1, len, elem: 0 }, body_start: 0, body_len: 0 },
+    ]
+    b2s_lowered_vec_fn(types, insts, [], [1, 2], 1, 0, name)?
+}
+
+test "MakeArrayRepeat splats plain scalars with NEON VecStores and no memcpy" {
+    let cases: Vec<(compiler.BirScalar, u32, u64, str)> = [
+        (compiler.BirScalar.U8, 256, 16, "b2s.repeat_u8_256"),
+        (compiler.BirScalar.U32, 32, 8, "b2s.repeat_u32_32"),
+    ]
+    for (scalar, len, vec_stores, name) in cases {
+        let func = b2s_array_repeat_fn(scalar, len, name)?
+        let splats = 0u64
+        let stores = 0u64
+        let copies = 0u64
+        for b in func.blocks {
+            for inst in b.insts {
+                if inst.op is .VecSplat { .. } { splats += 1 }
+                if inst.op is .VecStore { .. } { stores += 1 }
+                if inst.op is .Memcpy { .. } { copies += 1 }
+            }
+        }
+        assert splats == 1 && stores == vec_stores && copies == 0
+        verify_ssa_func(func.clone(), true)?
     }
 }
 
@@ -1248,5 +1295,96 @@ test "address-taken scalar register keeps its stack slot" {
     }
     assert func.slots.len() == 2
     assert stores >= 1
+    verify_ssa_func(func.clone(), true)?
+}
+
+test "unannotated counted StorePlace moves single-use owning reg without dropping it" {
+    let types: Vec<compiler.BirTypeNode> = [
+        compiler.BirTypeNode.Unit,
+        compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
+        compiler.BirTypeNode.Buf { elem: 1 },
+    ]
+    let place = compiler.BirPlace { root: 0, projections: [] }
+    let entry = compiler.BirBlock {
+        id: 0,
+        label: "entry",
+        insts: [
+            compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.BufNew { dst: 0, elem_ty: 1 } },
+            compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.StorePlace { place, src: 0 } },
+            compiler.BirInst { origin: Option.None, body_start: 0, body_len: 0, op: compiler.BirOp.Const { dst: 1, value: compiler.BirLiteral.Unit } },
+        ],
+        term: compiler.BirTerminator.Return { value: 1, origin: Option.None },
+        loop_origin: Option.None,
+    }
+    let no_io = compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: Option.None, changes: [] }
+    let store_io = compiler.InstOwnership {
+        dead_uses: [0],
+        single_use_dead: [0],
+        unused_def: Option.None,
+        changes: [compiler.SlotChange { slot: 0, state: compiler.SlotState.Init }],
+    }
+    let counted = compiler.FnOwnership {
+        slots: [compiler.RcFlags { borrowed: false, needs_zero: true }],
+        regs: [
+            compiler.RcFlags { borrowed: false, needs_zero: true },
+            compiler.RcFlags { borrowed: false, needs_zero: false },
+        ],
+        blocks: [compiler.BlockOwnership {
+            dead_on_entry: [],
+            entry: [compiler.SlotState.Uninit],
+            insts: [no_io.clone(), store_io, no_io],
+        }],
+    }
+    let f = compiler.BirFunction {
+        def: 0,
+        always_inline: false,
+        budget: Option.None,
+        overflow: Option.None,
+        params: [],
+        return_type: 0,
+        slots: [compiler.BirSlot { id: 0, name: "dst", ty: 2, kind: compiler.BirSlotKind.Local }],
+        reg_types: [2, 0],
+        blocks: [entry],
+        uses_arena: false,
+        fails: Option.None,
+        wired: [],
+        needs: [],
+        call_caps: [],
+        counted: Option.Some(counted),
+    }
+    let input = compiler.UnitInput {
+        target: "aarch64-apple-darwin",
+        self_sym: b2s_test_syms()?,
+        function: f,
+        steps: .Off,
+        located: false,
+        unchecked_bounds: false,
+        recoverable_handles: false,
+        types,
+        structs: [],
+        enums: [],
+        callees: [],
+        runtime: [],
+        services: [],
+        consts: [],
+        rt_decls: [],
+        leaves: [],
+    }
+    let data: Vec<SsaData> = []
+    let thunks: Vec<SsaFunc> = []
+    let func = lower_unit_input_to_ssa_with_thunks(input, "b2s.store_place_move_no_uaf", false, mut data, mut thunks)?
+    // Only the return-cleanup drop of slot 0 should run; reg 0 must be moved (not dropped after StorePlace).
+    let drop_calls = 0u64
+    let retain_calls = 0u64
+    for b in func.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.Call { sym, .. } {
+                if sym.starts_with("__blood_ms_drop_") || sym == "__blood_ms_buf_drop" || sym == "__blood_ms_release_rt" { drop_calls += 1 }
+                if sym.starts_with("__blood_ms_ret_") || sym == "__blood_ms_buf_retain" || sym == "__blood_ms_retain_rt" { retain_calls += 1 }
+            }
+        }
+    }
+    assert drop_calls == 1
+    assert retain_calls == 0
     verify_ssa_func(func.clone(), true)?
 }

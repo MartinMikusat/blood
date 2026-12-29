@@ -33,6 +33,8 @@ priv struct B2sCtx {
     priv recoverable: bool
     priv counted: bool
     priv borrowed: Vec<bool>
+    priv slot_borrowed: Vec<bool>
+    priv slot_states: Vec<compiler.SlotState>
     priv moved: Vec<u32>
     priv movable: Vec<u32>
     priv retain_seen: Map<u32, bool>
@@ -3223,10 +3225,30 @@ priv fn b2s_glue_thunk(mut ctx: B2sCtx, ty: u32, dropping: bool) fails { BirLowe
 
 priv fn b2s_zero(mut insts: Vec<SsaInst>, mut next_val: u32, ptr: SsaVal, size: u64) {
     if size == 0 { return }
-    if size > 64 {
+    if size > 128 {
         let zero = b2s_const_int(mut insts, mut next_val, .U32, 0)
         let bytes = b2s_const_int(mut insts, mut next_val, .U64, size)
         b2s_call_void(mut insts, "memset", [ptr, zero, bytes], true)
+        return
+    }
+    if size >= 16 {
+        let z = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 0)
+        let zv = b2s_emit(mut insts, mut next_val, SsaTy.Vec128 { lane: SsaLane.U64 }, SsaOp.VecSplat { src: z }, SsaFacts {})
+        let off = 0u64
+        while off + 16 <= size {
+            b2s_vec_store(mut insts, ptr, off.to_i64(), zv)
+            off += 16
+        }
+        for ty in [SsaTy.U64, SsaTy.U32, SsaTy.U16, SsaTy.U8] {
+            let width = ssa_ty_size(ty)
+            if size - off < width { continue }
+            let zero = b2s_const_int(mut insts, mut next_val, ty, 0)
+            while size - off >= width {
+                b2s_write(mut insts, ty, ptr, off.to_i64(), zero)
+                off += width
+            }
+            if off == size { break }
+        }
         return
     }
     let off = 0u64
@@ -3577,9 +3599,12 @@ priv fn b2s_lower_op(
                 _ => false,
             })
             let slot_aliased = place.projections.len() == 0 && (ctx.const_slot_syms.lookup(place.root) is Option.Some(_))
+            let root_idx = b2s_bir_slot_index(ctx, place.root)?
+            let root_borrowed = root_idx.to_u64() < ctx.slot_borrowed.len() && ctx.slot_borrowed[root_idx.to_u64()]
+            let unowned_store = !ctx.counted || root_borrowed || !compiler.owns_buf(ctx.m, pt, mut ctx.memo)
             if slot_aliased {
                 ()
-            } else if ctx.counted && inst.ownership is .Some(.Replace { src: use_src, .. }) && compiler.owns_buf(ctx.m, pt, mut ctx.memo) {
+            } else if !unowned_store && inst.ownership is .Some(.Replace { src: use_src, .. }) {
                 let dp = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 let indirect = src_is_view && sz == 8 && psz > 8
                 let sp = if indirect { b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)? }
@@ -3587,6 +3612,33 @@ priv fn b2s_lower_op(
                 let tmp = b2s_staged_copy(mut ctx, mut insts, mut next_val, pt, sp, if indirect { psz } else { sz }, use_src is .Acquire)?
                 b2s_call_drop(mut ctx, mut insts, mut next_val, pt, dp)?
                 b2s_copy_bytes(mut insts, mut next_val, dp, tmp, psz)
+            } else if !unowned_store && inst.ownership is Option.None {
+                let dp = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
+                let indirect = src_is_view && sz == 8 && psz > 8
+                let sp = if indirect { b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)? }
+                    else { b2s_slot_addr_reg(ctx, mut insts, mut next_val, src)? }
+                let copy_sz = if indirect { psz } else if psz > 0 && psz < sz { psz } else { sz }
+                let take = !indirect && ctx.movable.contains(src) && b2s_own_reg(mut ctx, src)
+                let uninit_whole = place.projections.len() == 0
+                    && root_idx.to_u64() < ctx.slot_states.len()
+                    && (ctx.slot_states[root_idx.to_u64()] is compiler.SlotState.Uninit)
+                if uninit_whole {
+                    b2s_copy_bytes(mut insts, mut next_val, dp, sp, copy_sz)
+                    if copy_sz == 16 && psz == 24 {
+                        let z = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 0)
+                        b2s_store_at(mut insts, dp, 16, z)
+                    }
+                    if take {
+                        ctx.moved.push(src)
+                    } else {
+                        b2s_call_retain(mut ctx, mut insts, mut next_val, pt, dp)?
+                    }
+                } else {
+                    let tmp = b2s_staged_copy(mut ctx, mut insts, mut next_val, pt, sp, copy_sz, !take)?
+                    b2s_call_drop(mut ctx, mut insts, mut next_val, pt, dp)?
+                    b2s_copy_bytes(mut insts, mut next_val, dp, tmp, psz)
+                    if take { ctx.moved.push(src) }
+                }
             } else if sz == 8 && psz > 8 && src_is_view && !b2s_is_str_ty(ctx, pt.to_u64()) {
                 let dp = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 let sp = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, src)?
@@ -4405,14 +4457,48 @@ priv fn b2s_lower_op(
             b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, v)?
         }
         compiler.BirOp.MakeArrayRepeat { dst, elem_ty, len, elem } => {
-            let esz = ssa_ty_size(b2s_ty(ctx, elem_ty)?)
+            let elem_ssa = b2s_ty(ctx, elem_ty)?
+            let esz = ssa_ty_size(elem_ssa)
             let count = len.to_u64()
+            let plain_scalar = match elem_ssa {
+                SsaTy.Bool | SsaTy.I8 | SsaTy.U8 | SsaTy.I16 | SsaTy.U16 | SsaTy.I32 | SsaTy.U32 | SsaTy.I64 | SsaTy.U64 | SsaTy.Ptr => true,
+                _ => false,
+            }
+            let total = if esz <= 8 { count * esz } else { 0u64 }
             if esz > 0 && esz <= 8 && count <= 16 {
                 let ev = b2s_load_reg(ctx, mut insts, mut next_val, elem)?
                 let dst_slot = b2s_reg_slot(ctx, dst)?
                 for i in 0..count {
                     b2s_push_void(mut insts, SsaTy.Unit, SsaOp.SlotStore { slot: b2s_slot(dst_slot), offset: i * esz, val: ev }, SsaFacts {})
                 }
+            } else if plain_scalar && (esz == 1 || esz == 2 || esz == 4 || esz == 8) && total >= 16 && total <= 512 {
+                let ev = b2s_load_reg(ctx, mut insts, mut next_val, elem)?
+                let lane = match esz {
+                    1 => SsaLane.U8,
+                    2 => SsaLane.U16,
+                    4 => SsaLane.U32,
+                    _ => SsaLane.U64,
+                }
+                let splat = b2s_emit(mut insts, mut next_val, SsaTy.Vec128 { lane }, SsaOp.VecSplat { src: ev }, SsaFacts {})
+                let base = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                let off = 0u64
+                while off + 16 <= total {
+                    b2s_vec_store(mut insts, base, off.to_i64(), splat)
+                    off += 16
+                }
+                while off < total {
+                    b2s_store_at(mut insts, base, off.to_i64(), ev)
+                    off += esz
+                }
+            } else if plain_scalar && esz == 1 && total > 512 {
+                let ev = b2s_load_reg(ctx, mut insts, mut next_val, elem)?
+                let byte = match elem_ssa {
+                    SsaTy.I8 => b2s_emit(mut insts, mut next_val, SsaTy.I32, SsaOp.Cast { op: SsaCastOp.Sext, src: ev }, SsaFacts {}),
+                    _ => b2s_emit(mut insts, mut next_val, SsaTy.U32, SsaOp.Cast { op: SsaCastOp.Zext, src: ev }, SsaFacts {}),
+                }
+                let base = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
+                let count_v = b2s_const_int(mut insts, mut next_val, SsaTy.U64, count)
+                b2s_call_void(mut insts, "memset", [base, byte, count_v], true)
             } else if esz > 0 && count > 0 {
                 // Seed element 0, then double the filled prefix: O(log len) disjoint copies.
                 let base = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
@@ -5812,6 +5898,8 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         recoverable: u.recoverable_handles,
         counted: f.counted is .Some,
         borrowed: match f.counted { .Some(own) => [r.borrowed for r in own.regs], .None => [] },
+        slot_borrowed: match f.counted { .Some(own) => [s.borrowed for s in own.slots], .None => [] },
+        slot_states: [],
         moved: [],
         movable: [],
         retain_seen: Map.new(),
@@ -5912,9 +6000,8 @@ pub fn lower_unit_input_to_ssa_with_thunks(
                 }
             }
         }
-        let states: Vec<compiler.SlotState> = []
         if f.counted is .Some(own) {
-            states = own.blocks[bi].entry.clone()
+            ctx.slot_states = own.blocks[bi].entry.clone()
             for reg in own.blocks[bi].dead_on_entry {
                 b2s_end_reg(mut ctx, mut insts, mut next_val, reg, false)?
             }
@@ -5926,7 +6013,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
                 if inst.ownership is .Some(.Drop { access, .. }) {
                     let place = compiler.access_place(access)
                     if place.projections.len() == 0 {
-                        b2s_drop_slot(mut ctx, mut insts, mut next_val, own, states, place.root)?
+                        b2s_drop_slot(mut ctx, mut insts, mut next_val, own, ctx.slot_states, place.root)?
                     } else {
                         let ty = b2s_place_ty(ctx, place)?
                         if compiler.owns_buf(ctx.m, ty, mut ctx.memo) {
@@ -5936,14 +6023,14 @@ pub fn lower_unit_input_to_ssa_with_thunks(
                         }
                     }
                 } else if inst.op is .DropSlot { slot } {
-                    b2s_drop_slot(mut ctx, mut insts, mut next_val, own, states, slot)?
+                    b2s_drop_slot(mut ctx, mut insts, mut next_val, own, ctx.slot_states, slot)?
                 }
             }
             b2s_lower_op(mut ctx, mut insts, mut next_val, inst, mut data_out)?
             if f.counted is .Some(own) {
                 let row = own.blocks[bi].insts[ii]
                 b2s_post_kills(mut ctx, mut insts, mut next_val, inst, row)?
-                for change in row.changes { states[change.slot.to_u64()] = change.state }
+                for change in row.changes { ctx.slot_states[change.slot.to_u64()] = change.state }
             }
         }
         let term = match f.blocks[bi].term {
@@ -5984,7 +6071,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
             for si in 0..ctx.slots.len() {
                 let slot = ctx.slots[si]
                 if compiler.dropped_at_return(slot) {
-                    b2s_drop_slot(mut ctx, mut insts, mut next_val, own, states, slot.id)?
+                    b2s_drop_slot(mut ctx, mut insts, mut next_val, own, ctx.slot_states, slot.id)?
                 }
             }
         }

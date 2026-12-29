@@ -1832,14 +1832,16 @@ priv struct RegScan {
     priv is_vec_f: Vec<bool> = []
 }
 
-/// The virtual-to-physical answer for one register class: `phys[vreg]` when `slot[vreg]` is
-/// `NO_SLOT`, otherwise the slot the allocator spilled it to.
+/// Each virtual gets a physical register, a spill slot, or a recipe to rebuild it.
 priv struct RegMap {
     priv phys: Vec<u32> = []
     priv slot: Vec<u32> = []
-    /// Single-def `MovImm` virtuals that lost allocation: never spilled, re-emitted at each use.
-    priv remat: Vec<bool> = []
+    /// 0 = none, 1 = MovImm, 2 = AddrSlot, 3 = AddrSym.
+    priv remat_kind: Vec<u8> = []
     priv remat_imm: Vec<u64> = []
+    priv remat_slot: Vec<u32> = []
+    priv remat_off: Vec<i64> = []
+    priv remat_sym: Vec<str> = []
 }
 
 priv fn gpr_def(mut s: RegScan, r: MReg, pos: u32) {
@@ -2474,44 +2476,64 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
     ivs
 }
 
-/// Single-def `MovImm` virtuals (by `RegScan.defs`), mapped to their constant: a spilled one
-/// is rematerialized at each use instead of taking a spill slot.
-priv fn const_remat_info(f: MirFunc, defs: Vec<u32>) -> (Vec<bool>, Vec<u64>) {
+/// Only inspect definitions when a single-definition GPR lost allocation.
+priv fn const_remat_info(f: MirFunc, defs: Vec<u32>, ivs: Vec<MInterval>) -> RegMap {
     let n = f.next_vreg.to_u64()
-    let valid: Vec<bool> = Vec.filled(n, false)
-    let vals: Vec<u64> = Vec.filled(n, 0u64)
+    let spilled: Vec<bool> = []
+    for iv in ivs {
+        let k = iv.vreg.to_u64()
+        if !iv.spill || k >= defs.len() || defs[k] != 1 { continue }
+        if spilled.is_empty() { spilled = Vec.filled(n, false) }
+        spilled[k] = true
+    }
+    if spilled.is_empty() { return RegMap {} }
+    let m = RegMap { remat_kind: Vec.filled(n, 0u8) }
     for b in 0..f.blocks.len() {
         for i in 0..f.blocks[b].insts.len() {
-            if f.blocks[b].insts[i] is MInst.MovImm { dst: MReg.Virt { id }, imm } {
-                let k = id.to_u64()
-                if k < n && k < defs.len() && defs[k] == 1 {
-                    valid[k] = true
-                    vals[k] = imm
+            match f.blocks[b].insts[i] {
+                .MovImm { dst: MReg.Virt { id }, imm } => {
+                    let k = id.to_u64()
+                    if k >= n || !spilled[k] { continue }
+                    if m.remat_imm.is_empty() { m.remat_imm = Vec.filled(n, 0u64) }
+                    m.remat_kind[k] = 1
+                    m.remat_imm[k] = imm
                 }
+                .AddrSlot { dst: MReg.Virt { id }, slot, offset } => {
+                    let k = id.to_u64()
+                    if k >= n || !spilled[k] { continue }
+                    if m.remat_slot.is_empty() {
+                        m.remat_slot = Vec.filled(n, 0u32)
+                        m.remat_off = Vec.filled(n, 0i64)
+                    }
+                    m.remat_kind[k] = 2
+                    m.remat_slot[k] = slot
+                    m.remat_off[k] = offset
+                }
+                .AddrSym { dst: MReg.Virt { id }, sym } => {
+                    let k = id.to_u64()
+                    if k >= n || !spilled[k] { continue }
+                    if m.remat_sym.is_empty() { m.remat_sym = Vec.filled(n, "") }
+                    m.remat_kind[k] = 3
+                    m.remat_sym[k] = sym.clone()
+                }
+                _ => ()
             }
         }
     }
-    (valid, vals)
+    m
 }
 
 /// Turns the allocation into a lookup table, reusing non-overlapping 8-byte spill slots.
-/// A spilled `remat_valid` virtual takes no slot: it is marked rematerializable instead.
-priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>, remat_valid: Vec<bool>, remat_imm: Vec<u64>) -> RegMap {
-    let m = RegMap {
-        phys: Vec.filled(count, 0u32), slot: Vec.filled(count, NO_SLOT),
-        remat: Vec.filled(count, false), remat_imm: Vec.filled(count, 0u64),
-    }
+priv fn build_map(ivs: Vec<MInterval>, count: u64, mut slots: Vec<MSlot>, move m: RegMap) -> RegMap {
+    m.phys = Vec.filled(count, 0u32)
+    m.slot = Vec.filled(count, NO_SLOT)
     let spill_sid: Vec<u32> = []
     let spill_end: Vec<u32> = []
     let spill_sz: Vec<u64> = []
     for i in 0..ivs.len() {
         let at = ivs[i].vreg.to_u64()
         if ivs[i].spill {
-            if at < remat_valid.len() && at < remat_imm.len() && remat_valid[at] {
-                m.remat[at] = true
-                m.remat_imm[at] = remat_imm[at]
-                continue
-            }
+            if reg_is_remat(m, ivs[i].vreg) { continue }
             let need_sz = if ivs[i].is_vec { 16 } else { 8 }
             let found: u64 = spill_end.len()
             for j in 0..spill_end.len() {
@@ -2549,7 +2571,7 @@ priv fn width_of(is_f32: bool) -> MWidth { if is_f32 { MWidth.B4 } else { MWidth
 /// its operand position, or itself when it is already physical.
 priv fn reg_is_remat(m: RegMap, id: u32) -> bool {
     let k = id.to_u64()
-    k < m.remat.len() && m.remat[k]
+    k < m.remat_kind.len() && m.remat_kind[k] != 0
 }
 
 priv fn gpr_of(m: RegMap, r: MReg, idx: u32) -> MReg {
@@ -2611,7 +2633,13 @@ priv fn gpr_load(m: RegMap, r: MReg, idx: u32, mut out: RewriteBlock) {
     if r is MReg.Virt { id } {
         let k = id.to_u64()
         if reg_is_remat(m, id) {
-            out.push(MInst.MovImm { dst: MReg.Phys { id: gpr_scratch(idx) }, imm: m.remat_imm[k] })
+            let dst = MReg.Phys { id: gpr_scratch(idx) }
+            match m.remat_kind[k] {
+                1 => out.push(MInst.MovImm { dst, imm: m.remat_imm[k] })
+                2 => out.push(MInst.AddrSlot { dst, slot: m.remat_slot[k], offset: m.remat_off[k] })
+                3 => out.push(MInst.AddrSym { dst, sym: m.remat_sym[k].clone() })
+                _ => ()
+            }
             return
         }
         let s = m.slot[k]
@@ -2803,10 +2831,18 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 out.push(MInst.StoreSlot { width: width, src: gpr_of(gm, src, 0), slot: slot, offset: offset })
             }
             MInst.AddrSlot { dst, slot, offset } => {
+                if dst is MReg.Virt { id } && reg_is_remat(gm, id) {
+                    out.push(MInst.Nop)
+                    continue
+                }
                 out.push(MInst.AddrSlot { dst: gpr_of(gm, dst, 0), slot: slot, offset: offset })
                 gpr_store(gm, dst, mut out)
             }
             MInst.AddrSym { dst, sym } => {
+                if dst is MReg.Virt { id } && reg_is_remat(gm, id) {
+                    out.push(MInst.Nop)
+                    continue
+                }
                 out.push(MInst.AddrSym { dst: gpr_of(gm, dst, 0), sym: move sym })
                 gpr_store(gm, dst, mut out)
             }
@@ -3003,7 +3039,6 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
 /// callee-saved registers it took in `saved_gprs`, and lays the frame out over the final slots.
 pub fn mir_regalloc_linear(mut f: MirFunc) {
     let s = scan_func(f)
-    let (remat_valid, remat_imm) = const_remat_info(f, s.defs)
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
     // Dense independent namespaces: an integer-only function (next_vfreg == 0) skips
     // FPR interval construction, allocation, and spill mapping entirely.
@@ -3020,8 +3055,9 @@ pub fn mir_regalloc_linear(mut f: MirFunc) {
     }
     f.saved_gprs = saved
     f.has_calls = s.real_calls > 0
-    let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots, remat_valid, remat_imm)
-    let fm: RegMap = if has_fpr { build_map(fdone, f.next_vfreg.to_u64(), mut f.slots, [], []) } else { RegMap {} }
+    let remat = const_remat_info(f, s.defs, gdone)
+    let gm = build_map(gdone, f.next_vreg.to_u64(), mut f.slots, move remat)
+    let fm: RegMap = if has_fpr { build_map(fdone, f.next_vfreg.to_u64(), mut f.slots, RegMap {}) } else { RegMap {} }
     let scan = analyze_slot_lives(f, true, gm, has_fpr, fm)
     for b in 0..f.blocks.len() {
         rewrite_block(mut f, b, gm, fm)
@@ -3042,6 +3078,11 @@ priv fn check_gpr(f: MirFunc, r: MReg, post_ra: bool) fails { MirVerifyError } {
         MReg.Phys { id } => check_reserved(f, id)?
         MReg.Virt { .. } => if post_ra { fail verify_bad(f, "a virtual GPR survived register allocation") }
     }
+}
+
+priv fn check_gpr_destination_or_base(f: MirFunc, r: MReg, post_ra: bool) fails { MirVerifyError } {
+    check_gpr(f, r, post_ra)?
+    if r is .Phys { id: 32 } { fail verify_bad(f, "XZR cannot be a destination or memory base") }
 }
 
 priv fn check_fpr(f: MirFunc, r: MFReg, post_ra: bool) fails { MirVerifyError } {
@@ -3114,28 +3155,28 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
         }
         for inst in block.insts {
             match inst {
-                MInst.MovImm { dst, .. } => check_gpr(f, dst, post_ra)?
+                MInst.MovImm { dst, .. } => check_gpr_destination_or_base(f, dst, post_ra)?
                 MInst.Mov { dst, src } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, src, post_ra)?
                 }
                 MInst.AluRR { dst, lhs, rhs, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, lhs, post_ra)?
                     check_gpr(f, rhs, post_ra)?
                 }
                 MInst.MSub { dst, mul_l, mul_r, sub_from } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, mul_l, post_ra)?
                     check_gpr(f, mul_r, post_ra)?
                     check_gpr(f, sub_from, post_ra)?
                 }
                 MInst.AluRI { dst, lhs, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, lhs, post_ra)?
                 }
                 MInst.Unary { dst, src, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, src, post_ra)?
                 }
                 MInst.CmpRR { lhs, rhs } => {
@@ -3143,15 +3184,19 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_gpr(f, rhs, post_ra)?
                 }
                 MInst.CmpRI { lhs, .. } => check_gpr(f, lhs, post_ra)?
-                MInst.CSet { dst, .. } => check_gpr(f, dst, post_ra)?
+                MInst.CSet { dst, .. } => check_gpr_destination_or_base(f, dst, post_ra)?
                 MInst.CSel { dst, lhs, rhs, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, lhs, post_ra)?
                     check_gpr(f, rhs, post_ra)?
                 }
                 .LoadIdx { width, dst: reg, base, idx, scaled } | .StoreIdx { width, src: reg, base, idx, scaled } => {
                     check_indexed_address(f, base, idx, post_ra)?
-                    check_gpr(f, reg, post_ra)?
+                    if inst is .LoadIdx { .. } {
+                        check_gpr_destination_or_base(f, reg, post_ra)?
+                    } else {
+                        check_gpr(f, reg, post_ra)?
+                    }
                     if width is .B1 && scaled { fail verify_bad(f, "byte indices must be unscaled") }
                 }
                 .FLoadIdx { dst: reg, base, idx, .. } | .FStoreIdx { src: reg, base, idx, .. } => {
@@ -3163,16 +3208,16 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_vec_fpr(f, reg, post_ra)?
                 }
                 MInst.Load { dst, base, .. } => {
-                    check_gpr(f, dst, post_ra)?
-                    check_gpr(f, base, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, base, post_ra)?
                 }
                 MInst.Store { src, base, .. } => {
                     check_gpr(f, src, post_ra)?
-                    check_gpr(f, base, post_ra)?
+                    check_gpr_destination_or_base(f, base, post_ra)?
                 }
                 MInst.LoadSlot { dst, slot, .. } => {
                     check_slot(f, slot)?
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                 }
                 MInst.StoreSlot { src, slot, .. } => {
                     check_slot(f, slot)?
@@ -3180,10 +3225,10 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                 }
                 MInst.AddrSlot { dst, slot, .. } => {
                     check_slot(f, slot)?
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                 }
-                MInst.AddrSym { dst, .. } => check_gpr(f, dst, post_ra)?
-                MInst.TlvAddr { dst, .. } => check_gpr(f, dst, post_ra)?
+                MInst.AddrSym { dst, .. } => check_gpr_destination_or_base(f, dst, post_ra)?
+                MInst.TlvAddr { dst, .. } => check_gpr_destination_or_base(f, dst, post_ra)?
                 MInst.CallDirect { .. } => ()
                 MInst.CallIndirect { target, .. } => check_gpr(f, target, post_ra)?
                 MInst.FMovFromGpr { dst, src, .. } => {
@@ -3191,7 +3236,7 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_gpr(f, src, post_ra)?
                 }
                 MInst.FMovToGpr { dst, src, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_fpr(f, src, post_ra)?
                 }
                 MInst.FAlu { dst, lhs, rhs, .. } => {
@@ -3218,24 +3263,24 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_gpr(f, src, post_ra)?
                 }
                 MInst.FCvtToInt { dst, src, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_fpr(f, src, post_ra)?
                 }
                 MInst.FLoad { dst, base, .. } => {
                     check_fpr(f, dst, post_ra)?
-                    check_gpr(f, base, post_ra)?
+                    check_gpr_destination_or_base(f, base, post_ra)?
                 }
                 MInst.FStore { src, base, .. } => {
                     check_fpr(f, src, post_ra)?
-                    check_gpr(f, base, post_ra)?
+                    check_gpr_destination_or_base(f, base, post_ra)?
                 }
                 MInst.VLoad { dst, base, .. } => {
                     check_vec_fpr(f, dst, post_ra)?
-                    check_gpr(f, base, post_ra)?
+                    check_gpr_destination_or_base(f, base, post_ra)?
                 }
                 MInst.VStore { src, base, .. } => {
                     check_vec_fpr(f, src, post_ra)?
-                    check_gpr(f, base, post_ra)?
+                    check_gpr_destination_or_base(f, base, post_ra)?
                 }
                 MInst.VLoadSlot { dst, slot, .. } => {
                     check_slot(f, slot)?
@@ -3274,11 +3319,11 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_vec_fpr(f, src, post_ra)?
                 }
                 MInst.VMovemask { dst, src, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_vec_fpr(f, src, post_ra)?
                 }
                 MInst.VReduceAdd { dst, src, .. } => {
-                    check_gpr(f, dst, post_ra)?
+                    check_gpr_destination_or_base(f, dst, post_ra)?
                     check_vec_fpr(f, src, post_ra)?
                 }
                 MInst.Nop => ()
