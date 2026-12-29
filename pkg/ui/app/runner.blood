@@ -160,7 +160,8 @@ priv fn slot_needs_disarm<WinId, Msg>(lw: ui.app.WindowSlot<WinId, Msg>) -> bool
 
 /// Per-capture interned sites for the UI input/frame flows. Refreshed whenever the capture
 /// generation changes so the 120 Hz draw path never re-hashes names and categories.
-@derive(Copy)
+/// Deliberately not `Copy`: four generation-bound 16-byte sites plus `gen` exceed the
+/// 64-byte `large_copy_struct` cap, so the cache is mutated in place and borrowed by emitters.
 priv struct TraceUiSites {
     gen: u64
     input_to_frame: std.perf.trace.Site
@@ -181,27 +182,33 @@ priv fn trace_ui_sites_cold() -> TraceUiSites {
     }
 }
 
-/// Returns sites for capture `gen`: the cache itself on a hit (zero lookups), freshly interned
-/// sites on a miss, and cold sites while tracing is off. When the generation is unchanged after
-/// interning, the result is always cached for `gen` — even when some or all sites are 0 because
-/// the capture's site table is full. Refusing to cache a 0 site would re-attempt every intern on
-/// each frame and inflate `dropped_sites` endlessly; the runtime ignores site 0 in O(1) instead.
-/// A capture that restarts mid-refresh leaves `gen` at 0 in the result, so the next call retries
+/// Mutates `cache` in place to hold sites for capture `gen`: unchanged on a hit (zero lookups),
+/// freshly interned sites on a miss, and cold sites while tracing is off. When the generation is
+/// unchanged after interning, `cache.gen` is always set to `gen` — even when some or all sites
+/// are 0 because the capture's site table is full, so a saturated table still caches `gen` and
+/// does not re-intern. Refusing to cache a 0 site would re-attempt every intern on each frame
+/// and inflate `dropped_sites` endlessly; the runtime ignores site 0 in O(1) instead.
+/// A capture that restarts mid-refresh leaves `gen` at 0 in the cache, so the next call retries
 /// instead of caching stale sites.
-priv fn trace_ui_sites_refresh(mut cache: TraceUiSites, gen: u64) -> TraceUiSites {
+priv fn trace_ui_sites_refresh(mut cache: TraceUiSites, gen: u64) {
     if gen == 0u64 {
-        if cache.gen == 0u64 { return cache }
-        return trace_ui_sites_cold()
+        if cache.gen != 0u64 { cache = trace_ui_sites_cold() }
+        return
     }
-    if cache.gen == gen { return cache }
+    if cache.gen == gen { return }
     let input_to_frame = std.perf.trace.Site.intern("ui.input.to_frame", "ui")
     let input_update = std.perf.trace.Site.intern("ui.input.update", "ui")
     let frame_step = std.perf.trace.Site.intern("ui.frame.step", "ui")
     let update_lag = std.perf.trace.Site.intern("ui.update.lag", "ui")
     if std.perf.trace.generation() == gen {
-        return TraceUiSites { gen, input_to_frame, input_update, frame_step, update_lag }
+        cache.gen = gen
+        cache.input_to_frame = input_to_frame
+        cache.input_update = input_update
+        cache.frame_step = frame_step
+        cache.update_lag = update_lag
+        return
     }
-    trace_ui_sites_cold()
+    cache = trace_ui_sites_cold()
 }
 
 /// Cached-site emitters: use the cached site whenever the cache is for `gen` — including a 0
@@ -247,9 +254,8 @@ priv fn trace_take_slot_flow<WinId, Msg>(mut lw: ui.app.WindowSlot<WinId, Msg>, 
 priv fn trace_cancel_slot_flow_in<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, ix: u64, gen: u64) {
     let fid = trace_take_slot_flow(mut r.live[ix], gen)
     if fid != 0u64 {
-        let sites = trace_ui_sites_refresh(mut r.trace_sites, gen)
-        r.trace_sites = sites
-        trace_flow_end(sites, gen, fid)
+        trace_ui_sites_refresh(mut r.trace_sites, gen)
+        trace_flow_end(r.trace_sites, gen, fid)
     }
 }
 
@@ -275,8 +281,7 @@ priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: O
     let fid = 0u64
     let coalesced = false
     let gen = std.perf.trace.generation()
-    let sites = trace_ui_sites_refresh(mut r.trace_sites, gen)
-    r.trace_sites = sites
+    trace_ui_sites_refresh(mut r.trace_sites, gen)
     if slot is .Some(ix) {
         // Drop a flow left over from a capture that stopped before its draw.
         if r.live[ix].trace_input_gen != gen { let _ = trace_take_slot_flow(mut r.live[ix], gen) }
@@ -286,15 +291,15 @@ priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: O
             if !coalesced { fid = std.perf.trace.next_flow_id() }
         }
     }
-    let sp = trace_update_span(sites, gen, fid)
+    let sp = trace_update_span(r.trace_sites, gen, fid)
     if fid != 0u64 {
         if coalesced {
-            trace_flow_step(sites, gen, fid)
+            trace_flow_step(r.trace_sites, gen, fid)
         } else if slot is .Some(ix) {
             r.live[ix].trace_input_flow = fid
             r.live[ix].trace_input_ns = std.perf.now_ns()
             r.live[ix].trace_input_gen = gen
-            trace_flow_start(sites, gen, fid)
+            trace_flow_start(r.trace_sites, gen, fid)
         }
     }
     move sp
@@ -305,18 +310,17 @@ priv fn trace_begin_update<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, slot: O
 priv fn trace_begin_draw<WinId, Msg>(mut r: ui.app.Runner<WinId, Msg>, mut lw: ui.app.WindowSlot<WinId, Msg>) -> std.perf.trace.Span {
     std.perf.trace.watchdog_heartbeat()
     let gen = std.perf.trace.generation()
-    let sites = trace_ui_sites_refresh(mut r.trace_sites, gen)
-    r.trace_sites = sites
+    trace_ui_sites_refresh(mut r.trace_sites, gen)
     // Inherit the live display refresh cadence (e.g. 8.33 ms on 120 Hz ProMotion,
     // 16.67 ms on 60 Hz) so the recorded deadline is exact on the span record itself.
-    let sp = trace_frame_span(sites, gen, std.perf.trace.refresh_period_ns())
+    let sp = trace_frame_span(r.trace_sites, gen, std.perf.trace.refresh_period_ns())
     let input_ns = lw.trace_input_ns
     let fid = trace_take_slot_flow(mut lw, gen)
     if fid != 0u64 {
         let now = std.perf.now_ns()
         let lag_ns = if now >= input_ns { now - input_ns } else { 0u64 }
-        trace_flow_end(sites, gen, fid)
-        trace_lag_interval(sites, gen, input_ns, lag_ns, fid)
+        trace_flow_end(r.trace_sites, gen, fid)
+        trace_lag_interval(r.trace_sites, gen, input_ns, lag_ns, fid)
     }
     move sp
 }
