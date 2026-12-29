@@ -93,6 +93,16 @@ __attribute__((weak, visibility("hidden")))
 void blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
     (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
 }
+// Generation-checked forms for GPU and present callbacks, which may outlive their capture. The
+// runtime drops the record unless `expected_gen` is still the active, non-zero generation.
+__attribute__((weak, visibility("hidden")))
+void blood_trace_event_at_gen(uint64_t expected_gen, uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)kind; (void)ts_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+__attribute__((weak, visibility("hidden")))
+void blood_trace_interval_gen(uint64_t expected_gen, uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
+    (void)expected_gen; (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
 
 // The environment is fixed at first render. DYNAMIC_TRACING stays inactive until Instruments attaches.
 static os_log_t ui_signpost_log_if_enabled(void) {
@@ -7359,9 +7369,8 @@ uint64_t ui_metal_render_frame(
                 fprintf(stderr, "ui metal: command buffer failed (status=%lu): %s\n",
                         (unsigned long)done.status, cerr ? cerr.localizedDescription.UTF8String : "unknown");
             }
-            // A late callback's site and flow IDs mean nothing to a newer capture. Skip only the
-            // trace records: the permit and group releases below must always run.
-            bool trace_current = trace_gen != 0uLL && blood_trace_generation() == trace_gen;
+            // A late callback's site and flow IDs mean nothing to a newer capture, so the runtime
+            // checks `trace_gen` as it publishes. A separate check here could race with a restart.
             uint64_t end_ts_ns = 0uLL;
             if (done.status == MTLCommandBufferStatusCompleted) {
                 CFTimeInterval gs = done.GPUStartTime;
@@ -7372,8 +7381,8 @@ uint64_t ui_metal_render_frame(
                     uint64_t dur_ns = (uint64_t)((ge - gs) * 1e9);
                     uint64_t queue_delay_ns = (ke > 0.0 && gs > ke) ? (uint64_t)((gs - ke) * 1e9) : 0uLL;
                     end_ts_ns = gs_ns + dur_ns;
-                    if (trace_current) {
-                        ui_trace_interval(trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, queue_delay_ns);
+                    if (trace_gen != 0uLL) {
+                        blood_trace_interval_gen(trace_gen, trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, queue_delay_ns);
                     }
                     if (sp) os_signpost_event_emit(sp, spid, "ui.metal.gpu_exec", "gpu_ns=%llu queue_ns=%llu sub=%llu frame=%llu",
                                                    (unsigned long long)dur_ns, (unsigned long long)queue_delay_ns,
@@ -7381,8 +7390,8 @@ uint64_t ui_metal_render_frame(
                                                    (unsigned long long)trace_frame_id);
                 }
             }
-            if (end_flow_on_gpu && trace_current) {
-                ui_trace_event_at(trace_site_gpu, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+            if (end_flow_on_gpu && trace_gen != 0uLL) {
+                blood_trace_event_at_gen(trace_gen, trace_site_gpu, (uint8_t)BLOOD_TRACE_REC_FLOW_END, end_ts_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
             }
             dispatch_group_leave(slot_done);
             dispatch_group_leave(gpu_done);
@@ -7424,16 +7433,16 @@ uint64_t ui_metal_render_frame(
                     os_signpost_event_emit(poi, poi_id, "ui.metal.dropped_frame", "sub=%llu frame=%llu",
                                            (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
                 }
-                if (trace_pflow_id != 0uLL && trace_gen != 0uLL && blood_trace_generation() == trace_gen) {
+                if (trace_pflow_id != 0uLL && trace_gen != 0uLL) {
                     if (pt > 0.0) {
                         // arg0=sub, arg1=frame unchanged; lateness rides arg_meta.
-                        ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, lateness_ns);
+                        blood_trace_event_at_gen(trace_gen, trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, lateness_ns);
                     } else if (trace_occluded) {
                         // Occluded windows report presentedTime <= 0 by design: close cleanly, no drop.
-                        blood_trace_event(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                        blood_trace_event_at_gen(trace_gen, trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, 0uLL, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
                     } else {
                         // Never presented while visible: dropped frame (arg_meta = 1), flow still closes.
-                        blood_trace_event(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 1uLL);
+                        blood_trace_event_at_gen(trace_gen, trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, 0uLL, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 1uLL);
                     }
                 }
             }];

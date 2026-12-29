@@ -702,17 +702,6 @@ priv fn trace_live_site(live: u64, idx: u64, p: u64) {
     let _ = trace_inc(live + BTRM_SITE_COUNT)
 }
 
-/// Wait until the thread that interned site `idx` has published it, so no record names a site
-/// the file lacks. Bounded, because that thread may be descheduled or interrupted by this one.
-priv fn trace_live_site_wait(live: u64, idx: u64) {
-    let entry = live + BTRM_SITES_OFF + idx * 128
-    let spins = 0u64
-    while spins < 4096 && std.rt.atomic_load_at<u64>(entry, .Acquire) == 0 {
-        spin_loop_hint()
-        spins = spins + 1
-    }
-}
-
 /// Write the registered auto catalog, if any, keeping as many whole entries as fit.
 /// The caller is the only catalog writer: it holds `TG_BUSY` or has not published `g` yet.
 priv fn trace_live_catalog(g: u64, live: u64) {
@@ -922,10 +911,16 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     let tries = 0u64
     while !trace_claim(reused + TG_BUSY, 0, 1) {
         tries = tries + 1
-        if tries >= 100_000 { return reused | 1 }
+        // The holder may be a teardown, so never report the cleanup as finished.
+        if tries >= 100_000 { return reused | TRACE_OFF_PENDING }
         spin_loop_hint()
     }
     defer trace_store(reused + TG_BUSY, 0)
+    // Another stop may have timed out, or another start won, since the caller stopped the capture.
+    if trace_load(reused + TG_OFF) != 1 {
+        trace_store(reused + TG_OFF, TRACE_OFF_PENDING)
+        if !trace_teardown_held(reused) { return reused | TRACE_OFF_PENDING }
+    }
     trace_configure_held(reused, path, n, threshold, hitch_dump_ns)
 }
 
@@ -1004,11 +999,12 @@ priv fn trace_from_env() -> u64 {
     trace_configure(0, path, n, trace_min_ns(minimum), trace_env_ns(hitch, 1_000_000, DEFAULT_HITCH_DUMP_NS))
 }
 
-// `ROOT_TRACE_STATE` encodes "off" in bit 0, so an inline guard skips both off states with one test:
+// `ROOT_TRACE_STATE` encodes "off" in bit 0, so an inline guard skips every off state with one test:
 //   0            not initialized: take the slow path and read the environment
 //   pid << 3 | 2 being initialized by that process
 //   1            off without a mapping
-//   g | 1        off, keeping mapping `g` for the next capture
+//   g | 1        off and cleaned up, keeping mapping `g` for the next capture
+//   g | 3        off, but mapping `g` still needs its teardown (`TRACE_OFF_PENDING`)
 //   g            active (page aligned)
 // The init tag stays even so racing hooks still wait or bail out in the slow path, and the LLVM
 // entry hook recognizes it by its low three bits.
@@ -1024,9 +1020,12 @@ priv fn trace_ready(g: u64) -> bool { g >= 4096 && (g & 7) == 0 }
 @inline(always)
 priv fn trace_is_off(s: u64) -> bool { (s & 1) != 0 }
 
-/// Root state `s` without its off bit. Check the result with `trace_ready` before using it.
+/// Root state `s` without its off bits. An init tag stays intact, so `trace_ready` rejects it.
+/// Check the result with `trace_ready` before using it.
 @inline(always)
-priv fn trace_mapping(s: u64) -> u64 { s ^ (s & 1) }
+priv fn trace_mapping(s: u64) -> u64 {
+    if trace_is_off(s) { s ^ (s & TRACE_OFF_PENDING) } else { s }
+}
 
 priv fn trace_global() -> u64 {
     let at = root_at(ROOT_TRACE_STATE)
@@ -1261,8 +1260,10 @@ pub fn rt_trace_test_disable() {
     let _ = trace_disable()
 }
 
-// A timeout leaves the capture off. Retry cleanup before reusing its mapping.
-priv const TRACE_OFF_PENDING: u64 = 2
+// Off with cleanup unfinished, both in `TG_OFF` and in the low bits of the root state. A timeout
+// leaves it set, and the next stop or start finishes the cleanup before reusing the mapping. Bit 0
+// stays set because inline guards test only that bit.
+priv const TRACE_OFF_PENDING: u64 = 3
 
 priv fn trace_disable() -> bool {
     rt_trace_thread_exit()
@@ -1273,31 +1274,38 @@ priv fn trace_disable() -> bool {
         return true
     }
     // Off with `TG_OFF` clear is a capture that lost a race with another stop while it started.
-    if trace_is_off(state) && trace_load(g + TG_OFF) == 1 { return true }
-    trace_store(g + TG_OFF, 1)
-    trace_store(root_at(ROOT_TRACE_STATE), g | 1)
+    if state == (g | 1) && trace_load(g + TG_OFF) == 1 { return true }
+    // Stop writers before waiting for the locks, without claiming that the cleanup is done.
+    trace_store(g + TG_OFF, TRACE_OFF_PENDING)
+    trace_store(root_at(ROOT_TRACE_STATE), g | TRACE_OFF_PENDING)
     let tries = 0u64
     while !trace_claim(g + TG_BUSY, 0, 1) {
         tries += 1
-        if tries >= 100_000 {
-            trace_store(g + TG_OFF, TRACE_OFF_PENDING)
-            return false
-        }
+        if tries >= 100_000 { return false }
         spin_loop_hint()
     }
     defer trace_store(g + TG_BUSY, 0)
-    // A concurrent start may have reactivated the mapping while this thread waited.
-    trace_store(g + TG_OFF, 1)
-    trace_store(root_at(ROOT_TRACE_STATE), g | 1)
+    // Another stop may have finished the cleanup while this thread waited, and a concurrent start
+    // may even have reactivated the mapping.
+    if trace_load(g + TG_OFF) != 1 {
+        trace_store(g + TG_OFF, TRACE_OFF_PENDING)
+        trace_store(root_at(ROOT_TRACE_STATE), g | TRACE_OFF_PENDING)
+        if !trace_teardown_held(g) { return false }
+    }
+    // Only now is the mapping reusable. A start that already claimed the root keeps its tag.
+    let _ = trace_claim(root_at(ROOT_TRACE_STATE), g | TRACE_OFF_PENDING, g | 1)
+    true
+}
+
+/// Reclaim everything the stopped capture `g` used, then mark it completely off. The caller holds
+/// `TG_BUSY` and has set `TG_OFF` to `TRACE_OFF_PENDING`, which stays set when this returns `false`.
+priv fn trace_teardown_held(g: u64) -> bool {
     // Lock order is `TG_BUSY`, then `TG_REGISTRY`. A thread registering or interning a site may
     // still write the tables cleared below, so on a timeout reclaim nothing and leave it to a retry.
-    tries = 0
+    let tries = 0u64
     while !trace_claim(g + TG_REGISTRY, 0, 1) {
         tries += 1
-        if tries >= 100_000 {
-            trace_store(g + TG_OFF, TRACE_OFF_PENDING)
-            return false
-        }
+        if tries >= 100_000 { return false }
         spin_loop_hint()
     }
     defer trace_store(g + TG_REGISTRY, 0)
@@ -1332,6 +1340,7 @@ priv fn trace_disable() -> bool {
     trace_store(g + TG_FLOW, 0)
     trace_store(g + TG_DROPPED, 0)
     trace_hitch_reset(g)
+    trace_store(g + TG_OFF, 1)
     true
 }
 
@@ -1461,7 +1470,7 @@ priv fn trace_hash(h: u64, p: u64, n: u64) -> u64 {
     v
 }
 
-/// Probe for a site without locking. Returns its index and `true`, the first empty index and
+/// Probe for a site. The caller holds `TG_REGISTRY`. Returns its index and `true`, the first empty index and
 /// `false`, or `MAX_MANUAL_SITES` and `false` when the table is full.
 @overflow(wrap)
 priv fn trace_site_find(g: u64, hash: u64, lengths: u64, np: u64, nn: u64, cp: u64, cn: u64) -> (u64, bool) {
@@ -1481,7 +1490,7 @@ priv fn trace_site_find(g: u64, hash: u64, lengths: u64, np: u64, nn: u64, cp: u
 }
 
 // Reserve private storage first. The caller holds `TG_REGISTRY` and publishes the pointer only
-// once the entry is complete, so lock-free lookups never compare partial bytes.
+// once the entry is complete, so a crash snapshot never reads partial bytes.
 @overflow(wrap)
 priv fn trace_candidate(g: u64, hash: u64) -> u64 {
     let i = 0u64
@@ -1493,12 +1502,29 @@ priv fn trace_candidate(g: u64, hash: u64) -> u64 {
     0
 }
 
+// Long enough to outlast a snapshot that copies every ring while holding `TG_REGISTRY`.
+priv const SITE_LOCK_TRIES: u64 = 10_000_000
+
 @overflow(wrap)
 priv fn trace_intern(expected_gen: u64, np: u64, nn: u64, cp: u64, cn: u64) -> u32 {
     if !trace_guard() { return 0 }
     defer trace_leave()
     let g = trace_global()
     if g == 0 { return 0 }
+    // Look up and insert under the lock teardown holds while it clears the table and detaches the
+    // live mapping. Never take `TG_BUSY` here: the watchdog interns while holding it.
+    let tries = 0u64
+    while !trace_claim(g + TG_REGISTRY, 0, 1) {
+        tries = tries + 1
+        if tries >= SITE_LOCK_TRIES {
+            // Without the lock only the private counter is safe. `trace_live_sync` mirrors it.
+            if trace_load(g + TG_OFF) == 0 { let _ = trace_inc(g + TG_DROPPED) }
+            return 0
+        }
+        spin_loop_hint()
+    }
+    defer trace_store(g + TG_REGISTRY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(root_at(ROOT_TRACE_STATE)) != g { return 0 }
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
     if nn > 64 || cn > 32 || (np == 0 && nn != 0) || (cp == 0 && cn != 0)
         || !str_utf8_valid(np, nn) || !str_utf8_valid(cp, cn) {
@@ -1507,19 +1533,6 @@ priv fn trace_intern(expected_gen: u64, np: u64, nn: u64, cp: u64, cn: u64) -> u
     }
     let hash = trace_hash(trace_hash(14695981039346656037u64, np, nn), cp, cn)
     let lengths = nn | (cn << 16)
-    let (hit, known) = trace_site_find(g, hash, lengths, np, nn, cp, cn)
-    if known {
-        let live = trace_load(g + TG_LIVE_BASE)
-        if live != 0 { trace_live_site_wait(live, hit) }
-        return (hit + 1).to_u32()
-    }
-    // Insert under the lock teardown holds while it clears the table. Never take `TG_BUSY` here:
-    // the watchdog interns while holding it.
-    while !trace_claim(g + TG_REGISTRY, 0, 1) { spin_loop_hint() }
-    defer trace_store(g + TG_REGISTRY, 0)
-    if trace_load(g + TG_OFF) != 0 { return 0 }
-    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
-    // Another thread may have inserted the site while this one waited.
     let (idx, found) = trace_site_find(g, hash, lengths, np, nn, cp, cn)
     if found { return (idx + 1).to_u32() }
     let fresh = if idx == MAX_MANUAL_SITES { 0u64 } else { trace_candidate(g, hash) }
@@ -1958,6 +1971,13 @@ pub fn rt_trace_manual_event_gen(expected_gen: u64, site: u32, kind: u8, flow: u
 
 pub fn rt_trace_manual_event_at(site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
     trace_manual_gen(0, site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// Like `rt_trace_manual_event_at`, but drops the event unless `expected_gen` is the active
+/// generation. A zero `expected_gen` never publishes.
+pub fn rt_trace_manual_event_at_gen(expected_gen: u64, site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    if expected_gen == 0 { return () }
+    trace_manual_gen(expected_gen, site_id, kind, ts_ns, 0, flow_id, arg0, arg1, flags, arg_meta)
 }
 
 pub fn rt_trace_manual_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
@@ -2698,6 +2718,18 @@ pub fn blood_trace_interval(site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u
     rt_trace_manual_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
 }
 
+/// `blood_trace_event_at` for late callbacks: drops the event unless `expected_gen` is active.
+@c_fn("blood_trace_event_at_gen")
+pub fn blood_trace_event_at_gen(expected_gen: u64, site_id: u32, kind: u8, ts_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_event_at_gen(expected_gen, site_id, kind, ts_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
+/// `blood_trace_interval` for late callbacks: drops the interval unless `expected_gen` is active.
+@c_fn("blood_trace_interval_gen")
+pub fn blood_trace_interval_gen(expected_gen: u64, site_id: u32, start_ns: u64, dur_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
+    rt_trace_manual_interval_gen(expected_gen, site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta)
+}
+
 @c_fn("blood_trace_flush")
 pub fn blood_trace_flush() -> u32 {
     if rt_trace_flush_now() { 1u32 } else { 0u32 }
@@ -2726,6 +2758,8 @@ priv fn trace_root_c_hooks() {
     blood_trace_event(0u32, 0u8, 0, 0, 0, 0u8, 0)
     blood_trace_event_at(0u32, 0u8, 0, 0, 0, 0, 0u8, 0)
     blood_trace_interval(0u32, 0, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_event_at_gen(0, 0u32, 0u8, 0, 0, 0, 0, 0u8, 0)
+    blood_trace_interval_gen(0, 0u32, 0, 0, 0, 0, 0, 0u8, 0)
     let _ = blood_trace_flush()
     blood_rt_trace_crash_flush()
     blood_rt_trace_auto_enter(0, 0)

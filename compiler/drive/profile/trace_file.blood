@@ -822,11 +822,14 @@ priv fn trace_manual_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u
     let parents: Vec<Option<u64>> = Vec.filled(records.len(), Option.None)
     let self_ns: Vec<u64> = [rec.dur_ns for rec in records.view_of()]
     let order: Vec<u64> = [i for i in 0..records.len() if records[i].kind == TRACE_REC_MANUAL_SPAN]
-    order.sort_by_key(|i: u64| -> u64 { records[i].seq })
+    // At equal boundaries the inner span completes first.
+    order.sort_by_key(|i: u64| -> u64 { std.u64.MAX - records[i].seq })
     order.sort_by_key(|i: u64| -> u64 { std.u64.MAX - records[i].dur_ns })
     order.sort_by_key(|i: u64| -> u64 { records[i].start_ns })
     order.sort_by_key(|i: u64| -> u64 { records[i].tid })
     order.sort_by_key(|i: u64| -> u64 { records[i].ring_idx })
+    let union_hi: Vec<u64> = Vec.filled(records.len(), 0u64)
+    let child_covered: Vec<u64> = Vec.filled(records.len(), 0u64)
     let stack: Vec<u64> = Vec.with_capacity(256u64)
     for i in order {
         let start = records[i].start_ns
@@ -848,10 +851,21 @@ priv fn trace_manual_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u
             let p = stack[depth]
             if trace_add_sat(records[p].start_ns, records[p].dur_ns) < end { continue }
             parents[i] = .Some(p)
-            self_ns[p] = if self_ns[p] >= dur { self_ns[p] - dur } else { 0u64 }
+            // Direct children arrive in start order. Charge only the uncovered suffix.
+            if start >= union_hi[p] {
+                child_covered[p] = trace_add_sat(child_covered[p], dur)
+                union_hi[p] = end
+            } else if end > union_hi[p] {
+                child_covered[p] = trace_add_sat(child_covered[p], end - union_hi[p])
+                union_hi[p] = end
+            }
             break
         }
         if dur > 0u64 && stack.len() < 256u64 { stack.push(i) }
+    }
+    for p in order {
+        let dur = records[p].dur_ns
+        self_ns[p] = if dur >= child_covered[p] { dur - child_covered[p] } else { 0u64 }
     }
     (move parents, move self_ns)
 }
@@ -1364,12 +1378,13 @@ priv fn trace_category_stats(stats: Vec<TraceSiteStat>) -> Vec<TraceCategoryStat
     let categories: Vec<TraceCategoryStat> = []
     let by_cat: Map<str, u64> = Map.new()
     for s in stats.view_of() {
-        let cat = if s.is_auto { "auto" } else if s.cat == "" { "uncategorized" } else { s.cat.clone() }
-        let idx: u64 = match by_cat.lookup(cat) {
+        let key = if s.is_auto { "a:" } else { "m:${s.cat}" }
+        let idx: u64 = match by_cat.lookup(key) {
             .Some(i) => i
             .None => {
                 let i = categories.len()
-                by_cat.insert(cat.clone(), i)
+                by_cat.insert(move key, i)
+                let cat = if s.is_auto { "auto" } else if s.cat == "" { "(uncategorized)" } else { s.cat.clone() }
                 categories.push(TraceCategoryStat { cat })
                 i
             }
@@ -1378,6 +1393,9 @@ priv fn trace_category_stats(stats: Vec<TraceSiteStat>) -> Vec<TraceCategoryStat
         categories[idx].total_ns = trace_add_sat(categories[idx].total_ns, s.total_ns)
         categories[idx].self_ns = trace_add_sat(categories[idx].self_ns, s.self_ns)
         categories[idx].hitch_count = trace_add_sat(categories[idx].hitch_count, s.hitch_count)
+    }
+    if by_cat.lookup("a:") is .Some(_) {
+        if by_cat.lookup("m:auto") is .Some(i) { categories[i].cat = "manual:auto" }
     }
     categories.sort_by(|a: TraceCategoryStat, b: TraceCategoryStat| -> std.Ordering {
         if a.self_ns != b.self_ns { return b.self_ns.cmp(a.self_ns) }
@@ -1655,7 +1673,12 @@ priv fn trace_push_rec(mut spans: Vec<blood.drive_core.TimelineSpan>, sites: Map
             if rec.arg1 != 0u64 { args_json.push(",\"arg1\":${rec.arg1}") }
             if rec.arg_meta != 0u64 { args_json.push(",\"arg_meta\":${rec.arg_meta}") }
             if (rec.flags & TRACE_FLAG_HITCH) != 0u8 { args_json.push(",\"hitch\":true") }
-            if (rec.flags & TRACE_FLAG_GPU) != 0u8 { args_json.push(",\"gpu\":true") }
+            if (rec.flags & TRACE_FLAG_GPU) != 0u8 {
+                args_json.push(",\"gpu\":true")
+                if rec.kind == TRACE_REC_ASYNC_INTERVAL && rec.arg_meta != 0u64 {
+                    args_json.push(",\"gpu_queue_delay_ns\":${rec.arg_meta}")
+                }
+            }
             if freeze {
                 let (active_name, active_source, active_line, active_auto) = trace_decode_watchdog_active(sites, catalog, rec.arg1)
                 args_json.push(",\"stall_ns\":${rec.arg0},\"in_flight_ns\":${rec.arg_meta},\"active_name\":${trace_js(active_name)}")
@@ -1686,17 +1709,17 @@ priv fn trace_push_rec(mut spans: Vec<blood.drive_core.TimelineSpan>, sites: Map
 /// Perfetto Chrome-trace bytes via the canonical `render_perfetto_events` serializer.
 pub fn trace_perfetto_bytes(data: TraceFileData) -> std.bytes.Bytes {
     let spans = trace_to_timeline_spans(data)
-    let lo: u64 = 0u64
-    let hi: u64 = 0u64
-    let first: bool = true
+    let lo_ns = std.u64.MAX
+    let hi_ns = 0u64
     for s in spans.view_of() {
         if s.ph is blood.drive_core.TracePhase.Metadata { continue }
-        if first || s.ts_us < lo { lo = s.ts_us }
-        let end: u64 = trace_add_sat(s.ts_us, s.dur_us)
-        if end > hi { hi = end }
-        first = false
+        let start_ns = trace_add_sat(trace_mul_sat(s.ts_us, 1000u64), s.ts_ns_sub.to_u64())
+        let dur_ns = trace_add_sat(trace_mul_sat(s.dur_us, 1000u64), s.dur_ns_sub.to_u64())
+        let end_ns = trace_add_sat(start_ns, dur_ns)
+        if start_ns < lo_ns { lo_ns = start_ns }
+        if end_ns > hi_ns { hi_ns = end_ns }
     }
-    let wall_ns: u64 = if hi > lo { trace_mul_sat(hi - lo, 1000u64) } else { 0u64 }
+    let wall_ns = if hi_ns > lo_ns { hi_ns - lo_ns } else { 0u64 }
     let loss = data.loss
     let missing: str = if trace_missing_auto_catalog(data) { ",\"missing_auto_catalog\":true" } else { "" }
     let crash = data.header.flags & TRACE_HEADER_FLAG_CRASH != 0u32
