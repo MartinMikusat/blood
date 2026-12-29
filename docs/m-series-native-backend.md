@@ -180,48 +180,40 @@ Measured on macOS ARM64 with exact LLVM output/CRC/hash parity, `codesign --veri
 
 #### Remaining High-ROI Work (Beating LLVM `< 1.00×` Roadmap)
 
-**Measured per-kernel baseline (`bench.mseries.workload --measure`, 8-kernel geomean `1.70×` LLVM):**
+**Measured per-kernel progress (`bench.mseries.workload --measure`, 7-sample interleaved quiet run, 8-kernel geomean `1.69× → 1.53×` LLVM, `__text` `203,484 B → 188,780 B` `-7.2%`):**
 
-| Kernel | LLVM | Native | Multiplier | Primary Disassembly Deficit |
-|---|---:|---:|---:|---|
-| `struct_sroa` | 0.94 ms | 0.96 ms | **1.02×** | 3 loop-invariant constant reloads/iter from stack |
-| `closure_effects` | 0.53 ms | 0.59 ms | **1.12×** | 3 indirect `blr` thunk calls/iter vs. LLVM branchless inline |
-| `enum_fails` | 2.01 ms | 2.61 ms | **1.30×** | Stack round-trip of niche/error state vs. register `csel` |
-| `arena_scratch` | 1.04 ms | 1.41 ms | **1.35×** | Out-of-line arena allocation call + scalar fill/zero |
-| `str_sso_scan` | 14.42 ms | 23.01 ms | **1.60×** | 22-insn short-string loop re-decoding SSO + bounds check every byte |
-| `fp_simd_dot` | 3.54 ms | 7.59 ms | **2.14×** | Scalar FP + 2 bounds checks/elem vs. LLVM vectorized multiply |
-| `bounds_sum` | 8.08 ms | 25.21 ms | **3.12×** | Scalar 2× unroll (7 insns/elem) vs. LLVM 8-wide NEON (2.1 insns/elem) |
-| `vec_sort_hash` | 3.31 ms | 12.18 ms | **3.69×** | Heavy spills (81 stack ops/round) + out-of-line sort/map/allocator calls |
+| Kernel | LLVM | Pre-Wave Base | Current (`83049b738`) | Multiplier vs LLVM | Remaining Primary Deficit |
+|---|---:|---:|---:|---:|---|
+| `closure_effects` | 0.377 ms | 0.420 ms (1.11×) | **0.300 ms** | **0.80×** | **Faster than LLVM** (`-20%`); closure devirt + pow2/magic div + `MovImm` hoist |
+| `struct_sroa` | 0.603 ms | 0.621 ms (1.03×) | **0.620 ms** | **1.03×** | Loop-invariant constant reloads |
+| `enum_fails` | 1.302 ms | 1.694 ms (1.30×) | **1.692 ms** | **1.30×** | Mixed-width 1B tag + 8B payload `Result` stack round-trip |
+| `arena_scratch` | 0.674 ms | 0.911 ms (1.35×) | **0.891 ms** | **1.32×** | Arena cursor pinning + scalar fill/reduction |
+| `fp_simd_dot` | 2.307 ms | 5.021 ms (2.18×) | **3.840 ms** | **1.66×** | **`-23.5%` via loop-versioning bounds hoisting**; scalar FP unroll/FMA remaining |
+| `str_sso_scan` | 9.482 ms | 15.093 ms (1.59×) | **15.584 ms** | **1.64×** | Short-string SSO byte loop + investigate `+0.8 ms` Wave 2 layout/IPRA delta |
+| `bounds_sum` | 5.329 ms | 12.512 ms (2.35×) | **12.389 ms** | **2.32×** | `ssa_vec` landed & tested; widen pattern match to fire on `bounds_sum` inner loop |
+| `vec_sort_hash` | 2.193 ms | 8.674 ms (3.95×) | **6.555 ms** | **2.99×** | **`-24.4%` via expanded RA + IPRA**; private multi-word ABI + live-range splitting next |
 
 **Phase 1 — Closing the gap to `1.00×` (structural deficits):**
 
-1. **[ ] Expand allocatable register pools (`X0..X8`, `V0..V7`), ABI copy coalescing, and direct FP spills**
-   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/mir_emit.blood`.
-   - Allocate non-crossing virtuals from `X0..X8` and `V0..V7` (plus non-crossing `V8..V15`) guarded by exact fixed physical-register interference intervals, coalesce ABI argument/return moves, and emit direct 1-instruction `ldr`/`str d` scalar-FP spills instead of the 2-instruction GPR detour.
-   - *Acceptance check:* `vec_sort_hash` and `struct_sroa` spill counts drop measurably; `diff-fuzz` and unit suites pass with zero clobbers.
-2. **[ ] Defer semantic check lowering past inlining + unified post-inline range, bounds, and SSO hoisting**
-   - *Target:* `compiler/mseries/driver.blood`, `compiler/mseries/ssa_opt.blood`, `compiler/mseries/ssa_opt_passes.blood`.
-   - Keep `BoundsCheck` and `Checked*` abstract through module inlining so post-inline range/bounds proofs eliminate checks exposed by inlining; hoist read-only loop-invariant `str` SSO header decodes and equal-length slice bounds checks (`fp_simd_dot`, `str_sso_scan`).
-   - *Acceptance check:* `fp_simd_dot` inner-loop bounds checks drop to zero; `str_sso_scan` short-string loop hoists SSO decode to preheader; exact trap parity holds.
-3. **[ ] Closure devirtualization, hot-body-only inliner budgets, cold slow-path outlining, and `Arena` fast-path**
-   - *Target:* `compiler/mseries/ssa_inline.blood`, `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_sroa.blood`.
-   - Devirtualize `CallIndirect` on known `ConstSymAddr` closure thunks between inline rounds; exclude cold trap/error blocks from callee size caps while refusing `*_slow` allocator slow paths; inline the 3-instruction `Arena` bump-pointer fast path and keep niche/error wrappers in registers.
-   - *Acceptance check:* `closure_effects` executes zero indirect `blr` calls; `arena_scratch` inlines fast-path bump allocation; `__text` stays bounded.
-4. **[ ] Counted-loop NEON auto-vectorizer and basic-block SLP vectorizer**
-   - *Target:* `compiler/mseries/ssa_opt_passes.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/a64_simd.blood`.
-   - Vectorize contiguous non-aliasing reductions (`+`/`^`/`|`/`&`/`min`/`max`), `f32x4`/`f64x2` `fmla` dot products, and bulk zero/copy loops with scalar remainders; add straight-line SLP for hash/crypto/bit-extract rounds (`bounds_sum`, `fp_simd_dot`, `bhash --blake3`, `kl_eval32`).
-   - *Acceptance check:* `bounds_sum` and `fp_simd_dot` reach `<= 1.05×` LLVM with exact checksum parity.
-5. **[ ] Core ARM64 instruction selection, live-range splitting, shrink-wrapping, and layout**
-   - *Target:* `compiler/mseries/mir.blood`, `compiler/mseries/mir_opt.blood`, `compiler/mseries/mir_emit.blood`, `compiler/mseries/macho.blood`.
-   - Add live-range splitting around calls/loops, CFG shrink-wrapping, pre-emit adjacent load/store grouping for `ldp`/`stp`, `ccmp`/`ccmn`, `csinc`/`csneg`/`csinv`, `madd`/`umaddl`, `bfi`/`sbfx`, post-indexed `ldr`/`ldp`, signed const-div + Lemire `fastmod`, 16 B hot loop-header alignment, and native `AES`/`SHA-1`/`SHA-512`/`PMULL` crypto emission.
-   - *Acceptance check:* Measurable instruction/cycle reduction with `> 0` live fires per pass and zero parity regressions.
+1. **[~] Expand allocatable register pools (`X0..X8`, `V0..V7`), ABI copy coalescing, and direct FP spills**
+   - *Landed (`08287c293`):* Full `X0..X8` (16 GPRs) & `V0..V7` (21 FPRs) caller pools with exact backward-dataflow fixed physical-register liveness, segment-tree interference queries, ABI `hint_phys` coalescing, and FP self-copy cleanup.
+   - *Remaining:* Direct 1-instruction `ldr`/`str d` scalar-FP spills (`FLoadSlot`/`FStoreSlot`).
+2. **[x] Defer semantic check lowering past inlining + unified post-inline range, bounds, SSO hoisting, and multi-slice loop versioning**
+   - *Landed (`08287c293`, `83049b738`):* `ssa_optimize_pre_inline` + `ssa_elide_proved_semantic_ops`, transitive `<=`/`==` range chaining, function-wide escape-checked `optp_hoist_slotaddr_loads`, and `ssa_version_loop_bounds` (with escaping header-param promotion; cut `fp_simd_dot` by `-23.5%` with exact trap parity).
+3. **[~] Closure devirtualization, hot-body-only inliner budgets, cold slow-path outlining, and `Arena` fast-path**
+   - *Landed (`08287c293`):* `inl_devirtualize_calls` (with 8-byte pointer-width `SlotStore`/`Store`/`Memcpy` forwarding), `*_slow` exclusion, and hot-body-only inliner budgets (`closure_effects` now `0.80×` LLVM).
+   - *Remaining:* First-class `Arena` cursor pinning and mixed-width `Result`/`Option` SROA (`enum_fails`).
+4. **[~] Counted-loop NEON auto-vectorizer and basic-block SLP vectorizer**
+   - *Landed (`83049b738`):* `ssa_vectorize_counted_loops` (4-wide 2× `Vec128` paired-load `Add`/`Xor` reduction vectorizer + scalar remainder, Claude sign-off clean & native-tested).
+   - *Remaining:* Widen `ssa_vec` matching so `bounds_sum` and `arena_scratch` inner loops fire in live builds, plus basic-block SLP vectorizer (`bhash --blake3`, `kl_eval32`).
+5. **[~] Core ARM64 instruction selection, live-range splitting, shrink-wrapping, and layout**
+   - *Landed (`08287c293`, `83049b738`):* Signed/unsigned pow2 div/rem lowering, MIR loop-invariant `MovImm` hoisting (lifts 4-insn division magic constants out of loops), post-RA `group_adjacent_mem_pairs`, emit-time `csinc`/`csneg`/`csinv` + `madd` fusion, bool-chain `Cmp+CSel` folding, 16 B hot loop-header alignment, and Mach-O call-graph hot-chain ordering.
+   - *Remaining:* Live-range splitting around calls/loops, CFG shrink-wrapping, `ccmp`/`ccmn`, `bfi`/`sbfx`, post-indexed `ldr`/`ldp`, and native `AES`/`SHA-1`/`SHA-512`/`PMULL`.
 
 **Phase 2 — Pushing reliably below `1.00×` (Blood + closed-world + Apple Silicon advantages):**
 
-6. **[ ] Whole-program Interprocedural Register Allocation (IPRA)**
-   - *Target:* `compiler/mseries/driver.blood`, `compiler/mseries/mir.blood`.
-   - Compile private functions bottom-up and record exact touched GPR and 128-bit NEON register bitmasks so callers preserve live GPRs and vectors in untouched caller-saved registers across private calls with zero spills or prologue saves.
-   - *Acceptance check:* `-8% to -18%` retired instructions on call-dense macro workloads (`blood_slice`, `vec_sort_hash`, `compress`, self-hosted compiler).
+6. **[x] Whole-program Interprocedural Register Allocation (IPRA)**
+   - *Landed (`83049b738`):* Bottom-up parallel topological emission with exact per-callee GPR+FPR clobber bitmasks (including large-frame `___chkstk_darwin` guard) so callers keep live caller-saved GPRs and 128-bit vectors across private leaf calls (`vec_sort_hash` down `-24.4%` vs base, Muse sign-off clean).
 7. **[ ] Register-rich private multi-word ABI (`X0..X7` / `Q0..Q7`) and zero-stack `fails` returns**
    - *Target:* `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_to_mir.blood`, `compiler/mseries/mir.blood`.
    - Pass and return `str` (3 GPRs), slices (2 GPRs), `Option`/niche enums (1–2 GPRs), and 16–64 B structs directly in registers for private functions; return `fails` status in a dedicated register/flag without stack error cells.
@@ -230,10 +222,9 @@ Measured on macOS ARM64 with exact LLVM output/CRC/hash parity, `codesign --veri
    - *Target:* `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_opt_passes.blood`.
    - Feed BIR `OwnershipOp`, `BirCallMut`, `ParamBorrow` immutability, `str` SSO provenance, and `len < 2^48` directly into cross-block MemorySSA to eliminate redundant loads, `memcpy`s, overflow wrap guards, and paired retain+drop calls that LLVM cannot prove safe.
    - *Acceptance check:* `str_sso_scan`, `blood_slice`, and Stage-2 `decode_ns` drop below LLVM with `BLOOD_RT_SCRUB=1` parity.
-9. **[ ] First-class `Arena` cursor pinning and call-graph hot-chain Mach-O function ordering**
-   - *Target:* `compiler/mseries/bir_to_ssa.blood`, `compiler/mseries/ssa_opt_passes.blood`, `compiler/mseries/macho.blood`.
-   - Pin the active `Arena` cursor/limit in registers across `Arena` scopes (eliminating repeated TLS calls) and replace alphabetical sorting within Mach-O buckets with deterministic call-graph hot-chain ordering + cold-block splitting for Apple Silicon's 192 KiB L1i.
-   - *Acceptance check:* `arena_scratch < 0.85×` LLVM; deterministic bootstrap hashes preserved; macro L1i/BTB cycle wins verified.
+9. **[~] First-class `Arena` cursor pinning and call-graph hot-chain Mach-O function ordering**
+   - *Landed (`83049b738`):* Deterministic `order_funcs_hot_chain` Mach-O call-graph layout (keeping cold/slow/drop/trap helpers at the tail, skipping oversized functions).
+   - *Remaining:* Pin the active `Arena` cursor/limit in registers across `Arena` scopes and audit `str_sso_scan` layout alignment.
 
 **Ranked 6-wave execution target:**
 
