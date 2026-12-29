@@ -184,24 +184,29 @@
   - Interleaved A/B (3 pairs, Apple M4): `auto_suppressed` **16–20 ns -> 13–14 ns (-22%, 6.5 ns/hook with full atomic slot pinning)**, `auto_published_btr` **25–27 ns -> 21–25 ns (-15%)**, `manual_deadline_site` **51–53 ns -> 47–48 ns (-8%)**, `flow_site_start_end` **57–62 ns -> 55–57 ns** (all 0 allocs).
 - **2026-12-29 15:06 CET:** Landed & verified Wave 36 (`trace_manual_admit` + `@cold trace_manual_admit_cold` unifying manual span/event/flow admission in `std/rt/trace_ring.blood`; 83/83 scrubbed `trace_ring` tests pass, 0 new lint findings, 21/21 `kaizen --strict`), removing 12 redundant acquire barriers per manual span while preserving `trace_leave()` flag hygiene and generation checks.
 - **2026-12-29 15:36 CET:** Landed & verified Wave 37 (final polish from Vibe whole-branch audit): added `flush()` + capture-size publication assertions and `OPEN_ITERS < 2` median guard to `bench/tracing/main.blood`, added defensive `resume`/`cleanupret`/`catchret` terminators to `ends_entry_block` in `compiler/llvm/body/function.blood`, and finalized `TRACING_TODO.md`.
+- **2026-12-29 15:53 CET:** Landed & verified Wave 38 (3-way adversarial final audit across `codex`, `muse`, and `nexus` — 18 confirmed edge cases closed in parallel detached worktrees):
+  - **Profiler & Bridges:** Replaced quadratic alias/file dedup & `--limit 0` hitch culprit scans with indexed lookups (`HashSet` + interval index), switched 1-second hitch sliding window expiry to half-open `>= 1_000_000_000` in both `trace_file.blood` and `pkg/otel/btr_bridge.blood`, fixed overlap sweep active-table eviction, restricted Perfetto `"ph":"C"` counter args to `{"value": ...}`, included `(seq, ring_idx)` in deterministic OTel span IDs, and reset `pkg/log` bridge state on capture generation change.
+  - **macOS Metal, Display & Linux wgpu:** Generated distinct `os_signpost_id_t` per sub-interval (`inflight_wait`, `next_drawable`, `encode_commit`), added `ui_trace_now_ns()` fallback for zero GPU timestamps, added active-trace-only per-submission `UiFlowClaim` (closing failed CBs as `DROPPED` on the presented path and closing unpresented drawables via bounded fallback), packed `(display_target_ns, occluded)` into one atomic word with present-time occlusion re-read, recomputed ProMotion `preferredFrameRateRange` on screen change (guarding `nil` screen), and cached zero-ID site misses in both `metal_mac.m` and `wgpu_linux.c`.
+  - **Prelude, Public API & Tasks:** Preserved paired `auto_enter`/`auto_exit` on active captures during concurrent catalog registration without fork-deadlock spin, required `after == state` before publishing `@__blood_trace_cat_state`, gated stale `Site`/`Span`/`Flow` helpers on `gen == generation()` for 100% zero-cost OFF short-circuit, and closed unclaimed `std.tasks` flows on parent unwind / pre-begin worker trap.
+  - **Verification:** `clang -fsyntax-only -std=c23 -fobjc-arc -Wall -Wextra -Werror` clean, full monorepo `check std/ compiler/ pkg/ apps/` `ok: check`, 106/106 scrubbed runtime/perf/tasks tests, 133/133 profiler/OTel/Log/LLVM tests, 10/10 UI/display_link tests, 11/11 live E2E `trace_instrument_tests`, 21/21 `kaizen --strict`, 0 new lint findings (`1415 total, -1 resolved`).
 
 ---
 
 ## Final Verified Results (Baseline `bc8212ca2` vs. Final `feat/runtime-tracing`, Apple M4 ARM64)
 
-### Steady-State Microbenchmark (`bench/tracing/main.blood`, Uncontended Post-Wave-36 Run, 0 Heap Allocs on All Hot Paths)
+### Steady-State Microbenchmark (`bench/tracing/main.blood`, Uncontended Post-Wave-38 Run, 0 Heap Allocs on All Hot Paths)
 
-> Note: Wave 35's interleaved A/B above ran back-to-back under warm CPU load (`13–14 ns` / `47–48 ns` / `55–57 ns`); the table below reports the uncontended post-Wave-36 Stage-2 release run.
+> Note: Wave 35's interleaved A/B above ran back-to-back under warm CPU load (`13–14 ns` / `47–48 ns` / `55–57 ns`); the table below reports the uncontended final Wave 38 Stage-2 release run (with all `flush()` + non-empty capture assertions active).
 
-| Operation | Baseline (`bc8212ca2`) | Final Wave 36 (`feat/runtime-tracing`) | Improvement |
+| Operation | Baseline (`bc8212ca2`) | Final Wave 38 (`feat/runtime-tracing`) | Improvement |
 |---|---:|---:|---:|
 | `manual_span_off` | 3 ns | 0 ns | **Zero-cost OFF** (0 allocs) |
 | `auto_hook_off` | 10 ns | 1 ns | **10× faster** (`adrp+ldr+tbz`, 0 allocs) |
-| `auto_suppressed` (full atomic slot pinning) | 32 ns | 11 ns | **2.9× faster** (5.5 ns/hook, 0 allocs) |
-| `auto_published_btr` / `.btrm` (full seqlock + pinning) | 51 / 48 ns | 18 / 20 ns | **2.4–2.8× faster** (9 ns/hook, 0 allocs) |
-| `manual_span_btr` / `.btrm` | 45 / 35 ns | 39 / 38 ns | 0 allocs, full Dekker quiescence |
-| `manual_deadline_site` / `flow_site_start_end` | — | 40 ns / 43–47 ns | 0 allocs, generation-safe `Site` |
-| `btrm_open_us` (3 MiB `.btrm` prealloc + mmap) | 4,235 µs | 456–1,131 µs | **3.7–9.3× faster** |
+| `auto_suppressed` (full atomic slot pinning) | 32 ns | 8 ns | **4.0× faster** (4.0 ns/hook, 0 allocs) |
+| `auto_published_btr` / `.btrm` (full seqlock + pinning) | 51 / 48 ns | 14 / 16 ns | **3.0–3.6× faster** (7–8 ns/hook, 0 allocs) |
+| `manual_span_btr` / `.btrm` | 45 / 35 ns | 30 / 30 ns | **1.2–1.5× faster** (0 allocs, full Dekker quiescence) |
+| `manual_deadline_site` / `flow_site_start_end` | — | 31 ns / 34 ns | 0 allocs, generation-safe `Site` |
+| `btrm_open_us` (3 MiB `.btrm` prealloc + mmap) | 4,235 µs | 260 µs | **16.3× faster** |
 
 ### End-to-End Workloads & 44 MB Self-Traced Compiler (Warmed Apple M4 ARM64)
 

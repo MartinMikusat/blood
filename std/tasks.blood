@@ -2629,10 +2629,11 @@ priv fn par_trace_worker_end(gen: u64, site: u32, start: u64, flow: u64, idx: u6
 
 @inline
 priv fn par_trace_worker(gen: u64, site: u32, flow: u64, idx: u64, count: u64, body: |ScopeCell| -> ()) {
-    let start = par_trace_worker_begin(gen, site, flow, idx, count)
     // Static splits record the assigned chunk item count (arg1); dynamic workers update progress to completed items.
     let progress = ScopeCell { cell: count }
     let progress_at = cell_addr(progress)
+    let start_cell = ScopeCell { cell: 0u64 }
+    let start_at = cell_addr(start_cell)
     // Recoverable host traps skip defers. Unlink the fallback before normal completion.
     let node = par_cleanup_blank()
     let addr = par_cleanup_addr(node)
@@ -2641,6 +2642,7 @@ priv fn par_trace_worker(gen: u64, site: u32, flow: u64, idx: u64, count: u64, b
     if flow != 0u64 && std.rt.task_tls_read(std.sync.TLS_EXPORT_DEPTH) != 0u64 {
         let (code, raw_env, pay) = job_parts(|| -> () {
             let completed = std.rt.atomic_load_at<u64>(progress_at, std.sync.Ordering.Relaxed)
+            let start = std.rt.atomic_load_at<u64>(start_at, std.sync.Ordering.Relaxed)
             par_trace_worker_end(gen, site, start, flow, idx, completed)
         })
         if code != 0u64 {
@@ -2655,8 +2657,12 @@ priv fn par_trace_worker(gen: u64, site: u32, flow: u64, idx: u64, count: u64, b
             let _ = std.u64.black_box(par_cleanup_addr(node))
             let _ = std.u64.black_box(env)
         }
-        if flow != 0u64 { par_trace_worker_end(gen, site, start, flow, idx, cell_load(progress, std.sync.Ordering.Relaxed)) }
+        if flow != 0u64 {
+            par_trace_worker_end(gen, site, cell_load(start_cell, std.sync.Ordering.Relaxed), flow, idx, cell_load(progress, std.sync.Ordering.Relaxed))
+        }
     }
+    let start = par_trace_worker_begin(gen, site, flow, idx, count)
+    cell_store(start_cell, start, std.sync.Ordering.Relaxed)
     body(progress)
 }
 
@@ -2753,6 +2759,12 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
         (par_scope_exit_quiet(frame), 0u64)
     } else {
         let trace_flows: [u64; 64] = [0u64; 64]
+        let trace_drained = false
+        defer {
+            if !trace_drained {
+                par_trace_close_unclaimed(trace_gen, trace_site, trace_flows, runs, cell_load(state.started.c, std.sync.Ordering.Acquire))
+            }
+        }
         for r in 0..runs {
             let lo = par_split(n, runs, r)
             let run = items[lo..par_split(n, runs, r + 1u64)]
@@ -2778,7 +2790,9 @@ pub fn par_map<T: ?Discard, U>(items: [T], f: |T| -> U from {}) -> Vec<U> needs 
                 })
             }))
         }
-        par_trace_drain(frame, state.started.c, trace_gen, trace_site, trace_flows, runs)
+        let drained = par_trace_drain(frame, state.started.c, trace_gen, trace_site, trace_flows, runs)
+        trace_drained = true
+        drained
     }
     if !quiet {
         if tracked {
@@ -2868,6 +2882,12 @@ pub fn par_for<T>(items: [T], f: |T| -> () from {}) needs { Tasks } {
         par_join_check(frame, started, std.rt.par_worker_mask(runs))
     } else {
         let trace_flows: [u64; 64] = [0u64; 64]
+        let trace_drained = false
+        defer {
+            if !trace_drained {
+                par_trace_close_unclaimed(trace_gen, trace_site, trace_flows, runs, cell_load(started, std.sync.Ordering.Acquire))
+            }
+        }
         for r in 0..runs {
             let run = items[par_split(n, runs, r)..par_split(n, runs, r + 1u64)]
             let bit = 1u64 << r
@@ -2886,6 +2906,7 @@ pub fn par_for<T>(items: [T], f: |T| -> () from {}) needs { Tasks } {
             }))
         }
         let (quiet, claimed) = par_trace_drain(frame, started, trace_gen, trace_site, trace_flows, runs)
+        trace_drained = true
         task_box_check(quiet && claimed == std.rt.par_worker_mask(runs))
     }
 }
@@ -3163,6 +3184,12 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
         par_join_check(frame, started, std.rt.par_worker_mask(workers))
     } else {
         let trace_flows: [u64; 64] = [0u64; 64]
+        let trace_drained = false
+        defer {
+            if !trace_drained {
+                par_trace_close_unclaimed(trace_gen, trace_site, trace_flows, workers, cell_load(started, std.sync.Ordering.Acquire))
+            }
+        }
         for r in 0..workers {
             let bit = 1u64 << r
             let trace_flow = par_trace_fork(trace_gen, trace_site, r, 0u64)
@@ -3193,6 +3220,7 @@ pub fn par_for_chunks_mut<T: std.Portable>(mut items: [T], chunk_len: u64, f: |u
             }))
         }
         let (quiet, claimed) = par_trace_drain(frame, started, trace_gen, trace_site, trace_flows, workers)
+        trace_drained = true
         task_box_check(quiet && claimed == std.rt.par_worker_mask(workers))
     }
     let _ = whole.slice.len
@@ -3358,6 +3386,12 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
         par_scope_exit_quiet(frame)
     } else {
         let trace_flows: [u64; 64] = [0u64; 64]
+        let trace_drained = false
+        defer {
+            if !trace_drained {
+                par_trace_close_unclaimed(trace_gen, trace_site, trace_flows, workers, cell_load(started.c, std.sync.Ordering.Acquire))
+            }
+        }
         for r in 0..workers {
             let bit = 1u64 << r
             let trace_flow = par_trace_fork(trace_gen, trace_site, r, 0u64)
@@ -3397,6 +3431,7 @@ priv fn par_tiles<T: std.Shareable, U: std.Portable>(items: [T], chunk_len: u64,
             }))
         }
         let (retired, _) = par_trace_drain(frame, started.c, trace_gen, trace_site, trace_flows, workers)
+        trace_drained = true
         retired
     }
     if !quiet {

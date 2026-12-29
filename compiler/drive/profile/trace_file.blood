@@ -694,9 +694,9 @@ priv fn trace_catalog_lookup(data: TraceFileData) -> Map<u32, TraceAutoFn> {
         let fn_rel = data.auto_catalog[first].fn_rel
         let name = data.auto_catalog[first].name.clone()
         let file = data.auto_catalog[first].file.clone()
-        let seen_files: Vec<str> = []
-        if !file.is_empty() { seen_files.push(file.clone()) }
-        let file_count = if seen_files.is_empty() { 0u64 } else { 1u64 }
+        let seen_files: Set<str> = Set.new()
+        if !file.is_empty() { let _ = seen_files.insert_str_view(file) }
+        let file_count = seen_files.len()
         let count = 1u64
         pos += 1u64
         while pos < order.len() && data.auto_catalog[order[pos]].fn_rel == fn_rel {
@@ -708,8 +708,7 @@ priv fn trace_catalog_lookup(data: TraceFileData) -> Map<u32, TraceAutoFn> {
                     name.push(data.auto_catalog[idx].name)
                 }
             }
-            if !data.auto_catalog[idx].file.is_empty() && !seen_files.contains(data.auto_catalog[idx].file) {
-                seen_files.push(data.auto_catalog[idx].file.clone())
+            if !data.auto_catalog[idx].file.is_empty() && seen_files.insert_str_view(data.auto_catalog[idx].file) {
                 file_count += 1u64
                 if file_count <= 3u64 {
                     if file_count == 1u64 {
@@ -930,7 +929,7 @@ priv fn trace_manual_tree(records: Vec<TraceRecord>) -> (Vec<Option<u64>>, Vec<u
 priv fn trace_collect_stats(
     mut stats: Vec<TraceSiteStat>, mut samples: Vec<Vec<u64>>, mut by_key: Map<str, u64>,
     sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>, records: Vec<TraceRecord>, exclusive: Vec<u64>, filter: str,
-    merge_auto_files: bool, mut seen_files: Vec<Vec<str>>,
+    merge_auto_files: bool, mut seen_files: Vec<Set<str>>,
 ) {
     for index in 0..records.len() {
         let rec = records[index]
@@ -941,16 +940,16 @@ priv fn trace_collect_stats(
         let key = if rec.auto && merge_auto_files { "a:${name.len()}:${name}" } else if rec.auto { "a:${name.len()}:${name}${cat}" } else { "m:${name.len()}:${name}${cat}" }
         let idx: u64 = match by_key.lookup(key) {
             .Some(i) => {
-                if merge_auto_files && rec.auto && !cat.is_empty() && !seen_files[i].contains(cat) {
-                    seen_files[i].push(cat.clone())
+                if merge_auto_files && rec.auto && !cat.is_empty() {
+                    let _ = seen_files[i].insert_str_view(cat)
                 }
                 i
             }
             .None => {
                 let i = stats.len()
                 by_key.insert(key, i)
-                seen_files.push([])
-                if merge_auto_files && rec.auto && !cat.is_empty() { seen_files[i].push(cat.clone()) }
+                seen_files.push(Set.new<str>())
+                if merge_auto_files && rec.auto && !cat.is_empty() { let _ = seen_files[i].insert_str_view(cat) }
                 stats.push(TraceSiteStat { name, cat, count: 0u64, total_ns: 0u64, max_ns: 0u64, min_ns: dur, hitch_count: 0u64, is_auto: rec.auto })
                 samples.push([])
                 i
@@ -970,18 +969,19 @@ priv fn trace_aggregate_mode(data: TraceFileData, filter: str, merge_auto_files:
     let stats: Vec<TraceSiteStat> = []
     let samples: Vec<Vec<u64>> = []
     let by_key: Map<str, u64> = Map.new()
-    let seen_files: Vec<Vec<str>> = []
+    let seen_files: Vec<Set<str>> = []
     let (_mp, manual_self) = trace_manual_tree(data.manual_records)
     let auto_self = trace_auto_self_ns(data.auto_records)
     trace_collect_stats(mut stats, mut samples, mut by_key, sites, catalog, data.manual_records, manual_self, filter, merge_auto_files, mut seen_files)
     trace_collect_stats(mut stats, mut samples, mut by_key, sites, catalog, data.auto_records, auto_self, filter, merge_auto_files, mut seen_files)
     for i in 0..stats.len() {
         if !seen_files[i].is_empty() {
-            seen_files[i].sort()
+            let files = seen_files[i].items()
+            files.sort()
             let joined = ""
-            for j in 0..seen_files[i].len() {
+            for j in 0..files.len() {
                 if j != 0u64 { joined.push(" / ") }
-                joined.push(seen_files[i][j])
+                joined.push(files[j])
             }
             stats[i].cat = joined
         }
@@ -1012,30 +1012,28 @@ pub fn trace_top_self(stats: Vec<TraceSiteStat>) -> Vec<TraceSiteStat> {
     move ranked
 }
 
-priv fn trace_hitch_overlaps(
-    mut best: Map<str, u64>, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>,
-    hitch: TraceHitch, records: Vec<TraceRecord>, is_auto: bool,
-) {
+priv fn trace_hitch_culprits(
+    index: TraceIntervalIndex, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>,
+    hitch: TraceHitch, mut hits: Vec<u64>,
+) -> Vec<TraceHitchCulprit> {
     let end_ns = trace_add_sat(hitch.start_ns, hitch.dur_ns)
-    for rec in records.view_of() {
-        if rec.tid != hitch.tid || rec.start_ns >= end_ns || rec.dur_ns == 0u64 { continue }
-        if rec.kind != TRACE_REC_MANUAL_SPAN && rec.kind != TRACE_REC_AUTO_SPAN && rec.kind != TRACE_REC_ASYNC_INTERVAL { continue }
-        if hitch.seq != 0u64 && rec.seq == hitch.seq && is_auto == hitch.is_auto { continue }
-        let rec_end = trace_add_sat(rec.start_ns, rec.dur_ns)
+    let q = TraceIntervalQuery {
+        tid: hitch.tid, start_ns: hitch.start_ns, end_ns,
+        exclude_flow: 0u64, before: index.spans.len(), limit: index.spans.len(),
+    }
+    hits.clear()
+    trace_interval_hits(index, q, mut hits, 1u64, 0u64, index.size)
+    let best: Map<str, u64> = Map.new()
+    for idx in hits.view_of() {
+        let rec = index.spans[idx]
+        if hitch.seq != 0u64 && rec.seq == hitch.seq && rec.auto == hitch.is_auto { continue }
         let lo = if hitch.start_ns > rec.start_ns { hitch.start_ns } else { rec.start_ns }
-        let hi = if end_ns < rec_end { end_ns } else { rec_end }
-        if hi <= lo { continue }
-        let (name, _cat) = trace_record_name(sites, catalog, rec)
+        let hi = if end_ns < rec.end_ns { end_ns } else { rec.end_ns }
+        let (name, _cat) = trace_lookup_name(sites, catalog, rec.auto, rec.site_id)
         if hitch.seq == 0u64 && rec.start_ns == hitch.start_ns && rec.dur_ns == hitch.dur_ns && name == hitch.name { continue }
         let overlap = hi - lo
         if overlap > (best.lookup(name) ?? 0u64) { best.insert(name, overlap) }
     }
-}
-
-priv fn trace_hitch_culprits(data: TraceFileData, sites: Map<u32, (str, str)>, catalog: Map<u32, TraceAutoFn>, hitch: TraceHitch) -> Vec<TraceHitchCulprit> {
-    let best: Map<str, u64> = Map.new()
-    trace_hitch_overlaps(mut best, sites, catalog, hitch, data.manual_records, false)
-    trace_hitch_overlaps(mut best, sites, catalog, hitch, data.auto_records, true)
     let out: Vec<TraceHitchCulprit> = []
     for name in best.keys_view() {
         out.push(TraceHitchCulprit { name: name.clone(), overlap_ns: best.lookup(name) ?? 0u64 })
@@ -1071,8 +1069,11 @@ pub fn trace_hitches(data: TraceFileData, filter: str, limit: u64 = 15u64) -> Ve
     trace_collect_hitches(mut out, sites, catalog, data.auto_records, filter, true)
     out.sort_by(|a: TraceHitch, b: TraceHitch| -> std.Ordering { b.dur_ns.cmp(a.dur_ns) })
     let cap = trace_cap(out.len(), limit)
+    if cap == 0u64 { return move out }
+    let index = trace_interval_index(data)
+    let hits: Vec<u64> = []
     for i in 0..cap {
-        let culprits = trace_hitch_culprits(data, sites, catalog, out[i])
+        let culprits = trace_hitch_culprits(index, sites, catalog, out[i], mut hits)
         out[i].culprits = move culprits
     }
     move out
@@ -1195,7 +1196,7 @@ priv fn trace_hitch_summary(data: TraceFileData, filter: str = "") -> TraceHitch
     let left: u64 = 0u64
     for right in 0..items.len() {
         window_excess_ns = trace_add_sat(window_excess_ns, items[right].excess_ns)
-        while items[right].end_ns - items[left].end_ns > 1_000_000_000u64 {
+        while items[right].end_ns - items[left].end_ns >= 1_000_000_000u64 {
             window_excess_ns = if window_excess_ns >= items[left].excess_ns { window_excess_ns - items[left].excess_ns } else { 0u64 }
             left += 1u64
         }
@@ -1307,12 +1308,98 @@ priv fn trace_group_flows(flows: Vec<TraceFlow>, filter: str) -> Vec<TraceFlowSt
 
 @derive(Copy)
 priv struct OverlapSpan {
-    tid: u64,
-    start_ns: u64,
-    end_ns: u64,
-    flow_id: u64,
-    site_id: u32,
-    auto: bool,
+    priv tid: u64,
+    priv start_ns: u64,
+    priv end_ns: u64,
+    priv flow_id: u64,
+    priv site_id: u32,
+    priv auto: bool,
+    priv seq: u64,
+    priv dur_ns: u64,
+}
+
+@derive(Copy)
+priv struct TraceIntervalBounds {
+    priv end_ns: u64,
+    priv common_flow: u64,
+}
+
+priv struct TraceIntervalIndex {
+    priv spans: Vec<OverlapSpan>,
+    priv tree: Vec<TraceIntervalBounds>,
+    priv size: u64,
+}
+
+priv fn trace_index_spans(mut all: Vec<OverlapSpan>, records: Vec<TraceRecord>, auto: bool) {
+    for r in records.view_of() {
+        let dur = trace_effective_dur(r)
+        if dur == 0u64 { continue }
+        all.push(OverlapSpan {
+            tid: r.tid, start_ns: r.start_ns, end_ns: trace_add_sat(r.start_ns, dur),
+            flow_id: if auto { 0u64 } else { r.flow_id }, site_id: r.site_id, auto,
+            seq: r.seq, dur_ns: dur,
+        })
+    }
+}
+
+// Sorted leaves bound the thread and start time. Each subtree also records
+// the latest end and any nonzero flow shared by every leaf.
+priv fn trace_interval_index(data: TraceFileData) -> TraceIntervalIndex {
+    let all: Vec<OverlapSpan> = []
+    trace_index_spans(mut all, data.manual_records, false)
+    trace_index_spans(mut all, data.auto_records, true)
+    all.sort_by(|a: OverlapSpan, b: OverlapSpan| -> std.Ordering {
+        let by_tid = a.tid.cmp(b.tid)
+        if !(by_tid is std.Ordering.Equal) { return by_tid }
+        a.start_ns.cmp(b.start_ns)
+    })
+    let size = 1u64
+    while size < all.len() { size = size * 2u64 }
+    let tree = Vec.filled(size * 2u64, TraceIntervalBounds { end_ns: 0u64, common_flow: 0u64 })
+    for i in 0..all.len() {
+        tree[size + i] = TraceIntervalBounds { end_ns: all[i].end_ns, common_flow: all[i].flow_id }
+    }
+    let node = size
+    while node > 1u64 {
+        node -= 1u64
+        let a = tree[node * 2u64]
+        let b = tree[node * 2u64 + 1u64]
+        tree[node] = TraceIntervalBounds {
+            end_ns: if a.end_ns > b.end_ns { a.end_ns } else { b.end_ns },
+            common_flow: if a.common_flow == b.common_flow { a.common_flow } else { 0u64 },
+        }
+    }
+    TraceIntervalIndex { spans: move all, tree: move tree, size }
+}
+
+@derive(Copy)
+priv struct TraceIntervalQuery {
+    priv tid: u64,
+    priv start_ns: u64,
+    priv end_ns: u64,
+    priv exclude_flow: u64,
+    priv before: u64,
+    priv limit: u64,
+}
+
+// Visit matching leaves in start order, pruning expired and same-flow ranges.
+priv fn trace_interval_hits(
+    index: TraceIntervalIndex, q: TraceIntervalQuery, mut hits: Vec<u64>,
+    node: u64, lo: u64, hi: u64,
+) {
+    if lo >= q.before || hits.len() >= q.limit || q.start_ns >= q.end_ns { return }
+    let bounds = index.tree[node]
+    if bounds.end_ns <= q.start_ns || (q.exclude_flow != 0u64 && bounds.common_flow == q.exclude_flow) { return }
+    let first = index.spans[lo]
+    if first.tid > q.tid || (first.tid == q.tid && first.start_ns >= q.end_ns) { return }
+    if hi <= q.before && index.spans[hi - 1u64].tid < q.tid { return }
+    if hi - lo == 1u64 {
+        hits.push(lo)
+        return
+    }
+    let mid = lo + (hi - lo) / 2u64
+    trace_interval_hits(index, q, mut hits, node * 2u64, lo, mid)
+    trace_interval_hits(index, q, mut hits, node * 2u64 + 1u64, mid, hi)
 }
 
 /// Inferred temporal overlaps: same-tid duration records overlapping in time without both
@@ -1321,51 +1408,24 @@ pub fn trace_overlaps(data: TraceFileData) -> Vec<TraceOverlap> {
     let sites = trace_site_lookup(data)
     let catalog = trace_catalog_lookup(data)
     let out: Vec<TraceOverlap> = []
-    let all: Vec<OverlapSpan> = []
-    for r in data.manual_records.view_of() {
-        let dur = trace_effective_dur(r)
-        if dur == 0u64 { continue }
-        all.push(OverlapSpan { tid: r.tid, start_ns: r.start_ns, end_ns: trace_add_sat(r.start_ns, dur), flow_id: r.flow_id, site_id: r.site_id, auto: false })
-    }
-    for r in data.auto_records.view_of() {
-        let dur = trace_effective_dur(r)
-        if dur == 0u64 { continue }
-        all.push(OverlapSpan { tid: r.tid, start_ns: r.start_ns, end_ns: trace_add_sat(r.start_ns, dur), flow_id: 0u64, site_id: r.site_id, auto: true })
-    }
-    all.sort_by(|a: OverlapSpan, b: OverlapSpan| -> std.Ordering {
-        let by_tid = a.tid.cmp(b.tid)
-        if !(by_tid is std.Ordering.Equal) { return by_tid }
-        a.start_ns.cmp(b.start_ns)
-    })
-    // Per-tid sweep: records sorted by tid then start; `active` holds only
-    // same-tid records that have not yet ended at the current start time.
-    let active: Vec<u64> = []
-    let active_tid: u64 = 0u64
-    let have_tid: bool = false
-    for i in 0..all.len() {
+    let index = trace_interval_index(data)
+    let hits: Vec<u64> = []
+    for i in 0..index.spans.len() {
         if out.len() >= 128u64 { break }
-        let r = all[i]
-        if !have_tid || r.tid != active_tid {
-            active.clear()
-            active_tid = r.tid
-            have_tid = true
+        let r = index.spans[i]
+        let q = TraceIntervalQuery {
+            tid: r.tid, start_ns: r.start_ns, end_ns: r.end_ns,
+            exclude_flow: r.flow_id, before: i, limit: 128u64 - out.len(),
         }
-        let keep: Vec<u64> = []
-        for idx in active.view_of() {
-            let a = all[idx]
-            if a.end_ns <= r.start_ns { continue }
-            keep.push(idx)
-            if a.flow_id != 0u64 && a.flow_id == r.flow_id { continue }
-            let hi: u64 = if r.end_ns < a.end_ns { r.end_ns } else { a.end_ns }
-            if hi <= r.start_ns { continue }
+        hits.clear()
+        trace_interval_hits(index, q, mut hits, 1u64, 0u64, index.size)
+        for idx in hits.view_of() {
+            let a = index.spans[idx]
+            let hi = if r.end_ns < a.end_ns { r.end_ns } else { a.end_ns }
             let (an, _ac) = trace_lookup_name(sites, catalog, a.auto, a.site_id)
             let (bn, _bc) = trace_lookup_name(sites, catalog, r.auto, r.site_id)
             out.push(TraceOverlap { a: an, b: bn, tid: r.tid, overlap_ns: hi - r.start_ns })
-            if out.len() >= 128u64 { break }
         }
-        active.clear()
-        for idx in keep.view_of() { active.push(idx) }
-        if active.len() < 1024u64 { active.push(i) }
     }
     move out
 }
@@ -1741,10 +1801,11 @@ priv fn trace_push_rec(mut spans: Vec<blood.drive_core.TimelineSpan>, sites: Map
         }
         let args_json: str = ""
         let freeze = trace_is_watchdog_freeze(rec, name, cat)
-        if freeze || rec.auto || rec.kind == TRACE_REC_COUNTER || rec.flags != 0u8 ||
+        if rec.kind == TRACE_REC_COUNTER {
+            args_json.push("{\"value\":${rec.arg0}}")
+        } else if freeze || rec.auto || rec.flags != 0u8 ||
             rec.arg0 != 0u64 || rec.arg1 != 0u64 || rec.arg_meta != 0u64 {
             args_json.push("{\"flags\":${rec.flags},\"depth\":${rec.depth}")
-            if rec.kind == TRACE_REC_COUNTER { args_json.push(",\"value\":${rec.arg0}") }
             if rec.arg0 != 0u64 { args_json.push(",\"arg0\":${rec.arg0}") }
             if rec.arg1 != 0u64 { args_json.push(",\"arg1\":${rec.arg1}") }
             if rec.arg_meta != 0u64 { args_json.push(",\"arg_meta\":${rec.arg_meta}") }

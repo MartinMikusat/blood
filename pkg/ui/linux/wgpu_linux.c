@@ -111,22 +111,32 @@ static inline uint32_t ui_trace_site_load(UiTraceSiteSlot *slot, uint64_t trace_
     return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen ? id : 0u;
 }
 // A zero `trace_gen` means tracing is off and does no string or intern work.
+static inline bool ui_trace_site_is_cached_miss(UiTraceSiteSlot *slot, uint64_t trace_gen) {
+    if (atomic_load_explicit(&slot->gen, memory_order_acquire) != trace_gen) return false;
+    if (atomic_load_explicit(&slot->id, memory_order_acquire) != 0u) return false;
+    return atomic_load_explicit(&slot->gen, memory_order_acquire) == trace_gen;
+}
 static inline uint32_t ui_trace_site_cached(UiTraceSiteSlot *slot, uint64_t trace_gen, const char *name, const char *cat) {
     if (trace_gen == 0uLL) return 0u;
     uint32_t id = ui_trace_site_load(slot, trace_gen);
     if (id != 0u) return id;
+    if (ui_trace_site_is_cached_miss(slot, trace_gen)) return 0u;
     while (atomic_exchange_explicit(&slot->lock, 1u, memory_order_acquire) != 0u) {
         while (atomic_load_explicit(&slot->lock, memory_order_relaxed) != 0u) {}
     }
     id = ui_trace_site_load(slot, trace_gen);
-    if (id == 0u) {
+    if (id != 0u || ui_trace_site_is_cached_miss(slot, trace_gen)) {
+        atomic_store_explicit(&slot->lock, 0u, memory_order_release);
+        return id;
+    }
+    {
         id = blood_trace_intern_gen(trace_gen, (uint64_t)(uintptr_t)name, (uint64_t)strlen(name),
                                     (uint64_t)(uintptr_t)cat, (uint64_t)strlen(cat));
-        if (id != 0u) {
-            atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
-            atomic_store_explicit(&slot->id, id, memory_order_release);
-            atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
-        }
+        // Publish even a zero ID: (gen, 0) is a cached miss, so a full table or weak stub
+        // is not re-interned (and does not inflate dropped_sites) every frame.
+        atomic_store_explicit(&slot->gen, 0uLL, memory_order_release);
+        atomic_store_explicit(&slot->id, id, memory_order_release);
+        atomic_store_explicit(&slot->gen, trace_gen, memory_order_release);
     }
     atomic_store_explicit(&slot->lock, 0u, memory_order_release);
     return id;

@@ -186,10 +186,9 @@ typedef struct MacShell {
     uint32_t           inbox_tail;
     // Guarded by s->mu: highest timestamp emitted on EV_TICK/EV_RESIZE so frame clocks stay monotonic.
     uint64_t           last_tick_ns;
-    // Latest CADisplayLink target timestamp (mach ns) + occlusion, mirrored into UiMetal
-    // atomics so the renderer never touches AppKit off the main thread.
-    _Atomic uint64_t   display_target_ns;
-    _Atomic uint8_t    window_occluded;
+    // Latest CADisplayLink target timestamp (mach ns) packed with the occlusion bit,
+    // mirrored into UiMetal so the renderer never touches AppKit off the main thread.
+    _Atomic uint64_t   display_packed;
 
     EventHandlerRef    hotkey_handler;
     // Carbon EventHotKeyID.signature for this shell/generation; atomic for cross-thread headless adopt.
@@ -431,12 +430,16 @@ static uint64_t ui_window_refresh_period_ns(NSWindow *win) { (void)win; return 1
 static bool ui_window_occluded(NSWindow *win) { (void)win; return false; }
 #endif
 
+static inline uint64_t ui_shell_display_packed(uint64_t target_ns, bool occluded) {
+    return (target_ns << 1) | (occluded ? 1uLL : 0uLL);
+}
+static inline uint64_t ui_shell_display_target_ns(uint64_t packed) { return packed >> 1; }
+
 // period_ns == 0 derives the cadence from the window's screen. Main thread only.
 static void shell_sync_display_timing(MacShell *s, uint64_t target_ns, uint64_t period_ns) {
     if (!s) return;
-    atomic_store_explicit(&s->display_target_ns, target_ns, memory_order_relaxed);
     uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
-    atomic_store_explicit(&s->window_occluded, occluded, memory_order_relaxed);
+    atomic_store_explicit(&s->display_packed, ui_shell_display_packed(target_ns, occluded != 0u), memory_order_relaxed);
     ui_trace_set_refresh_period_ns(period_ns != 0uLL ? ui_clamp_refresh_period_ns(period_ns)
                                                      : ui_window_refresh_period_ns(s->window));
     if (s->metal) ui_metal_set_display_timing(s->metal, target_ns, occluded);
@@ -446,10 +449,10 @@ static void shell_sync_display_timing(MacShell *s, uint64_t target_ns, uint64_t 
 // screen/occlusion handlers copy it back and the first frame after idle looks seconds late.
 static void clear_display_targets(MacShell *s) {
     if (!s) return;
-    atomic_store_explicit(&s->display_target_ns, 0uLL, memory_order_relaxed);
-    if (s->metal) {
+    {
         uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
-        ui_metal_set_display_timing(s->metal, 0uLL, occluded);
+        atomic_store_explicit(&s->display_packed, ui_shell_display_packed(0uLL, occluded != 0u), memory_order_relaxed);
+        if (s->metal) ui_metal_set_display_timing(s->metal, 0uLL, occluded);
     }
 }
 
@@ -2398,7 +2401,15 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     if (!target) return;
     BORROW_SHELL(s, self.shellHandle);
     if (s && s->window == target) {
-        shell_sync_display_timing(s, atomic_load_explicit(&s->display_target_ns, memory_order_relaxed), 0uLL);
+        shell_sync_display_timing(s, ui_shell_display_target_ns(atomic_load_explicit(&s->display_packed, memory_order_relaxed)), 0uLL);
+        if (@available(macOS 14.0, *)) {
+            CADisplayLink *dl = (CADisplayLink *)s->display_link;
+            double max_fps = target.screen ? (double)target.screen.maximumFramesPerSecond : 0.0;
+            if (dl && max_fps >= 1.0 && [dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
+                dl.preferredFrameRateRange = max_fps >= 80.0 ? CAFrameRateRangeMake(80.0f, (float)max_fps, (float)max_fps)
+                                                              : CAFrameRateRangeMake((float)max_fps, (float)max_fps, (float)max_fps);
+            }
+        }
     }
 }
 - (void)windowDidChangeOcclusionState:(NSNotification *)n {
@@ -2406,7 +2417,7 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     if (!target) return;
     BORROW_SHELL(s, self.shellHandle);
     if (s && s->window == target) {
-        shell_sync_display_timing(s, atomic_load_explicit(&s->display_target_ns, memory_order_relaxed), 0uLL);
+        shell_sync_display_timing(s, ui_shell_display_target_ns(atomic_load_explicit(&s->display_packed, memory_order_relaxed)), 0uLL);
     }
 }
 - (void)onDisplayLink:(id)link {
@@ -2977,10 +2988,13 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
                 CADisplayLink *dl = [win displayLinkWithTarget:del selector:@selector(onDisplayLink:)];
                 if (dl) {
                     dl.paused = YES;
-                    // 120 Hz on a ProMotion display: 80 as the floor keeps a slow frame from settling the
-                    // whole window into 60, and 120 as the ceiling and the preferred rate.
+                    // ProMotion: 80 as the floor keeps a slow frame from settling the whole
+                    // window into 60; the screen's maximum is the ceiling and preferred rate.
                     if ([dl respondsToSelector:@selector(setPreferredFrameRateRange:)]) {
-                        dl.preferredFrameRateRange = CAFrameRateRangeMake(80.0f, 120.0f, 120.0f);
+                        double max_fps = win.screen ? (double)win.screen.maximumFramesPerSecond : 0.0;
+                        if (max_fps < 1.0) max_fps = 60.0;
+                        dl.preferredFrameRateRange = max_fps >= 80.0 ? CAFrameRateRangeMake(80.0f, (float)max_fps, (float)max_fps)
+                                                                      : CAFrameRateRangeMake((float)max_fps, (float)max_fps, (float)max_fps);
                     }
                     [dl addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
                     s->display_link = dl;
