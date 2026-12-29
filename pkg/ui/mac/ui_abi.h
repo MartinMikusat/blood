@@ -123,6 +123,10 @@ void     ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx);
 // CADisplayLink target timestamp (mach_absolute_time ns, 0 = unknown) and window
 // occlusion (1 = occluded). Stored in atomics on UiMetal; never touches AppKit.
 void     ui_metal_set_display_timing(UiMetal *m, uint64_t target_ns, uint8_t occluded);
+// Per-window refresh period in ns (0 = unknown, renderer falls back to the global
+// ui_trace_refresh_period_ns cadence); pushed by the shell with the global setter so
+// mixed-refresh multi-window setups keep separate per-window frame deadlines.
+void     ui_metal_set_refresh_period_ns(UiMetal *m, uint64_t period_ns);
 void     ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);

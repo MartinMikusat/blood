@@ -506,6 +506,7 @@ priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
 priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
     let dest = g + TG_PATH
     let redirected = false
+    let retries = 0u64
     loop {
         let rc = provide { TraceSys } { TraceSys.link_path(tmp_path, dest) }
         if rc == 0 {
@@ -524,7 +525,12 @@ priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
         }
         if err != std.os.EEXIST { return false }
         if !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
-            return trace_rename(tmp_path, dest) == 0
+            // A stale, unreadable or own-PID capture: drop it and relink. `rename` here would
+            // clobber a fresh live file that a concurrent process linked after the probe.
+            if retries >= 4 { return false }
+            retries = retries + 1
+            let _ = trace_unlink(dest)
+            continue
         }
         if redirected || !trace_live_dest(g, n) { return false }
         redirected = true
@@ -2061,40 +2067,26 @@ pub fn rt_trace_watchdog_pause() {
 
 pub fn rt_trace_watchdog_resume() { rt_trace_watchdog_heartbeat() }
 
+/// Cheap awake probe for live resize: a paused watchdog never polls.
+pub fn rt_trace_watchdog_is_awake() -> bool {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    trace_ready(g) && std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) != 0
+}
+
 pub fn rt_trace_watchdog_freezes() -> u64 {
     let g = trace_load(root_at(ROOT_TRACE_STATE))
     if !trace_ready(g) { return 0 }
     std.rt.atomic_load_at<u64>(g + TG_WD_FREEZES, .Relaxed)
 }
 
-/// Publish on the polling thread so the watched thread can remain blocked throughout the dump.
-pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool {
-    let g = trace_load(root_at(ROOT_TRACE_STATE))
-    if !trace_ready(g) || threshold_ns == 0 || std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0 { return false }
-    let gen = std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
-    let hb = std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire)
-    if hb == 0 { return false }
-    let now = monotonic_ns()
-    if now <= hb || now - hb < threshold_ns { return false }
-    if !ignore_debugger && rt_trace_debugger_attached() { return false }
-    if !trace_claim(g + TG_BUSY, 0, 1) { return false }
-    defer trace_store(g + TG_BUSY, 0)
-    if trace_load(g + TG_OFF) != 0 || trace_load(g + TG_GEN) != gen { return false }
-    let site = rt_trace_intern_site_gen(gen, "watchdog.freeze", "watchdog")
-    if site == 0 || !trace_guard() { return false }
-    defer trace_leave()
-    if trace_global() != g { return false }
-    let t = trace_thread(g)
-    if t == 0 { return false }
-    // Validate the watched thread before claiming the dump cooldown so a missing/retired
-    // watched thread never consumes the cooldown window.
-    let wt = std.rt.atomic_load_at<u64>(g + TG_WD_THREAD, .Acquire)
-    if wt < 4096 || std.rt.atomic_load_at<u64>(wt + TT_OWNER, .Acquire) != g || trace_load(wt + TT_ALIVE) != 1 { return false }
-    // The main thread may have resumed during the debugger query or thread registration.
-    if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
-        || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
-    let wt_reg = trace_load(wt + TT_REG_GEN) >> 1
-    if wt_reg == 0 { return false }
+/// Sample the watched thread and publish the freeze record while the caller holds the
+/// `TT_REG_GEN` pin. A recycled registration therefore cannot serve these samples.
+priv fn trace_watchdog_sample(g: u64, t: u64, wt: u64, wt_reg: u64, hb: u64, now: u64, site: u32) -> (bool, u64) {
+    // Still the same registration, still awake: the pin is the only guarantee that holds
+    // across the samples below.
+    if trace_load(g + TG_WD_THREAD) != wt || trace_load(wt + TT_OWNER) != g
+        || trace_load(wt + TT_ALIVE) != 1 || (trace_load(wt + TT_REG_GEN) >> 1) != wt_reg
+        || trace_load(g + TG_WD_AWAKE) == 0 || trace_load(g + TG_WD_HEARTBEAT_NS) != hb { return (false, 0u64) }
     let active_site = 0u64
     let start = 0u64
     let attempt = 0u64
@@ -2136,9 +2128,9 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     // A resumed or recycled registration invalidates both stack samples.
     if trace_load(g + TG_WD_THREAD) != wt || trace_load(wt + TT_OWNER) != g
         || trace_load(wt + TT_ALIVE) != 1 || (trace_load(wt + TT_REG_GEN) >> 1) != wt_reg
-        || trace_load(g + TG_WD_AWAKE) == 0 || trace_load(g + TG_WD_HEARTBEAT_NS) != hb { return false }
+        || trace_load(g + TG_WD_AWAKE) == 0 || trace_load(g + TG_WD_HEARTBEAT_NS) != hb { return (false, 0u64) }
     let (claimed, prev) = trace_claim_dump(g, now)
-    if !claimed { return false }
+    if !claimed { return (false, 0u64) }
     let stall_ns = now - hb
     let dur = if start != 0 && now >= start { now - start } else { 0u64 }
     trace_publish(t, now, 0, site, TRACE_REC_INSTANT, TRACE_FLAG_HITCH, tls_get(TLS_TRACE_DEPTH),
@@ -2147,6 +2139,45 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
     let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_CRITICALS, 1, .Relaxed)
     let _ = trace_hitch_add(g, now, stall_ns)
+    (true, prev)
+}
+
+/// Publish on the polling thread so the watched thread can remain blocked throughout the dump.
+pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || threshold_ns == 0 || std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0 { return false }
+    let gen = std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire)
+    let hb = std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire)
+    if hb == 0 { return false }
+    let now = monotonic_ns()
+    if now <= hb || now - hb < threshold_ns { return false }
+    if !ignore_debugger && rt_trace_debugger_attached() { return false }
+    if !trace_claim(g + TG_BUSY, 0, 1) { return false }
+    defer trace_store(g + TG_BUSY, 0)
+    if trace_load(g + TG_OFF) != 0 || trace_load(g + TG_GEN) != gen { return false }
+    let site = rt_trace_intern_site_gen(gen, "watchdog.freeze", "watchdog")
+    if site == 0 || !trace_guard() { return false }
+    defer trace_leave()
+    if trace_global() != g { return false }
+    let t = trace_thread(g)
+    if t == 0 { return false }
+    // Validate the watched thread before claiming the dump cooldown so a missing/retired
+    // watched thread never consumes the cooldown window.
+    let wt = std.rt.atomic_load_at<u64>(g + TG_WD_THREAD, .Acquire)
+    if wt < 4096 || std.rt.atomic_load_at<u64>(wt + TT_OWNER, .Acquire) != g || trace_load(wt + TT_ALIVE) != 1 { return false }
+    // The main thread may have resumed during the debugger query or thread registration.
+    if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
+        || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
+    let wt_reg = trace_load(wt + TT_REG_GEN) >> 1
+    if wt_reg == 0 { return false }
+    // Pin the registration so the retired slot cannot serve the stack samples below; a racing
+    // re-registration loses the CAS and skips this poll instead of sampling a foreign ring.
+    let reg_word = wt_reg << 1
+    if !trace_claim(wt + TT_REG_GEN, reg_word, reg_word | 1) { return false }
+    let (claimed, prev) = trace_watchdog_sample(g, t, wt, wt_reg, hb, now, site)
+    // Release the pin before the flush so no early return below can leak it.
+    trace_store(wt + TT_REG_GEN, reg_word)
+    if !claimed { return false }
     let saved = trace_flush_locked(g, TRACE_HEADER_FLAG_HITCH)
     trace_finish_dump(g, now, prev, saved)
     true

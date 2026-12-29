@@ -440,9 +440,15 @@ static void shell_sync_display_timing(MacShell *s, uint64_t target_ns, uint64_t 
     if (!s) return;
     uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
     atomic_store_explicit(&s->display_packed, ui_shell_display_packed(target_ns, occluded != 0u), memory_order_relaxed);
-    ui_trace_set_refresh_period_ns(period_ns != 0uLL ? ui_clamp_refresh_period_ns(period_ns)
-                                                     : ui_window_refresh_period_ns(s->window));
-    if (s->metal) ui_metal_set_display_timing(s->metal, target_ns, occluded);
+    uint64_t clamped_period_ns = period_ns != 0uLL ? ui_clamp_refresh_period_ns(period_ns)
+                                                    : ui_window_refresh_period_ns(s->window);
+    ui_trace_set_refresh_period_ns(clamped_period_ns);
+    if (s->metal) {
+        ui_metal_set_display_timing(s->metal, target_ns, occluded);
+        // Per-window cadence alongside the global one: on mixed-refresh setups the
+        // last shell to sync must not clobber this window's frame deadline.
+        ui_metal_set_refresh_period_ns(s->metal, clamped_period_ns);
+    }
 }
 
 // Pausing/detaching the link must drop the last pre-pause target on both stores, or the

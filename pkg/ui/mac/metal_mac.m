@@ -221,6 +221,19 @@ static inline uint64_t ui_trace_refresh_budget_ns(void) {
     return budget_ns;
 }
 
+// Per-window budget: period_ns == 0 (no shell timing pushed yet) falls back to the
+// process-wide cadence; a 120 Hz window and a 60 Hz external window never clobber
+// each other's deadline through the shared global.
+static inline uint64_t ui_trace_budget_ns_for_period(uint64_t period_ns) {
+    if (period_ns == 0uLL) return ui_trace_refresh_budget_ns();
+    if (period_ns < 1000000uLL) period_ns = 1000000uLL;
+    if (period_ns > 100000000uLL) period_ns = 100000000uLL;
+    return period_ns;
+}
+// Frame budget stashed by ui_metal_render_frame (the only ui_trace_frame_end/drop
+// caller, on this thread) so every drop/end site uses this window's period.
+static _Thread_local uint64_t ui_trace_frame_budget_tls = 0uLL;
+
 // mach_absolute_time nanoseconds for hitch duration; the trace start stamp uses the same domain.
 static inline uint64_t ui_trace_now_ns(void) {
     static dispatch_once_t once;
@@ -256,7 +269,7 @@ static inline os_signpost_id_t ui_signpost_id(os_log_t log, uint64_t flow_id) {
 
 static inline void ui_trace_frame_end(uint64_t expected_gen, uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
                                       uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
-    uint64_t budget_ns = ui_trace_refresh_budget_ns();
+    uint64_t budget_ns = ui_trace_frame_budget_tls != 0uLL ? ui_trace_frame_budget_tls : ui_trace_refresh_budget_ns();
     if (sp) os_signpost_interval_end(sp, spid, "ui.metal.frame", "frame=%llu sub=%llu",
                                      (unsigned long long)frame, (unsigned long long)sub);
     os_log_t poi = ui_signpost_poi_active_log();
@@ -770,6 +783,10 @@ struct UiMetal {
     // Shell-pushed display timing (main thread writes, render/GPU callbacks read): latest
     // CADisplayLink target timestamp in mach ns (0 = unknown) packed with the occlusion bit.
     _Atomic uint64_t           display_packed;
+    // This window's own refresh period (0 = unknown, fall back to the global cadence),
+    // pushed by the shell alongside ui_trace_set_refresh_period_ns so mixed-refresh
+    // multi-window setups keep per-window frame deadlines.
+    _Atomic uint64_t           refresh_period_ns;
     // Glyphs reset only on face/scale changes; icons also reset on atlas exhaustion.
     // Atomic so concurrent replace_face / eviction cannot race or lose a reset.
     _Atomic uint32_t           atlas_reset_bits;
@@ -5036,6 +5053,18 @@ void ui_metal_set_display_timing(UiMetal *m, uint64_t target_ns, uint8_t occlude
     if (m->async_state) atomic_store_explicit(&m->async_state->display_packed, packed, memory_order_relaxed);
 }
 
+// Per-window refresh cadence (0 = unknown, budgets fall back to the global period).
+// Main thread writes, render thread reads; clamped to the same 1ms..100ms window
+// as ui_trace_refresh_budget_ns.
+void ui_metal_set_refresh_period_ns(UiMetal *m, uint64_t period_ns) {
+    if (!m) return;
+    if (period_ns != 0uLL) {
+        if (period_ns < 1000000uLL) period_ns = 1000000uLL;
+        if (period_ns > 100000000uLL) period_ns = 100000000uLL;
+    }
+    atomic_store_explicit(&m->refresh_period_ns, period_ns, memory_order_relaxed);
+}
+
 void ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx) {
     if (!m) return;
     pthread_mutex_lock(&m->post_pass_mu);
@@ -6095,6 +6124,7 @@ UiMetal *ui_metal_create(void *ca_metal_layer_or_null, uint32_t width_pt, uint32
     atomic_init(&m->async_state->fail_bits, 0u);
     for (uint32_t i = 0; i < RING_COUNT; i++) atomic_init(&m->async_state->offscreen_flow_closed[i], 0u);
     atomic_init(&m->async_state->display_packed, 0uLL);
+    atomic_init(&m->refresh_period_ns, 0uLL);
     char init_diag[512] = { 0 };
     if (!open_ui_pipelines(m, init_diag, sizeof(init_diag))) {
         fprintf(stderr, "ui metal PSO error: %s\n", init_diag[0] ? init_diag : "unknown");
@@ -6801,11 +6831,21 @@ uint64_t ui_metal_render_frame(
         uint64_t flow_id = trace_gen != 0uLL ? blood_trace_next_flow_id_gen(trace_gen) : 0uLL;
         uint64_t frame_id = atomic_fetch_add_explicit(&counter_frame, 1uLL, memory_order_relaxed) + 1uLL;
         uint64_t submission_id = atomic_fetch_add_explicit(&counter_sub, 1uLL, memory_order_relaxed) + 1uLL;
-        uint64_t frame_start_ns = (trace_gen != 0uLL && site_frame_id != 0u)
-            ? blood_trace_begin_gen(trace_gen, site_frame_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE) : 0uLL;
-        if (trace_gen != 0uLL && site_frame_id != 0u && flow_id != 0uLL) blood_trace_event_gen(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_START, flow_id, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-        // The static log outlives both callbacks. Avoid retaining it per submission.
+        // This window's refresh period drives every deadline below (tls for the
+        // frame_end/drop helpers, frame_budget_ns for the presented handler).
+        uint64_t frame_budget_ns = ui_trace_budget_ns_for_period(atomic_load_explicit(&m->refresh_period_ns, memory_order_relaxed));
+        ui_trace_frame_budget_tls = frame_budget_ns;
+        // The static logs outlive both callbacks. Avoid retaining them per submission.
         __unsafe_unretained os_log_t sp = ui_signpost_active_log();
+        __unsafe_unretained os_log_t poi_log = ui_signpost_poi_active_log();
+        // Independent CPU start for signpost/POI-only sessions: with
+        // BLOOD_TRACE_SIGNPOST=1 alone (trace_gen == 0) blood_trace_begin_gen never
+        // stamps frame_start_ns, so capture ui_trace_now_ns() whenever a signpost
+        // lane is live or CPU hitch signposts could never fire.
+        uint64_t frame_start_ns = (trace_gen != 0uLL && site_frame_id != 0u)
+            ? blood_trace_begin_gen(trace_gen, site_frame_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE)
+            : ((sp != NULL || poi_log != NULL) ? ui_trace_now_ns() : 0uLL);
+        if (trace_gen != 0uLL && site_frame_id != 0u && flow_id != 0uLL) blood_trace_event_gen(trace_gen, site_frame_id, (uint8_t)BLOOD_TRACE_REC_FLOW_START, flow_id, submission_id, frame_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
         os_signpost_id_t spid = sp ? ui_signpost_id(sp, flow_id) : OS_SIGNPOST_ID_NULL;
         // Each sub-interval gets its own signpost ID: ending one under the frame ID would
         // prematurely close the enclosing ui.metal.frame interval in Instruments.
@@ -7475,7 +7515,10 @@ uint64_t ui_metal_render_frame(
         UiMetalAsyncState *astate = m->async_state;
         bool has_presented_cb = false;
 #if !TARGET_OS_SIMULATOR
-        has_presented_cb = !use_offscreen && drawable && (flow_id != 0uLL || sp != NULL) && [drawable respondsToSelector:@selector(addPresentedHandler:)];
+        // POI-only Instruments sessions (trace_gen == 0, sp/poi live) still get
+        // presented lateness/dropped-frame signposts; flow_claim below stays
+        // gated to a real trace flow so those frames allocate no claim object.
+        has_presented_cb = !use_offscreen && drawable && (trace_gen != 0uLL || sp != NULL || poi_log != NULL) && [drawable respondsToSelector:@selector(addPresentedHandler:)];
 #endif
         bool end_flow_on_gpu = (flow_id != 0uLL) && !has_presented_cb;
         uint32_t trace_site_gpu = site_gpu_id;
@@ -7587,8 +7630,7 @@ uint64_t ui_metal_render_frame(
             if (trace_target_ns != 0uLL && submit_now_ns > trace_target_ns && (submit_now_ns - trace_target_ns) > 500000000uLL) {
                 trace_target_ns = 0uLL;
             }
-            uint64_t trace_budget_ns = ui_trace_refresh_budget_ns();
-            __unsafe_unretained os_log_t poi = ui_signpost_poi_active_log();
+            uint64_t trace_budget_ns = ui_trace_budget_ns_for_period(atomic_load_explicit(&m->refresh_period_ns, memory_order_relaxed));
             [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull presented) {
                 CFTimeInterval pt = presented.presentedTime;
                 uint64_t pt_ns = 0uLL;
@@ -7599,15 +7641,15 @@ uint64_t ui_metal_render_frame(
                     if (sp) os_signpost_event_emit(sp, spid, "ui.metal.present", "presented_ns=%llu sub=%llu frame=%llu",
                                                    (unsigned long long)pt_ns, (unsigned long long)trace_psubmission_id,
                                                    (unsigned long long)trace_pframe_id);
-                    if (poi != NULL && lateness_ns > trace_budget_ns) {
-                        os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi, trace_pflow_id) : spid;
-                        os_signpost_event_emit(poi, poi_id, "ui.metal.present_late", "lateness_ns=%llu budget_ns=%llu sub=%llu frame=%llu",
+                    if (poi_log != NULL && lateness_ns > trace_budget_ns) {
+                        os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi_log, trace_pflow_id) : spid;
+                        os_signpost_event_emit(poi_log, poi_id, "ui.metal.present_late", "lateness_ns=%llu budget_ns=%llu sub=%llu frame=%llu",
                                                (unsigned long long)lateness_ns, (unsigned long long)trace_budget_ns,
                                                (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
                     }
-                } else if (poi != NULL && !ui_display_occluded(astate ? atomic_load_explicit(&astate->display_packed, memory_order_relaxed) : trace_packed)) {
-                    os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi, trace_pflow_id) : spid;
-                    os_signpost_event_emit(poi, poi_id, "ui.metal.dropped_frame", "sub=%llu frame=%llu",
+                } else if (poi_log != NULL && !ui_display_occluded(astate ? atomic_load_explicit(&astate->display_packed, memory_order_relaxed) : trace_packed)) {
+                    os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi_log, trace_pflow_id) : spid;
+                    os_signpost_event_emit(poi_log, poi_id, "ui.metal.dropped_frame", "sub=%llu frame=%llu",
                                            (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
                 }
                 // Re-read current occlusion at present time (via the async-state mirror, safe
