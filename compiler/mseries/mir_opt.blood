@@ -89,6 +89,14 @@ priv fn mir_invert_cond(c: MCond) -> MCond {
     }
 }
 
+// The inverse pairs complement NZCV directly, including unordered FCMP flags.
+priv fn sets_compare_flags(inst: MInst) -> bool {
+    match inst {
+        .CmpRR | .CmpRI | .FCmp => true
+        _ => false
+    }
+}
+
 // CmpRI 0 + BrCond has already been normalized to Cbz or Cbnz.
 priv fn fuse_cset(mut block: MBlock, uses: Vec<u64>) {
     let n = block.insts.len()
@@ -96,11 +104,7 @@ priv fn fuse_cset(mut block: MBlock, uses: Vec<u64>) {
     let MInst.CSet { dst, cond } = block.insts[n - 1] else { return }
     let MReg.Virt { id } = dst else { return }
     if id.to_u64() >= uses.len() || uses[id.to_u64()] != 1 { return }
-    match block.insts[n - 2] {
-        MInst.CmpRR { .. } => (),
-        MInst.CmpRI { .. } => (),
-        _ => return,
-    }
+    if !sets_compare_flags(block.insts[n - 2]) { return }
     match block.term {
         MTerm.Cbz { reg, then_bb, else_bb } if reg == dst => {
             block.term = MTerm.BrCond { cond: mir_invert_cond(cond), then_bb: then_bb, else_bb: else_bb }
@@ -192,6 +196,21 @@ priv fn count_gprs(f: MirFunc, mut writes: Vec<u64>, mut uses: Vec<u64>) {
                     mir_opt_u(mut uses, lhs)
                     mir_opt_u(mut uses, rhs)
                 }
+                .LoadIdx { dst, base, idx, .. } => {
+                    mir_opt_w(mut writes, dst)
+                    mir_opt_u(mut uses, base)
+                    mir_opt_u(mut uses, idx)
+                }
+                .StoreIdx { src, base, idx, .. } => {
+                    mir_opt_u(mut uses, src)
+                    mir_opt_u(mut uses, base)
+                    mir_opt_u(mut uses, idx)
+                }
+                .FLoadIdx { base, idx, .. } | .FStoreIdx { base, idx, .. }
+                | .VLoadIdx { base, idx, .. } | .VStoreIdx { base, idx, .. } => {
+                    mir_opt_u(mut uses, base)
+                    mir_opt_u(mut uses, idx)
+                }
                 MInst.Load { dst, base, .. } => {
                     mir_opt_w(mut writes, dst)
                     mir_opt_u(mut uses, base)
@@ -265,6 +284,24 @@ priv fn rewrite_uses(inst: MInst, m: Vec<u32>) -> Option<MInst> {
         MInst.CmpRI { lhs, imm } => .Some(MInst.CmpRI { lhs: copy_use(m, lhs), imm: imm }),
         MInst.CSel { dst, cond, lhs, rhs } => .Some(MInst.CSel {
             dst: dst, cond: cond, lhs: copy_use(m, lhs), rhs: copy_use(m, rhs),
+        }),
+        .LoadIdx { width, dst, base, idx, scaled } => .Some(MInst.LoadIdx {
+            width, dst, base: copy_use(m, base), idx: copy_use(m, idx), scaled,
+        }),
+        .StoreIdx { width, src, base, idx, scaled } => .Some(MInst.StoreIdx {
+            width, src: copy_use(m, src), base: copy_use(m, base), idx: copy_use(m, idx), scaled,
+        }),
+        .FLoadIdx { dst, base, idx, scaled, is_f32 } => .Some(MInst.FLoadIdx {
+            dst, base: copy_use(m, base), idx: copy_use(m, idx), scaled, is_f32,
+        }),
+        .FStoreIdx { src, base, idx, scaled, is_f32 } => .Some(MInst.FStoreIdx {
+            src, base: copy_use(m, base), idx: copy_use(m, idx), scaled, is_f32,
+        }),
+        .VLoadIdx { dst, base, idx, scaled } => .Some(MInst.VLoadIdx {
+            dst, base: copy_use(m, base), idx: copy_use(m, idx), scaled,
+        }),
+        .VStoreIdx { src, base, idx, scaled } => .Some(MInst.VStoreIdx {
+            src, base: copy_use(m, base), idx: copy_use(m, idx), scaled,
         }),
         MInst.Load { width, dst, base, offset } => .Some(MInst.Load {
             width: width, dst: dst, base: copy_use(m, base), offset: offset,
@@ -458,6 +495,97 @@ priv fn remove_dead(mut f: MirFunc, mut uses: Vec<u64>, mut stats: MirOptStats) 
     }
 }
 
+@derive(Copy)
+priv enum IndexDef {
+    Other
+    Sum { left: u32, right: u32 }
+    Shift { input: u32, amount: u64 }
+}
+
+priv fn single_write(id: u32, writes: Vec<u64>) -> bool {
+    id.to_u64() < writes.len() && writes[id.to_u64()] == 1
+}
+
+// Only single-definition virtual operands remain stable from the add to
+// every memory use. Preserve the byte offset when neither shift matches.
+priv fn indexed_operands(defs: Vec<IndexDef>, ptr: MReg, shift: u64) -> Option<(MReg, MReg, bool)> {
+    let .Virt { id } = ptr else { return .None }
+    if id.to_u64() >= defs.len() { return .None }
+    let .Sum { left, right } = defs[id.to_u64()] else { return .None }
+    let a = MReg.Virt { id: left }
+    let b = MReg.Virt { id: right }
+    if defs[right.to_u64()] is .Shift { input, amount } {
+        if amount == shift && input != id { return .Some((a, MReg.Virt { id: input }, shift != 0)) }
+    }
+    if defs[left.to_u64()] is .Shift { input, amount } {
+        if amount == shift && input != id { return .Some((b, MReg.Virt { id: input }, shift != 0)) }
+    }
+    .Some((a, b, false))
+}
+
+priv fn indexed_mem(inst: MInst, defs: Vec<IndexDef>) -> Option<MInst> {
+    match inst {
+        .Load { width, dst, base: ptr, offset: 0 } => {
+            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width)) else { return .None }
+            .Some(MInst.LoadIdx { width, dst, base, idx, scaled })
+        }
+        .Store { width, src, base: ptr, offset: 0 } => {
+            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width)) else { return .None }
+            .Some(MInst.StoreIdx { width, src, base, idx, scaled })
+        }
+        .FLoad { dst, base: ptr, offset: 0, is_f32 } => {
+            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width_of(is_f32))) else { return .None }
+            .Some(MInst.FLoadIdx { dst, base, idx, scaled, is_f32 })
+        }
+        .FStore { src, base: ptr, offset: 0, is_f32 } => {
+            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, width_shift(width_of(is_f32))) else { return .None }
+            .Some(MInst.FStoreIdx { src, base, idx, scaled, is_f32 })
+        }
+        .VLoad { dst, base: ptr, offset: 0 } => {
+            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, 4) else { return .None }
+            .Some(MInst.VLoadIdx { dst, base, idx, scaled })
+        }
+        .VStore { src, base: ptr, offset: 0 } => {
+            let .Some((base, idx, scaled)) = indexed_operands(defs, ptr, 4) else { return .None }
+            .Some(MInst.VStoreIdx { src, base, idx, scaled })
+        }
+        _ => .None
+    }
+}
+
+priv fn fold_indexed_mem(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStats) {
+    let defs = Vec.filled(writes.len(), IndexDef.Other)
+    let found = false
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst {
+                .AluRR { op: .Add, dst: .Virt { id }, lhs: .Virt { id: left }, rhs: .Virt { id: right } } => {
+                    if id == left || id == right || !single_write(id, writes) ||
+                        !single_write(left, writes) || !single_write(right, writes) { continue }
+                    defs[id.to_u64()] = IndexDef.Sum { left, right }
+                    found = true
+                }
+                .AluRI { op: .Lsl, dst: .Virt { id }, lhs: .Virt { id: input }, imm } => {
+                    if id != input && single_write(id, writes) && single_write(input, writes) {
+                        defs[id.to_u64()] = IndexDef.Shift { input, amount: imm }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if !found { return }
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let folded = indexed_mem(f.blocks[b].insts[i], defs)
+            if move folded is .Some(replacement) {
+                f.blocks[b].insts[i] = move replacement
+                stats.addr_folded += 1
+            }
+        }
+    }
+}
+
 priv fn fold_addr_use(
     inst: MInst, addr_has: Vec<bool>, addr_src: Vec<u32>, addr_delta: Vec<i64>,
 ) -> Option<MInst> {
@@ -512,17 +640,52 @@ priv fn single_temp(id: u32, writes: Vec<u64>, uses: Vec<u64>) -> bool {
     k < writes.len() && writes[k] == 1 && uses[k] == 1
 }
 
+// Removing the second compare also changes the flags after the select.
+priv fn flags_used_after(insts: Vec<MInst>, at: u64, branch: bool) -> bool {
+    for j in (at + 1)..insts.len() {
+        match insts[j] {
+            .CSet | .CSel => return true
+            .CmpRR | .CmpRI | .FCmp => return false
+            _ => ()
+        }
+    }
+    branch
+}
+
+priv fn select_condition(insts: Vec<MInst>, kept: u64, test_cond: MCond, uses: Vec<u64>) -> Option<MCond> {
+    if kept < 3 || !sets_compare_flags(insts[kept - 3]) { return .None }
+    let .CSet { dst, cond } = insts[kept - 2] else { return .None }
+    let .Virt { id } = dst else { return .None }
+    let .CmpRI { lhs, imm: 0 } = insts[kept - 1] else { return .None }
+    if lhs != dst || id.to_u64() >= uses.len() || uses[id.to_u64()] != 1 { return .None }
+    match test_cond {
+        .Ne => .Some(cond)
+        .Eq => .Some(mir_invert_cond(cond))
+        _ => .None
+    }
+}
+
 // Require adjacent products so even physical inputs cannot change before the consumer.
 // Float multiply-add is NOT auto-fused here: Blood guarantees two IEEE-754 roundings
 // (`docs/guide/language.md`), reserving `MInst.FMAdd` for explicit fused operations.
-priv fn fuse_products(
+priv fn fuse_adjacent(
     mut insts: Vec<MInst>, writes: Vec<u64>, uses: Vec<u64>,
-    mut stats: MirOptStats,
+    branch: bool, mut stats: MirOptStats,
 ) {
     let kept = 0u64
     for i in 0..insts.len() {
         if kept > 0 {
             match insts[i] {
+                .CSel { dst, cond, lhs, rhs } => {
+                    if select_condition(insts, kept, cond, uses) is .Some(c) {
+                        if !flags_used_after(insts, i, branch) {
+                            kept -= 2
+                            insts[kept] = MInst.CSel { dst, cond: c, lhs, rhs }
+                            kept += 1
+                            continue
+                        }
+                    }
+                }
                 .AluRR { op: .Sub, dst, lhs, rhs } => {
                     if insts[kept - 1] is .AluRR { op: .Mul, dst: p, lhs: a, rhs: b } {
                         if p is .Virt { id } {
@@ -651,7 +814,7 @@ priv fn fold_redundant_extends(mut f: MirFunc, mut stats: MirOptStats) {
                         mir_opt_set_bits(mut sext, dst, 0u8)
                     }
                 }
-                MInst.Load { width, dst, .. } | MInst.LoadSlot { width, dst, .. } => {
+                .Load { width, dst, .. } | .LoadIdx { width, dst, .. } | .LoadSlot { width, dst, .. } => {
                     let z: u8 = match width {
                         MWidth.B1 => 8u8,
                         MWidth.B2 => 16u8,
@@ -825,13 +988,15 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     }
 
     propagate_copies(mut f, writes, mut stats)
+    fold_indexed_mem(mut f, writes, mut stats)
     let live_writes = Vec.filled(nv, 0u64)
     let live_uses = Vec.filled(nv, 0u64)
     count_gprs(f, mut live_writes, mut live_uses)
     fuse_rotates(mut f, live_writes, mut live_uses, mut stats)
     remove_dead(mut f, mut live_uses, mut stats)
     for b in 0..nb {
-        fuse_products(mut f.blocks[b].insts, live_writes, live_uses, mut stats)
+        let branch = f.blocks[b].term is .BrCond
+        fuse_adjacent(mut f.blocks[b].insts, live_writes, live_uses, branch, mut stats)
         fuse_cset(mut f.blocks[b], live_uses)
     }
 }
@@ -914,7 +1079,7 @@ priv fn fold_redundant_extends_allocated(mut insts: Vec<MInst>, mut stats: MirOp
                     mir_opt_pset_bits(mut sext, dst, 0u8)
                 }
             }
-            MInst.Load { width, dst, .. } | MInst.LoadSlot { width, dst, .. } => {
+            .Load { width, dst, .. } | .LoadIdx { width, dst, .. } | .LoadSlot { width, dst, .. } => {
                 let z: u8 = match width {
                     MWidth.B1 => 8u8,
                     MWidth.B2 => 16u8,
