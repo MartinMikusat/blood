@@ -166,3 +166,43 @@
     - `bsort`: Plain **25.24 ms** -> OFF **25.70 ms (+1.8%)** -> `.btr` **24.93 ms (-1.2%)**, binary **+16 KB** (down from +49 KB).
     - `bgrep` (10T): Plain **15.51 ms** -> OFF **12.34 ms** -> `.btr` **16.79 ms (+8.2%)** -> `.btrm` **16.83 ms (+8.5%)** (down from +27.6% / +50.0% baseline!).
   - Launching Wave 28 (4 parallel slices) to close every remaining Codex Wave 27 & Claude parity finding: packed atomic `(reg_gen, in_flight)` CAS + bounded non-crash flush retries + `TG_BUSY`-only `TG_OFF` mutation + `TG_REGISTRY`-serialized thread exit + no unguarded `.btrm` suppressed pointer write, full Linux `wgpu_linux.c` gen-checked & dropped-frame parity, macOS 64-bit collision-free site cache + final-frame deadline preservation, and O(N log N) `trace_manual_tree` + NDJSON/TTY/JSON `dropped_frames` + `docs/guide/perf.md` freshness.
+- **2026-12-29 13:30 CET:** Landed & verified Wave 28 (`cd62d565d`; 72/72 scrubbed `trace_ring`, 135/135 CLI+drift+UI+OTel+Log tests, `metal_mac.m` & `shell_mac.m` `-Werror` clean, 0 new lint findings, 21/21 `kaizen --strict`; Stage-2 full monorepo `check std/ compiler/ pkg/ apps/` passed `ok: check`).
+- **2026-12-29 13:42 CET:** Landed & verified Wave 29 (`6d8a30335`; 74/74 scrubbed `trace_ring`, 229/229 CLI+trace_file+OTel+Log+drift+UI tests, 0 new lint findings, 21/21 `kaizen --strict`):
+  - Pinned `TT_REG_GEN` on `rt_trace_auto_enter`/`rt_trace_auto_exit` fast paths, flushed trailing `.btrm` suppression counts on stop, added `TT_ALIVE == 2` deferred retirement, eliminated Metal `ui_trace_site_cached` ABA race, refused `--trace-instrument` on non-Mach-O/ELF targets in `cli_parse`, registered `--ndjson` in `perf_flag_takes_value`, memoized deep folded-stack ancestor filters in O(N), added `loss.delta` + `dropped_frames` deltas to `--compare`, linked nested manual spans (`parent_span_id`) and cross-thread causal flows (`SpanData.links`) in `pkg/otel/btr_bridge.blood`, and captured error span events in `pkg/log/trace_bridge.blood`.
+- **2026-12-29 13:52 CET:** Landed & verified Wave 30 (`3ac489739`; 75/75 scrubbed `trace_ring`, 198/198 CLI+trace_file+OTel+Log tests, 0 new lint findings, 21/21 `kaizen --strict`):
+  - Added signal-safe `TG_LIVE_PIN` refcount + generation-tagged `TG_CRASH_PENDING`, pre/post-pin identity validation in `trace_tls_dtor`, atomic relaxed check on `BTRM_SLOT_SUPPRESSED`, per-slot Metal offscreen flow arbitration, CPU-only `blood.trace.dropped_frame` in OTLP, same-`trace_id` `(ring_idx, flow_id)` grouping & kind-8 counter exclusion in OTel manual parenting, and restart-safe error events in `pkg/log`.
+- **2026-12-29 14:02 CET:** Landed & verified Wave 31 (`51e0c2876`; 78/78 scrubbed `trace_ring`, 67/67 drift+OTel+UI tests, `docs/guide/perf.md` 5,483 B <= 5,500 B cap, 0 new lint findings, 21/21 `kaizen --strict`):
+  - Added **`BLOOD_TRACE_CAT`** zero-cost-when-filtered exact/dot-prefix category allowlist (always preserving `watchdog` freeze telemetry, zero `dropped_sites`) and **`BLOOD_TRACE_MAX_RATE`** per-thread 1-second auto-ring admission rate cap (Design §2.2 Stage 3; excess auto spans count as suppressed instead of evicting hitch context), monotonic `TG_CRASH_PENDING` CAS, Metal frame-start `FLOW_START` + commit `FLOW_STEP`, and OTel span-only segment-tree insertion.
+- **2026-12-29 14:10 CET:** Landed & verified Wave 32 (`7ccee3260`; 80/80 scrubbed `trace_ring`, 53/53 OTel + live subprocess E2E tests for `BLOOD_TRACE_CAT` & `BLOOD_TRACE_MAX_RATE`, 0 new lint findings, 21/21 `kaizen --strict`):
+  - Token-boundary truncation for oversized `BLOOD_TRACE_CAT`, cross-thread `rt_trace_test_set_max_rate` propagation, wrap-safe 32-bit `TG_CRASH_PENDING` comparison, windowed Metal `present_close_site` fallback + 3-state `offscreen_flow_closed` CAS (`0` open / `1` clean / `2` dropped), and effective-duration tie-breaking in OTel manual parenting.
+- **2026-12-29 14:32 CET:** Landed & verified Waves 33–34 (`93c014f14` + final profiler/E2E polish; 83/83 scrubbed `trace_ring`, dual-provider whole-branch audit clean with 0 HIGH findings, full 3-stage release self-build Stage-1 -> Stage-2 -> self-traced Stage-2 clean):
+  - Swept all remaining pre-admission `TT_OWNER` reads to atomics, added `,` deny-all sentinel for unparseable oversized `BLOOD_TRACE_CAT`, preserved stored shadow-stack ancestors during >256-deep mixed recursion, implemented out-of-order `TT_MANUAL_STACK` removal for overlapping manual spans, prevented inactive/filtered spans from evicting allowed spans in `pkg/log/trace_bridge.blood`, unified `trace_effective_dur` across `trace_manual_tree`/`trace_auto_tree`/`trace_collect_stats`/`trace_overlaps`, and ran final Apple M4 benchmarks & full monorepo verification gate.
+
+---
+
+## Final Verified Results (Baseline `bc8212ca2` vs. Final `feat/runtime-tracing`, Apple M4 ARM64)
+
+### Steady-State Microbenchmark (`bench/tracing/main.blood`, 0 Heap Allocs)
+
+| Operation | Baseline (`bc8212ca2`) | Final (`feat/runtime-tracing`) | Improvement |
+|---|---:|---:|---:|
+| `manual_span_off` | 3 ns | 0–1 ns | **>= 3× faster** (0 allocs) |
+| `auto_hook_off` | 10 ns | 1 ns | **10× faster** (`adrp+ldr+tbz`, 0 allocs) |
+| `auto_suppressed` (with full atomic slot pinning) | 32 ns | 13–15 ns | **2.1–2.5× faster** (0 allocs) |
+| `auto_published_btr` / `.btrm` (full seqlock + pinning) | 51 / 48 ns | 21–26 ns | **2.0–2.4× faster** (0 allocs) |
+| `manual_span_btr` / `.btrm` | 45 / 35 ns | 39–42 ns | 0 allocs, full Dekker quiescence |
+| `btrm_open_us` (3 MiB `.btrm` prealloc + mmap) | 4,235 µs | 828–970 µs | **4.4–5.1× faster** |
+
+### End-to-End Workloads & 44 MB Self-Traced Compiler (Warmed Apple M4 ARM64)
+
+| Workload | Baseline OFF / ON | Final OFF / ON | Binary Size Delta (Baseline -> Final) |
+|---|---:|---:|---:|
+| `bwc` (11-run median) | +5.0% / +13.8% | -3.9% to +3.5% / +4.0% (`.btr`) | +49 KB -> **+16 KB (-67%)** |
+| `bsort` (11-run median) | +0.9% / +14.8% | +1.8% / -1.2% (`.btr`) | +49 KB -> **+16 KB (-67%)** |
+| `bgrep` (10T, 11-run median) | +5.8% / +27.6% `.btr` / +50.0% `.btrm` | ~0% / +4.2–8.2% `.btr` / +8.5% `.btrm` | +0.1 MB -> **+0.1 MB** |
+| 44 MB self-traced compiler (`lint std/rt/`, isolated warmed `--db`) | 17,112 funcs hooked; +3.0 MiB (`+7.1%`) | 6,451 funcs (**-62.3%**); **+0.69%** OFF / **+9.96–11.76%** ON (45M calls, 0 incomplete/overflow/dropped_sites) | +3.0 MiB -> **+1.16 MiB (+2.74%)** |
+
+### 40-Page Research Parity Summary (`Low-Overhead macOS Runtime Tracing.pdf` + Compiler Instrumentation Spec)
+
+- **Delivered:** Post-inlining-equivalent longest-path selectivity (`160/80`, -62.3% hooked functions) with static entry-block `alloca` hoisting (`trace=v10`), 1 ns inline `tbz` OFF guard + `preserve_mostcc` cold hooks, ARM64 `cntvct_el0`/`cntfrq_el0` hardware-counter auto path with fixed-anchor timestamp monotonicity, zero-fence ARMv8 Release-Acquire seqlock + 128 B cache-line isolation + packed `(reg_gen, in_flight)` CAS slot pinning, fast `F_PREALLOCATE`/`posix_fallocate` `.btrm` surviving `SIGKILL`, `BLOOD_TRACE_CAT` category allowlist & `BLOOD_TRACE_MAX_RATE` admission cap, WWDC ProMotion dual-tier hitch detector + rolling 1 s Hitch Time Ratio (`ms/s`), opt-in main-thread heartbeat watchdog with debugger auto-suppression & nested manual+auto shadow-stack attribution, macOS Metal & Linux wgpu generation-checked hooks + dropped-frame/queue-delay/present-lateness/signpost telemetry, automatic zero-cost-when-OFF `std.tasks` causal flows, offline TTY/JSON/`--compare`/Perfetto (`"bp":"e"`)/NDJSON/O(N log N) folded flamegraphs, OTel manual parenting + flow `Link`s, and bounded UTF-8-safe `pkg/log` bridge.
+- **Explicitly Deferred (matching original design cut list):** `@trace(never|always)` attribute, `MTL4CounterHeap` per-pass GPU counters on macOS 26, `MXHangDiagnostic` MetricKit pairing, and background continuous streaming daemon mode.
