@@ -447,17 +447,9 @@ priv const CALLEE_GPRS: [u32; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
 priv const CALLER_FPRS: [u32; 13] = [
     16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
 ]
-/// `V8..V15`: callee-saved.
+/// AAPCS64 preserves only the low 64 bits of V8..V15.
 priv const CALLEE_FPRS: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
-/// Vector intervals crossing a call may only take `V16..V28`: AAPCS64 preserves
-/// only the low 64 bits of `V8..V15`, so a full 128-bit live vector there would
-/// lose its high half across any call.
-priv const VEC_CROSS_FPRS: [u32; 13] = [
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
-]
-/// Vector intervals that do not cross a call may additionally take the
-/// caller-saved argument registers `V0..V7` (listed first so short-lived
-/// vectors prefer them and leave `V16..V28` for call-crossing values).
+/// Short-lived vectors prefer V0..V7 to leave V16..V28 free for scalar values.
 priv const VEC_ANY_FPRS: [u32; 21] = [
     0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
 ]
@@ -2145,8 +2137,7 @@ priv fn record_back_edge(mut s: RegScan, base: Vec<u32>, b: u64, target: u32, at
 /// read and write. The next instruction starts at def + 2, so any intervening
 /// touch rules out retargeting. Jump directly to the producer within this block.
 priv fn update_index(s: RegScan, def: u32, dst_end: u32, at: u32, i: u64) -> Option<u64> {
-    // A wide window is free: `coalesce_gpr_slow_ok` re-checks every instruction between the
-    // producer and this copy, so the distance only bounds how often we look back at all.
+    // Bound the window that coalescing rechecks after earlier rewrites.
     if def >= at || at - def > 32 || dst_end > def + 1 { return .None }
     let distance = (at - def).to_u64() / 2
     if distance > i || (!s.calls.is_empty() && s.calls[s.calls.len() - 1] > def) { return .None }
@@ -2743,11 +2734,6 @@ priv fn coalesce_gpr_slow_ok(f: MirFunc, b: u64, j: u64, hint_index: u64, acc: M
         let inst = f.blocks[b].insts[i]
         if gpr_reads_in_inst(inst, tmp) || gpr_writes_in_inst(inst, tmp) { return false }
     }
-    for i in j+1..hint_index {
-        let inst = f.blocks[b].insts[i]
-        if gpr_reads_in_inst(inst, acc) || gpr_writes_in_inst(inst, acc) { return false }
-        if gpr_writes_in_inst(inst, tmp) { return false }
-    }
     let acc_dirty = false
     for i in hint_index+1..blen {
         let inst = f.blocks[b].insts[i]
@@ -2872,12 +2858,20 @@ priv fn coalesce_updates(mut f: MirFunc, mut s: RegScan) {
             _ => Option.None,
         }
         let .Some(updated) = candidate else { continue }
+        // Earlier rewrites can introduce accumulator uses after the hint was recorded.
+        let blocked = false
+        for i in j+1..hint.index {
+            let inst = f.blocks[b].insts[i]
+            if gpr_reads_in_inst(inst, acc) || gpr_writes_in_inst(inst, acc) || gpr_writes_in_inst(inst, tmp) {
+                blocked = true
+                break
+            }
+        }
+        if blocked { continue }
         // The retargeted form keeps the producer's read operands, so this is exactly
         // "the producer ignores the accumulator".
         let ignores_acc = !gpr_reads_in_inst(updated, acc)
         let fast = s.first_use[k] == s.hi[k]
-        // The slow path also covers the dead-accumulator case: even when the temporary is
-        // used once, `acc` must stay untouched from the producer up to the copy.
         if !fast || ignores_acc {
             if !preds_ready {
                 preds = compute_pred_counts(f)
@@ -3173,6 +3167,11 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             }
         }
         active.truncate(w)
+        // No register preserves a full 128-bit value across an AAPCS64 call.
+        if ivs[i].is_vec && ivs[i].crosses {
+            ivs[i].spill = true
+            continue
+        }
         let coalesced = false
         if any_hint && ivs[i].hint_ok && ivs[i].hint_vreg != NO_SLOT && ivs[i].hint_vreg != ivs[i].vreg {
             let hv = ivs[i].hint_vreg.to_u64()
@@ -3181,7 +3180,7 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
                 if j < i && !ivs[j].spill && ivs[j].end <= start {
                     let hp = ivs[j].phys
                     let allowed = if ivs[i].is_vec {
-                        if ivs[i].crosses { reg_in_pool(hp, VEC_CROSS_FPRS) } else { reg_in_pool(hp, VEC_ANY_FPRS) }
+                        reg_in_pool(hp, VEC_ANY_FPRS)
                     } else { !ivs[i].crosses || reg_in_pool(hp, callee) }
                     if free[hp.to_u64()] && allowed {
                         ivs[i].phys = hp
@@ -3195,8 +3194,7 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
         }
         if coalesced { continue }
         let got: Option<u32> = if ivs[i].is_vec {
-            // Vec intervals: V16..V28 when crossing a call, plus V0..V7 when not.
-            pick_free(free, VEC_ANY_FPRS, VEC_CROSS_FPRS, ivs[i].crosses)
+            first_free(free, VEC_ANY_FPRS)
         } else {
             pick_free(free, caller, callee, ivs[i].crosses)
         }
@@ -3211,7 +3209,8 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             let worst_w = ivs[i].weight
             for k in 0..active.len() {
                 let cand = active[k]
-                if ivs[i].crosses && !(if ivs[i].is_vec { reg_in_pool(ivs[cand].phys, VEC_CROSS_FPRS) } else { reg_in_pool(ivs[cand].phys, callee) }) { continue }
+                if ivs[i].is_vec && !reg_in_pool(ivs[cand].phys, VEC_ANY_FPRS) { continue }
+                if ivs[i].crosses && !reg_in_pool(ivs[cand].phys, callee) { continue }
                 if ivs[cand].weight < worst_w || (ivs[cand].weight == worst_w && ivs[cand].end > worst_end) {
                     worst_w = ivs[cand].weight
                     worst_end = ivs[cand].end
@@ -3918,6 +3917,11 @@ priv fn check_gpr(f: MirFunc, r: MReg, post_ra: bool) fails { MirVerifyError } {
     }
 }
 
+priv fn check_bit_operand(f: MirFunc, r: MReg, post_ra: bool) fails { MirVerifyError } {
+    check_gpr(f, r, post_ra)?
+    if r is .Phys { id: 31 } { fail verify_bad(f, "bit tests encode register 31 as XZR, not SP") }
+}
+
 priv fn check_shifted_gpr(f: MirFunc, r: MReg, post_ra: bool) fails { MirVerifyError } {
     check_gpr(f, r, post_ra)?
     if !shifted_gpr(r) { fail verify_bad(f, "invalid physical register for shifted ALU") }
@@ -3969,6 +3973,14 @@ priv fn check_slot(f: MirFunc, slot: u32) fails { MirVerifyError } {
     }
 }
 
+priv fn check_slot_access(f: MirFunc, slot: u32, offset: i64, bytes: u64) fails { MirVerifyError } {
+    check_slot(f, slot)?
+    let sz = f.slots[slot.to_u64()].size
+    if offset < 0 || offset.to_u64() + bytes > sz {
+        fail verify_bad(f, "slot $slot access [offset=$offset, bytes=$bytes] exceeds slot size $sz")
+    }
+}
+
 /// Checks the structure every consumer may assume: a non-empty block list, terminators that target
 /// real blocks, instructions that name real slots, and no assignment of `X18`. With `post_ra` it
 /// also asserts that allocation left no virtual register behind.
@@ -3996,7 +4008,7 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
             }
             MTerm.Tbz { reg, bit, then_bb, else_bb } | MTerm.Tbnz { reg, bit, then_bb, else_bb } => {
                 if bit >= 64 { fail verify_bad(f, "bit branch index exceeds 63") }
-                check_gpr(f, reg, post_ra)?
+                check_bit_operand(f, reg, post_ra)?
                 check_target(f, then_bb)?
                 check_target(f, else_bb)?
             }
@@ -4042,7 +4054,11 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_gpr_destination_or_base(f, dst, post_ra)?
                     check_gpr(f, src, post_ra)?
                 }
-                MInst.CmpRR { lhs, rhs } | MInst.TstRR { lhs, rhs } => {
+                MInst.TstRR { lhs, rhs } => {
+                    check_bit_operand(f, lhs, post_ra)?
+                    check_bit_operand(f, rhs, post_ra)?
+                }
+                MInst.CmpRR { lhs, rhs } => {
                     check_gpr(f, lhs, post_ra)?
                     check_gpr(f, rhs, post_ra)?
                 }
@@ -4092,12 +4108,12 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_gpr(f, src, post_ra)?
                     check_gpr_destination_or_base(f, base, post_ra)?
                 }
-                MInst.LoadSlot { dst, slot, .. } => {
-                    check_slot(f, slot)?
+                MInst.LoadSlot { width, dst, slot, offset } => {
+                    check_slot_access(f, slot, offset, width_bytes(width))?
                     check_gpr_destination_or_base(f, dst, post_ra)?
                 }
-                MInst.StoreSlot { src, slot, .. } => {
-                    check_slot(f, slot)?
+                MInst.StoreSlot { width, src, slot, offset } => {
+                    check_slot_access(f, slot, offset, width_bytes(width))?
                     check_gpr(f, src, post_ra)?
                 }
                 MInst.AddrSlot { dst, slot, .. } => {
@@ -4159,12 +4175,12 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_vec_fpr(f, src, post_ra)?
                     check_gpr_destination_or_base(f, base, post_ra)?
                 }
-                MInst.VLoadSlot { dst, slot, .. } => {
-                    check_slot(f, slot)?
+                MInst.VLoadSlot { dst, slot, offset } => {
+                    check_slot_access(f, slot, offset, 16)?
                     check_vec_fpr(f, dst, post_ra)?
                 }
-                MInst.VStoreSlot { src, slot, .. } => {
-                    check_slot(f, slot)?
+                MInst.VStoreSlot { src, slot, offset } => {
+                    check_slot_access(f, slot, offset, 16)?
                     check_vec_fpr(f, src, post_ra)?
                 }
                 MInst.VMov { dst, src } => {
@@ -4191,7 +4207,14 @@ pub fn verify_mir(f: MirFunc, post_ra: bool) fails { MirVerifyError } {
                     check_vec_fpr(f, src, post_ra)?
                     check_vec_fpr(f, table, post_ra)?
                 }
-                MInst.VShrImm { dst, src, .. } | MInst.VShlImm { dst, src, .. } | MInst.VRorImm { dst, src, .. } => {
+                MInst.VRorImm { dst, src, lane, shift } => {
+                    if shift == 0 || shift.to_u64() >= mlane_size(lane) * 8 {
+                        fail verify_bad(f, "vector rotation must be positive and smaller than the lane width")
+                    }
+                    check_vec_fpr(f, dst, post_ra)?
+                    check_vec_fpr(f, src, post_ra)?
+                }
+                MInst.VShrImm { dst, src, .. } | MInst.VShlImm { dst, src, .. } => {
                     check_vec_fpr(f, dst, post_ra)?
                     check_vec_fpr(f, src, post_ra)?
                 }

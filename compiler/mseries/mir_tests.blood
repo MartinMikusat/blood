@@ -92,6 +92,54 @@ test "shifted ALU rejects unsupported operations, oversized shifts and SP in any
     }
 }
 
+test "bit tests reject SP and accept XZR" {
+    let sp = MReg.Phys { id: 31 }
+    let zr = MReg.Phys { id: 32 }
+    let f = fixture("bit_operands")
+    f.blocks.push(mk_block(0, [], MTerm.Tbz { reg: sp, bit: 0, then_bb: 0, else_bb: 0 }))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].term = MTerm.Tbnz { reg: sp, bit: 0, then_bb: 0, else_bb: 0 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].term = MTerm.Tbnz { reg: zr, bit: 0, then_bb: 0, else_bb: 0 }
+    verify_mir(f, true)?
+    f.blocks[0].term = MTerm.Tbz { reg: zr, bit: 0, then_bb: 0, else_bb: 0 }
+    f.blocks[0].insts.push(MInst.TstRR { lhs: sp, rhs: zr })
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.TstRR { lhs: zr, rhs: sp }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.TstRR { lhs: zr, rhs: zr }
+    verify_mir(f, true)?
+}
+
+test "vector rotates require a shift strictly inside the lane" {
+    let f = fixture("rotate_bounds")
+    let v = MFReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [MInst.VRorImm { dst: v, src: v, lane: .U16, shift: 0 }], MTerm.Ret))
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VRorImm { dst: v, src: v, lane: .U16, shift: 16 }
+    assert (try verify_mir(f, true)).is_err()
+    f.blocks[0].insts[0] = MInst.VRorImm { dst: v, src: v, lane: .U16, shift: 15 }
+    verify_mir(f, true)?
+}
+
+test "long bit branches invert the test and skip one unconditional branch" {
+    let f = fixture("long_bits")
+    let b = a64_new()
+    let target = a64_label(mut b)
+    a64_bind(mut b, target)?
+    let r = MReg.Phys { id: 16 }
+    let zero = MTerm.Tbz { reg: r, bit: 0, then_bb: 0, else_bb: 1 }
+    let nonzero = MTerm.Tbnz { reg: r, bit: 0, then_bb: 0, else_bb: 1 }
+    emit_term(mut b, zero, f, [], .Sp, [target], .Some(1), .None, .None, false)?
+    emit_term(mut b, nonzero, f, [], .Sp, [target], .Some(1), .None, .None, false)?
+    a64_finish(mut b)?
+    assert b.code.len() == 16
+    assert std.bytes.load_u32_le(b.code.view_of(), 0) == 0x3700_0050
+    assert std.bytes.load_u32_le(b.code.view_of(), 4) == 0x17FF_FFFF
+    assert std.bytes.load_u32_le(b.code.view_of(), 8) == 0x3600_0050
+    assert std.bytes.load_u32_le(b.code.view_of(), 12) == 0x17FF_FFFD
+}
+
 test "high register pressure spills the tail and reloads through scratch registers" {
     let f = fixture("pressure")
     f.next_vreg = 21
@@ -204,6 +252,25 @@ test "vector FMA preserves dying multipliers while seeding the destination" {
     }
 }
 
+test "a vector live across a direct call spills and reloads all 128 bits" {
+    let f = fixture("vector_call")
+    f.next_vfreg = 1
+    let v = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.VBin { op: .Zip1, lane: .U32, dst: v, lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.CallDirect { sym: "helper", arg_count: 0, has_ret: false },
+        MInst.VStore { src: v, base: .Phys { id: 19 }, offset: 0 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.len() == 1
+    assert f.slots[0].size == 16
+    assert f.slots[0].align == 16
+    assert f.blocks[0].insts[1] is .VStoreSlot { slot: 0, .. }
+    assert f.blocks[0].insts[2] is .CallDirect
+    assert f.blocks[0].insts[3] is .VLoadSlot { slot: 0, .. }
+}
+
 test "a spilled vector FMA shares its result scratch with the addend" {
     let f = fixture("vector_fma_spill")
     f.next_vfreg = 4
@@ -269,6 +336,28 @@ test "a loop constant spills before an equally hot loaded value" {
     let ivs = allocate_one_gpr(f)
     assert ivs[0].spill
     assert !ivs[1].spill
+}
+
+test "coalescing rechecks the store rewritten by an earlier accumulator update" {
+    let f = fixture("stale_update")
+    f.next_vreg = 3
+    let acc = MReg.Virt { id: 0 }
+    let t1 = MReg.Virt { id: 1 }
+    let t2 = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: t1, lhs: .Phys { id: 0 }, rhs: .Phys { id: 1 } },
+        MInst.Mov { dst: acc, src: t1 },
+        MInst.AluRI { op: .Add, dst: t2, lhs: acc, imm: 1 },
+        MInst.Store { width: .B8, src: t1, base: .Phys { id: 2 }, offset: 0 },
+        MInst.Mov { dst: acc, src: t2 },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 0) == acc
+    assert f.blocks[0].insts[1] is .Nop
+    assert dest_gpr(f, 0, 2) == t2
+    assert f.blocks[0].insts[3] is .Store { src: .Virt { id: 0 }, .. }
+    assert f.blocks[0].insts[4] is .Mov { dst: .Virt { id: 0 }, src: .Virt { id: 2 } }
 }
 
 test "integer accumulator updates coalesce across independent comparisons and copies" {
@@ -1119,4 +1208,20 @@ test "fast dead-accumulator update extends acc interval to cover intervening liv
     let MInst.AluRR { dst: d3, .. } = f.blocks[0].insts[3] else { assert false; return }
     let MInst.AluRR { lhs: l4, .. } = f.blocks[0].insts[4] else { assert false; return }
     assert d3 != l4
+}
+
+test "verify_mir rejects StoreSlot and LoadSlot exceeding slot size" {
+    let f = fixture("slot_overflow")
+    f.slots.push(MSlot { id: 0, size: 1, align: 1, offset: 0 })
+    f.blocks.push(mk_block(0, [
+        MInst.StoreSlot { width: MWidth.B8, src: MReg.Phys { id: 0 }, slot: 0, offset: 0 },
+    ], MTerm.Ret))
+    assert (try { verify_mir(f, true)?; true } catch { MirVerifyError { .. } => false }) == false
+
+    let f2 = fixture("slot_offset_overflow")
+    f2.slots.push(MSlot { id: 0, size: 8, align: 8, offset: 0 })
+    f2.blocks.push(mk_block(0, [
+        MInst.LoadSlot { width: MWidth.B4, dst: MReg.Phys { id: 0 }, slot: 0, offset: 6 },
+    ], MTerm.Ret))
+    assert (try { verify_mir(f2, true)?; true } catch { MirVerifyError { .. } => false }) == false
 }

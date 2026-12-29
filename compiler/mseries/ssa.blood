@@ -257,7 +257,7 @@ pub enum SsaOp {
     TlvAddr { sym: str }
     Memcpy { dst: SsaVal, src: SsaVal, len: SsaVal }
     BlackBox { src: SsaVal }
-    BoundsCheck { idx: SsaVal, len: SsaVal, site: u64 }
+    BoundsCheck { idx: SsaVal, len: SsaVal, site: u64, trap_kind: u8 = std.rt.TRAP_BOUNDS_CHECK }
     CheckedAdd { lhs: SsaVal, rhs: SsaVal, signed: bool, site: u64 }
     CheckedSub { lhs: SsaVal, rhs: SsaVal, signed: bool, site: u64 }
     CheckedMul { lhs: SsaVal, rhs: SsaVal, signed: bool, site: u64 }
@@ -513,7 +513,7 @@ priv fn ssa_check_use(
             ssa_verify_fail(func, "SSA value used before its definition")?
         }
     } else if !ssa_dominates(dom, db, use_block) {
-        ssa_verify_fail(func, "SSA value definition does not dominate its use")?
+        ssa_verify_fail(func, "SSA value definition does not dominate its use (v${val.id} def b${db}[r=${dom.reachable[db]}] use b${use_block}[r=${dom.reachable[use_block]}])")?
     }
 }
 
@@ -839,10 +839,18 @@ priv fn ssa_next_block_id(f: SsaFunc) -> u32 {
     next
 }
 
-priv fn ssa_block_has_semantic(insts: Vec<SsaInst>) -> bool {
+priv fn ssa_inst_needs_div_check(inst: SsaInst) -> bool {
+    if inst.facts.non_zero { return false }
+    match inst.op {
+        SsaOp.Bin { op, .. } => op is SsaBinOp.DivS | SsaBinOp.DivU | SsaBinOp.RemS | SsaBinOp.RemU
+        _ => false
+    }
+}
+
+priv fn ssa_block_needs_lowering(insts: Vec<SsaInst>) -> bool {
     let i: u64 = 0
     while i < insts.len() {
-        if ssa_op_is_semantic(insts[i].op) { return true }
+        if ssa_op_is_semantic(insts[i].op) || ssa_inst_needs_div_check(insts[i]) { return true }
         i += 1
     }
     false
@@ -941,7 +949,7 @@ priv fn ssa_overflow_safe(
         let is_zero = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, rhs, zero)
         if !signed {
             let safe_rhs = ssa_select(mut insts, mut next_val, ty, is_zero, one, rhs)
-            let q = ssa_bin(mut insts, mut next_val, ty, SsaBinOp.DivU, dst, safe_rhs)
+            let q = ssa_emit(mut insts, mut next_val, ty, SsaOp.Bin { op: SsaBinOp.DivU, lhs: dst, rhs: safe_rhs }, SsaFacts { non_zero: true })
             let not_zero = ssa_un(mut insts, mut next_val, SsaTy.Bool, SsaUnOp.Not, is_zero)
             let mismatch = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Ne, q, lhs)
             let ov = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.And, not_zero, mismatch)
@@ -951,7 +959,7 @@ priv fn ssa_overflow_safe(
         let is_minus_one = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, rhs, minus_one)
         let special = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Or, is_zero, is_minus_one)
         let safe_rhs = ssa_select(mut insts, mut next_val, ty, special, one, rhs)
-        let q = ssa_bin(mut insts, mut next_val, ty, SsaBinOp.DivS, dst, safe_rhs)
+        let q = ssa_emit(mut insts, mut next_val, ty, SsaOp.Bin { op: SsaBinOp.DivS, lhs: dst, rhs: safe_rhs }, SsaFacts { non_zero: true })
         let q_eq_lhs = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, q, lhs)
         let not_special = ssa_un(mut insts, mut next_val, SsaTy.Bool, SsaUnOp.Not, special)
         let general = ssa_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.And, not_special, q_eq_lhs)
@@ -1013,10 +1021,20 @@ priv fn ssa_split_for_check(
 
 pub fn ssa_lower_semantic_ops(mut f: SsaFunc, mut stats: SsaOptStats) {
     ssa_refresh_next_val(mut f)
+    let consts: Vec<Option<u64>> = Vec.with_capacity(f.next_val.to_u64())
+    for _i in 0u64..f.next_val.to_u64() { consts.push(Option.None) }
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(v) && inst.op is SsaOp.ConstInt { val } {
+                let idx = v.id.to_u64()
+                if idx < consts.len() { consts[idx] = Option.Some(val) }
+            }
+        }
+    }
     let next_block = ssa_next_block_id(f)
     let bi: u64 = 0
     while bi < f.blocks.len() {
-        if !ssa_block_has_semantic(f.blocks[bi].insts) {
+        if !ssa_block_needs_lowering(f.blocks[bi].insts) {
             bi += 1
             continue
         }
@@ -1031,6 +1049,65 @@ pub fn ssa_lower_semantic_ops(mut f: SsaFunc, mut stats: SsaOptStats) {
         let cur_bi: u64 = bi
         let scan: u64 = 0
         while scan < orig.len() {
+            if ssa_inst_needs_div_check(orig[scan]) {
+                let SsaOp.Bin { op: bop, lhs, rhs } = orig[scan].op else {
+                    seg.push(orig[scan].clone())
+                    scan += 1
+                    continue
+                }
+                let ty = orig[scan].ty
+                let sz = ssa_ty_size(ty)
+                let bits: u64 = if sz == 0 || sz > 8 { 64 } else { sz * 8 }
+                let mask: u64 = if bits == 64 { std.u64.MAX } else { (1u64 << bits) - 1u64 }
+                let min_bits: u64 = 1u64 << (bits - 1)
+                let signed_div = bop is SsaBinOp.DivS | SsaBinOp.RemS
+                let rhs_c: Option<u64> = if rhs.id.to_u64() < consts.len() { consts[rhs.id.to_u64()] } else { Option.None }
+                let lhs_c: Option<u64> = if lhs.id.to_u64() < consts.len() { consts[lhs.id.to_u64()] } else { Option.None }
+                let need_zero = match rhs_c {
+                    Option.Some(rc) => (rc & mask) == 0
+                    Option.None => true
+                }
+                let need_ov = if !signed_div {
+                    false
+                } else if rhs_c is Option.Some(rc) && (rc & mask) != mask {
+                    false
+                } else if lhs_c is Option.Some(lc) && (lc & mask) != min_bits {
+                    false
+                } else {
+                    true
+                }
+                if need_zero {
+                    let nv: u32 = f.next_val
+                    let zero = ssa_const_int(mut seg, mut nv, ty, 0)
+                    let nz = ssa_bin(mut seg, mut nv, SsaTy.Bool, SsaBinOp.Ne, rhs, zero)
+                    f.next_val = nv
+                    cur_bi = ssa_split_for_check(mut f, mut seg, cur_bi, mut next_block, old_term.clone(), nz, std.rt.TRAP_DIVISION_BY_ZERO, 0)
+                }
+                if need_ov {
+                    let nv: u32 = f.next_val
+                    let min_v = ssa_const_int(mut seg, mut nv, ty, min_bits)
+                    let lhs_ok = ssa_bin(mut seg, mut nv, SsaTy.Bool, SsaBinOp.Ne, lhs, min_v)
+                    let no_ov = if rhs_c is Option.Some(_) {
+                        lhs_ok
+                    } else {
+                        let minus_one = ssa_const_int(mut seg, mut nv, ty, std.u64.MAX)
+                        let rhs_ok = ssa_bin(mut seg, mut nv, SsaTy.Bool, SsaBinOp.Ne, rhs, minus_one)
+                        ssa_bin(mut seg, mut nv, SsaTy.Bool, SsaBinOp.Or, lhs_ok, rhs_ok)
+                    }
+                    f.next_val = nv
+                    cur_bi = ssa_split_for_check(mut f, mut seg, cur_bi, mut next_block, old_term.clone(), no_ov, std.rt.TRAP_INTEGER_OVERFLOW, 0)
+                }
+                let out_facts = orig[scan].facts
+                out_facts.non_zero = true
+                seg.push(SsaInst {
+                    dst: orig[scan].dst,
+                    ty,
+                    op: orig[scan].op.clone(),
+                    facts: out_facts
+                })
+                scan += 1
+                continue
+            }
             if !ssa_op_is_semantic(orig[scan].op) {
                 seg.push(orig[scan].clone())
                 scan += 1
@@ -1041,12 +1118,14 @@ pub fn ssa_lower_semantic_ops(mut f: SsaFunc, mut stats: SsaOptStats) {
             let b = SsaVal { id: 0 }
             let site: u64 = 0
             let signed = false
+            let bc_trap_kind: u8 = std.rt.TRAP_BOUNDS_CHECK
             match orig[scan].op {
-                SsaOp.BoundsCheck { idx, len, site: s } => {
+                SsaOp.BoundsCheck { idx, len, site: s, trap_kind: tk } => {
                     kind = 1
                     a = idx
                     b = len
                     site = s
+                    bc_trap_kind = tk
                 }
                 SsaOp.CheckedAdd { lhs, rhs, signed: sg, site: s } => {
                     kind = 2
@@ -1096,7 +1175,7 @@ pub fn ssa_lower_semantic_ops(mut f: SsaFunc, mut stats: SsaOptStats) {
                 scan += 1
                 continue
             }
-            let trap_kind: u8 = if kind == 1 { 4 } else { 1 }
+            let trap_kind: u8 = if kind == 1 { bc_trap_kind } else { std.rt.TRAP_INTEGER_OVERFLOW }
             let cond = SsaVal { id: 0 }
             if kind == 1 {
                 cond = ssa_alloc_val(mut f)
