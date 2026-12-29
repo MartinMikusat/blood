@@ -3687,6 +3687,432 @@ priv fn optp_loop_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree,
             }
         }
     }
+    optp_hoist_slotaddr_loads(mut f, preds, tree)
+}
+
+/// Marks `slot` dead (or reports an unresolvable address escape, which
+/// kills every slot) when `ptr` resolves to a slot address or may alias one.
+priv fn optp_slotaddr_kill(
+    ptr: SsaVal,
+    slot_of: Vec<Option<SsaSlotId>>,
+    tainted: Vec<bool>,
+    mut dead: Vec<bool>,
+) -> bool {
+    let pi = ptr.id.to_u64()
+    if pi < tainted.len() && tainted[pi] { return true }
+    if pi < slot_of.len() {
+        if slot_of[pi] is Option.Some(s) {
+            let si = s.id.to_u64()
+            if si < dead.len() { dead[si] = true }
+        }
+    }
+    false
+}
+
+/// Hoists `Load`s through a local slot address (`SlotAddr` + `Load` — the
+/// shape a `str` header read takes until slot promotion) out of a loop when
+/// the slot is untouched inside it: no `SlotStore` to it, no store/`Memcpy`
+/// through its address or through any value that may alias a slot address,
+/// its address never passed to a call in the loop, and no unresolvable
+/// address escape anywhere in the loop. The replacement load
+/// is materialized in the preheader behind a fresh `SlotAddr` (constant
+/// `Bin` offsets fold into the load offset), so the per-iteration SSO
+/// header decode collapses to a copy and LICM can lift the pure
+/// inline-vs-heap select derived from the hoisted words. Values are only
+/// resolved through `Copy`/constant-`Bin` chains; anything opaque
+/// (block params, `Select`, loaded or returned pointers) is `tainted`.
+priv fn optp_hoist_slotaddr_loads(mut f: SsaFunc, preds: Vec<Vec<u64>>, tree: OptpDomTree) {
+    let size = optp_table_size(f)
+    if size == 0 { return }
+    let slot_of: Vec<Option<SsaSlotId>> = Vec.filled(size, Option.None)
+    let extra_of: Vec<i64> = Vec.filled(size, 0)
+    let const_of: Vec<Option<u64>> = Vec.filled(size, Option.None)
+    let tainted: Vec<bool> = Vec.filled(size, false)
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.dst is Option.Some(d) {
+                let di = d.id.to_u64()
+                if di < size && inst.op is .ConstInt { val } { const_of[di] = Option.Some(val) }
+            }
+        }
+    }
+    let changed = true
+    let any_addr_stored = false
+    let iter: u64 = 0
+    let max_iter: u64 = size + f.blocks.len() + 4
+    while changed && iter < max_iter {
+        changed = false
+        iter += 1
+        for b in f.blocks {
+            for inst in b.insts {
+                match inst.op {
+                    .Store { val, .. } | .SlotStore { val, .. } | .VecStore { val, .. } => {
+                        let vi = val.id.to_u64()
+                        if vi < size && (tainted[vi] || slot_of[vi] is Option.Some(_)) && !any_addr_stored {
+                            any_addr_stored = true
+                            changed = true
+                        }
+                    }
+                    .Memcpy { src, .. } => {
+                        let si = src.id.to_u64()
+                        if si < size && (tainted[si] || slot_of[si] is Option.Some(_)) && !any_addr_stored {
+                            any_addr_stored = true
+                            changed = true
+                        }
+                    }
+                    _ => ()
+                }
+                if inst.dst is Option.Some(d) {
+                    let di = d.id.to_u64()
+                    if di < size && !tainted[di] {
+                        match inst.op {
+                            .SlotAddr { slot } => {
+                                if slot_of[di] is Option.None {
+                                    slot_of[di] = Option.Some(slot)
+                                    extra_of[di] = 0
+                                    changed = true
+                                }
+                            }
+                            .Copy { src } => {
+                                let si = src.id.to_u64()
+                                if si < size {
+                                    if tainted[si] {
+                                        tainted[di] = true
+                                        slot_of[di] = Option.None
+                                        changed = true
+                                    } else if slot_of[si] is Option.Some(s) && slot_of[di] is Option.None {
+                                        slot_of[di] = Option.Some(s)
+                                        extra_of[di] = extra_of[si]
+                                        changed = true
+                                    }
+                                }
+                            }
+                            .Bin { op: bop, lhs, rhs } => {
+                                let li = lhs.id.to_u64()
+                                let ri = rhs.id.to_u64()
+                                let lhs_tainted = li < size && tainted[li]
+                                let rhs_tainted = ri < size && tainted[ri]
+                                let lhs_slot = li < size && slot_of[li] is Option.Some(_)
+                                let rhs_slot = ri < size && slot_of[ri] is Option.Some(_)
+                                if lhs_tainted || rhs_tainted {
+                                    tainted[di] = true
+                                    slot_of[di] = Option.None
+                                    changed = true
+                                } else if lhs_slot || rhs_slot {
+                                    let resolved = false
+                                    if bop == SsaBinOp.Add || bop == SsaBinOp.Sub {
+                                        let base = lhs
+                                        let have_c = false
+                                        let cv: u64 = 0
+                                        let base_neg = false
+                                        if ri < size && const_of[ri] is Option.Some(c) && !rhs_slot {
+                                            have_c = true
+                                            cv = c
+                                            base_neg = bop == SsaBinOp.Sub
+                                        } else if bop == SsaBinOp.Add && li < size && const_of[li] is Option.Some(c) && !lhs_slot {
+                                            base = rhs
+                                            have_c = true
+                                            cv = c
+                                        }
+                                        if have_c && cv <= 4611686018427387904 {
+                                            let bi2 = base.id.to_u64()
+                                            if bi2 < size && slot_of[bi2] is Option.Some(s) {
+                                                let ex = extra_of[bi2]
+                                                let mag = if ex < 0 { 0 - ex } else { ex }
+                                                if mag < 4611686018427387904 {
+                                                    if slot_of[di] is Option.None {
+                                                        slot_of[di] = Option.Some(s)
+                                                        extra_of[di] = if base_neg { ex - cv.to_i64() } else { ex + cv.to_i64() }
+                                                        changed = true
+                                                    }
+                                                    resolved = true
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if !resolved {
+                                        tainted[di] = true
+                                        slot_of[di] = Option.None
+                                        changed = true
+                                    }
+                                }
+                            }
+                            .Load { .. } | .VecLoad { .. } | .SlotLoad { .. } => {
+                                if any_addr_stored {
+                                    tainted[di] = true
+                                    slot_of[di] = Option.None
+                                    changed = true
+                                }
+                            }
+                            _ => {
+                                for u in ssa_op_uses(inst.op.clone()) {
+                                    let ui = u.id.to_u64()
+                                    if ui < size && (tainted[ui] || slot_of[ui] is Option.Some(_)) {
+                                        tainted[di] = true
+                                        slot_of[di] = Option.None
+                                        changed = true
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // A block param fed by a slot address on any edge may alias it.
+        for bi in 0..f.blocks.len() {
+            for p in f.blocks[bi].params {
+                let pi = p.val.id.to_u64()
+                if pi >= size || tainted[pi] { continue }
+                let k: u64 = 0
+                while k < f.blocks[bi].params.len() && f.blocks[bi].params[k].val != p.val { k += 1 }
+                for pred in preds[bi] {
+                    let target = f.blocks[bi].id
+                    match f.blocks[pred].term {
+                        .Jump { args: ja, .. } => {
+                            if k < ja.len() {
+                                let ai = ja[k].id.to_u64()
+                                if ai < size && (tainted[ai] || slot_of[ai] is Option.Some(_)) {
+                                    tainted[pi] = true
+                                    slot_of[pi] = Option.None
+                                    changed = true
+                                }
+                            }
+                        },
+                        .Branch { then_bb, then_args, else_bb, else_args, .. } => {
+                            if then_bb == target && k < then_args.len() {
+                                let ai = then_args[k].id.to_u64()
+                                if ai < size && (tainted[ai] || slot_of[ai] is Option.Some(_)) {
+                                    tainted[pi] = true
+                                    slot_of[pi] = Option.None
+                                    changed = true
+                                }
+                            }
+                            if else_bb == target && k < else_args.len() && !tainted[pi] {
+                                let ai = else_args[k].id.to_u64()
+                                if ai < size && (tainted[ai] || slot_of[ai] is Option.Some(_)) {
+                                    tainted[pi] = true
+                                    slot_of[pi] = Option.None
+                                    changed = true
+                                }
+                            }
+                        }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    if changed { return }
+    let nslots: u64 = 0
+    for s in f.slots {
+        let si = s.id.id.to_u64() + 1
+        if si > nslots { nslots = si }
+    }
+    for bi in 0..size {
+        if slot_of[bi] is Option.Some(s) {
+            let si = s.id.to_u64() + 1
+            if si > nslots { nslots = si }
+        }
+    }
+    let slot_sizes: Vec<u64> = Vec.filled(nslots, 0u64)
+    for s in f.slots {
+        let si = s.id.id.to_u64()
+        if si < nslots { slot_sizes[si] = s.size }
+    }
+    // Function-wide escape check: if a slot's address is stored as data, passed
+    // to a call, or flows into a tainted value anywhere in the function, an
+    // opaque memory write or call inside a loop could alias it.
+    let escaped: Vec<bool> = Vec.filled(nslots, false)
+    let any_escaped = false
+    for b in f.blocks {
+        for inst in b.insts {
+            match inst.op {
+                .Store { val, .. } => {
+                    if optp_slotaddr_kill(val, slot_of, tainted, mut escaped) { any_escaped = true }
+                },
+                .SlotStore { val, .. } => {
+                    if optp_slotaddr_kill(val, slot_of, tainted, mut escaped) { any_escaped = true }
+                },
+                .VecStore { val, .. } => {
+                    if optp_slotaddr_kill(val, slot_of, tainted, mut escaped) { any_escaped = true }
+                },
+                .Memcpy { src, .. } => {
+                    if optp_slotaddr_kill(src, slot_of, tainted, mut escaped) { any_escaped = true }
+                },
+                .Call { args, .. } => {
+                    for a in args {
+                        if optp_slotaddr_kill(a, slot_of, tainted, mut escaped) { any_escaped = true }
+                    }
+                },
+                .CallIndirect { callee, args, .. } => {
+                    if optp_slotaddr_kill(callee, slot_of, tainted, mut escaped) { any_escaped = true }
+                    for a in args {
+                        if optp_slotaddr_kill(a, slot_of, tainted, mut escaped) { any_escaped = true }
+                    }
+                },
+                .BlackBox { src } => {
+                    if optp_slotaddr_kill(src, slot_of, tainted, mut escaped) { any_escaped = true }
+                },
+                _ => ()
+            }
+        }
+    }
+    for h in tree.rpo {
+        if h == 0 || preds[h].len() != 2 { continue }
+        let collected = optp_natural_loop(f, h, preds, tree, false)
+        let .Some(info) = collected else { continue }
+        let pre = info.0
+        let in_loop = info.1
+        if !(f.blocks[pre].term is .Jump) { continue }
+        let dead: Vec<bool> = Vec.filled(nslots, false)
+        let any_dead = false
+        let loop_has_mem_effect = false
+        let bs0: u64 = 0
+        while bs0 < in_loop.len() {
+            if in_loop[bs0] {
+                for inst in f.blocks[bs0].insts {
+                    match inst.op {
+                        .SlotStore { slot, .. } => {
+                            let si = slot.id.to_u64()
+                            if si < dead.len() { dead[si] = true }
+                        },
+                        .Store { ptr, .. } => {
+                            let pi = ptr.id.to_u64()
+                            if pi >= size || slot_of[pi] is Option.None { loop_has_mem_effect = true }
+                            if optp_slotaddr_kill(ptr, slot_of, tainted, mut dead) { any_dead = true }
+                        },
+                        .VecStore { ptr, .. } => {
+                            let pi = ptr.id.to_u64()
+                            if pi >= size || slot_of[pi] is Option.None { loop_has_mem_effect = true }
+                            if optp_slotaddr_kill(ptr, slot_of, tainted, mut dead) { any_dead = true }
+                        },
+                        .Memcpy { dst, .. } => {
+                            let di = dst.id.to_u64()
+                            if di >= size || slot_of[di] is Option.None { loop_has_mem_effect = true }
+                            if optp_slotaddr_kill(dst, slot_of, tainted, mut dead) { any_dead = true }
+                        },
+                        .Call { args, .. } => {
+                            loop_has_mem_effect = true
+                            for a in args {
+                                if optp_slotaddr_kill(a, slot_of, tainted, mut dead) { any_dead = true }
+                            }
+                        },
+                        .CallIndirect { callee, args, .. } => {
+                            loop_has_mem_effect = true
+                            if optp_slotaddr_kill(callee, slot_of, tainted, mut dead) { any_dead = true }
+                            for a in args {
+                                if optp_slotaddr_kill(a, slot_of, tainted, mut dead) { any_dead = true }
+                            }
+                        },
+                        .BlackBox { src } => {
+                            loop_has_mem_effect = true
+                            if optp_slotaddr_kill(src, slot_of, tainted, mut dead) { any_dead = true }
+                        },
+                        _ => ()
+                    }
+                }
+            }
+            bs0 += 1
+        }
+        if loop_has_mem_effect {
+            if any_escaped { any_dead = true }
+            for si in 0..nslots {
+                if escaped[si] { dead[si] = true }
+            }
+        }
+        if any_dead { continue }
+        let addr_slots: Vec<SsaSlotId> = []
+        let addr_vals: Vec<SsaVal> = []
+        let load_slots: Vec<SsaSlotId> = []
+        let load_offsets: Vec<i64> = []
+        let load_tys: Vec<SsaTy> = []
+        let load_vals: Vec<SsaVal> = []
+        let bs: u64 = 0
+        while bs < in_loop.len() {
+            if in_loop[bs] {
+                let ii: u64 = 0
+                while ii < f.blocks[bs].insts.len() {
+                    let ty = f.blocks[bs].insts[ii].ty
+                    let dst = f.blocks[bs].insts[ii].dst
+                    if f.blocks[bs].insts[ii].op is .Load { ptr, offset } && dst is Option.Some(_) {
+                        let pi = ptr.id.to_u64()
+                        if pi < size && !tainted[pi] {
+                            if slot_of[pi] is Option.Some(slot) {
+                                let si = slot.id.to_u64()
+                                let ex = extra_of[pi]
+                                let in_range = if ex >= 0 {
+                                    offset <= std.i64.MAX - ex
+                                } else {
+                                    offset >= std.i64.MIN - ex
+                                }
+                                let ty_bytes: u64 = match ty {
+                                    .I8 | .U8 | .Bool => 1u64,
+                                    .I16 | .U16 => 2u64,
+                                    .I32 | .U32 | .F32 => 4u64,
+                                    .I64 | .U64 | .F64 | .Ptr => 8u64,
+                                    .Pair | .Vec128 { .. } => 16u64,
+                                    .Agg { size: sz, .. } => sz,
+                                    .Unit => 0u64,
+                                }
+                                let safe_spec = in_range && ty_bytes > 0 && (offset + ex) >= 0 &&
+                                    ((offset + ex).to_u64() + ty_bytes <= slot_sizes[si])
+                                if si < dead.len() && !dead[si] && safe_spec {
+                                    let total_off = offset + ex
+                                    let src: Option<SsaVal> = .None
+                                    let li: u64 = 0
+                                    while li < load_slots.len() {
+                                        if load_slots[li] == slot && load_offsets[li] == total_off && load_tys[li] == ty {
+                                            src = Option.Some(load_vals[li])
+                                        }
+                                        li += 1
+                                    }
+                                    if src is Option.None {
+                                        let addr_v: SsaVal = SsaVal { id: 0 }
+                                        let ai: u64 = 0
+                                        let found = false
+                                        while ai < addr_slots.len() {
+                                            if addr_slots[ai] == slot {
+                                                addr_v = addr_vals[ai]
+                                                found = true
+                                            }
+                                            ai += 1
+                                        }
+                                        if !found {
+                                            addr_v = ssa_alloc_val(mut f)
+                                            f.blocks[pre].insts.push(SsaInst {
+                                                dst: Option.Some(addr_v), ty: SsaTy.Ptr,
+                                                op: .SlotAddr { slot: slot }, facts: SsaFacts {}
+                                            })
+                                            addr_slots.push(slot)
+                                            addr_vals.push(addr_v)
+                                        }
+                                        let v = ssa_alloc_val(mut f)
+                                        f.blocks[pre].insts.push(SsaInst {
+                                            dst: Option.Some(v), ty: ty,
+                                            op: .Load { ptr: addr_v, offset: total_off }, facts: SsaFacts {}
+                                        })
+                                        load_slots.push(slot)
+                                        load_offsets.push(total_off)
+                                        load_tys.push(ty)
+                                        load_vals.push(v)
+                                        src = Option.Some(v)
+                                    }
+                                    if src is Option.Some(v) {
+                                        f.blocks[bs].insts[ii].op = .Copy { src: v }
+                                        f.blocks[bs].insts[ii].facts.invariant_load = false
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ii += 1
+                }
+            }
+            bs += 1
+        }
+    }
 }
 
 // For i != limit, establish i <= limit by induction. Every entry must
@@ -3760,14 +4186,40 @@ priv fn optp_le_holds(
     let ar = optp_range_of(ranges, a)
     let br = optp_range_of(ranges, b)
     if ar.valid && br.valid && ar.hi <= br.lo { return true }
+    // Collect every dominating `<=`/`==` fact once, then walk them
+    // transitively: `len1 <= len2` and `len2 == len3` (both proved on
+    // dominating single-predecessor edges, e.g. loop-header tests over
+    // equal-length slices) together prove `len1 <= len3`, which a direct
+    // pair lookup misses. A range fact closes a chain the same way.
+    let edges: Vec<(SsaVal, SsaVal)> = []
     let cur = le_nearest[bi]
     while cur < tree.n {
         if cur < le.len() {
-            for rel in le[cur] {
-                if rel.0 == a && rel.1 == b { return true }
+            for rel in le[cur] { edges.push(rel) }
+        }
+        let up = tree.idom[cur]
+        if up >= tree.n { break }
+        cur = le_nearest[up]
+    }
+    let stack: Vec<SsaVal> = [a]
+    let seen: Vec<SsaVal> = [a]
+    while stack.len() > 0 {
+        let cur_v = stack.pop() ?? break
+        let cr = optp_range_of(ranges, cur_v)
+        if cr.valid && br.valid && cr.hi <= br.lo { return true }
+        for e in edges {
+            if e.0 == cur_v {
+                if e.1 == b { return true }
+                let dup = false
+                for s in seen {
+                    if s == e.1 { dup = true }
+                }
+                if !dup {
+                    seen.push(e.1)
+                    stack.push(e.1)
+                }
             }
         }
-        cur = le_nearest[tree.idom[cur]]
     }
     false
 }
@@ -4099,6 +4551,7 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     let has_load = false
     let headers = false
     let has_slot_load = false
+    let has_slot_addr = false
     let has_copy = false
     if f.blocks.len() == 0 { return 0 }
     let has_checkable = false
@@ -4110,6 +4563,7 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                     if inst.facts.invariant_load { headers = true }
                 }
                 .SlotLoad => has_slot_load = true
+                .SlotAddr => has_slot_addr = true
                 .Copy => has_copy = true
                 SsaOp.BoundsCheck { .. } => if !inst.facts.proved_bounds { has_checkable = true }
                 SsaOp.CheckedAdd { .. } => if !inst.facts.no_wrap { has_checkable = true }
@@ -4118,7 +4572,7 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             }
         }
     }
-    if !has_checkable && !has_slot_load && !headers { return 0 }
+    if !has_checkable && !has_slot_load && !headers && !(has_load && has_slot_addr) { return 0 }
     let n = f.blocks.len()
     let id_to_idx = optp_block_indices(f)
     let succs = optp_succs(f, id_to_idx)
@@ -4330,7 +4784,11 @@ priv fn optp_prove_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             if f.blocks[b].insts[i].op is SsaOp.BoundsCheck { idx, len, .. } {
                 let dup = false
                 for rel in active {
-                    if rel.1 == len
+                    // Same-length duplicate, or the live check's length is
+                    // itself proved `<= len` (equal-length slices, chained
+                    // dominating compares): past the live check
+                    // `rel.0 < rel.1 <= len`, so `idx <= rel.0` is in bounds.
+                    if (rel.1 == len || optp_le_holds(rel.1, len, b, tree, le, le_nearest, ranges))
                         && optp_le_holds(idx, rel.0, b, tree, le, le_nearest, ranges) {
                         dup = true
                     }
@@ -5144,10 +5602,10 @@ priv fn optp_unroll_counted_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64
         }
     }
     if unrolled > 0 {
-        ssa_optimize(mut f, true, mut stats)
+        ssa_optimize_pre_inline(mut f, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
         let _ = ssa_local_cse(mut f, mut stats)
-        ssa_optimize(mut f, true, mut stats)
+        ssa_optimize_pre_inline(mut f, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
     }
     unrolled
@@ -5160,6 +5618,11 @@ pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptSta
 
 /// Gated pipeline entrypoint: when `pre_opted` is set and SROA changed
 /// nothing, the mem2reg/prove/optimize round is skipped entirely.
+/// Semantic ops stay abstract through every intermediate pass (they are
+/// never pure, so DCE/CSE/LICM cannot move or drop a potentially trapping
+/// check); the single lowering `ssa_optimize` at the end runs on *every*
+/// path — including `pre_opted` functions inlining never touched and the
+/// `!optimize` path above — so `ssa_lower_to_mir` never sees one.
 priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: bool, mut stats: SsaOptStats) {
     if !optimize {
         ssa_optimize(mut f, false, mut stats)
@@ -5169,7 +5632,7 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
     if !pre_opted || sroa_n > 0 {
         let _ = ssa_promote_slots(mut f, mut stats)
         let _ = ssa_prune_block_params(mut f, mut stats)
-        ssa_optimize(mut f, true, mut stats)
+        ssa_optimize_pre_inline(mut f, mut stats)
     }
     let converted = optp_if_convert(mut f, mut stats)
     if !pre_opted || sroa_n > 0 || converted > 0 {
@@ -5200,17 +5663,26 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
     if sr + hoisted + cse + licm > 0 {
         let _ = ssa_prune_block_params(mut f, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
-        ssa_optimize(mut f, true, mut stats)
+        ssa_optimize_pre_inline(mut f, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
     }
     // Run local store-to-load forwarding after copy propagation so CSE'd base
     // pointers share identical `SsaVal` ids, then clean up newly created Copies.
     fwd = optp_local_mem_forward(mut f, mut stats)
     if fwd > 0 {
-        ssa_optimize(mut f, true, mut stats)
+        ssa_optimize_pre_inline(mut f, mut stats)
     }
     // Last, because bounds proofs and LICM match top-tested loops.
     let _ = optp_invert_simple_loops(mut f, mut stats)
     let _ = optp_unroll_counted_loops(mut f, mut stats)
+    // Deferred lowering: only now — after SROA/promotion, loop hoisting,
+    // dominator CSE, LICM, memory forwarding, loop rotation and unrolling —
+    // do surviving semantic ops become raw trap branches. `ssa_optimize`
+    // re-proves bounds first (unrolling may have exposed new constant
+    // indices/lengths), then lowers and cleans up. This runs unconditionally
+    // so `pre_opted` functions that inlining never modified, which skipped
+    // the rounds above, still reach `ssa_lower_to_mir` fully lowered.
+    ssa_optimize(mut f, true, mut stats)
+    let _ = ssa_simplify_cfg(mut f, mut stats)
     ssa_order_blocks_for_loops(mut f)
 }

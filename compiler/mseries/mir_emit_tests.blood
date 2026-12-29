@@ -1096,3 +1096,189 @@ test "128-bit VLoadSlots with the same destination stay separate" {
     // ldr q2; ldr q2; ret: `ldp` with Rt == Rt2 is UNPREDICTABLE.
     assert emitted.code.len() == 12
 }
+
+test "Add plus CSel fuses into one csinc at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRI { op: .Add, dst: tmp, lhs: .Phys { id: 2 }, imm: 1 },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `eq ? (x2 + 1) : x3` == `csinc x1, x3, x2, ne`
+    let eb = a64_new()
+    a64_csinc_x(mut eb, .X1, .X3, .X2, .Ne)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "Neg plus CSel fuses into one csneg at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.Unary { op: .Neg, dst: tmp, src: .Phys { id: 2 } },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `eq ? -x2 : x3` == `csneg x1, x3, x2, ne` == 0xDA82_1461
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xDA82_1461u32
+}
+
+test "Not plus CSel fuses into one csinv at emit time" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.Unary { op: .Not, dst: tmp, src: .Phys { id: 2 } },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    // `eq ? ~x2 : x3` == `csinv x1, x3, x2, ne` == 0xDA82_1061
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == 0xDA82_1061u32
+}
+
+test "CSel fusion is refused when the temporary is also the increment input" {
+    let tmp = MReg.Phys { id: 1 }
+    let f = zr_stp_func([
+        MInst.AluRI { op: .Add, dst: tmp, lhs: tmp, imm: 1 },
+        MInst.CSel { dst: tmp, cond: .Eq, lhs: tmp, rhs: .Phys { id: 3 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+}
+
+test "a CSel with equal arms emits a single mov or nothing" {
+    let f = zr_stp_func([
+        MInst.CSel { dst: .Phys { id: 1 }, cond: .Ne, lhs: .Phys { id: 2 }, rhs: .Phys { id: 2 } },
+    ], [])
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 8
+    let eb = a64_new()
+    a64_mov_x(mut eb, .X1, .X2)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 0) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+    let g = zr_stp_func([
+        MInst.CSel { dst: .Phys { id: 2 }, cond: .Ne, lhs: .Phys { id: 2 }, rhs: .Phys { id: 2 } },
+    ], [])
+    let emitted_g = mir_emit_func(g)?
+    assert emitted_g.code.len() == 4
+    assert std.bytes.load_u32_le(emitted_g.code.view_of(), 0) == 0xD65F_03C0u32
+}
+
+test "grouped slot loads emit one ldp" {
+    let f = zr_stp_func([
+        MInst.LoadSlot { width: .B8, dst: .Phys { id: 0 }, slot: 0, offset: 0 },
+        MInst.AluRI { op: .Add, dst: .Phys { id: 2 }, lhs: .Phys { id: 3 }, imm: 5 },
+        MInst.LoadSlot { width: .B8, dst: .Phys { id: 1 }, slot: 0, offset: 8 },
+    ], [MSlot { id: 0, size: 16, align: 8, offset: -16 }])
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    assert stats.mem_pairs_grouped == 1
+    let emitted = mir_emit_func(f)?
+    assert emitted.code.len() == 12
+    let eb = a64_new()
+    a64_ldp_x(mut eb, .X0, .X1, .Sp, -16)
+    assert std.bytes.load_u32_le(emitted.code.view_of(), 4) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+}
+
+test "a loop header is 16-byte aligned with exact branch offsets" {
+    let f = MirFunc {
+        name: "loop_align", exported: false, frame_size: 16,
+        slots: [], next_vreg: 0, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [
+            MBlock {
+                id: 0, term: MTerm.BrCond { cond: .Ne, then_bb: 1, else_bb: 2 },
+                insts: [MInst.Mov { dst: .Phys { id: 0 }, src: .Phys { id: 1 } }],
+            },
+            MBlock {
+                id: 1, term: MTerm.Br { target: 2 },
+                insts: [MInst.Mov { dst: .Phys { id: 2 }, src: .Phys { id: 3 } }],
+            },
+            MBlock {
+                id: 2, term: MTerm.Br { target: 1 },
+                insts: [MInst.Mov { dst: .Phys { id: 4 }, src: .Phys { id: 5 } }],
+            },
+        ],
+    }
+    let emitted = mir_emit_func(f)?
+    let code = emitted.code.view_of()
+    assert emitted.code.len() == 28
+    assert std.bytes.load_u32_le(code, 8) == 0xD503_201Fu32
+    assert std.bytes.load_u32_le(code, 12) == 0xD503_201Fu32
+    let eb = a64_new()
+    a64_mov_x(mut eb, .X2, .X3)
+    assert std.bytes.load_u32_le(code, 16) == std.bytes.load_u32_le(eb.code.view_of(), 0)
+    let back = std.bytes.load_u32_le(code, 24)
+    let raw = (back & 0x03FF_FFFFu32).to_i64()
+    let off = if raw >= 0x200_0000 { raw - 0x400_0000 } else { raw }
+    assert 24 + off * 4 == 16
+}
+
+test "native signed division by eight truncates toward zero" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false, frame_size: 16,
+        slots: [], next_vreg: 4, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: .Virt { id: 0 }, imm: 18446744073709551607 },
+                MInst.MovImm { dst: .Virt { id: 1 }, imm: 8 },
+                MInst.AluRR { op: .SDiv, dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+                MInst.Unary { op: .Neg, dst: .Virt { id: 3 }, src: .Virt { id: 2 } },
+                MInst.Mov { dst: .Phys { id: 0 }, src: .Virt { id: 3 } },
+            ],
+        }],
+    }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    mir_regalloc_linear(mut f)
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 1 }
+}
+
+test "native signed remainder by eight keeps the dividend sign" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false, frame_size: 16,
+        slots: [], next_vreg: 6, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: .Virt { id: 0 }, imm: 18446744073709551607 },
+                MInst.MovImm { dst: .Virt { id: 1 }, imm: 8 },
+                MInst.AluRR { op: .SDiv, dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Mul, dst: .Virt { id: 3 }, lhs: .Virt { id: 2 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Sub, dst: .Virt { id: 4 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 3 } },
+                MInst.Unary { op: .Neg, dst: .Virt { id: 5 }, src: .Virt { id: 4 } },
+                MInst.Mov { dst: .Phys { id: 0 }, src: .Virt { id: 5 } },
+            ],
+        }],
+    }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    mir_regalloc_linear(mut f)
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 1 }
+}
+
+test "native signed remainder of i64 minimum by eight is zero" {
+    if !apple_silicon() { return }
+    let f = MirFunc {
+        name: "user_entry", exported: false, frame_size: 16,
+        slots: [], next_vreg: 5, next_vfreg: 0, saved_gprs: [], has_calls: false,
+        blocks: [MBlock {
+            id: 0, term: MTerm.Ret,
+            insts: [
+                MInst.MovImm { dst: .Virt { id: 0 }, imm: 9223372036854775808 },
+                MInst.MovImm { dst: .Virt { id: 1 }, imm: 8 },
+                MInst.AluRR { op: .SDiv, dst: .Virt { id: 2 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Mul, dst: .Virt { id: 3 }, lhs: .Virt { id: 2 }, rhs: .Virt { id: 1 } },
+                MInst.AluRR { op: .Sub, dst: .Virt { id: 4 }, lhs: .Virt { id: 0 }, rhs: .Virt { id: 3 } },
+                MInst.Mov { dst: .Phys { id: 0 }, src: .Virt { id: 4 } },
+            ],
+        }],
+    }
+    let stats = MirOptStats {}
+    mir_optimize_pre_ra(mut f, mut stats)
+    mir_regalloc_linear(mut f)
+    let out = run_native_funcs([f])?
+    assert out.status is std.sys.Exit.Code { code: 0 }
+}

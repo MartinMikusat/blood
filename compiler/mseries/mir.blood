@@ -439,13 +439,13 @@ priv const SCRATCH_FPR2: u32 = 29
 priv const NO_SLOT: u32 = std.u32.MAX
 /// Size of the physical-register table an allocation pass marks used.
 priv const REG_TABLE: u32 = 64
-/// `X9..X15`: caller-saved, free across no call.
-priv const CALLER_GPRS: [u32; 7] = [9, 10, 11, 12, 13, 14, 15]
+/// Prefer registers outside the argument bank unless a copy can disappear.
+priv const CALLER_GPRS: [u32; 16] = [9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7, 8]
 /// `X19..X28`: callee-saved, the only registers a value crossing a call may take.
 priv const CALLEE_GPRS: [u32; 10] = [19, 20, 21, 22, 23, 24, 25, 26, 27, 28]
-/// Leave V0..V7 for ABI arguments and V29..V31 for spills.
-priv const CALLER_FPRS: [u32; 13] = [
-    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28
+/// Reserve V29..V31 for spills. Scalars and vectors share the same bank.
+priv const CALLER_FPRS: [u32; 21] = [
+    16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 0, 1, 2, 3, 4, 5, 6, 7
 ]
 /// AAPCS64 preserves only the low 64 bits of V8..V15.
 priv const CALLEE_FPRS: [u32; 8] = [8, 9, 10, 11, 12, 13, 14, 15]
@@ -2000,6 +2000,8 @@ priv struct MInterval {
     priv phys: u32 = 0
     priv spill: bool = false
     priv weight: u64 = 0
+    priv blocked: u32 = 0
+    priv hint_phys: u32 = NO_SLOT
     priv hint_vreg: u32 = NO_SLOT
     priv hint_ok: bool = false
     /// A 128-bit NEON value: restricted register pools and 16-byte spill slots.
@@ -2015,8 +2017,147 @@ priv struct CopyHint {
     priv update: Option<u64> = .None
 }
 
+/// The low half tracks X registers, the high half aliases S, D and Q registers.
+@derive(Copy)
+priv struct FixedPoint {
+    priv reads: u64 = 0
+    priv writes: u64 = 0
+    priv clobbers: u64 = 0
+    priv abi_call: bool = false
+    priv copy_vreg: u32 = NO_SLOT
+    priv copy_phys: u32 = NO_SLOT
+}
+
+priv fn fixed_copy(mut s: RegScan, at: u32, v: u32, p: u32) {
+    let i = at.to_u64() / 2
+    s.fixed[i].copy_vreg = v
+    s.fixed[i].copy_phys = p
+}
+
+priv fn fixed_float_copy(mut s: RegScan, at: u32, dst: MFReg, src: MFReg) {
+    if dst is .Virt { id: v } && src is .Phys { id: p } { fixed_copy(mut s, at, v, p) }
+    if dst is .Phys { id: p } && src is .Virt { id: v } { fixed_copy(mut s, at, v, p) }
+}
+
+priv fn fixed_call(mut s: RegScan, at: u32, argc: u32, abi: bool) {
+    let i = at.to_u64() / 2
+    s.fixed[i].clobbers = 0xFFFF_00FF_0003_FFFF
+    if abi {
+        // MIR counts arguments without distinguishing register classes.
+        let count = if argc < 8 { argc.to_u64() } else { 8u64 }
+        let args = (1u64 << count) - 1
+        s.fixed[i].reads = args | (args << 32)
+        s.fixed[i].abi_call = true
+    }
+}
+
+priv fn fixed_successor(live: Vec<u64>, target: u32) -> u64 {
+    if target.to_u64() < live.len() { live[target.to_u64()] } else { 0 }
+}
+
+priv fn fixed_live_out(term: MTerm, live: Vec<u64>) -> u64 {
+    match term {
+        .Br { target } => fixed_successor(live, target)
+        .BrCond { then_bb, else_bb, .. } | .Cbz { then_bb, else_bb, .. } |
+        .Cbnz { then_bb, else_bb, .. } | .Tbz { then_bb, else_bb, .. } |
+        .Tbnz { then_bb, else_bb, .. } => fixed_successor(live, then_bb) | fixed_successor(live, else_bb)
+        .Ret | .Trap => 0
+    }
+}
+
+/// Solve physical live-ins over all edges, including back edges. Each leaf holds
+/// the registers occupied at one instruction, including dead writes. Internal
+/// nodes let long virtual intervals query their union in logarithmic time.
+priv fn fixed_liveness(mut s: RegScan, f: MirFunc, starts: Vec<u32>) {
+    let n = s.fixed.len()
+    let nb = starts.len()
+    let live: Vec<u64> = Vec.filled(nb, 0u64)
+    let gen: Vec<u64> = Vec.filled(nb, 0u64)
+    let kill: Vec<u64> = Vec.filled(nb, 0u64)
+    for b in 0..nb {
+        let start = starts[b].to_u64() / 2
+        let stop = start + f.blocks[b].insts.len()
+        if s.writes_x1 && f.blocks[b].term is .Ret { s.fixed[stop].reads |= 2 }
+        for i in start..=stop {
+            if s.has_sret && s.fixed[i].abi_call { s.fixed[i].reads |= 1u64 << 8 }
+            let pt = s.fixed[i]
+            gen[b] |= pt.reads & ~kill[b]
+            kill[b] |= pt.writes | pt.clobbers
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        let b = nb
+        while b > 0 {
+            b -= 1
+            let after = fixed_live_out(f.blocks[b].term, live)
+            let before = gen[b] | (after & ~kill[b])
+            if before != live[b] {
+                live[b] = before
+                changed = true
+            }
+        }
+    }
+    s.occupied = Vec.filled(2 * n, 0u64)
+    for b in 0..nb {
+        let start = starts[b].to_u64() / 2
+        let i = start + f.blocks[b].insts.len() + 1
+        let after = fixed_live_out(f.blocks[b].term, live)
+        while i > start {
+            i -= 1
+            let pt = s.fixed[i]
+            let before = pt.reads | (after & ~(pt.writes | pt.clobbers))
+            s.occupied[n + i] = before | after | pt.writes
+            // Only a dying physical source can share its copy destination.
+            s.fixed[i].reads = pt.reads & ~after
+            after = before
+        }
+    }
+    let i = n
+    while i > 1 {
+        i -= 1
+        s.occupied[i] = s.occupied[2 * i] | s.occupied[2 * i + 1]
+    }
+}
+
+/// Virtual intervals are half-open for each other. Against fixed operands
+/// include both endpoint instructions, except the matching copy itself.
+priv fn constrain_fixed(s: RegScan, move iv: MInterval, shift: u64) -> MInterval {
+    let n = s.fixed.len()
+    let first = iv.start.to_u64() / 2
+    let last = iv.end.to_u64() / 2
+    let a = s.fixed[first]
+    let z = s.fixed[last]
+    let head = s.occupied[n + first]
+    let tail = s.occupied[n + last]
+    if a.copy_vreg == iv.vreg && ((a.reads >> shift) & 0xFFFF_FFFF) != 0 {
+        head &= ~a.reads
+        iv.hint_phys = a.copy_phys
+    }
+    if z.copy_vreg == iv.vreg && ((z.writes >> shift) & 0xFFFF_FFFF) != 0 {
+        tail &= ~z.writes
+        iv.hint_phys = z.copy_phys
+    }
+    let mask = if first == last { head & tail } else { head | tail }
+    let l = n + first + 1
+    let r = n + last
+    while l < r {
+        if (l & 1) != 0 { mask |= s.occupied[l]; l += 1 }
+        if (r & 1) != 0 { r -= 1; mask |= s.occupied[r] }
+        l /= 2
+        r /= 2
+    }
+    iv.blocked = ((mask >> shift) & 0xFFFF_FFFF).to_u32()
+    iv
+}
+
 /// Per-virtual-register first/last position, def/use order, call positions, and block edges.
 priv struct RegScan {
+    priv has_sret: bool = false
+    priv writes_x1: bool = false
+    priv fixed: Vec<FixedPoint> = []
+    priv occupied: Vec<u64> = []
     priv lo: Vec<u32> = []
     priv hi: Vec<u32> = []
     priv seen: Vec<bool> = []
@@ -2056,6 +2197,11 @@ priv struct RegMap {
 }
 
 priv fn gpr_def(mut s: RegScan, r: MReg, pos: u32) {
+    if r is .Phys { id } && id < 32 {
+        if id == 8 { s.has_sret = true }
+        if id == 1 { s.writes_x1 = true }
+        s.fixed[pos.to_u64() / 2].writes |= 1u64 << id.to_u64()
+    }
     if r is MReg.Virt { id } {
         let i = id.to_u64()
         s.seen[i] = true
@@ -2067,6 +2213,9 @@ priv fn gpr_def(mut s: RegScan, r: MReg, pos: u32) {
 }
 
 priv fn gpr_use(mut s: RegScan, r: MReg, pos: u32) {
+    if r is .Phys { id } && id < 32 {
+        s.fixed[pos.to_u64() / 2].reads |= 1u64 << id.to_u64()
+    }
     if r is MReg.Virt { id } {
         let i = id.to_u64()
         s.seen[i] = true
@@ -2080,6 +2229,9 @@ priv fn gpr_use(mut s: RegScan, r: MReg, pos: u32) {
 }
 
 priv fn fpr_def(mut s: RegScan, r: MFReg, pos: u32) {
+    if r is .Phys { id } && id < 32 {
+        s.fixed[pos.to_u64() / 2].writes |= 1u64 << (32 + id.to_u64())
+    }
     if r is MFReg.Virt { id } {
         let i = id.to_u64()
         if i < s.seen_f.len() {
@@ -2093,6 +2245,9 @@ priv fn fpr_def(mut s: RegScan, r: MFReg, pos: u32) {
 }
 
 priv fn fpr_use(mut s: RegScan, r: MFReg, pos: u32) {
+    if r is .Phys { id } && id < 32 {
+        s.fixed[pos.to_u64() / 2].reads |= 1u64 << (32 + id.to_u64())
+    }
     if r is MFReg.Virt { id } {
         let i = id.to_u64()
         if i < s.seen_f.len() {
@@ -2164,6 +2319,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         let at_term = pos + n.to_u32() * 2
         for i in 0..n {
             let at = pos + i.to_u32() * 2
+            s.fixed.push(FixedPoint {})
             match f.blocks[b].insts[i] {
                 .MovImm { dst, imm } => {
                     gpr_def(mut s, dst, at)
@@ -2177,6 +2333,12 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     if dst is MReg.Virt { id } { s.remat_cand[id.to_u64()] = true }
                 }
                 MInst.Mov { dst, src } => {
+                    if dst is .Virt { id: v } && src is .Phys { id: p } {
+                        fixed_copy(mut s, at, v, p)
+                    }
+                    if dst is .Phys { id: p } && src is .Virt { id: v } {
+                        fixed_copy(mut s, at, v, p)
+                    }
                     if dst is MReg.Virt { id: d } {
                         if src is MReg.Virt { id: sid } {
                             let update = update_index(s, s.first_def[sid.to_u64()], s.hi[d.to_u64()], at, i)
@@ -2274,15 +2436,18 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     // The TLV resolver runs through BLR X16 and overwrites LR.
                     s.real_calls += 1
                     s.calls.push(at)
+                    fixed_call(mut s, at, 0, false)
                     gpr_def(mut s, dst, at)
                 }
-                MInst.CallDirect { .. } => {
+                MInst.CallDirect { arg_count, .. } => {
                     s.real_calls += 1
                     s.calls.push(at)
+                    fixed_call(mut s, at, arg_count, true)
                 }
-                MInst.CallIndirect { target, .. } => {
+                MInst.CallIndirect { target, arg_count, .. } => {
                     s.real_calls += 1
                     s.calls.push(at)
+                    fixed_call(mut s, at, arg_count, true)
                     gpr_use(mut s, target, at)
                 }
                 MInst.FMovFromGpr { dst, src, .. } => {
@@ -2306,6 +2471,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 }
                 MInst.FUnary { op, dst, src, .. } => {
                     if op == MFUnaryOp.FMov {
+                        fixed_float_copy(mut s, at, dst, src)
                         if dst is MFReg.Virt { id: d } {
                             if src is MFReg.Virt { id: sid } {
                                 if d.to_u64() < nf && sid.to_u64() < nf {
@@ -2349,6 +2515,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 MInst.VLoadSlot { dst, .. } => vec_def(mut s, dst, at)
                 MInst.VStoreSlot { src, .. } => vec_use(mut s, src, at)
                 MInst.VMov { dst, src } => {
+                    fixed_float_copy(mut s, at, dst, src)
                     vec_def(mut s, dst, at)
                     vec_use(mut s, src, at)
                     if dst is MFReg.Virt { id: d } {
@@ -2389,6 +2556,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 MInst.Nop => ()
             }
         }
+        s.fixed.push(FixedPoint {})
         match f.blocks[b].term {
             MTerm.Br { target } => record_back_edge(mut s, block_starts, b, target, at_term)
             MTerm.BrCond { then_bb, else_bb, .. } => {
@@ -2406,11 +2574,13 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 record_back_edge(mut s, block_starts, b, then_bb, at_term)
                 record_back_edge(mut s, block_starts, b, else_bb, at_term)
             }
-            MTerm.Ret => ()
+            // Ret has no result class. Include X1 in fixed_liveness for pair writes.
+            MTerm.Ret => s.fixed[at_term.to_u64() / 2].reads = (1u64 << 32) | 1
             MTerm.Trap { .. } => ()
         }
         pos = at_term + 2
     }
+    fixed_liveness(mut s, f, block_starts)
     s
 }
 
@@ -2467,8 +2637,7 @@ priv fn extend_loops(mut s: RegScan, is_fpr: bool) {
     }
     if active_vregs.is_empty() { return }
     let changed = true
-    let rounds: u32 = 0
-    while changed && rounds < 8 {
+    while changed {
         changed = false
         for bi in 0..s.backs.len() {
             let (lo_pos, hi_pos) = s.backs[bi]
@@ -2477,7 +2646,6 @@ priv fn extend_loops(mut s: RegScan, is_fpr: bool) {
                 if live_in_loop(mut s, v, lo_pos, hi_pos, is_fpr) { changed = true }
             }
         }
-        rounds += 1
     }
 }
 
@@ -3013,7 +3181,8 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
                 }
             }
             vreg_to_out[v] = out.len()
-            out.push(MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses, weight: w })
+            let iv = MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses, weight: w }
+            out.push(constrain_fixed(s, iv, 0))
         }
     }
     for mi in 0..s.movs.len() {
@@ -3045,7 +3214,8 @@ priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
             let w = if v < s.weight_f.len() { s.weight_f[v] } else { 0u64 }
             let is_vec = v < s.is_vec_f.len() && s.is_vec_f[v]
             vreg_to_out[v] = out.len()
-            out.push(MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w, is_vec: is_vec })
+            let iv = MInterval { vreg: v.to_u32(), start: s.lo_f[v], end: s.hi_f[v], crosses: crosses, weight: w, is_vec: is_vec }
+            out.push(constrain_fixed(s, iv, 32))
         }
     }
     for mi in 0..s.fmovs.len() {
@@ -3108,9 +3278,13 @@ priv fn sort_intervals(mut v: Vec<MInterval>) {
     }
 }
 
-priv fn first_free(free: Vec<bool>, pool: [u32]) -> Option<u32> {
+priv fn fixed_free(iv: MInterval, reg: u32) -> bool {
+    (iv.blocked & (1u32 << reg)) == 0
+}
+
+priv fn first_free(free: Vec<bool>, pool: [u32], iv: MInterval) -> Option<u32> {
     for i in 0..pool.len() {
-        if free[pool[i].to_u64()] { return Option.Some(pool[i]) }
+        if free[pool[i].to_u64()] && fixed_free(iv, pool[i]) { return Option.Some(pool[i]) }
     }
     Option.None
 }
@@ -3124,15 +3298,18 @@ priv fn reg_in_pool(reg: u32, pool: [u32]) -> bool {
 
 /// Callee-saved ONLY for an interval that crosses a call (a caller-saved register would be
 /// clobbered by the callee); caller-saved first otherwise, falling back to callee-saved.
-priv fn pick_free(free: Vec<bool>, caller: [u32], callee: [u32], crosses: bool) -> Option<u32> {
-    let got: Option<u32> = Option.None
-    if crosses {
-        got = first_free(free, callee)
-    } else {
-        got = first_free(free, caller)
-        if got is Option.None { got = first_free(free, callee) }
+priv fn pick_free(free: Vec<bool>, caller: [u32], callee: [u32], iv: MInterval, source: u32) -> Option<u32> {
+    for reg in [iv.hint_phys, source] {
+        if reg == NO_SLOT || !free[reg.to_u64()] || !fixed_free(iv, reg) { continue }
+        if (!iv.crosses && reg_in_pool(reg, caller)) || (!iv.is_vec && reg_in_pool(reg, callee)) {
+            return .Some(reg)
+        }
     }
-    got
+    if !iv.crosses {
+        if first_free(free, caller, iv) is .Some(reg) { return .Some(reg) }
+    }
+    if iv.is_vec { return .None }
+    first_free(free, callee, iv)
 }
 
 /// Linear scan: expire finished intervals, coalesce a copy destination onto its source's
@@ -3173,32 +3350,17 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             ivs[i].spill = true
             continue
         }
-        let coalesced = false
+        let source = NO_SLOT
         if any_hint && ivs[i].hint_ok && ivs[i].hint_vreg != NO_SLOT && ivs[i].hint_vreg != ivs[i].vreg {
             let hv = ivs[i].hint_vreg.to_u64()
             if hv < by_vreg.len() && by_vreg[hv] > 0 {
                 let j = by_vreg[hv] - 1
                 if j < i && !ivs[j].spill && ivs[j].end <= start {
-                    let hp = ivs[j].phys
-                    let allowed = if ivs[i].is_vec {
-                        reg_in_pool(hp, caller)
-                    } else { !ivs[i].crosses || reg_in_pool(hp, callee) }
-                    if free[hp.to_u64()] && allowed {
-                        ivs[i].phys = hp
-                        free[hp.to_u64()] = false
-                        used[hp.to_u64()] = true
-                        active.push(i)
-                        coalesced = true
-                    }
+                    source = ivs[j].phys
                 }
             }
         }
-        if coalesced { continue }
-        let got: Option<u32> = if ivs[i].is_vec {
-            first_free(free, caller)
-        } else {
-            pick_free(free, caller, callee, ivs[i].crosses)
-        }
+        let got = pick_free(free, caller, callee, ivs[i], source)
         if got is Option.Some { value } {
             ivs[i].phys = value
             free[value.to_u64()] = false
@@ -3210,6 +3372,7 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             let worst_w = ivs[i].weight
             for k in 0..active.len() {
                 let cand = active[k]
+                if !fixed_free(ivs[i], ivs[cand].phys) { continue }
                 if ivs[i].is_vec && !reg_in_pool(ivs[cand].phys, caller) { continue }
                 if ivs[i].crosses && !reg_in_pool(ivs[cand].phys, callee) { continue }
                 if ivs[cand].weight < worst_w || (ivs[cand].weight == worst_w && ivs[cand].end > worst_end) {
@@ -3693,7 +3856,13 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 let src_f32 = match op { .FCvtDFromS => true, .FCvtSFromD => false, _ => is_f32 }
                 let dst_f32 = match op { .FCvtDFromS => false, .FCvtSFromD => true, _ => is_f32 }
                 fpr_load(fm, src, src_f32, 0, mut out)
-                out.push(MInst.FUnary { op: op, dst: fpr_of(fm, dst, 0), src: fpr_of(fm, src, 0), is_f32: dst_f32 })
+                let rd = fpr_of(fm, dst, 0)
+                let rn = fpr_of(fm, src, 0)
+                if op == MFUnaryOp.FMov && rd == rn && ((dst is .Phys && src is .Virt) || (src is .Phys && dst is .Virt)) {
+                    out.push(MInst.Nop)
+                } else {
+                    out.push(MInst.FUnary { op, dst: rd, src: rn, is_f32: dst_f32 })
+                }
                 fpr_store(fm, dst, dst_f32, mut out)
             }
             MInst.FCmp { lhs, rhs, is_f32 } => {

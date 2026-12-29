@@ -621,13 +621,16 @@ priv fn inl_is_single_inst_atomic(sym: str) -> bool {
         || sym.starts_with("__blood_ms_atomic_rmw_add_")
 }
 
-/// Cold runtime helpers (drop/retain thunks, traps) must never be inlined.
+/// Cold runtime helpers (drop/retain thunks, traps, allocator slow paths)
+/// must never be inlined into hot callers.
 priv fn inl_is_cold_thunk(name: str) -> bool {
     name.starts_with("__blood_ms_drop_")
         || name.starts_with("__blood_ms_ret_")
         || name.starts_with("__blood_ms_rehome_")
         || name.starts_with("__blood_rt_trap")
         || name.starts_with("__blood_trap_")
+        || name.ends_with("_slow")
+        || name.contains("_slow$")
 }
 
 priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
@@ -671,7 +674,7 @@ priv fn inl_summarize(f: SsaFunc) -> InlCalleeSummary {
         || f.blocks[0].params.len() == 0
         || f.blocks[0].params.len() == f.params.len()
     let can_inline = f.abi == SsaAbi.Private && f.blocks.len() > 0
-        && total <= 140 && entry_ok && inl_frame_bytes(f) <= 4096 && !self_rec
+        && hot <= 160 && total <= 360 && entry_ok && inl_frame_bytes(f) <= 4096 && !self_rec
         && !inl_is_cold_thunk(f.name)
     let has_loop = if can_inline { inl_has_loop(f) } else { false }
     InlCalleeSummary {
@@ -741,6 +744,412 @@ priv fn inl_loop_mask(f: SsaFunc) -> Vec<bool> {
         h += 1
     }
     mask
+}
+
+// ---------- closure / indirect-call devirtualization ----------
+
+priv fn inl_build_defs(f: SsaFunc) -> (Vec<u64>, Vec<u64>) {
+    let size = inl_next_val_of(f).to_u64()
+    let def_bi: Vec<u64> = Vec.filled(size, f.blocks.len())
+    let def_ii: Vec<u64> = Vec.filled(size, 0)
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].dst is Option.Some(d) {
+                let id = d.id.to_u64()
+                if id < size {
+                    def_bi[id] = bi
+                    def_ii[id] = ii
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    (def_bi, def_ii)
+}
+
+priv fn inl_trace_slot_addr(
+    f: SsaFunc,
+    def_bi: Vec<u64>,
+    def_ii: Vec<u64>,
+    v0: SsaVal,
+    depth0: u64,
+) -> Option<SsaSlotId> {
+    let v = v0
+    let depth = depth0
+    while depth > 0 {
+        let id = v.id.to_u64()
+        if id >= def_bi.len() { return Option.None }
+        let bi = def_bi[id]
+        if bi >= f.blocks.len() { return Option.None }
+        let ii = def_ii[id]
+        if ii >= f.blocks[bi].insts.len() { return Option.None }
+        if !inl_is_ptr_width(f.blocks[bi].insts[ii].ty) { return Option.None }
+        match f.blocks[bi].insts[ii].op {
+            SsaOp.SlotAddr { slot } => return Option.Some(slot)
+            SsaOp.Copy { src } => {
+                v = src
+                depth -= 1
+            }
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Values derived from the address of `slot` (the `SlotAddr` itself and any
+/// `Copy`/`Cast` of it), used to reject escaped or aliased slots.
+priv fn inl_slot_addr_derived(
+    f: SsaFunc,
+    slot: SsaSlotId,
+) -> Vec<bool> {
+    let size = inl_next_val_of(f).to_u64()
+    let derived: Vec<bool> = Vec.filled(size, false)
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            if f.blocks[bi].insts[ii].op is SsaOp.SlotAddr { slot: s } {
+                if s == slot {
+                    if f.blocks[bi].insts[ii].dst is Option.Some(d) {
+                        let did = d.id.to_u64()
+                        if did < size { derived[did] = true }
+                    }
+                }
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    let changed = true
+    while changed {
+        changed = false
+        bi = 0
+        while bi < f.blocks.len() {
+            let ii: u64 = 0
+            while ii < f.blocks[bi].insts.len() {
+                match f.blocks[bi].insts[ii].op {
+                    SsaOp.Copy { src } | SsaOp.Cast { src, .. } => {
+                        let sid = src.id.to_u64()
+                        if sid < size && derived[sid] {
+                            if f.blocks[bi].insts[ii].dst is Option.Some(d) {
+                                let did = d.id.to_u64()
+                                if did < size && !derived[did] {
+                                    derived[did] = true
+                                    changed = true
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+                ii += 1
+            }
+            bi += 1
+        }
+    }
+    derived
+}
+
+priv fn inl_val_derived(v: SsaVal, derived: Vec<bool>) -> bool {
+    let id = v.id.to_u64()
+    id < derived.len() && derived[id]
+}
+
+priv fn inl_slot_escapes(f: SsaFunc, derived: Vec<bool>) -> bool {
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op.clone()
+            match op.clone() {
+                // Reads through the slot address and plain copies do not escape.
+                SsaOp.Load { .. } | SsaOp.Copy { .. } | SsaOp.Cast { .. } => ()
+                _ => {
+                    for u in ssa_op_uses(op) {
+                        if inl_val_derived(u, derived) { return true }
+                    }
+                }
+            }
+            ii += 1
+        }
+        match f.blocks[bi].term {
+            SsaTerm.Jump { args, .. } => {
+                for a in args { if inl_val_derived(a, derived) { return true } }
+            }
+            SsaTerm.Branch { cond, then_args, else_args, .. } => {
+                if inl_val_derived(cond, derived) { return true }
+                for a in then_args { if inl_val_derived(a, derived) { return true } }
+                for a in else_args { if inl_val_derived(a, derived) { return true } }
+            }
+            SsaTerm.Switch { discr, .. } => {
+                if inl_val_derived(discr, derived) { return true }
+            }
+            SsaTerm.Return { val } => {
+                match val {
+                    Option.Some(v) => if inl_val_derived(v, derived) { return true }
+                    Option.None => ()
+                }
+            }
+            SsaTerm.Trap { .. } => ()
+        }
+        bi += 1
+    }
+    false
+}
+
+priv fn inl_is_ptr_width(ty: SsaTy) -> bool {
+    match ty {
+        SsaTy.Ptr | SsaTy.U64 | SsaTy.I64 => true
+        _ => false
+    }
+}
+
+priv fn inl_val_is_ptr_width(f: SsaFunc, def_bi: Vec<u64>, def_ii: Vec<u64>, v: SsaVal) -> bool {
+    let id = v.id.to_u64()
+    if id < def_bi.len() {
+        let bi = def_bi[id]
+        let ii = def_ii[id]
+        if bi < f.blocks.len() && ii < f.blocks[bi].insts.len() {
+            return inl_is_ptr_width(f.blocks[bi].insts[ii].ty)
+        }
+    }
+    for p in f.params {
+        if p.val == v { return inl_is_ptr_width(p.ty) }
+    }
+    for b in f.blocks {
+        for p in b.params {
+            if p.val == v { return inl_is_ptr_width(p.ty) }
+        }
+    }
+    false
+}
+
+/// Resolves a load from `(slot, offset)` at `(load_bi, load_ii)` to its stored
+/// value: first a backward scan in the same block, then a unique dominating
+/// store to the same offset when the slot address never escapes.
+priv fn inl_resolve_slot_val(
+    f: SsaFunc,
+    def_bi: Vec<u64>,
+    def_ii: Vec<u64>,
+    slot0: SsaSlotId,
+    offset: u64,
+    load_bi: u64,
+    load_ii: u64,
+    dom: InlDomTree,
+    has_dom: bool,
+) -> Option<SsaVal> {
+    let slot = slot0
+    let i: u64 = load_ii
+    while i > 0 {
+        i -= 1
+        match f.blocks[load_bi].insts[i].op {
+            SsaOp.SlotStore { slot: s, offset: o, val } => {
+                if s == slot {
+                    if o == offset {
+                        if inl_val_is_ptr_width(f, def_bi, def_ii, val) { return Option.Some(val) }
+                        return Option.None
+                    }
+                    if o < offset + 8 && o + 16 > offset { return Option.None }
+                }
+            }
+            SsaOp.Store { ptr, offset: so, val } => {
+                if so >= 0 {
+                    if inl_trace_slot_addr(f, def_bi, def_ii, ptr, 16) is Option.Some(s) {
+                        if s == slot {
+                            let o = so.to_u64()
+                            if o == offset {
+                                if inl_val_is_ptr_width(f, def_bi, def_ii, val) { return Option.Some(val) }
+                                return Option.None
+                            }
+                            if o < offset + 8 && o + 16 > offset { return Option.None }
+                        }
+                        continue
+                    }
+                }
+                return Option.None
+            }
+            SsaOp.Memcpy { dst, src, len } => {
+                if inl_trace_slot_addr(f, def_bi, def_ii, dst, 16) is Option.Some(sd) {
+                    if sd != slot { continue }
+                    let lid = len.id.to_u64()
+                    if lid < def_bi.len() && def_bi[lid] < f.blocks.len() && def_ii[lid] < f.blocks[def_bi[lid]].insts.len() {
+                        if f.blocks[def_bi[lid]].insts[def_ii[lid]].op is SsaOp.ConstInt { val: copy_len } {
+                            if offset + 8 <= copy_len {
+                                if inl_trace_slot_addr(f, def_bi, def_ii, src, 16) is Option.Some(ss) {
+                                    if ss != slot {
+                                        slot = ss
+                                        continue
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return Option.None
+            }
+            SsaOp.Call { .. } | SsaOp.CallIndirect { .. }
+                | SsaOp.VecStore { .. } | SsaOp.BlackBox { .. } => return Option.None
+            _ => ()
+        }
+    }
+    let derived = inl_slot_addr_derived(f, slot)
+    if inl_slot_escapes(f, derived) { return Option.None }
+    let found = false
+    let store_bi: u64 = 0
+    let store_ii: u64 = 0
+    let store_val = SsaVal { id: 0 }
+    let writes: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            match f.blocks[bi].insts[ii].op {
+                SsaOp.SlotStore { slot: s, offset: o, val } => {
+                    if s == slot {
+                        if o == offset {
+                            if !inl_val_is_ptr_width(f, def_bi, def_ii, val) { return Option.None }
+                            writes += 1
+                            if writes == 1 {
+                                store_bi = bi
+                                store_ii = ii
+                                store_val = val
+                                found = true
+                            }
+                        } else if o < offset + 8 && o + 16 > offset {
+                            return Option.None
+                        }
+                    }
+                }
+                _ => ()
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    if writes != 1 || !found || !has_dom { return Option.None }
+    if !inl_dominates(dom, store_bi, load_bi) { return Option.None }
+    if store_bi == load_bi && store_ii >= load_ii { return Option.None }
+    Option.Some(store_val)
+}
+
+priv fn inl_resolve_sym(
+    f: SsaFunc,
+    def_bi: Vec<u64>,
+    def_ii: Vec<u64>,
+    v0: SsaVal,
+    depth0: u64,
+    dom: InlDomTree,
+    has_dom: bool,
+) -> Option<str> {
+    let v = v0
+    let depth = depth0
+    while depth > 0 {
+        let id = v.id.to_u64()
+        if id >= def_bi.len() { return Option.None }
+        let bi = def_bi[id]
+        if bi >= f.blocks.len() { return Option.None }
+        let ii = def_ii[id]
+        if ii >= f.blocks[bi].insts.len() { return Option.None }
+        if !inl_is_ptr_width(f.blocks[bi].insts[ii].ty) { return Option.None }
+        match f.blocks[bi].insts[ii].op {
+            SsaOp.ConstSymAddr { sym } => return Option.Some(sym.clone())
+            SsaOp.Copy { src } => {
+                v = src
+                depth -= 1
+            }
+            SsaOp.Load { ptr, offset } => {
+                if offset != 0 { return Option.None }
+                match inl_trace_slot_addr(f, def_bi, def_ii, ptr, 16) {
+                    Option.Some(slot) => {
+                        match inl_resolve_slot_val(f, def_bi, def_ii, slot, offset.to_u64(), bi, ii, dom, has_dom) {
+                            Option.Some(val) => {
+                                v = val
+                                depth -= 1
+                            }
+                            Option.None => return Option.None
+                        }
+                    }
+                    Option.None => return Option.None
+                }
+            }
+            SsaOp.SlotLoad { slot, offset } => {
+                match inl_resolve_slot_val(f, def_bi, def_ii, slot, offset, bi, ii, dom, has_dom) {
+                    Option.Some(val) => {
+                        v = val
+                        depth -= 1
+                    }
+                    Option.None => return Option.None
+                }
+            }
+            SsaOp.Select { cond, then_v, else_v } => {
+                if then_v == else_v {
+                    v = then_v
+                    depth -= 1
+                } else {
+                    return Option.None
+                }
+            }
+            _ => return Option.None
+        }
+    }
+    Option.None
+}
+
+/// Rewrites `CallIndirect { callee, is_c_abi: false }` whose callee traces to a
+/// constant symbol into a direct `Call`, preserving `dst`, `ty` and `facts`.
+priv fn inl_devirtualize_calls(mut f: SsaFunc) -> u64 {
+    let any = false
+    for b in f.blocks {
+        for inst in b.insts {
+            if inst.op is SsaOp.CallIndirect { is_c_abi, .. } {
+                if !is_c_abi { any = true }
+            }
+        }
+    }
+    if !any { return 0 }
+    let (def_bi, def_ii) = inl_build_defs(f)
+    let n = f.blocks.len()
+    let succs = inl_succs(f)
+    let rpo = inl_rpo(n, succs)
+    let rpo_num = inl_rpo_num(n, rpo)
+    let preds = inl_preds_from(n, succs)
+    let dom = inl_dom_tree(n, preds, rpo, rpo_num)
+    let has_dom = rpo.len() > 0
+    let count: u64 = 0
+    let bi: u64 = 0
+    while bi < f.blocks.len() {
+        let ii: u64 = 0
+        while ii < f.blocks[bi].insts.len() {
+            let op = f.blocks[bi].insts[ii].op.clone()
+            let resolved: Option<(str, Vec<SsaVal>)> = match op {
+                SsaOp.CallIndirect { callee, args, is_c_abi } => {
+                    if is_c_abi {
+                        Option.None
+                    } else {
+                        match inl_resolve_sym(f, def_bi, def_ii, callee, 24, dom, has_dom) {
+                            Option.Some(sym) => Option.Some((sym, args.clone())),
+                            Option.None => Option.None
+                        }
+                    }
+                }
+                _ => Option.None
+            }
+            if resolved is Option.Some(pair) {
+                f.blocks[bi].insts[ii].op = SsaOp.Call {
+                    sym: pair.0,
+                    args: pair.1,
+                    is_c_abi: false
+                }
+                count += 1
+            }
+            ii += 1
+        }
+        bi += 1
+    }
+    count
 }
 
 /// Inlines the first eligible call site at or after `start_bi`. Returns
@@ -854,9 +1263,13 @@ priv fn inl_try_site(
             // caller multiplies live ranges and regresses register pressure.
             if callee_hot > 20 || caller_insts > 120 { return (false, 0, 0) }
         } else if !tiny {
-            let cap: u64 = if in_loop { 80 } else { 56 }
+            // Hot loops get a modestly wider hot-body cap; a single-caller
+            // callee has zero net code-size growth so it can reach the full
+            // `can_inline` hot cap. The caller-growth cap above still guards
+            // giant functions.
+            let cap: u64 = if in_loop { 96 } else { 64 }
             let small = callee_hot <= cap
-            let single = ki < counts.len() && counts[ki] == 1 && callee_hot <= 140
+            let single = ki < counts.len() && counts[ki] == 1 && callee_hot <= 160
             if !small && !single { return (false, 0, 0) }
         }
     }
@@ -1043,6 +1456,8 @@ priv struct InlJob {
     priv func: SsaFunc
     priv sites: u64 = 0
     priv round_sites: u64 = 0
+    priv devirt: u64 = 0
+    priv round_devirt: u64 = 0
     priv dirty: bool = false
 }
 
@@ -1133,9 +1548,16 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
     // call, and the loop breaks as soon as a round inlines nothing.
     for round in 0..5 {
         let first = round == 0
+        // Devirtualize before counting so newly direct calls can inline in the
+        // same round; calls exposed by this round's splices are handled next.
+        for ci in 0..n {
+            let d = inl_devirtualize_calls(mut jobs[ci].func)
+            jobs[ci].round_devirt = d
+            if d > 0 { jobs[ci].devirt += d }
+        }
         let counts: Vec<u64> = Vec.filled(n, 0)
         for ci in 0..n {
-            let dirty = first || jobs[ci].round_sites > 0
+            let dirty = first || jobs[ci].round_sites > 0 || jobs[ci].round_devirt > 0
             for block in jobs[ci].func.blocks {
                 for inst in block.insts {
                     if inst.op is SsaOp.Call { sym, is_c_abi, .. } {
@@ -1163,8 +1585,9 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
 
         // Slot n is absent. Freeze each called, eligible body once so a
         // caller never observes another caller's edits from this round.
-        // `can_inline` caps total at 140, above the `tiny_leaf` (88) and
-        // `straight_leaf` (120) total caps, so every eligible callee is here.
+        // `can_inline` caps hot at 160 and total at 360, above the
+        // `tiny_leaf` (88) and `straight_leaf` (120) total caps, so every
+        // eligible callee is here.
         let callee_slot: Vec<u64> = Vec.filled(n, n)
         let callee_pool: Vec<SsaFunc> = []
         for ki in 0..n {
@@ -1189,10 +1612,15 @@ priv fn ssa_inline_module_impl(mut funcs: Vec<SsaFunc>, mut stats: SsaOptStats) 
         if round_inlined == 0 { break }
         total += round_inlined
     }
+    // Final cleanup for indirect calls exposed by the last round's splices.
+    for ci in 0..n {
+        let d = inl_devirtualize_calls(mut jobs[ci].func)
+        if d > 0 { jobs[ci].devirt += d }
+    }
     let modified: Vec<bool> = Vec.with_capacity(n)
     let output: Vec<SsaFunc> = Vec.with_capacity(n)
     for job in move jobs {
-        modified.push(job.sites > 0)
+        modified.push(job.sites > 0 || job.devirt > 0)
         output.push(move job.func)
     }
     funcs = move output

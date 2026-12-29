@@ -497,7 +497,13 @@ priv fn emit_inst(mut b: A64Buf, inst: MInst, slots: Vec<MSlot>, slot_base: Gpr,
             }
         }
         .CSet { dst, cond } => a64_cset_x(mut b, physical(dst)?, condition(cond))
-        .CSel { dst, cond, lhs, rhs } => a64_csel_x(mut b, physical(dst)?, physical(lhs)?, physical(rhs)?, condition(cond))
+        .CSel { dst, cond, lhs, rhs } => {
+            if lhs == rhs {
+                if dst != lhs { a64_mov_x(mut b, physical(dst)?, physical(lhs)?) }
+            } else {
+                a64_csel_x(mut b, physical(dst)?, physical(lhs)?, physical(rhs)?, condition(cond))
+            }
+        }
         .LoadIdx { width, dst, base, idx, scaled } => {
             let rt = physical(dst)?
             let rn = physical(base)?
@@ -1143,10 +1149,47 @@ priv fn emit_stp_ldp_pair(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64, 
     false
 }
 
+priv fn emit_csx_raw(mut b: A64Buf, base: u32, rd: Gpr, rn: Gpr, rm: Gpr, c: Cond) {
+    a64_emit_u32(mut b, base | (cond_code(c) << 12) | (gpr_num(rm) << 16) | (gpr_num(rn) << 5) | gpr_num(rd))
+}
+
+priv fn csx_usable(r: Gpr) -> bool {
+    r != Gpr.Sp
+}
+
+// Fuse `tmp = x + 1` / `tmp = -x` / `tmp = ~x` immediately followed by
+// `dst = cond ? tmp : y` or `dst = cond ? y : tmp` (with dst == tmp) into one
+// ARM64 `csinc` / `csneg` / `csinv` (`rd = c ? rn : op(rm)`).
+priv fn emit_cs_fusion(mut b: A64Buf, insts: Vec<MInst>, i: u64, limit: u64) -> bool fails { A64Error } {
+    if i + 1 >= limit { return false }
+    let .CSel { dst, cond, lhs, rhs } = insts[i + 1] else { return false }
+    let (base, tmp, x): (u32, MReg, MReg) = match insts[i] {
+        .AluRI { op: .Add, dst: t, lhs: src, imm: 1 } => (0x9A80_0400u32, t, src),
+        .Unary { op: .Neg, dst: t, src } => (0xDA80_0400u32, t, src),
+        .AluRR { op: .Sub, dst: t, lhs: .Phys { id: 32 }, rhs: src } => (0xDA80_0400u32, t, src),
+        .Unary { op: .Not, dst: t, src } => (0xDA80_0000u32, t, src),
+        _ => return false,
+    }
+    if dst != tmp || tmp == x { return false }
+    let (other, emit_c): (MReg, Cond) = if lhs == tmp && rhs != tmp {
+        (rhs, invert_cond(condition(cond)))
+    } else if rhs == tmp && lhs != tmp {
+        (lhs, condition(cond))
+    } else {
+        return false
+    }
+    let rd = physical(dst)?
+    let rn = physical(other)?
+    let rm = physical(x)?
+    if !csx_usable(rd) || !csx_usable(rn) || !csx_usable(rm) { return false }
+    emit_csx_raw(mut b, base, rd, rn, rm, emit_c)
+    true
+}
+
 priv fn emit_block_insts(mut b: A64Buf, insts: Vec<MInst>, limit: u64, slots: Vec<MSlot>, slot_base: Gpr, below_fp: i64) fails { A64Error } {
     let i = 0u64
     while i < limit {
-        if emit_stp_ldp_pair(mut b, insts, i, limit, slots, slot_base, below_fp)? {
+        if emit_cs_fusion(mut b, insts, i, limit)? || emit_stp_ldp_pair(mut b, insts, i, limit, slots, slot_base, below_fp)? {
             i += 2
         } else {
             emit_inst(mut b, insts[i], slots, slot_base, below_fp)?
@@ -1164,6 +1207,39 @@ pub fn mir_emit_func(f: MirFunc) -> MachoFunc fails { A64Error } {
         if block.term is .Tbz || block.term is .Tbnz { has_bits = true }
     }
     emit_mir_body(f, has_bits && total_insts <= 3000)?
+}
+
+priv fn loop_header_flags(f: MirFunc) -> Vec<bool> {
+    let n = f.blocks.len()
+    let pos: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    for bi in 0..n {
+        let bid = f.blocks[bi].id.to_u64()
+        if bid < n { pos[bid] = bi }
+    }
+    let headers: Vec<bool> = Vec.filled(n, false)
+    for bi in 0..n {
+        let targets: Vec<u64> = []
+        match f.blocks[bi].term {
+            MTerm.Br { target } => targets.push(target.to_u64()),
+            MTerm.BrCond { then_bb, else_bb, .. } => {
+                targets.push(then_bb.to_u64())
+                targets.push(else_bb.to_u64())
+            }
+            MTerm.Cbz { then_bb, else_bb, .. } | MTerm.Cbnz { then_bb, else_bb, .. } |
+            MTerm.Tbz { then_bb, else_bb, .. } | MTerm.Tbnz { then_bb, else_bb, .. } => {
+                targets.push(then_bb.to_u64())
+                targets.push(else_bb.to_u64())
+            }
+            _ => (),
+        }
+        for t in targets {
+            if t < n {
+                let tp = pos[t]
+                if tp != std.u64.MAX && tp <= bi { headers[tp] = true }
+            }
+        }
+    }
+    headers
 }
 
 priv fn emit_mir_body(f: MirFunc, short_bits: bool) -> MachoFunc fails { A64Error } {
@@ -1197,9 +1273,23 @@ priv fn emit_mir_body(f: MirFunc, short_bits: bool) -> MachoFunc fails { A64Erro
     } else {
         Option.None
     }
+    let loop_headers = loop_header_flags(f)
     for bi in 0..f.blocks.len() {
         let bid = f.blocks[bi].id
         if bid.to_u64() >= labels.len() { fail A64Error { msg: "Invalid MIR block id" } }
+        // Pad (at most 8 bytes) so a backward-branch target starts on a
+        // 16-byte fetch boundary. Padding precedes the bind, so every
+        // branch fixup resolves to the aligned first instruction exactly.
+        if loop_headers[bi] {
+            let rem = a64_pos(b) % 16
+            if rem != 0 && 16 - rem <= 8 {
+                let pad = 0u64
+                while pad < 16 - rem {
+                    a64_nop(mut b)
+                    pad += 4
+                }
+            }
+        }
         a64_bind(mut b, labels[bid.to_u64()])?
         if allow_tail && ends_in_direct_call(f.blocks[bi]) {
             let last = f.blocks[bi].insts.len() - 1

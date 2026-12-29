@@ -71,7 +71,7 @@ test "an interval crossing a call takes a callee-saved register" {
     assert carried >= 19 && carried <= 28
     assert f.saved_gprs.len() == 1 && f.saved_gprs[0] == carried
     let local = gpr_id(dest_gpr(f, 0, 2))
-    assert local >= 9 && local <= 15
+    assert local == 0
     assert f.frame_size == 32
 }
 
@@ -220,28 +220,132 @@ test "long bit branches invert the test and skip one unconditional branch" {
     assert std.bytes.load_u32_le(b.code.view_of(), 12) == 0x17FF_FFFD
 }
 
+test "twenty two simultaneous loads use argument registers without spilling" {
+    let f = fixture("abi_pressure")
+    f.next_vreg = 22
+    let insts: Vec<MInst> = []
+    for id in 0u32..22u32 {
+        insts.push(MInst.Load { width: .B8, dst: .Virt { id }, base: .Phys { id: 0 }, offset: id.to_i64() * 8 })
+    }
+    for id in 0u32..22u32 {
+        insts.push(MInst.CmpRI { lhs: .Virt { id }, imm: 0 })
+    }
+    f.blocks.push(mk_block(0, insts, MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert f.slots.is_empty()
+    let seen: Vec<bool> = Vec.filled(32, false)
+    for i in 0..22 {
+        let .Load { dst: .Phys { id }, .. } = f.blocks[0].insts[i] else {
+            fail MirVerifyError { func: "abi_pressure", msg: "missing allocated load" }
+        }
+        assert id != 0 && !seen[id.to_u64()]
+        seen[id.to_u64()] = true
+    }
+    assert seen[8]
+}
+
+test "swapped call arguments preserve both incoming values" {
+    let f = fixture("swap")
+    f.next_vreg = 2
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: a, src: .Phys { id: 0 } },
+        MInst.Mov { dst: b, src: .Phys { id: 1 } },
+        MInst.Mov { dst: .Phys { id: 0 }, src: b },
+        MInst.Mov { dst: .Phys { id: 1 }, src: a },
+        MInst.CallDirect { sym: "swap_args", arg_count: 2, has_ret: false },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    let regs: Vec<u32> = Vec.filled(32, 0u32)
+    regs[0] = 11
+    regs[1] = 22
+    for inst in f.blocks[0].insts {
+        if inst is .Mov { dst: .Phys { id: d }, src: .Phys { id: p } } {
+            let value = regs[p.to_u64()]
+            regs[d.to_u64()] = value
+        }
+    }
+    assert regs[0] == 22 && regs[1] == 11
+}
+
+test "computed integer and floating arguments coalesce with ABI copies" {
+    let f = fixture("abi_copies")
+    f.next_vreg = 1
+    f.next_vfreg = 1
+    let x = MReg.Virt { id: 0 }
+    let d = MFReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: x, imm: 42 },
+        MInst.FMovFromGpr { dst: d, src: x, is_f32: false },
+        MInst.Mov { dst: .Phys { id: 0 }, src: x },
+        MInst.FUnary { op: .FMov, dst: .Phys { id: 0 }, src: d, is_f32: false },
+        MInst.CallDirect { sym: "consume", arg_count: 2, has_ret: false },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    let stats = MirOptStats {}
+    mir_optimize_post_ra(mut f, mut stats)
+    verify_mir(f, true)?
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[0] is .MovImm { dst: .Phys { id: 0 }, .. }
+    assert f.blocks[0].insts[1] is .FMovFromGpr { dst: .Phys { id: 0 }, .. }
+}
+
+test "a back edge keeps an incoming value live past argument setup" {
+    let f = fixture("loop_argument")
+    f.next_vreg = 1
+    let v = MReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: v, src: .Phys { id: 0 } },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.Mov { dst: .Phys { id: 0 }, src: v },
+        MInst.CallDirect { sym: "consume", arg_count: 1, has_ret: true },
+    ], MTerm.Cbnz { reg: .Phys { id: 0 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert reg_in_pool(gpr_id(dest_gpr(f, 0, 0)), CALLEE_GPRS)
+}
+
+test "a physical loop live-in survives a later virtual definition" {
+    let f = fixture("fixed_loop")
+    f.next_vreg = 1
+    let v = MReg.Virt { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: v, src: .Phys { id: 8 } },
+        MInst.AluRI { op: .Add, dst: v, lhs: v, imm: 1 },
+    ], MTerm.Cbnz { reg: v, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert gpr_id(dest_gpr(f, 0, 0)) != 8
+}
+
 test "high register pressure spills the tail and reloads through scratch registers" {
     let f = fixture("pressure")
-    f.next_vreg = 21
+    f.next_vreg = 31
     let insts: Vec<MInst> = []
     // Loads must survive in registers or spill slots even when their addresses are constant.
-    for v in 0..20 {
+    for v in 0..30 {
         insts.push(MInst.Load {
             width: .B8, dst: MReg.Virt { id: v.to_u32() }, base: MReg.Phys { id: 0 }, offset: v.to_i64() * 8,
         })
     }
-    insts.push(MInst.MovImm { dst: MReg.Virt { id: 20 }, imm: 0 })
-    for v in 0..20 {
+    insts.push(MInst.MovImm { dst: MReg.Virt { id: 30 }, imm: 0 })
+    for v in 0..30 {
         insts.push(MInst.AluRR {
-            op: MAluOp.Add, dst: MReg.Virt { id: 20 }, lhs: MReg.Virt { id: 20 }, rhs: MReg.Virt { id: v.to_u32() },
+            op: MAluOp.Add, dst: MReg.Virt { id: 30 }, lhs: MReg.Virt { id: 30 }, rhs: MReg.Virt { id: v.to_u32() },
         })
     }
-    insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 20 } })
+    insts.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: MReg.Virt { id: 30 } })
     f.blocks.push(mk_block(0, insts, MTerm.Ret))
     mir_regalloc_linear(mut f)
     verify_mir(f, true)?
     assert !f.has_calls
-    assert f.slots.len() >= 3 && f.slots.len() < 21
+    assert f.slots.len() >= 3 && f.slots.len() < 31
     let touched = count_slot_access(f, 0)
     assert touched >= 6
     for i in 0..f.slots.len() {
@@ -364,27 +468,28 @@ test "a scalar argument transfer leaves the pending vector argument intact" {
     mir_regalloc_linear(mut f)
     verify_mir(f, true)?
     match f.blocks[0].insts[2] {
-        .VMov { src: .Phys { id }, .. } => assert id >= 16 && id <= 28
+        .VMov { src: .Phys { id }, .. } => assert id == 1
         _ => fail MirVerifyError { func: "mixed_args", msg: "missing vector transfer" }
     }
 }
 
-test "a vector spills when only ABI and scalar callee-saved registers remain" {
-    // 21 live scalar F64 intervals fill the scalar pools (V16..V28 + V8..V15).
+test "a vector spills when hotter scalars fill both pools" {
+    // 29 live scalar F64 intervals fill the scalar pools (V0..V28).
     let ivs: Vec<MInterval> = []
-    for i in 0..21 {
+    for i in 0..29 {
         ivs.push(MInterval { vreg: i.to_u32(), start: i.to_u32(), end: 1000, weight: 10 })
     }
     // Neither cold interval can evict a hotter scalar.
-    ivs.push(MInterval { vreg: 21, start: 21, end: 30, weight: 0, is_vec: true })
-    ivs.push(MInterval { vreg: 22, start: 22, end: 1000, weight: 1 })
+    ivs.push(MInterval { vreg: 29, start: 29, end: 30, weight: 0, is_vec: true })
+    ivs.push(MInterval { vreg: 30, start: 30, end: 1000, weight: 1 })
     let used: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
     let out = alloc_intervals(move ivs, CALLER_FPRS, CALLEE_FPRS, mut used)
     for j in 0..out.len() {
-        if !out[j].is_vec && !out[j].spill {
-            assert out[j].phys >= 8 && out[j].phys <= 28
+        if j < 29 {
+            assert !out[j].spill
+            assert out[j].phys <= 28
         }
-        if out[j].vreg >= 21 {
+        if out[j].vreg >= 29 {
             assert out[j].spill
         }
     }
@@ -392,19 +497,19 @@ test "a vector spills when only ABI and scalar callee-saved registers remain" {
 
 test "a spilled movemask gets a frame offset even without a later reload" {
     let f = fixture("mask_spill")
-    f.next_vreg = 18
+    f.next_vreg = 26
     let insts: Vec<MInst> = []
-    for i in 0..17 {
+    for i in 0..25 {
         insts.push(MInst.Load { width: .B8, dst: .Virt { id: i.to_u32() }, base: .Phys { id: 0 }, offset: 0 })
     }
-    insts.push(MInst.VMovemask { dst: .Virt { id: 17 }, src: .Phys { id: 0 }, lane: .U8 })
-    for i in 0..17 {
+    insts.push(MInst.VMovemask { dst: .Virt { id: 25 }, src: .Phys { id: 0 }, lane: .U8 })
+    for i in 0..25 {
         insts.push(MInst.CmpRI { lhs: .Virt { id: i.to_u32() }, imm: 0 })
     }
     f.blocks.push(mk_block(0, insts, MTerm.Ret))
     mir_regalloc_linear(mut f)
     verify_mir(f, true)?
-    assert f.blocks[0].insts[18] is .StoreSlot { slot: 0, .. }
+    assert f.blocks[0].insts[26] is .StoreSlot { slot: 0, .. }
     assert f.slots[0].offset < 0
     f.slots[0].offset = 0
     assert (try verify_mir(f, true)).is_err()
@@ -890,7 +995,7 @@ test "call-crossing intervals spill rather than taking caller-saved registers" {
     let remat_uses: u32 = 0
     for inst in f.blocks[0].insts {
         if inst is MInst.MovImm { dst: MReg.Phys { id }, .. } {
-            assert id < 9 || id > 15
+            assert id > 15
             if id == 16 || id == 17 { remat_uses += 1 }
         }
     }
@@ -1260,29 +1365,28 @@ test "mov_imm_cost counts ARM64 wide-move chunks" {
 test "a hoisted 4-chunk loop constant stays in a register while a 1-chunk constant rematerializes" {
     let expensive: u64 = 0x9E37_79B9_7F4A_7C15
     let f = fixture("loop_const_remat")
-    // v0 = expensive (4 chunks), v1 = 42 (1 chunk), v2..v16 = 15 load fillers,
-    // v17/v18 = loop temporaries that force eviction from the 17-entry pool.
-    f.next_vreg = 19
+    // The accumulator occupies X0. Fill all other registers before the loop.
+    f.next_vreg = 27
     let pre: Vec<MInst> = [
         MInst.MovImm { dst: MReg.Virt { id: 0 }, imm: expensive },
         MInst.MovImm { dst: MReg.Virt { id: 1 }, imm: 42 },
     ]
-    for v in 2u32..17u32 {
+    for v in 2u32..25u32 {
         pre.push(MInst.Load {
             width: .B8, dst: MReg.Virt { id: v }, base: MReg.Phys { id: 0 }, offset: (v.to_i64() - 2) * 8,
         })
     }
     f.blocks.push(mk_block(0, pre, MTerm.Br { target: 1 }))
     let body: Vec<MInst> = [
-        MInst.AluRR { op: .Add, dst: MReg.Virt { id: 17 }, lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } },
-        MInst.AluRR { op: .Add, dst: MReg.Virt { id: 18 }, lhs: MReg.Virt { id: 17 }, rhs: MReg.Virt { id: 1 } },
+        MInst.AluRR { op: .Add, dst: MReg.Virt { id: 25 }, lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } },
+        MInst.AluRR { op: .Add, dst: MReg.Virt { id: 26 }, lhs: MReg.Virt { id: 25 }, rhs: MReg.Virt { id: 1 } },
     ]
-    for v in 3u32..17u32 {
+    for v in 3u32..25u32 {
         body.push(MInst.AluRR {
             op: .Add, dst: MReg.Phys { id: 0 }, lhs: MReg.Phys { id: 0 }, rhs: MReg.Virt { id: v },
         })
     }
-    f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: MReg.Virt { id: 18 }, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: MReg.Virt { id: 26 }, then_bb: 1, else_bb: 2 }))
     f.blocks.push(mk_block(2, [], MTerm.Ret))
     mir_regalloc_linear(mut f)
     verify_mir(f, true)?

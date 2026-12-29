@@ -21,6 +21,7 @@ pub struct MirOptStats {
     pub alu_shift_fused: u64 = 0,
     pub ubfx_fused: u64 = 0,
     pub extend_removed: u64 = 0,
+    pub mem_pairs_grouped: u64 = 0,
 }
 
 priv fn mir_opt_w(mut writes: Vec<u64>, r: MReg) {
@@ -2006,28 +2007,148 @@ priv fn expand_division(mut out: Vec<MInst>, mut next: u32, dst: MReg, lhs: MReg
     }
 }
 
+priv fn pow2_exp(d: u64) -> (u64, bool) {
+    if d == 0 || (d & (d - 1)) != 0 { return (0u64, false) }
+    (63u64 - d.leading_zeros(), true)
+}
+
+priv fn single_use_reg(r: MReg, uses: Vec<u64>) -> bool {
+    let MReg.Virt { id } = r else { return false }
+    let k = id.to_u64()
+    k < uses.len() && uses[k] == 1
+}
+
+// Detect the remainder tail `ssa_to_mir` emits after a division by the same
+// constant register: `Mul p, q, c; Sub r, a, p` (or the `MSub` fuse_adjacent
+// already formed). Returns (remainder dst, consumed insts past the division,
+// found). Only single-use q/p temps fold, so no other consumer is stranded.
+priv fn rem_tail(insts: Vec<MInst>, i: u64, q: MReg, lhs: MReg, rhs: MReg, uses: Vec<u64>, ku: u64, d: u64) -> (MReg, u64, bool, bool) {
+    if !single_use_reg(q, uses) { return (q, 0u64, false, false) }
+    if i + 1 < insts.len() {
+        if insts[i + 1] is .MSub { dst, mul_l, mul_r, sub_from } {
+            if sub_from == lhs && ((mul_l == q && mul_r == rhs) || (mul_l == rhs && mul_r == q)) {
+                return (dst, 2u64, true, true)
+            }
+        }
+    }
+    if i + 2 < insts.len() {
+        if insts[i + 1] is .AluRR { op: .Mul, dst: p, lhs: a, rhs: b } && insts[i + 2] is .AluRR { op: .Sub, dst: d2, lhs: l2, rhs: r2 } {
+            if ((a == q && b == rhs) || (a == rhs && b == q)) && l2 == lhs && r2 == p && single_use_reg(p, uses) {
+                return (d2, 3u64, true, true)
+            }
+        }
+        // Constant folding may have turned the multiply into `q << k` or
+        // `q * d` with an immediate; both still form a remainder tail.
+        if insts[i + 1] is .AluRI { op, dst: p, lhs: a, imm } && insts[i + 2] is .AluRR { op: .Sub, dst: d2, lhs: l2, rhs: r2 } {
+            if a == q && l2 == lhs && r2 == p && single_use_reg(p, uses) &&
+                ((op == MAluOp.Lsl && imm == ku) || (op == MAluOp.Mul && imm == d)) {
+                return (d2, 3u64, true, false)
+            }
+        }
+    }
+    (q, 0u64, false, false)
+}
+
+// Signed division by 2^k (k >= 1), round-toward-zero: bias negative dividends
+// by 2^k-1 (via arithmetic shift + logical mask) before the arithmetic shift.
+// Correct for i64::MIN: MIN + (2^k-1) cannot overflow and shifts exactly.
+priv fn expand_pow2_sdiv(mut out: Vec<MInst>, mut next: u32, dst: MReg, lhs: MReg, k: u64, neg: bool) {
+    let mask = (1u64 << k) - 1
+    let sign = division_temp(mut next)
+    let bias = division_temp(mut next)
+    let adjusted = division_temp(mut next)
+    out.push(MInst.AluRI { op: .Asr, dst: sign, lhs: lhs, imm: 63 })
+    out.push(MInst.AluRI { op: .And, dst: bias, lhs: sign, imm: mask })
+    out.push(MInst.AluRR { op: .Add, dst: adjusted, lhs: lhs, rhs: bias })
+    out.push(MInst.AluRI { op: .Asr, dst: dst, lhs: adjusted, imm: k })
+    if neg { out.push(MInst.Unary { op: .Neg, dst: dst, src: dst }) }
+}
+
 priv fn lower_constant_divisions(mut f: MirFunc, has_imm: Vec<bool>, immv: Vec<u64>, mut uses: Vec<u64>) {
     let next = f.next_vreg
+    let any_changed = false
     for b in 0..f.blocks.len() {
         let out: Vec<MInst> = []
         let start = 0u64
         let n = f.blocks[b].insts.len()
-        for i in 0..n {
-            let MInst.AluRR { op: .UDiv, dst, lhs, rhs: .Virt { id } } = f.blocks[b].insts[i] else { continue }
-            let k = id.to_u64()
-            if k >= has_imm.len() || !has_imm[k] { continue }
-            let d = immv[k]
-            if d < 3 || (d & (d - 1)) == 0 { continue }
-            for j in start..i { out.push(std.mem.replace(mut f.blocks[b].insts[j], MInst.Nop)) }
-            expand_division(mut out, mut next, dst, lhs, d)
-            uses[k] -= 1
-            start = i + 1
+        let i = 0u64
+        while i < n {
+            let consumed = 1u64
+            let handled = false
+            if f.blocks[b].insts[i] is .AluRR { op, dst, lhs, rhs: .Virt { id } } {
+                let rhs = MReg.Virt { id }
+                let k = id.to_u64()
+                if k < has_imm.len() && has_imm[k] && (op == MAluOp.UDiv || op == MAluOp.SDiv) {
+                    let d = immv[k]
+                    let ds = d.to_i64()
+                    let neg = ds < 0
+                    let mag = if neg { 0u64.wrapping_sub(d) } else { d }
+                    let (kk, mag_pow2) = pow2_exp(mag)
+                    let (ku, udiv_pow2) = pow2_exp(d)
+                    let (tail_dst, tail_n, tail_found, tail_used_rhs) = rem_tail(f.blocks[b].insts, i, dst, lhs, rhs, uses, ku, d)
+                    let emit_it = if op == MAluOp.UDiv {
+                        d == 1 || udiv_pow2 || d >= 3
+                    } else {
+                        mag_pow2 && kk < 63
+                    }
+                    if emit_it {
+                        let dropped = 1u64
+                        for j in start..i { out.push(std.mem.replace(mut f.blocks[b].insts[j], MInst.Nop)) }
+                        if op == MAluOp.UDiv {
+                            if d == 1 {
+                                if tail_found {
+                                    out.push(MInst.MovImm { dst: tail_dst, imm: 0 })
+                                    dropped = if tail_used_rhs { 2u64 } else { 1u64 }
+                                } else {
+                                    out.push(MInst.Mov { dst: dst, src: lhs })
+                                }
+                            } else if udiv_pow2 {
+                                if tail_found {
+                                    out.push(MInst.AluRI { op: .And, dst: tail_dst, lhs: lhs, imm: (1u64 << ku) - 1 })
+                                    dropped = if tail_used_rhs { 2u64 } else { 1u64 }
+                                } else {
+                                    out.push(MInst.AluRI { op: .Lsr, dst: dst, lhs: lhs, imm: ku })
+                                }
+                            } else {
+                                expand_division(mut out, mut next, dst, lhs, d)
+                            }
+                        } else if kk == 0 {
+                            if tail_found {
+                                out.push(MInst.MovImm { dst: tail_dst, imm: 0 })
+                                dropped = if tail_used_rhs { 2u64 } else { 1u64 }
+                            } else if neg {
+                                out.push(MInst.Unary { op: .Neg, dst: dst, src: lhs })
+                            } else {
+                                out.push(MInst.Mov { dst: dst, src: lhs })
+                            }
+                        } else if tail_found {
+                            // Quotient into a temp, then one MSUB by the still-live
+                            // constant register: r = a - trunc(a/c)*c, exact for MIN.
+                            let qtemp = division_temp(mut next)
+                            expand_pow2_sdiv(mut out, mut next, qtemp, lhs, kk, false)
+                            if neg { out.push(MInst.Unary { op: .Neg, dst: qtemp, src: qtemp }) }
+                            out.push(MInst.MSub { dst: tail_dst, mul_l: qtemp, mul_r: rhs, sub_from: lhs })
+                            dropped = if tail_used_rhs { 1u64 } else { 0u64 }
+                        } else {
+                            expand_pow2_sdiv(mut out, mut next, dst, lhs, kk, neg)
+                        }
+                        if uses[k] >= dropped { uses[k] -= dropped } else { uses[k] = 0 }
+                        consumed = if tail_found && (op == MAluOp.UDiv || kk != 0 || mag_pow2) {
+                            if op == MAluOp.UDiv && !udiv_pow2 && d != 1 { 1u64 } else { tail_n }
+                        } else { 1u64 }
+                        handled = true
+                        any_changed = true
+                        start = i + consumed
+                    }
+                }
+            }
+            i += if handled { consumed } else { 1u64 }
         }
         if start == 0 { continue }
         for j in start..n { out.push(std.mem.replace(mut f.blocks[b].insts[j], MInst.Nop)) }
         f.blocks[b].insts = move out
     }
-    if next == f.next_vreg { return }
+    if !any_changed { return }
     f.next_vreg = next
     // A fused remainder still consumes the original divisor in MSUB.
     for b in 0..f.blocks.len() {
@@ -2063,6 +2184,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
     for b in 0..nb {
         for i in 0..f.blocks[b].insts.len() {
             if f.blocks[b].insts[i] is .AluRR { op: .UDiv, .. } { has_division = true }
+            if f.blocks[b].insts[i] is .AluRR { op: .SDiv, .. } { has_division = true }
             if f.blocks[b].insts[i] is MInst.MovImm { dst: MReg.Virt { id }, imm } {
                 let k = id.to_u64()
                 if k < nv && writes[k] == 1 {
@@ -3020,6 +3142,92 @@ priv fn schedule_cmp_before_brcond(mut f: MirFunc, mut stats: MirOptStats) {
     }
 }
 
+priv fn group_slot_pair(a: MInst, b: MInst) -> bool {
+    if a is .LoadSlot { width: .B8, dst: d1, slot: s1, offset: o1 } && b is .LoadSlot { width: .B8, dst: d2, slot: s2, offset: o2 } {
+        return s1 == s2 && d1 != d2 && (o2 == o1 + 8 || o1 == o2 + 8)
+    }
+    if a is .LoadSlot { width: .B4, dst: d1, slot: s1, offset: o1 } && b is .LoadSlot { width: .B4, dst: d2, slot: s2, offset: o2 } {
+        return s1 == s2 && d1 != d2 && (o2 == o1 + 4 || o1 == o2 + 4)
+    }
+    if a is .StoreSlot { width: .B8, slot: s1, offset: o1, .. } && b is .StoreSlot { width: .B8, slot: s2, offset: o2, .. } {
+        return s1 == s2 && (o2 == o1 + 8 || o1 == o2 + 8)
+    }
+    if a is .StoreSlot { width: .B4, slot: s1, offset: o1, .. } && b is .StoreSlot { width: .B4, slot: s2, offset: o2, .. } {
+        return s1 == s2 && (o2 == o1 + 4 || o1 == o2 + 4)
+    }
+    if a is .VLoadSlot { dst: d1, slot: s1, offset: o1 } && b is .VLoadSlot { dst: d2, slot: s2, offset: o2 } {
+        return s1 == s2 && d1 != d2 && (o2 == o1 + 16 || o1 == o2 + 16)
+    }
+    if a is .VStoreSlot { slot: s1, offset: o1, .. } && b is .VStoreSlot { slot: s2, offset: o2, .. } {
+        return s1 == s2 && (o2 == o1 + 16 || o1 == o2 + 16)
+    }
+    false
+}
+
+// Pure GPR instructions with no memory, flag-setting, call or FPR effect.
+// Sinking a slot access past one of these cannot alias or set flags.
+priv fn group_pure(inst: MInst) -> bool {
+    match inst {
+        .Mov | .MovImm | .AluRR | .AluShift | .MSub | .AluRI | .Unary | .Ubfx | .CSel | .CSet | .Nop => true,
+        _ => false,
+    }
+}
+
+priv fn group_reads(inst: MInst, r: MReg) -> bool {
+    match inst {
+        MInst.Mov { src, .. } => src == r,
+        MInst.AluRR { lhs, rhs, .. } | MInst.AluShift { lhs, rhs, .. } => lhs == r || rhs == r,
+        MInst.MSub { mul_l, mul_r, sub_from, .. } => mul_l == r || mul_r == r || sub_from == r,
+        MInst.AluRI { lhs, .. } => lhs == r,
+        MInst.Unary { src, .. } | MInst.Ubfx { src, .. } => src == r,
+        MInst.CSel { lhs, rhs, .. } => lhs == r || rhs == r,
+        _ => false,
+    }
+}
+
+// Whether slot access `a` may sink past `x`: no RAW/WAR/WAW on a's GPR
+// operands or destination, and x must not redefine the SP/FP slot base.
+// x is pure GPR-only, so FPR slot accesses cannot conflict with it either.
+priv fn group_can_sink(a: MInst, x: MInst) -> bool {
+    if !group_pure(x) { return false }
+    let base_clobbered = mir_opt_writes_dst(x, MReg.Phys { id: 29 }) || mir_opt_writes_dst(x, MReg.Phys { id: 31 })
+    if base_clobbered { return false }
+    if a is .LoadSlot { dst, .. } {
+        return !group_reads(x, dst) && !mir_opt_writes_dst(x, dst)
+    }
+    if a is .StoreSlot { src, .. } {
+        return !mir_opt_writes_dst(x, src)
+    }
+    true
+}
+
+/// Sink each pairable slot access past 1-3 pure instructions so it lands
+/// directly before its pair mate, letting the emitter form one ldp/stp.
+priv fn group_adjacent_mem_pairs(mut block: MBlock, mut stats: MirOptStats) {
+    let n = block.insts.len()
+    if n < 3 { return }
+    let i = 0u64
+    while i + 2 < block.insts.len() {
+        let gap = 1u64
+        while gap <= 3 && i + 1 + gap < block.insts.len() {
+            let j = i + 1 + gap
+            if group_slot_pair(block.insts[i], block.insts[j]) {
+                let clear = true
+                for t in (i + 1)..j {
+                    if !group_can_sink(block.insts[i], block.insts[t]) { clear = false }
+                }
+                if clear {
+                    for t in i..(j - 1) { block.insts.swap(t, t + 1) }
+                    stats.mem_pairs_grouped += 1
+                    break
+                }
+            }
+            gap += 1
+        }
+        i += 1
+    }
+}
+
 /// Remove redundant moves, forward adjacent slot stores, thread empty jumps,
 /// merge identical empty traps and sink traps past the non-trap blocks.
 pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
@@ -3030,6 +3238,7 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
         clean_allocated_block(mut f.blocks[b].insts, mut stats, term)
         cse_mov_imm(mut f.blocks[b].insts, mut stats)
         forward_float_loads(mut f.blocks[b].insts, mut stats)
+        group_adjacent_mem_pairs(mut f.blocks[b], mut stats)
     }
     schedule_cmp_before_brcond(mut f, mut stats)
     if n > 1 {
