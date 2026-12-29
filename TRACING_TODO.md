@@ -38,8 +38,8 @@
 
 ### P0 — Hot-Path & Startup Performance (Target: OFF <= 1–2%, Active <= 5–10%, `.btrm` startup < 1 ms)
 
-- [x] **T1: Dedicated Steady-State Microbenchmark & Overhead Regression Gate** *(Landed in Wave 12A — `bench/tracing/main.blood`, wired into `workspace.blood`)*
-  - Deterministic steady-state benchmark measuring `ns/op` + hard `allocs == 0` assertion for disabled manual span, active `.btr`/`.btrm` manual span, deadline span, flow start/end, compiler-emitted auto hooks (`OFF`, suppressed, published `.btr`/`.btrm`), and `.btrm` open+map latency.
+- [x] **T1: Dedicated Steady-State Microbenchmark & Overhead Regression Gate** *(Landed in Wave 12A, hardened with capture-publication assertions in Wave 37 — `bench/tracing/main.blood`, wired into `workspace.blood`)*
+  - Deterministic steady-state benchmark measuring `ns/op` + hard `allocs == 0` assertion on all hot-path cases (disabled manual span, active `.btr`/`.btrm` manual span, deadline span, flow start/end, compiler-emitted auto hooks `OFF`/suppressed/published `.btr`/`.btrm`), capture-flush non-emptiness assertions, and `.btrm` open+map latency (allocs reported, not asserted).
 
 - [x] **T2: Fast `.btrm` Physical Preallocation (`F_PREALLOCATE` / `posix_fallocate` / 16 KiB fallback)** *(Landed in Wave 12A — `std/rt/trace_ring.blood`)*
   - Replaced 768 × 4 KiB `write()` syscalls with Darwin variadic `fcntl(fd, F_PREALLOCATE, req)` + `ftruncate`, Linux `posix_fallocate`, and 16 KiB zero-chunk fallback.
@@ -90,7 +90,7 @@
     - `mrs cntvct_el0` (unordered): **0.27 ns/call** (can reorder across measured instructions).
   - Verdict: Keep `CLOCK_UPTIME_RAW` as canonical clock (beats `isb; cntvct`, zero Privacy Manifest burden, exact `CACurrentMediaTime` / Metal `GPUStartTime` parity).
 
-- [x] **T12: Multi-Thread Stress, TSan / Scrub Verification, and Final Whole-Branch Audit** *(Stress & ecosystem parity landed in Wave 16; final 3-stage release bootstrap + monorepo audit scheduled pre-deadline)*
+- [x] **T12: Multi-Thread Stress, TSan / Scrub Verification, and Final Whole-Branch Audit** *(Stress & ecosystem parity landed in Wave 16; final 3-stage release bootstrap, monorepo verification, and dual-provider audit completed in Waves 34–37)*
   - Added ergonomic zero-cost `@derive(Copy, Eq) pub struct Flow` (`Flow.{start,start_site,step,step_site,end,end_site,span,span_site,id,is_active}`) with zero-alloc OFF short-circuit and capture-generation staleness guard.
   - Added 8-thread high-contention manual+auto ring-wrap + concurrent `.btr`/`.btrm` snapshot stress test, 24-thread (> `BTRM_MAX_THREADS = 16`) slot-recycling churn test, nested manual-span watchdog attribution test, and cross-thread `Flow` integration test (57/57 scrubbed runtime tests pass).
   - Upgraded `pkg/otel/btr_bridge.blood` (WWDC Hitch Time Ratio resource attributes + `"watchdog.freeze"` decoding), `pkg/log/trace_bridge.blood` (pre-interned `Site` fast paths), and `pkg/ui/linux/wgpu_linux.c` (dynamic refresh-period `BLOOD_TRACE_FLAG_DEADLINE` frame span parity).
@@ -183,12 +183,15 @@
   - Verified via ARM64 disassembly: **ZERO callee-saved register spills** (`stp x29, x30` only) on BOTH `rt_trace_auto_enter` (down from 4 spills `x19..x22`) AND `rt_trace_auto_exit`, and **6 fewer acquire barriers per auto enter+exit pair**.
   - Interleaved A/B (3 pairs, Apple M4): `auto_suppressed` **16–20 ns -> 13–14 ns (-22%, 6.5 ns/hook with full atomic slot pinning)**, `auto_published_btr` **25–27 ns -> 21–25 ns (-15%)**, `manual_deadline_site` **51–53 ns -> 47–48 ns (-8%)**, `flow_site_start_end` **57–62 ns -> 55–57 ns** (all 0 allocs).
 - **2026-12-29 15:06 CET:** Landed & verified Wave 36 (`trace_manual_admit` + `@cold trace_manual_admit_cold` unifying manual span/event/flow admission in `std/rt/trace_ring.blood`; 83/83 scrubbed `trace_ring` tests pass, 0 new lint findings, 21/21 `kaizen --strict`), removing 12 redundant acquire barriers per manual span while preserving `trace_leave()` flag hygiene and generation checks.
+- **2026-12-29 15:36 CET:** Landed & verified Wave 37 (final polish from Vibe whole-branch audit): added `flush()` + capture-size publication assertions and `OPEN_ITERS < 2` median guard to `bench/tracing/main.blood`, added defensive `resume`/`cleanupret`/`catchret` terminators to `ends_entry_block` in `compiler/llvm/body/function.blood`, and finalized `TRACING_TODO.md`.
 
 ---
 
 ## Final Verified Results (Baseline `bc8212ca2` vs. Final `feat/runtime-tracing`, Apple M4 ARM64)
 
-### Steady-State Microbenchmark (`bench/tracing/main.blood`, 0 Heap Allocs)
+### Steady-State Microbenchmark (`bench/tracing/main.blood`, Uncontended Post-Wave-36 Run, 0 Heap Allocs on All Hot Paths)
+
+> Note: Wave 35's interleaved A/B above ran back-to-back under warm CPU load (`13–14 ns` / `47–48 ns` / `55–57 ns`); the table below reports the uncontended post-Wave-36 Stage-2 release run.
 
 | Operation | Baseline (`bc8212ca2`) | Final Wave 36 (`feat/runtime-tracing`) | Improvement |
 |---|---:|---:|---:|
