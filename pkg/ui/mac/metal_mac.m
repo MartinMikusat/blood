@@ -7335,7 +7335,7 @@ uint64_t ui_metal_render_frame(
                     } else {
                         // An occluded or never-shown drawable reports presentedTime <= 0, so stamp the
                         // end now: the encode flow closes instead of dangling in the capture.
-                        blood_trace_event(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_pflow_id, trace_pframe_id, 0uLL, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+                        blood_trace_event(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
                     }
                 }
             }];

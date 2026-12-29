@@ -598,8 +598,7 @@ priv fn trace_live_catalog(g: u64, live: u64) {
     let start = std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire)
     let end = std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire)
     if start == 0 || end <= start { return () }
-    // Zero bytes hide an earlier catalog while it is replaced.
-    std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+    let cur_bytes = std.rt.atomic_load_at<u64>(live + BTRM_CATALOG_BYTES, .Acquire)
     let text_base = std.rt.atomic_load_at<u64>(g + TG_TEXT_LOAD, .Acquire)
     let base = live + BTRM_CATALOG_OFF
     let total = (end - start) / 16
@@ -609,10 +608,25 @@ priv fn trace_live_catalog(g: u64, live: u64) {
         let entry = trace_desc_entry(start, count, text_base)
         let next = pos + 12 + entry.name_len + entry.file_len
         if next > BTRM_CATALOG_CAP { break }
-        // Two overlapping words cover exactly the 12-byte prefix, with no spill past the entry.
+        // Registration can replace entries without changing their count or size.
+        // Keep the matching prefix published until the first actual change.
         let line = entry.line.to_u64()
-        rt_store_u64(base, pos, entry.fn_rel.to_u64() | (line << 32))
-        rt_store_u64(base, pos + 4, line | (entry.name_len << 32) | (entry.file_len << 48))
+        let head = entry.fn_rel.to_u64() | (line << 32)
+        let tail = line | (entry.name_len << 32) | (entry.file_len << 48)
+        if cur_bytes != 0 {
+            if next <= cur_bytes && rt_load_u64(base, pos) == head && rt_load_u64(base, pos + 4) == tail
+                && (entry.name_len == 0 || rt_memcmp(base + pos + 12, entry.name_ptr, entry.name_len) == 0)
+                && (entry.file_len == 0 || rt_memcmp(base + pos + 12 + entry.name_len, entry.file_ptr, entry.file_len) == 0) {
+                pos = next
+                count = count + 1
+                continue
+            }
+            std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+            cur_bytes = 0
+        }
+        // Two overlapping words cover exactly the 12-byte prefix.
+        rt_store_u64(base, pos, head)
+        rt_store_u64(base, pos + 4, tail)
         if entry.name_len != 0 { rt_memcpy(base, pos + 12, entry.name_ptr, 0, entry.name_len) }
         if entry.file_len != 0 {
             rt_memcpy(base, pos + 12 + entry.name_len, entry.file_ptr, 0, entry.file_len)
@@ -620,11 +634,17 @@ priv fn trace_live_catalog(g: u64, live: u64) {
         pos = next
         count = count + 1
     }
-    rt_store_u64(base, 0, rt_load_u64(g, TG_IMAGE))
-    rt_store_u64(base, 8, rt_load_u64(g, TG_IMAGE + 8))
-    rt_store_u64(base, 16, count)
-    std.rt.atomic_store_at<u64>(live + BTRM_TEXT_LOAD, text_base, .Release)
-    std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, pos, .Release)
+    if cur_bytes != pos || rt_load_u64(base, 16) != count || rt_memcmp(base, g + TG_IMAGE, 16) != 0
+        || trace_load(live + BTRM_TEXT_LOAD) != text_base {
+        if cur_bytes != 0 {
+            std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, 0, .Release)
+        }
+        rt_store_u64(base, 0, rt_load_u64(g, TG_IMAGE))
+        rt_store_u64(base, 8, rt_load_u64(g, TG_IMAGE + 8))
+        rt_store_u64(base, 16, count)
+        std.rt.atomic_store_at<u64>(live + BTRM_TEXT_LOAD, text_base, .Release)
+        std.rt.atomic_store_at<u64>(live + BTRM_CATALOG_BYTES, pos, .Release)
+    }
     let cut = if count < total { TRACE_HEADER_FLAG_CATALOG_TRUNCATED } else { 0u32 }
     trace_live_or_flags(live, TRACE_HEADER_FLAG_AUTO_CATALOG | cut)
 }
@@ -1680,8 +1700,13 @@ priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
     rt_store_u64(g, TG_LOSS + 24, trace_load(g + TG_RETIRED_OVERFLOW))
     trace_store(g + TG_REGISTRY, 0)
     let mode = std.os.O_WRONLY | std.os.O_CREAT | std.os.O_TRUNC | std.os.O_CLOEXEC
-    // Do not truncate a pre-existing link to the last good snapshot.
-    if !crash { mode = mode | std.os.O_EXCL }
+    if crash {
+        // A stale temporary name could itself link to the last good snapshot.
+        let removed = provide { TraceSys } { TraceSys.unlink_path(path) }
+        if removed != 0 && rt_posix_errno(0) != std.os.ENOENT { return false }
+    } else {
+        mode = mode | std.os.O_EXCL
+    }
     let fd = trace_open(path, mode)
     if fd < 0 { return false }
     let buf = ProfOutBuf { bytes: [0u8; 4096] }
@@ -1689,7 +1714,6 @@ priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
     let w = ProfWriter { fd, base, cap: 4096, pos: 0, total: 0, ok: true }
     trace_emit(mut w, g, flags, count)
     let rc = provide { TraceSys } { TraceSys.close(fd) }
-    if crash { return w.ok && rc == 0 }
     if w.ok && rc == 0 {
         if provide { TraceSys } { TraceSys.rename_path(path, g + TG_PATH) } == 0 { return true }
     }
@@ -1739,8 +1763,10 @@ pub fn rt_trace_flush_crash() {
     }
     if !trace_claim(g + TG_BUSY, 0, 1) { return () }
     defer trace_store(g + TG_BUSY, 0)
-    if !trace_claim(g + TG_REGISTRY, 0, 1) { return () }
-    let _ = trace_write(g, g + TG_PATH, TRACE_HEADER_FLAG_CRASH.to_u64(), true)
+    let tmp = ProfOutBuf { bytes: [0u8; 4096] }
+    let base = prof_out_buf_addr(tmp)
+    if !trace_tmp_path(g, base) || !trace_claim(g + TG_REGISTRY, 0, 1) { return () }
+    let _ = trace_write(g, base, TRACE_HEADER_FLAG_CRASH.to_u64(), true)
 }
 
 @c_fn("blood_rt_trace_crash_flush")
