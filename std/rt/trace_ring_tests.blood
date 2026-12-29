@@ -584,3 +584,130 @@ test "trace ring auto catalog shares one text base with the auto records" {
         assert trace_test_rd32(bytes, auto + 40) == 32
     }
 }
+
+test "unmatched auto exit at normal depth preserves enclosing shadow-stack frames" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        rt_trace_auto_enter(0x2000)
+        rt_trace_auto_enter(0x2040)
+        rt_trace_auto_exit(0x9999)
+        assert tls_get(TLS_TRACE_DEPTH) == 2
+        rt_trace_auto_exit(0x2040)
+        rt_trace_auto_exit(0x2000)
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        assert parsed.auto_records >= 2
+        let sections = trace_test_rd32(bytes, 80).to_u64()
+        let cursor = 96u64
+        let outer_seen = false
+        let inner_seen = false
+        let i = 0u64
+        while i < sections && cursor + 16 <= bytes.len() {
+            let kind = trace_test_rd32(bytes, cursor)
+            let plen = trace_test_rd64(bytes, cursor + 8)
+            if kind == 5 {
+                let auto = cursor + 16
+                let records = trace_test_rd64(bytes, auto + 8)
+                for r: u64 in 0..records {
+                    let packed = trace_test_rd64(bytes, auto + 16 + r * 32 + 24)
+                    let fn_rel = (packed & 0xffff_ffffu64).to_u32()
+                    let flags = ((packed >> 32) & 0xffu64).to_u8()
+                    assert flags == 0u8
+                    if fn_rel == 0x2000u32 { outer_seen = true }
+                    if fn_rel == 0x2040u32 { inner_seen = true }
+                }
+            }
+            cursor = cursor + 16 + plen
+            i = i + 1
+        }
+        assert cursor == bytes.len()
+        assert outer_seen && inner_seen
+    }
+}
+
+test "auto catalog text_load_addr header field matches lowest registered function address" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let table = rt_alloc_host(256)
+        assert table != 0
+        zero_bytes(table, 256)
+        let fn_lo = table + 64
+        let fn_hi = table + 96
+        let name = table + 160
+        let file = table + 176
+        rt_memcpy(name, 0, rt_slice_ptr(b"demo_fn\0"), 0, 8)
+        rt_memcpy(file, 0, rt_slice_ptr(b"demo.blood\0"), 0, 11)
+        let desc0 = table
+        let desc1 = table + 16
+        rt_store_u64(desc0, 0, (fn_lo - desc0) | ((name - desc0) << 32))
+        rt_store_u64(desc0, 8, (file - desc0) | (42u64 << 32))
+        rt_store_u64(desc1, 0, (fn_hi - desc1) | ((name - desc1) << 32))
+        rt_store_u64(desc1, 8, (file - desc1) | (42u64 << 32))
+        let flags = tls_get(TLS_FLAGS)
+        tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
+        let busy = blood_rt_trace_register_catalog(table, table + 32)
+        tls_set(TLS_FLAGS, flags)
+        assert busy == 0
+        assert rt_trace_register_catalog(table, table + 32)
+        assert rt_trace_flush_now()
+        rt_free_host(table)
+        let bytes = std.sys.Fs.read(path)?
+        assert bytes.len() >= 96 && trace_test_rd64(bytes, 0) == 0x31525442
+        assert trace_test_rd32(bytes, 8) == 1 && (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_AUTO_CATALOG) != 0
+        assert trace_test_rd32(bytes, 84) == 96
+        assert trace_test_rd64(bytes, 72) == fn_lo
+    }
+}
+
+test "thread churn past 256 lifetime threads reuses slots cleanly without leaking" {
+    defer rt_trace_test_disable()
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_rt_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = "${std.r#test.TempDir.path(td)}/trace.btr"
+        assert rt_trace_test_enable(path, 0)
+        let site = rt_trace_intern_site("trace_test.churn", "cat")
+        assert site != 0
+        provide { std.sys.Threads.Live } {
+            let wave = 0u64
+            while wave < 45 {
+                let handles: Vec<std.sys.Thread<bool>> = Vec.new_linear<std.sys.Thread<bool>>()
+                let spawned = true
+                for _t: u64 in 0..6 {
+                    match std.sys.Thread.spawn(site, { move s =>
+                        rt_trace_manual_event(s, TRACE_REC_INSTANT, 0, 0, 0, TRACE_FLAG_NONE, 0)
+                        true
+                    }) {
+                        .Ok(h) => handles.push_linear(move h),
+                        .Err(_) => {
+                            spawned = false
+                            break
+                        },
+                    }
+                }
+                let all_ok = true
+                for h in move handles { all_ok = std.sys.Thread.join(move h) && all_ok }
+                assert spawned && all_ok
+                wave = wave + 1
+            }
+        }
+        assert rt_trace_flush_now()
+        let bytes = std.sys.Fs.read(path)?
+        let parsed = trace_test_parse(bytes)
+        assert parsed.walk_ok
+        // 270 lifetime threads across 256 slots: 256 retained + 14 honestly accounted on slot reuse.
+        assert parsed.manual_records >= 256
+        assert parsed.overwritten == 14
+        assert parsed.manual_records + parsed.overwritten == 270
+    }
+}

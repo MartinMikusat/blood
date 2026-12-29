@@ -292,6 +292,7 @@ static size_t lit(const Png *p, float x, float y, float w, float h) {
 }
 
 #ifdef UI_METAL_TEST
+extern bool ui_metal_test_signpost_configured(void);
 extern uint64_t ui_metal_test_device_id(UiMetal *);
 extern uint64_t ui_metal_test_glyph_uploads(UiMetal *);
 extern uint32_t ui_metal_test_large_glyph_count(UiMetal *);
@@ -5385,6 +5386,14 @@ static bool verify_growable_hotkeys(void) {
 
 int main(int argc, char **argv) {
 #ifdef UI_METAL_TEST
+    if (argc == 3 && strcmp(argv[1], "--metal-signpost") == 0) {
+        @autoreleasepool {
+            // Run before any other frame initializes the process-wide log.
+            if (setenv("BLOOD_TRACE_SIGNPOST", "1", 1) != 0 ||
+                setenv("BLOOD_TRACE_OUT", argv[2], 1) != 0) return 1;
+            return verify_metal_trace() && ui_metal_test_signpost_configured() ? 0 : 1;
+        }
+    }
     if (argc == 2 && strcmp(argv[1], "--metal-startup") == 0) {
         @autoreleasepool {
             bool shaders = verify_shader_startup() && verify_shader_fixes();

@@ -26,6 +26,7 @@
 #include <float.h>
 #include <math.h>
 #include <objc/runtime.h>
+#import <os/signpost.h>
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -72,6 +73,48 @@ static inline uint32_t ui_trace_site_cached(_Atomic uint32_t *slot, const char *
 __attribute__((weak, visibility("hidden")))
 void blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) {
     (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+}
+
+// The environment is fixed at first render. Instruments can attach later.
+static os_log_t ui_signpost_log_if_enabled(void) {
+    static dispatch_once_t once;
+    static os_log_t log;
+    dispatch_once(&once, ^{
+        const char *v = getenv("BLOOD_TRACE_SIGNPOST");
+        if (v != NULL && strcmp(v, "1") == 0) {
+            log = os_log_create("org.blood.ui", OS_LOG_CATEGORY_POINTS_OF_INTEREST);
+        }
+    });
+    return log;
+}
+
+static inline os_log_t ui_signpost_active_log(void) {
+    os_log_t log = ui_signpost_log_if_enabled();
+    return log != NULL && os_signpost_enabled(log) ? log : NULL;
+}
+
+static inline os_signpost_id_t ui_signpost_id(os_log_t log, uint64_t flow_id) {
+    os_signpost_id_t sid = (os_signpost_id_t)flow_id;
+    if (sid == OS_SIGNPOST_ID_NULL) {
+        sid = os_signpost_id_generate(log);
+    } else if (sid == OS_SIGNPOST_ID_INVALID) {
+        sid = os_signpost_id_make_with_pointer(log, (const void *)(uintptr_t)flow_id);
+    }
+    // Instruments can detach between the enabled check and ID allocation.
+    return sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID ? OS_SIGNPOST_ID_EXCLUSIVE : sid;
+}
+
+static inline void ui_trace_frame_end(uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
+                                      uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    if (sp) os_signpost_interval_end(sp, spid, "ui.metal.frame", "frame=%llu sub=%llu",
+                                     (unsigned long long)frame, (unsigned long long)sub);
+    ui_trace_end(site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+}
+
+static inline void ui_trace_encode_end(uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
+                                       uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    if (sp) os_signpost_interval_end(sp, spid, "ui.metal.encode_commit");
+    ui_trace_end(site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
 }
 
 // C23 embeds the guarded types followed by the shaders as one NUL-terminated MSL string.
@@ -2088,6 +2131,7 @@ static bool atlas_wake_schedule(UiMetal *m, uint64_t delay_ns) {
 }
 
 #ifdef UI_METAL_TEST
+bool ui_metal_test_signpost_configured(void) { return ui_signpost_log_if_enabled() != NULL; }
 uint64_t ui_metal_test_device_id(UiMetal *m) { return m->device.registryID; }
 uint64_t ui_metal_test_instance_grows(UiMetal *m) { return m->instance_grows; }
 bool ui_metal_test_used_metallib(UiMetal *m) { return m->used_metallib; }
@@ -6545,6 +6589,11 @@ uint64_t ui_metal_render_frame(
         uint64_t frame_id = atomic_fetch_add_explicit(&counter_frame, 1uLL, memory_order_relaxed) + 1uLL;
         uint64_t submission_id = atomic_fetch_add_explicit(&counter_sub, 1uLL, memory_order_relaxed) + 1uLL;
         uint64_t frame_start_ns = ui_trace_begin(site_frame_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE);
+        // The static log outlives both callbacks. Avoid retaining it per submission.
+        __unsafe_unretained os_log_t sp = ui_signpost_active_log();
+        os_signpost_id_t spid = sp ? ui_signpost_id(sp, flow_id) : OS_SIGNPOST_ID_NULL;
+        if (sp) os_signpost_interval_begin(sp, spid, "ui.metal.frame", "frame=%llu sub=%llu",
+                                           (unsigned long long)frame_id, (unsigned long long)submission_id);
         // Recover from any failed async icon-atlas growth or overlay clear before taking a permit,
         // so resetting an unpopulated atlas can drain all RING_COUNT permits without deadlocking.
         uint32_t async_fail = consume_async_failures(m);
@@ -6570,7 +6619,7 @@ uint64_t ui_metal_render_frame(
             for (uint32_t i = 0; i < held; i++) dispatch_semaphore_signal(m->inflight);
             if (held < RING_COUNT) {
                 m->dropped_frames++;
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 finish_onscreen_drop(m, use_offscreen);
                 recover_icon_grow_drain_timeout(m, async_fail, use_offscreen);
                 return 0;
@@ -6627,11 +6676,13 @@ uint64_t ui_metal_render_frame(
         // for FRAME_WAIT_NS: a GPU that has not completed a frame since then must not wedge the
         // render thread, so the frame is dropped and counted instead.
         uint64_t inflight_start_ns = ui_trace_begin(site_inflight_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE);
+        if (sp) os_signpost_interval_begin(sp, spid, "ui.metal.inflight_wait");
         int inflight_rc = dispatch_semaphore_wait(m->inflight, dispatch_time(DISPATCH_TIME_NOW, (int64_t)FRAME_WAIT_NS));
+        if (sp) os_signpost_interval_end(sp, spid, "ui.metal.inflight_wait");
         ui_trace_end(site_inflight_id, inflight_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
         if (inflight_rc != 0) {
             m->dropped_frames++;
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             finish_onscreen_drop(m, use_offscreen);
             wake_for_frame_atlas_reset(m);
             return 0;
@@ -6657,7 +6708,7 @@ uint64_t ui_metal_render_frame(
             (runs && run_count && !ensure_glyph_atlas(m))) {
             fprintf(stderr, "ui metal: could not allocate frame storage\n");
             m->dropped_quads += quad_count;
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         if (icon_count > 0 && icons && !m->icon_atlas_tex) {
@@ -6913,7 +6964,7 @@ uint64_t ui_metal_render_frame(
         if (base_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
         } else {
@@ -6922,7 +6973,7 @@ uint64_t ui_metal_render_frame(
                 if (ui_band_mask_has(base_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, false, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                    ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                    ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                     return drop_frame(m);
                 }
                 slot->base_bands.glyphs.start[b] = s;
@@ -6934,7 +6985,7 @@ uint64_t ui_metal_render_frame(
         if (ov_max_band == 0u) {
             if (runs && run_count && !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, -1,
                                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
         } else {
@@ -6943,7 +6994,7 @@ uint64_t ui_metal_render_frame(
                 if (ui_band_mask_has(ov_g_mask, b) &&
                     !shape_runs_to_glyphs(m, runs, run_count, text_bytes, text_len, true, (int32_t)b,
                                           &slot->glyphs, &gn, cdst, &cn, fb_cn)) {
-                    ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                    ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                     return drop_frame(m);
                 }
                 slot->ov_bands.glyphs.start[b] = s;
@@ -6964,17 +7015,19 @@ uint64_t ui_metal_render_frame(
         bool has_overlay = (ov_q_count | ov_t_count | ov_ic_count | ov_g_count | ov_s_count | ov_i_count) != 0u;
         if (use_offscreen) {
             if (!ensure_offscreen_texture(m)) {
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             target_tex = m->offscreen_tex;
         } else {
             m->layer.presentsWithTransaction = sync_transaction ? YES : NO;
             uint64_t next_start_ns = ui_trace_begin(site_next_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE);
+            if (sp) os_signpost_interval_begin(sp, spid, "ui.metal.next_drawable");
             drawable = [m->layer nextDrawable];
+            if (sp) os_signpost_interval_end(sp, spid, "ui.metal.next_drawable");
             ui_trace_end(site_next_id, next_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
             if (!drawable) {
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             target_tex = drawable.texture;
@@ -6998,10 +7051,11 @@ uint64_t ui_metal_render_frame(
         }
         FrameUniforms u = { { (float)m->width_pt, (float)m->height_pt }, m->scale, m->frame_ix++ };
         uint64_t encode_start_ns = ui_trace_begin(site_encode_id, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE);
+        if (sp) os_signpost_interval_begin(sp, spid, "ui.metal.encode_commit");
         id<MTLCommandBuffer> cb = [m->queue commandBuffer];
         if (!cb) {
-            ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         bool atlas_cleared = false;
@@ -7013,8 +7067,8 @@ uint64_t ui_metal_render_frame(
             cpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
-                ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             [cenc endEncoding];
@@ -7029,8 +7083,8 @@ uint64_t ui_metal_render_frame(
             cpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
             id<MTLRenderCommandEncoder> cenc = [cb renderCommandEncoderWithDescriptor:cpd];
             if (!cenc) {
-                ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             [cenc endEncoding];
@@ -7043,8 +7097,8 @@ uint64_t ui_metal_render_frame(
 #endif
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) {
-                ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-                ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+                ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
+                ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
                 return drop_frame(m);
             }
             blit_atlas_prev(blit, m->atlas_prev, m->atlas_tex);
@@ -7124,8 +7178,8 @@ uint64_t ui_metal_render_frame(
         m->encode_pending = true;
         if (!encode_frame_passes(m, cb, target_tex, overlay_tex, skip_overlay_on_base, &lf, post_pass_on)) {
             m->encode_pending = false;
-            ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         // Holding an inflight permit guarantees one unused group. Don't
@@ -7140,8 +7194,8 @@ uint64_t ui_metal_render_frame(
         }
         if (!gpu_done) {
             m->encode_pending = false;
-            ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             return drop_frame(m);
         }
         // This command buffer commits below, and its icon + glyph blits (and any atlas copy) with it.
@@ -7198,7 +7252,7 @@ uint64_t ui_metal_render_frame(
         UiMetalAsyncState *astate = m->async_state;
         bool has_presented_cb = false;
 #if !TARGET_OS_SIMULATOR
-        has_presented_cb = !use_offscreen && drawable && flow_id != 0uLL && [drawable respondsToSelector:@selector(addPresentedHandler:)];
+        has_presented_cb = !use_offscreen && drawable && (flow_id != 0uLL || sp != NULL) && [drawable respondsToSelector:@selector(addPresentedHandler:)];
 #endif
         bool end_flow_on_gpu = (flow_id != 0uLL) && !has_presented_cb;
         uint32_t trace_site_gpu = site_gpu_id;
@@ -7225,6 +7279,9 @@ uint64_t ui_metal_render_frame(
                     uint64_t dur_ns = (uint64_t)((ge - gs) * 1e9);
                     end_ts_ns = gs_ns + dur_ns;
                     ui_trace_interval(trace_site_gpu, gs_ns, dur_ns, trace_flow_id, trace_submission_id, trace_frame_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                    if (sp) os_signpost_event_emit(sp, spid, "ui.metal.gpu_exec", "gpu_ns=%llu sub=%llu frame=%llu",
+                                                   (unsigned long long)dur_ns, (unsigned long long)trace_submission_id,
+                                                   (unsigned long long)trace_frame_id);
                 }
             }
             if (end_flow_on_gpu) {
@@ -7247,7 +7304,12 @@ uint64_t ui_metal_render_frame(
                 CFTimeInterval pt = presented.presentedTime;
                 if (pt > 0.0) {
                     uint64_t pt_ns = (uint64_t)(pt * 1e9);
-                    ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                    if (sp) os_signpost_event_emit(sp, spid, "ui.metal.present", "presented_ns=%llu sub=%llu frame=%llu",
+                                                   (unsigned long long)pt_ns, (unsigned long long)trace_psubmission_id,
+                                                   (unsigned long long)trace_pframe_id);
+                    if (trace_pflow_id != 0uLL) {
+                        ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                    }
                 }
             }];
         }
@@ -7269,7 +7331,7 @@ uint64_t ui_metal_render_frame(
         } else {
             [cb commit];
         }
-        ui_trace_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_NONE, 0uLL);
+        ui_trace_encode_end(site_encode_id, encode_start_ns, flow_id, frame_id, submission_id, sp, spid);
         if (ov_drawable) m->overlay_dirty = has_overlay;
         m->ring_ix = (ri + 1) % RING_COUNT;
         uint64_t t_sub1 = now_ns(m);
@@ -7286,7 +7348,7 @@ uint64_t ui_metal_render_frame(
                 completed = cb.status == MTLCommandBufferStatusCompleted;
             }
             atomic_store(&m->offscreen_fresh, completed);
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
             // The completion handler still owns the in-flight permit. A caller
             // timing a headless frame must not count a timeout as a receipt.
             if (!completed) m->dropped_frames++;
@@ -7311,7 +7373,7 @@ uint64_t ui_metal_render_frame(
         m->last_emitted_glyphs = gn;
 #endif
         if (!use_offscreen) {
-            ui_trace_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+            ui_trace_frame_end(site_frame_id, frame_start_ns, flow_id, frame_id, submission_id, sp, spid);
         }
         return (t_sub1 - t_sub0) / 1000uLL;
     }

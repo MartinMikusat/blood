@@ -12,12 +12,22 @@ Measure first: same machine, one change, old and new runs interleaved.
 | What allocates, and what's still live at exit? | `blood profile ENTRY --alloc`, `--heap-live` |
 | Which traps and spills are left? | `blood profile ENTRY --static`; `--prove` counts checks before LLVM |
 | What runs most in a PGO profile? | `blood profile --profdata PATH` (counts, not time) |
+| Capturing runtime spans, hitches or auto-traced functions | `BLOOD_TRACE_OUT=out.btr` with `std.perf.trace` or `blood build --trace-instrument` |
+| Inspecting a `.btr` capture | `blood profile --trace-file out.btr` (`--json`, `--perfetto FILE`, `--folded FILE`, `--fn SUBSTR`) |
 | Did it get slower? | `--save TAG`, then `--compare TAG`: exits 2 if instructions, allocations or copies rise |
 | Which of two programs is faster? | `--against CMD` runs them in pairs (`--runs` even, 6 or more) |
 
 `blood profile` checks stdout across runs, rivals and baselines; add `--no-checksum` if it varies.
 
 In code: `std.perf.now_ns()`, and per-thread `heap_allocs()`, `heap_bytes()` and `buffer_copies()`. Keep a number or `bool` alive with `x.black_box()`.
+
+## Runtime tracing
+
+- **Flight recorder (`std.perf.trace`):** the hot path needs no capabilities. Intern a `Site` once with `Site.intern(name, cat)`, then record with `Span.begin`, `begin_site`, `begin_flow`, `begin_deadline`, `end`, `end_with`, `event`, `event_with`, `flow_start`/`flow_step`/`flow_end`, `interval` and `counter`. Call `flush()` to snapshot. `start_to_path(path, auto_min_ns)` (needs `{ std.sys.Fs }`) starts or retargets capture and drops auto spans shorter than `auto_min_ns`; `stop()` ends capture without flushing.
+- **Environment knobs:** `BLOOD_TRACE_OUT=PATH` enables per-thread lock-free ring buffers and flushes on normal exit, fatal trap or crash signal. `BLOOD_TRACE_HITCH_MS=N` sets the exit-time deadline hitch dump threshold in ms (default 100 ms, 30 s cooldown). `BLOOD_TRACE_SIGNPOST=1` opts into the Apple `os_signpost` mirror for `pkg/ui` Metal frames in Instruments.
+- **Selective compiler instrumentation:** `blood build --trace-instrument` and `blood run --trace-instrument` instrument executable builds on macOS and Linux after inlining. They skip small leaves and `std.rt`, and embed a discardable auto-catalog so `.btr` files decode without DWARF or `dladdr`.
+- **Structured logging bridge:** `log.TraceBridge(min_event_level)` wraps `std.Log`, mirrors spans and events at or above `min_event_level` (such as warnings and errors) into `std.perf.trace` while capture is active, and does no trace work when capture is off.
+- **Offline decoding:** `blood profile --trace-file FILE` prints top spans, hitch counts, causal flows and loss counters. Add `--json` for JSON, `--perfetto FILE` for Perfetto/Chrome Trace, `--folded FILE` for a flamegraph, or `--fn SUBSTR` to filter.
 
 ## Benchmarks
 
