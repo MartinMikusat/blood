@@ -203,6 +203,128 @@ test "a spilled vector FMA shares its result scratch with the addend" {
     assert f.blocks[0].insts[4] is .VStoreSlot { src: .Phys { id: 30 }, slot: 3, .. }
 }
 
+priv fn allocate_one_gpr(f: MirFunc) -> Vec<MInterval> {
+    let scan = scan_func(f)
+    let ivs = gpr_intervals(mut scan, f.next_vreg.to_u64())
+    let used: Vec<bool> = Vec.filled(REG_TABLE.to_u64(), false)
+    let pool: [u32; 1] = [9]
+    alloc_intervals(move ivs, pool, pool[0..0], mut used)
+}
+
+test "one inner loop use beats two outer loop uses under register pressure" {
+    let f = fixture("nested_pressure")
+    f.next_vreg = 2
+    let outer = MReg.Virt { id: 0 }
+    let inner = MReg.Virt { id: 1 }
+    let base = MReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.Load { width: .B8, dst: outer, base, offset: 0 },
+        MInst.Load { width: .B8, dst: inner, base, offset: 8 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CmpRI { lhs: outer, imm: 0 },
+    ], MTerm.Br { target: 2 }))
+    f.blocks.push(mk_block(2, [
+        MInst.CmpRI { lhs: inner, imm: 0 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 2, else_bb: 3 }))
+    f.blocks.push(mk_block(3, [
+        MInst.CmpRI { lhs: outer, imm: 1 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 4 }))
+    f.blocks.push(mk_block(4, [], MTerm.Ret))
+    let ivs = allocate_one_gpr(f)
+    assert ivs[0].spill
+    assert !ivs[1].spill
+}
+
+test "a loop constant spills before an equally hot loaded value" {
+    let f = fixture("constant_pressure")
+    f.next_vreg = 2
+    let constant = MReg.Virt { id: 0 }
+    let loaded = MReg.Virt { id: 1 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: constant, imm: 42 },
+        MInst.Load { width: .B8, dst: loaded, base: MReg.Phys { id: 0 }, offset: 0 },
+    ], MTerm.Br { target: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CmpRR { lhs: loaded, rhs: constant },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 1, else_bb: 2 }))
+    f.blocks.push(mk_block(2, [], MTerm.Ret))
+    let ivs = allocate_one_gpr(f)
+    assert ivs[0].spill
+    assert !ivs[1].spill
+}
+
+test "integer accumulator updates coalesce across independent comparisons and copies" {
+    let f = fixture("integer_updates")
+    f.next_vreg = 4
+    let sum = MReg.Virt { id: 0 }
+    let count = MReg.Virt { id: 1 }
+    let next_sum = MReg.Virt { id: 2 }
+    let next_count = MReg.Virt { id: 3 }
+    let x = MReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: next_sum, lhs: x, rhs: sum },
+        MInst.CmpRR { lhs: x, rhs: count },
+        MInst.AluRI { op: .Add, dst: next_count, lhs: count, imm: 1 },
+        MInst.CmpRI { lhs: x, imm: 0 },
+        MInst.Mov { dst: sum, src: next_sum },
+        MInst.Mov { dst: count, src: next_count },
+    ], MTerm.Br { target: 0 }))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 0) == sum
+    assert dest_gpr(f, 0, 2) == count
+    assert f.blocks[0].insts[4] is .Nop
+    assert f.blocks[0].insts[5] is .Nop
+    assert !scan.seen[2]
+    assert !scan.seen[3]
+}
+
+test "integer updates preserve intervening writes and terminator uses" {
+    let f = fixture("blocked_updates")
+    f.next_vreg = 3
+    let acc = MReg.Virt { id: 0 }
+    let first = MReg.Virt { id: 1 }
+    let second = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRI { op: .Add, dst: first, lhs: acc, imm: 1 },
+        MInst.MovImm { dst: acc, imm: 0 },
+        MInst.Mov { dst: acc, src: first },
+        MInst.AluRI { op: .Add, dst: second, lhs: acc, imm: 2 },
+        MInst.Mov { dst: acc, src: second },
+    ], MTerm.Cbnz { reg: second, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert f.blocks[0].insts[2] is .Mov
+    assert f.blocks[0].insts[4] is .Mov
+}
+
+test "floating updates cross integer comparisons but preserve reads of the old accumulator" {
+    let f = fixture("floating_updates")
+    f.next_vfreg = 3
+    let acc = MFReg.Virt { id: 0 }
+    let first = MFReg.Virt { id: 1 }
+    let second = MFReg.Virt { id: 2 }
+    let x = MFReg.Phys { id: 0 }
+    f.blocks.push(mk_block(0, [
+        MInst.FAlu { op: .FAdd, dst: first, lhs: acc, rhs: x, is_f32: false },
+        MInst.CmpRR { lhs: MReg.Phys { id: 0 }, rhs: MReg.Phys { id: 1 } },
+        MInst.FUnary { op: .FMov, dst: acc, src: first, is_f32: false },
+        MInst.FAlu { op: .FAdd, dst: second, lhs: acc, rhs: x, is_f32: false },
+        MInst.FCmp { lhs: acc, rhs: x, is_f32: false },
+        MInst.FUnary { op: .FMov, dst: acc, src: second, is_f32: false },
+    ], MTerm.Br { target: 0 }))
+    let scan = scan_func(f)
+    coalesce_fupdates(mut f, mut scan)
+    assert f.blocks[0].insts[0] is .FAlu { dst: .Virt { id: 0 }, .. }
+    assert f.blocks[0].insts[2] is .Nop
+    assert !scan.seen_f[1]
+    assert f.blocks[0].insts[3] is .FAlu { dst: .Virt { id: 2 }, .. }
+    assert f.blocks[0].insts[5] is .FUnary { op: .FMov, .. }
+    assert scan.seen_f[2]
+}
+
 test "a back edge extends a loop-carried interval across the whole body" {
     let f = fixture("loop_carried")
     f.next_vreg = 2

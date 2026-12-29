@@ -1806,12 +1806,22 @@ priv struct MInterval {
     priv is_vec: bool = false
 }
 
+@derive(Copy)
+priv struct CopyHint {
+    priv dst: u32
+    priv src: u32
+    priv block: u64
+    priv index: u64
+    priv update: Option<u64> = .None
+}
+
 /// Per-virtual-register first/last position, def/use order, call positions, and block edges.
 priv struct RegScan {
     priv lo: Vec<u32> = []
     priv hi: Vec<u32> = []
     priv seen: Vec<bool> = []
     priv defs: Vec<u32> = []
+    priv remat_cand: Vec<bool> = []
     priv first_def: Vec<u32> = []
     priv first_use: Vec<u32> = []
     priv lo_f: Vec<u32> = []
@@ -1826,9 +1836,8 @@ priv struct RegScan {
     priv weight: Vec<u64> = []
     priv weight_f: Vec<u64> = []
     priv cur_w: u64 = 1
-    priv movs: Vec<(u32, u32, u64, u64)> = []
-    /// GPR-style copy pairs for FPRs: `(dst, src)` from `FUnary { op: .FMov }` and `VMov`.
-    priv fmovs: Vec<(u32, u32)> = []
+    priv movs: Vec<CopyHint> = []
+    priv fmovs: Vec<CopyHint> = []
     /// Per-FPR-virtual `is_vec` flag: set when any `MInst.V*` defines or uses it.
     priv is_vec_f: Vec<bool> = []
 }
@@ -1918,6 +1927,16 @@ priv fn record_back_edge(mut s: RegScan, base: Vec<u32>, b: u64, target: u32, at
     if target.to_u64() <= b { s.backs.push((base[target.to_u64()], at_term)) }
 }
 
+/// Before the copy defines its destination, its high bound includes every prior
+/// read and write. The next instruction starts at def + 2, so any intervening
+/// touch rules out retargeting. Jump directly to the producer within this block.
+priv fn update_index(s: RegScan, def: u32, dst_end: u32, at: u32, i: u64) -> Option<u64> {
+    if def >= at || at - def > 16 || dst_end > def + 1 { return .None }
+    let distance = (at - def).to_u64() / 2
+    if distance > i || (!s.calls.is_empty() && s.calls[s.calls.len() - 1] > def) { return .None }
+    Option.Some(i - distance)
+}
+
 /// Walks every block and instruction once, recording each virtual register's first and last
 /// position, def counts, the call positions, and the back edges.
 priv fn scan_func(f: MirFunc) -> RegScan {
@@ -1929,6 +1948,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         lo_f: Vec.filled(nf, std.u32.MAX), hi_f: Vec.filled(nf, 0u32), seen_f: Vec.filled(nf, false),
         defs_f: Vec.filled(nf, 0u32), first_def_f: Vec.filled(nf, std.u32.MAX), first_use_f: Vec.filled(nf, std.u32.MAX),
         weight: Vec.filled(nv, 0u64), weight_f: Vec.filled(nf, 0u64),
+        remat_cand: Vec.filled(nv, false),
         is_vec_f: Vec.filled(nf, false),
     }
     let depths = block_loop_depths(f)
@@ -1936,19 +1956,26 @@ priv fn scan_func(f: MirFunc) -> RegScan {
     let pos: u32 = 0
     for b in 0..f.blocks.len() {
         block_starts.push(pos)
-        s.cur_w = 1 + 8 * depths[b]
+        let depth = if depths[b] > 5 { 5u64 } else { depths[b] }
+        s.cur_w = 1u64 << (4 * depth)
         let n = f.blocks[b].insts.len()
         let at_term = pos + n.to_u32() * 2
         for i in 0..n {
             let at = pos + i.to_u32() * 2
             match f.blocks[b].insts[i] {
-                MInst.MovImm { dst, .. } => gpr_def(mut s, dst, at)
+                .MovImm { dst, .. } | .AddrSlot { dst, .. } | .AddrSym { dst, .. } => {
+                    gpr_def(mut s, dst, at)
+                    if dst is MReg.Virt { id } { s.remat_cand[id.to_u64()] = true }
+                }
                 MInst.Mov { dst, src } => {
+                    if dst is MReg.Virt { id: d } {
+                        if src is MReg.Virt { id: sid } {
+                            let update = update_index(s, s.first_def[sid.to_u64()], s.hi[d.to_u64()], at, i)
+                            s.movs.push(CopyHint { dst: d, src: sid, block: b, index: i, update })
+                        }
+                    }
                     gpr_def(mut s, dst, at)
                     gpr_use(mut s, src, at)
-                    if dst is MReg.Virt { id: d } {
-                        if src is MReg.Virt { id: sid } { s.movs.push((d, sid, b, i)) }
-                    }
                 }
                 MInst.AluRR { dst, lhs, rhs, .. } => {
                     gpr_def(mut s, dst, at)
@@ -2020,8 +2047,6 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 }
                 MInst.LoadSlot { dst, .. } => gpr_def(mut s, dst, at)
                 MInst.StoreSlot { src, .. } => gpr_use(mut s, src, at)
-                MInst.AddrSlot { dst, .. } => gpr_def(mut s, dst, at)
-                MInst.AddrSym { dst, .. } => gpr_def(mut s, dst, at)
                 MInst.TlvAddr { dst, .. } => {
                     // The TLV resolver runs through BLR X16 and overwrites LR.
                     s.real_calls += 1
@@ -2057,13 +2082,18 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     fpr_use(mut s, add, at)
                 }
                 MInst.FUnary { op, dst, src, .. } => {
-                    fpr_def(mut s, dst, at)
-                    fpr_use(mut s, src, at)
                     if op == MFUnaryOp.FMov {
                         if dst is MFReg.Virt { id: d } {
-                            if src is MFReg.Virt { id: sid } { s.fmovs.push((d, sid)) }
+                            if src is MFReg.Virt { id: sid } {
+                                if d.to_u64() < nf && sid.to_u64() < nf {
+                                    let update = update_index(s, s.first_def_f[sid.to_u64()], s.hi_f[d.to_u64()], at, i)
+                                    s.fmovs.push(CopyHint { dst: d, src: sid, block: b, index: i, update })
+                                }
+                            }
                         }
                     }
+                    fpr_def(mut s, dst, at)
+                    fpr_use(mut s, src, at)
                 }
                 MInst.FCmp { lhs, rhs, .. } => {
                     fpr_use(mut s, lhs, at)
@@ -2099,7 +2129,9 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     vec_def(mut s, dst, at)
                     vec_use(mut s, src, at)
                     if dst is MFReg.Virt { id: d } {
-                        if src is MFReg.Virt { id: sid } { s.fmovs.push((d, sid)) }
+                        if src is MFReg.Virt { id: sid } {
+                            s.fmovs.push(CopyHint { dst: d, src: sid, block: b, index: i })
+                        }
                     }
                 }
                 MInst.VDup { dst, src, .. } => {
@@ -2243,20 +2275,48 @@ priv fn has_call_between(calls: Vec<u32>, lo: u32, hi: u32) -> bool {
 }
 
 // A loop-carried accumulator spans the back edge, so a normal copy hint cannot
-// reuse it. Retarget the adjacent update before extending loops. The accumulator
+// reuse it. Retarget the update before extending loops. The accumulator
 // already covers both positions and the temporary has no other definition or use.
 priv fn coalesce_updates(mut f: MirFunc, mut s: RegScan) {
     for mi in 0..s.movs.len() {
-        let (d, src, b, i) = s.movs[mi]
-        let k = src.to_u64()
-        if i == 0 || d == src || s.defs[k] != 1 || s.first_use[k] != s.hi[k] { continue }
-        let .AluRR { op, dst, lhs, rhs } = f.blocks[b].insts[i - 1] else { continue }
-        let acc = MReg.Virt { id: d }
-        let tmp = MReg.Virt { id: src }
-        if dst != tmp || (lhs != acc && rhs != acc) || lhs == tmp || rhs == tmp { continue }
-        f.blocks[b].insts[i - 1] = MInst.AluRR { op, dst: acc, lhs, rhs }
-        f.blocks[b].insts[i] = MInst.Nop
+        let hint = s.movs[mi]
+        let .Some(j) = hint.update else { continue }
+        let k = hint.src.to_u64()
+        if hint.dst == hint.src || s.defs[k] != 1 || s.first_use[k] != s.hi[k] { continue }
+        let b = hint.block
+        let acc = MReg.Virt { id: hint.dst }
+        let tmp = MReg.Virt { id: hint.src }
+        match f.blocks[b].insts[j] {
+            .AluRR { op, dst, lhs, rhs } => {
+                if dst != tmp || (lhs != acc && rhs != acc) || lhs == tmp || rhs == tmp { continue }
+                f.blocks[b].insts[j] = MInst.AluRR { op, dst: acc, lhs, rhs }
+            }
+            .AluRI { op, dst, lhs, imm } => {
+                if dst != tmp || lhs != acc { continue }
+                f.blocks[b].insts[j] = MInst.AluRI { op, dst: acc, lhs, imm }
+            }
+            _ => { continue }
+        }
+        f.blocks[b].insts[hint.index] = MInst.Nop
         s.seen[k] = false
+    }
+}
+
+priv fn coalesce_fupdates(mut f: MirFunc, mut s: RegScan) {
+    for mi in 0..s.fmovs.len() {
+        let hint = s.fmovs[mi]
+        let .Some(j) = hint.update else { continue }
+        let k = hint.src.to_u64()
+        if hint.dst == hint.src || s.defs_f[k] != 1 || s.first_use_f[k] != s.hi_f[k] { continue }
+        let b = hint.block
+        let .FUnary { op: .FMov, is_f32, .. } = f.blocks[b].insts[hint.index] else { continue }
+        let .FAlu { op, dst, lhs, rhs, is_f32: width } = f.blocks[b].insts[j] else { continue }
+        let acc = MFReg.Virt { id: hint.dst }
+        let tmp = MFReg.Virt { id: hint.src }
+        if width != is_f32 || dst != tmp || (lhs != acc && rhs != acc) || lhs == tmp || rhs == tmp { continue }
+        f.blocks[b].insts[j] = MInst.FAlu { op, dst: acc, lhs, rhs, is_f32 }
+        f.blocks[b].insts[hint.index] = MInst.Nop
+        s.seen_f[k] = false
     }
 }
 
@@ -2269,11 +2329,15 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
         if s.seen[v] {
             let crosses = has_call_between(s.calls, s.lo[v], s.hi[v])
             let w = if v < s.weight.len() { s.weight[v] } else { 0u64 }
+            if s.defs[v] == 1 && s.remat_cand[v] {
+                w = if w > 4 { w / 4 } else { 1u64 }
+            }
             out.push(MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses, weight: w })
         }
     }
     for mi in 0..s.movs.len() {
-        let (d, src, _, _) = s.movs[mi]
+        let d = s.movs[mi].dst
+        let src = s.movs[mi].src
         let dk = d.to_u64()
         let sk = src.to_u64()
         if dk >= s.seen.len() || sk >= s.seen.len() || !s.seen[sk] { continue }
@@ -2304,7 +2368,8 @@ priv fn fpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
         }
     }
     for mi in 0..s.fmovs.len() {
-        let (d, src) = s.fmovs[mi]
+        let d = s.fmovs[mi].dst
+        let src = s.fmovs[mi].src
         let dk = d.to_u64()
         let sk = src.to_u64()
         if dk >= s.seen_f.len() || sk >= s.seen_f.len() || !s.seen_f[sk] { continue }
@@ -3066,6 +3131,7 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
 pub fn mir_regalloc_linear(mut f: MirFunc) {
     let s = scan_func(f)
     coalesce_updates(mut f, mut s)
+    coalesce_fupdates(mut f, mut s)
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
     // Dense independent namespaces: an integer-only function (next_vfreg == 0) skips
     // FPR interval construction, allocation, and spill mapping entirely.

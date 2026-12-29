@@ -1012,6 +1012,148 @@ test "mseries keeps a small aggregate slot with mixed access types in memory" {
     verify_ssa_func(f, true)?
 }
 
+test "mseries local CSE collapses a duplicate address chain in one pass" {
+    let f = optp_t_strength()
+    f.params = [
+        SsaBlockParam { val: SsaVal { id: 0 }, ty: .Ptr },
+        SsaBlockParam { val: SsaVal { id: 1 }, ty: .U64 }
+    ]
+    f.is_pure = false
+    let base = SsaVal { id: 0 }
+    let i = SsaVal { id: 1 }
+    let two = SsaVal { id: 2 }
+    f.blocks[0].insts = [
+        optp_t_inst(2, .U64, .ConstInt { val: 2 }),
+        optp_t_inst(3, .U64, .Bin { op: .Shl, lhs: i, rhs: two }),
+        optp_t_inst(4, .Ptr, .Bin { op: .Add, lhs: base, rhs: SsaVal { id: 3 } }),
+        optp_t_inst(5, .I64, .Load { ptr: SsaVal { id: 4 }, offset: 0 }),
+        optp_t_inst(6, .U64, .Bin { op: .Shl, lhs: i, rhs: two }),
+        optp_t_inst(7, .Ptr, .Bin { op: .Add, lhs: base, rhs: SsaVal { id: 6 } }),
+        optp_t_inst(8, .I64, .Load { ptr: SsaVal { id: 7 }, offset: 0 })
+    ]
+    f.blocks[0].term = .Return { val: .Some(SsaVal { id: 8 }) }
+    f.next_val = 9
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 3
+    assert f.blocks[0].insts[4].op is .Copy { src } && src.id == 3
+    assert f.blocks[0].insts[5].op is .Copy { src } && src.id == 4
+    assert f.blocks[0].insts[6].op is .Copy { src } && src.id == 5
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE resolves operands through existing copies" {
+    let f = optp_t_cse()
+    let x = SsaVal { id: 0 }
+    let k = SsaVal { id: 1 }
+    // The copy has a higher id than `k`, so the key must be sorted again.
+    f.blocks[0].insts = [
+        optp_t_inst(2, .I64, .Copy { src: x }),
+        optp_t_inst(3, .I64, .Bin { op: .Add, lhs: x, rhs: k }),
+        optp_t_inst(4, .I64, .Bin { op: .Add, lhs: SsaVal { id: 2 }, rhs: k }),
+        optp_t_inst(5, .I64, .Bin { op: .Sub, lhs: x, rhs: k }),
+        optp_t_inst(6, .I64, .Bin { op: .Sub, lhs: k, rhs: SsaVal { id: 2 } })
+    ]
+    f.next_val = 7
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 1
+    assert f.blocks[0].insts[2].op is .Copy { src } && src.id == 3
+    assert f.blocks[0].insts[4].op is .Bin { .. }
+    verify_ssa_func(f, true)?
+}
+
+/// Loads the heap, slot 0 and slot 1, stores to slot 0, then repeats the loads.
+priv fn optp_t_slot_clobber(taken: bool) -> SsaFunc {
+    let f = optp_t_strength()
+    let ptr = SsaVal { id: 0 }
+    let s0 = SsaSlotId { id: 0 }
+    let s1 = SsaSlotId { id: 1 }
+    f.params = [
+        SsaBlockParam { val: ptr, ty: .Ptr },
+        SsaBlockParam { val: SsaVal { id: 1 }, ty: .I64 }
+    ]
+    f.is_pure = false
+    f.slots = [optp_t_slot(0, .I64), optp_t_slot(1, .I64)]
+    let insts: Vec<SsaInst> = [
+        optp_t_inst(2, .I64, .Load { ptr: ptr, offset: 0 }),
+        optp_t_inst(3, .I64, .SlotLoad { slot: s0, offset: 0 }),
+        optp_t_inst(4, .I64, .SlotLoad { slot: s1, offset: 0 }),
+        optp_t_void(.Unit, .SlotStore { slot: s0, offset: 8, val: SsaVal { id: 1 } }),
+        optp_t_inst(5, .I64, .Load { ptr: ptr, offset: 0 }),
+        optp_t_inst(6, .I64, .SlotLoad { slot: s0, offset: 0 }),
+        optp_t_inst(7, .I64, .SlotLoad { slot: s1, offset: 0 })
+    ]
+    if taken { insts.push(optp_t_inst(8, .Ptr, .SlotAddr { slot: s0 })) }
+    f.blocks[0].insts = insts
+    f.blocks[0].term = .Return { val: .Some(SsaVal { id: 5 }) }
+    f.next_val = 9
+    f
+}
+
+test "mseries local CSE keeps unrelated loads across a private slot store" {
+    let f = optp_t_slot_clobber(false)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 2
+    assert f.blocks[0].insts[4].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[5].op is .SlotLoad { .. }
+    assert f.blocks[0].insts[6].op is .Copy { src } && src.id == 4
+    verify_ssa_func(f, true)?
+}
+
+test "mseries local CSE drops all loads across an address-taken slot store" {
+    let f = optp_t_slot_clobber(true)
+    let stats = SsaOptStats {}
+    let count = ssa_local_cse(mut f, mut stats)
+    assert count == 0
+    assert f.blocks[0].insts[4].op is .Load { .. }
+    assert f.blocks[0].insts[5].op is .SlotLoad { .. }
+    assert f.blocks[0].insts[6].op is .SlotLoad { .. }
+    verify_ssa_func(f, true)?
+}
+
+test "mseries proves bounds through an index upper bound" {
+    // idx <= a and a < b prove idx < b, but a <= b leaves idx == b possible.
+    for cmp in [SsaBinOp.LtU, SsaBinOp.LeU] {
+        let f = optp_t_bounds_len_le(.LeU)
+        let idx = SsaVal { id: 0 }
+        let a = SsaVal { id: 1 }
+        let b = SsaVal { id: 2 }
+        f.blocks[0].insts = [optp_t_inst(3, .Bool, .Bin { op: .LeU, lhs: idx, rhs: a })]
+        f.blocks[1].insts = [optp_t_inst(4, .Bool, .Bin { op: cmp, lhs: a, rhs: b })]
+        let stats = SsaOptStats {}
+        let proved = ssa_prove_bounds_and_ranges(mut f, mut stats)
+        let strict = cmp == SsaBinOp.LtU
+        assert (proved == 1) == strict
+        assert f.blocks[3].insts[0].facts.proved_bounds == strict
+        verify_ssa_func(f, true)?
+    }
+}
+
+test "mseries proves a masked index below a guarded minimum length" {
+    // idx & 63 is at most 63: a length of at least 64 is enough, 63 is not.
+    for min_len in [64u64, 63u64] {
+        for cmp in [SsaBinOp.GeU, SsaBinOp.Eq] {
+            let f = optp_t_bounds_len_le(.LeU)
+            let idx = SsaVal { id: 0 }
+            let len = SsaVal { id: 2 }
+            f.blocks[0].insts = [
+                optp_t_inst(5, .U64, .ConstInt { val: min_len }),
+                optp_t_inst(9, .U64, .ConstInt { val: 63 }),
+                optp_t_inst(10, .U64, .Bin { op: .And, lhs: idx, rhs: SsaVal { id: 9 } }),
+                optp_t_inst(3, .Bool, .Bin { op: cmp, lhs: len, rhs: SsaVal { id: 5 } })
+            ]
+            f.blocks[3].insts[0].op = .BoundsCheck { idx: SsaVal { id: 10 }, len: len, site: 7 }
+            f.next_val = 11
+            let stats = SsaOptStats {}
+            let _ = ssa_prove_bounds_and_ranges(mut f, mut stats)
+            assert f.blocks[3].insts[0].facts.proved_bounds == (min_len == 64)
+            verify_ssa_func(f, true)?
+        }
+    }
+}
+
 test "mseries local CSE forwards slot store to slot load" {
     let f = optp_t_slot_store_fwd()
     let stats = SsaOptStats {}

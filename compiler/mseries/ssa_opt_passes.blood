@@ -2075,26 +2075,73 @@ priv fn optp_cse_forwardable(ty: SsaTy) -> bool {
     }
 }
 
+/// The value `v` copies in the current block, or `v` itself. Entries are stored
+/// fully resolved, so one lookup is enough. A stale `gen` means no entry.
+priv fn optp_cse_canon(canon: Vec<u32>, canon_gen: Vec<u32>, gen: u32, v: SsaVal) -> SsaVal {
+    let i = v.id.to_u64()
+    if i < canon.len() && canon_gen[i] == gen { SsaVal { id: canon[i] } } else { v }
+}
+
+/// Resolves the operands of a CSE key through block-local copies. Only tags whose
+/// `a`/`b` hold SSA values are touched: constants leave them zero, and `SlotLoad`
+/// keeps a slot id in `a`. `commutative` restores the sorted operand order.
+priv fn optp_cse_canon_entry(
+    e: OptpCseEntry, commutative: bool, canon: Vec<u32>, canon_gen: Vec<u32>, gen: u32,
+) -> OptpCseEntry {
+    let a = e.a
+    let b = e.b
+    if e.tag == 1 || e.tag == 2 || e.tag == 3 || e.tag == 6 || e.tag == 7 {
+        a = optp_cse_canon(canon, canon_gen, gen, e.a)
+    }
+    if e.tag == 1 {
+        b = optp_cse_canon(canon, canon_gen, gen, e.b)
+        if commutative && a.id > b.id {
+            let t = a
+            a = b
+            b = t
+        }
+    }
+    OptpCseEntry { tag: e.tag, sub: e.sub, ty: e.ty, a: a, b: b, val: e.val }
+}
+
 /// Local common-subexpression elimination within each basic block, using an
 /// open-addressed hash table keyed by the expression (tags/subs/tys/a/b slot
 /// vectors) so lookup is O(1) instead of a linear scan of the block prefix.
-/// Also forwards a store to a matching later load in the same block.
+/// Also forwards a store to a matching later load in the same block. Operands
+/// are resolved through copies, so a chain of duplicates collapses in one pass.
 pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
     if f.blocks.len() == 0 { return 0 }
     let has_store = false
+    let slot_size: u64 = 0
+    for s in f.slots { slot_size = std.num.max(slot_size, s.id.id.to_u64() + 1) }
+    let slot_taken: Vec<bool> = Vec.filled(slot_size, false)
     for b in f.blocks {
         for inst in b.insts {
             match inst.op {
                 SsaOp.Store { .. } | SsaOp.SlotStore { .. } => { has_store = true }
+                SsaOp.SlotAddr { slot } => {
+                    let k = slot.id.to_u64()
+                    if k < slot_size { slot_taken[k] = true }
+                }
                 _ => ()
             }
         }
     }
     let types: Vec<SsaTy> = if has_store { sroa_type_table(f) } else { [] }
+    // Bumping `gen` per block drops every copy fact without clearing the table.
+    let val_size = optp_table_size(f)
+    let canon: Vec<u32> = Vec.filled(val_size, 0)
+    let canon_gen: Vec<u32> = Vec.filled(val_size, 0)
+    let gen: u32 = 0
+    // First position in the current block where a load of each slot is still
+    // valid. The block stamp resets it the same way.
+    let slot_start: Vec<u64> = Vec.filled(slot_size, 0)
+    let slot_gen: Vec<u32> = Vec.filled(slot_size, 0)
     let count: u64 = 0
     let bi: u64 = 0
     while bi < f.blocks.len() {
         let n_inst = f.blocks[bi].insts.len()
+        gen += 1
         if n_inst > 0 {
             let cap = optp_cse_cap(n_inst)
             let mask = cap - 1
@@ -2112,7 +2159,31 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
             while ii < n_inst {
                 let dst0 = f.blocks[bi].insts[ii].dst
                 let ty0 = f.blocks[bi].insts[ii].ty
-                if optp_memory_barrier(f.blocks[bi].insts[ii].op) { memory_start = ii + 1 }
+                if optp_memory_barrier(f.blocks[bi].insts[ii].op) {
+                    // No pointer reaches a slot whose address is never taken, so
+                    // storing to it leaves the heap and every other slot intact.
+                    let private_store = false
+                    if f.blocks[bi].insts[ii].op is SsaOp.SlotStore { slot, .. } {
+                        let k = slot.id.to_u64()
+                        if k < slot_size && !slot_taken[k] {
+                            private_store = true
+                            slot_start[k] = ii + 1
+                            slot_gen[k] = gen
+                        }
+                    }
+                    if !private_store { memory_start = ii + 1 }
+                }
+                let commutative = false
+                if f.blocks[bi].insts[ii].op is SsaOp.Bin { op: bop, .. } {
+                    commutative = optp_bin_commutative(bop)
+                }
+                if dst0 is Option.Some(dv) {
+                    if f.blocks[bi].insts[ii].op is SsaOp.Copy { src } {
+                        let c = optp_cse_canon(canon, canon_gen, gen, src)
+                        canon[dv.id.to_u64()] = c.id
+                        canon_gen[dv.id.to_u64()] = gen
+                    }
+                }
                 let cand_entry: Option<OptpCseEntry> = Option.None
                 let cand_val: u32 = 0
                 let seed = false
@@ -2127,7 +2198,7 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         if optp_cse_forwardable(val_ty)
                             && optp_cse_entry(SsaOp.Load { ptr: ptr, offset: offset }, val_ty) is Option.Some(entry) {
                             cand_entry = Option.Some(entry)
-                            cand_val = val.id
+                            cand_val = optp_cse_canon(canon, canon_gen, gen, val).id
                             seed = true
                         }
                     } else if f.blocks[bi].insts[ii].op is SsaOp.SlotStore { slot, offset, val } {
@@ -2135,12 +2206,21 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                         if optp_cse_forwardable(val_ty)
                             && optp_cse_entry(SsaOp.SlotLoad { slot: slot, offset: offset }, val_ty) is Option.Some(entry) {
                             cand_entry = Option.Some(entry)
-                            cand_val = val.id
+                            cand_val = optp_cse_canon(canon, canon_gen, gen, val).id
                             seed = true
                         }
                     }
                 }
-                if cand_entry is Option.Some(entry) {
+                if cand_entry is Option.Some(raw_entry) {
+                    let entry = optp_cse_canon_entry(raw_entry, commutative, canon, canon_gen, gen)
+                    // Loads stay valid only from the last write that may reach them.
+                    let valid_from = memory_start
+                    if entry.tag == 8 {
+                        let k = entry.a.id.to_u64()
+                        if k < slot_size && slot_gen[k] == gen && slot_start[k] > valid_from {
+                            valid_from = slot_start[k]
+                        }
+                    }
                     let slot = optp_cse_hash(entry) & mask
                     let probing = true
                     let hit = cap
@@ -2157,7 +2237,7 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                                 val: SsaVal { id: vals[slot] }
                             }
                             if optp_cse_eq(probe, entry) {
-                                if seed || entry.tag < 6 || positions[slot] >= memory_start { hit = slot }
+                                if seed || entry.tag < 6 || positions[slot] >= valid_from { hit = slot }
                                 probing = false
                             } else {
                                 slot = (slot + 1) & mask
@@ -2169,7 +2249,12 @@ pub fn ssa_local_cse(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
                             positions[hit] = ii + 1
                             vals[hit] = cand_val
                         } else {
-                            f.blocks[bi].insts[ii].op = SsaOp.Copy { src: SsaVal { id: vals[hit] } }
+                            let c = optp_cse_canon(canon, canon_gen, gen, SsaVal { id: vals[hit] })
+                            f.blocks[bi].insts[ii].op = SsaOp.Copy { src: c }
+                            if dst0 is Option.Some(dv) {
+                                canon[dv.id.to_u64()] = c.id
+                                canon_gen[dv.id.to_u64()] = gen
+                            }
                             stats.copy_propagated += 1
                             count += 1
                         }
@@ -2248,28 +2333,37 @@ priv fn optp_inst_range(op: SsaOp, ty: SsaTy, ranges: Vec<OptpRange>) -> OptpRan
             if !optp_ty_is_unsigned(ty) { return optp_invalid_range() }
             let l = optp_range_of(ranges, lhs)
             let r = optp_range_of(ranges, rhs)
-            if !l.valid || !r.valid { return optp_invalid_range() }
             let max = optp_unsigned_max(ty)
             match bop {
+                SsaBinOp.And => {
+                    if l.valid && r.valid && l.hi <= max && r.hi <= max {
+                        let hi = if l.hi < r.hi { l.hi } else { r.hi }
+                        OptpRange { lo: 0, hi: hi, valid: true }
+                    } else if l.valid && l.hi <= max {
+                        OptpRange { lo: 0, hi: l.hi, valid: true }
+                    } else if r.valid && r.hi <= max {
+                        OptpRange { lo: 0, hi: r.hi, valid: true }
+                    } else {
+                        optp_invalid_range()
+                    }
+                }
+                SsaBinOp.RemU => {
+                    if r.valid && r.lo >= 1 && r.hi <= max {
+                        OptpRange { lo: 0, hi: r.hi - 1, valid: true }
+                    } else {
+                        optp_invalid_range()
+                    }
+                }
                 SsaBinOp.Add => {
-                    if l.hi <= max && r.hi <= max && l.hi <= max - r.hi {
+                    if l.valid && r.valid && l.hi <= max && r.hi <= max && l.hi <= max - r.hi {
                         OptpRange { lo: l.lo + r.lo, hi: l.hi + r.hi, valid: true }
                     } else {
                         optp_invalid_range()
                     }
                 }
                 SsaBinOp.Sub => {
-                    if l.lo >= r.hi && l.hi <= max && r.hi <= max {
+                    if l.valid && r.valid && l.lo >= r.hi && l.hi <= max && r.hi <= max {
                         OptpRange { lo: l.lo - r.hi, hi: l.hi - r.lo, valid: true }
-                    } else {
-                        optp_invalid_range()
-                    }
-                }
-                SsaBinOp.And => {
-                    if optp_range_exact(l) && l.lo <= max {
-                        OptpRange { lo: 0, hi: l.lo, valid: true }
-                    } else if optp_range_exact(r) && r.lo <= max {
-                        OptpRange { lo: 0, hi: r.lo, valid: true }
                     } else {
                         optp_invalid_range()
                     }
@@ -2613,7 +2707,39 @@ priv fn optp_le_holds(
     false
 }
 
+/// Proves `idx < len` directly, or through one dominating `<=` fact on either
+/// side: `idx <= m` with `m < len`, or `m <= len` with `idx`'s range below `m`'s.
 priv fn optp_bounds_proved(
+    idx: SsaVal,
+    len: SsaVal,
+    bi: u64,
+    tree: OptpDomTree,
+    guards: Vec<Option<(SsaVal, SsaVal)>>,
+    nearest: Vec<u64>,
+    le: Vec<Vec<(SsaVal, SsaVal)>>,
+    le_nearest: Vec<u64>,
+    ranges: Vec<OptpRange>,
+) -> bool {
+    if optp_lt_holds(idx, len, bi, tree, guards, nearest, le, le_nearest, ranges) { return true }
+    let ir = optp_range_of(ranges, idx)
+    let cur = le_nearest[bi]
+    while cur < tree.n {
+        for rel in le[cur] {
+            if rel.0 == idx && optp_lt_holds(rel.1, len, bi, tree, guards, nearest, le, le_nearest, ranges) {
+                return true
+            }
+            if rel.1 == len {
+                let mr = optp_range_of(ranges, rel.0)
+                if ir.valid && mr.valid && ir.hi < mr.lo { return true }
+            }
+        }
+        cur = le_nearest[tree.idom[cur]]
+    }
+    false
+}
+
+/// `idx < len` from ranges, or from a dominating strict guard on `idx`.
+priv fn optp_lt_holds(
     idx: SsaVal,
     len: SsaVal,
     bi: u64,

@@ -1258,6 +1258,44 @@ priv fn slot_cache_off_direct(offset: i64, scale: i64) -> bool {
     (offset >= -256 && offset <= 255) || (offset >= 0 && offset < 4096 * scale && offset % scale == 0)
 }
 
+priv fn narrow_zext_op(width: MWidth) -> MUnaryOp {
+    match width {
+        .B1 => MUnaryOp.Uxtb,
+        .B2 => MUnaryOp.Uxth,
+        _ => MUnaryOp.Uxtw,
+    }
+}
+
+priv fn store_scan_stop(inst: MInst) -> bool {
+    match inst {
+        MInst.LoadSlot { .. } | MInst.StoreSlot { .. } | MInst.AddrSlot { .. } |
+        MInst.AddrSym { .. } | MInst.Load { .. } | MInst.Store { .. } |
+        MInst.FLoad { .. } | MInst.FStore { .. } | MInst.VLoad { .. } |
+        MInst.VStore { .. } | MInst.LoadIdx { .. } | MInst.StoreIdx { .. } |
+        MInst.FLoadIdx { .. } | MInst.FStoreIdx { .. } | MInst.VLoadIdx { .. } |
+        MInst.VStoreIdx { .. } | MInst.VLoadSlot { .. } | MInst.VStoreSlot { .. } |
+        MInst.CallDirect { .. } | MInst.CallIndirect { .. } | MInst.TlvAddr { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn store_src_bits_changed(inst: MInst, src: MReg, width: MWidth) -> bool {
+    if inst is MInst.Unary { op, dst, src: usrc } {
+        if mir_opt_extend_rank(op) < 99 && dst == src && usrc == src {
+            let bits: u8 = match op {
+                MUnaryOp.Uxtb | MUnaryOp.Sxtb => 8u8,
+                MUnaryOp.Uxth | MUnaryOp.Sxth => 16u8,
+                _ => 32u8,
+            }
+            let store_bits: u8 = match width {
+                .B1 => 8u8, .B2 => 16u8, .B4 => 32u8, .B8 => 64u8,
+            }
+            return store_bits > bits
+        }
+    }
+    mir_opt_writes_dst(inst, src)
+}
+
 priv fn mir_opt_reg_is(r: MReg, id: u32) -> bool {
     match r {
         MReg.Phys { id: rid } => rid == id,
@@ -1340,6 +1378,7 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
     let slot_id: Vec<u32> = Vec.filled(33, 0u32)
     let slot_off: Vec<i64> = Vec.filled(33, 0i64)
     let slot_w: Vec<MWidth> = Vec.filled(33, MWidth.B8)
+    let slot_need_zext: Vec<bool> = Vec.filled(33, false)
     let kept = 0u64
     let i = 0u64
     while i < insts.len() {
@@ -1396,31 +1435,36 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
                     let k = id.to_u64()
                     if k < 33 && has_slot[k] && slot_id[k] == slot && slot_off[k] == offset && slot_w[k] == width {
                         stats.store_load_forwarded += 1
-                        i += if skip { 2 } else { 1 }
-                        continue
-                    }
-                    // A deep frame slot outside immediate range may use X16/X17 during emission.
-                    slot_cache_clear_scratch(mut has_slot)
-                    if k < 33 {
-                        has_slot[k] = true
-                        slot_id[k] = slot
-                        slot_off[k] = offset
-                        slot_w[k] = width
+                        if !slot_need_zext[k] {
+                            i += if skip { 2 } else { 1 }
+                            continue
+                        }
+                        slot_need_zext[k] = false
+                        insts[i] = MInst.Unary { op: narrow_zext_op(width), dst: dst, src: dst }
+                    } else {
+                        // A deep frame slot outside immediate range may use X16/X17 during emission.
+                        slot_cache_clear_scratch(mut has_slot)
+                        if k < 33 {
+                            has_slot[k] = true
+                            slot_id[k] = slot
+                            slot_off[k] = offset
+                            slot_w[k] = width
+                            slot_need_zext[k] = false
+                        }
                     }
                 }
             }
             MInst.StoreSlot { width, src, slot, offset } => {
                 slot_cache_clear_slot(mut has_slot, slot_id, slot)
                 slot_cache_clear_scratch(mut has_slot)
-                if width == MWidth.B8 {
-                    if src is MReg.Phys { id } {
-                        let k = id.to_u64()
-                        if id < 31 && id != 16 && id != 17 && k < 33 {
-                            has_slot[k] = true
-                            slot_id[k] = slot
-                            slot_off[k] = offset
-                            slot_w[k] = width
-                        }
+                if src is MReg.Phys { id } {
+                    let k = id.to_u64()
+                    if id < 31 && id != 16 && id != 17 && k < 33 {
+                        has_slot[k] = true
+                        slot_id[k] = slot
+                        slot_off[k] = offset
+                        slot_w[k] = width
+                        slot_need_zext[k] = width != MWidth.B8
                     }
                 }
             }
@@ -1499,14 +1543,30 @@ priv fn clean_allocated_block(mut insts: Vec<MInst>, mut stats: MirOptStats, ter
                 }
             }
         }
-        // A store immediately overwritten by an identical slot store is dead.
+        // A store overwritten by an identical slot store with no intervening
+        // memory op (and no change to the stored bits) is dead.
         if kept > 0 {
-            if insts[i] is MInst.StoreSlot { width, slot, offset, .. } {
-                if insts[kept - 1] is MInst.StoreSlot { width: pw, slot: ps, offset: po, .. } {
-                    if ps == slot && po == offset && pw == width {
-                        kept -= 1
-                        stats.dead_insts_removed += 1
+            if insts[i] is MInst.StoreSlot { width, src, slot, offset } {
+                let scan = kept
+                let steps = 0u64
+                while scan > 0 && steps < 6 {
+                    scan -= 1
+                    steps += 1
+                    if store_scan_stop(insts[scan]) {
+                        if insts[scan] is MInst.StoreSlot { width: pw, slot: ps, offset: po, .. } {
+                            if ps == slot && po == offset && pw == width {
+                                let p = scan
+                                while p + 1 < kept {
+                                    insts.swap(p, p + 1)
+                                    p += 1
+                                }
+                                kept -= 1
+                                stats.dead_insts_removed += 1
+                            }
+                        }
+                        break
                     }
+                    if store_src_bits_changed(insts[scan], src, width) { break }
                 }
             }
             if kept > 0 && insts[i] is MInst.VStoreSlot { slot, offset, .. } {
