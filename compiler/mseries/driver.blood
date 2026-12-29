@@ -170,8 +170,44 @@ priv fn ms_add_stats(mut total: SsaOptStats, part: SsaOptStats) {
 }
 
 priv struct MsOptJob {
-    priv func: SsaFunc
+    priv func: Option<SsaFunc> = Option.None
+    priv orig_idx: u64 = 0
     priv stats: SsaOptStats = SsaOptStats {}
+}
+
+priv fn ms_func_weight(f: SsaFunc) -> u64 {
+    let w: u64 = 0
+    for b in f.blocks { w += b.insts.len() }
+    w
+}
+
+// Returns original function indices in job-slot order: descending weight
+// round-robin across the contiguous chunks used by par_for_chunks_mut.
+// Ties break by original index, so the permutation is deterministic.
+priv fn ms_balanced_order(weights: Vec<u64>, chunk: u64) -> Vec<u64> {
+    let n = weights.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n { order.push(i) }
+    if chunk == 0 { return order }
+    order.sort_by(|a: u64, b: u64| -> Ordering {
+        if weights[a] != weights[b] {
+            return if weights[a] > weights[b] { Ordering.Greater } else { Ordering.Less }
+        }
+        std.Ord.cmp(a, b)
+    })
+    let chunks = (n + chunk - 1) / chunk
+    let offsets: Vec<u64> = Vec.with_capacity(chunks)
+    let off: u64 = 0
+    for g in 0..chunks {
+        offsets.push(off)
+        off += (n + chunks - 1 - g) / chunks
+    }
+    let slots: Vec<u64> = Vec.filled(n, 0)
+    for r in 0..n {
+        let g = r % chunks
+        slots[offsets[g] + r / chunks] = order[r]
+    }
+    slots
 }
 
 priv fn ms_pre_inline(mut f: SsaFunc, cheap: bool, mut stats: SsaOptStats) {
@@ -193,20 +229,47 @@ priv fn ms_pre_inline_pass(move funcs: Vec<SsaFunc>, cheap: bool, mut stats: Ssa
         for f in mut funcs { ms_pre_inline(mut f, cheap, mut stats) }
         return move funcs
     }
-    let jobs: Vec<MsOptJob> = Vec.with_capacity(funcs.len())
-    for f in move funcs { jobs.push(MsOptJob { func: f }) }
+    let weights: Vec<u64> = Vec.with_capacity(funcs.len())
+    for f in funcs { weights.push(ms_func_weight(f)) }
+    let order = ms_balanced_order(weights, chunk)
+    let jobs: Vec<MsOptJob> = Vec.filled(funcs.len(), MsOptJob {})
+    let fi: u64 = 0
+    for f in move funcs {
+        let slot = order[fi]
+        jobs[slot].func = Option.Some(f)
+        jobs[slot].orig_idx = fi
+        fi += 1
+    }
     let all: [MsOptJob] = jobs.view_of_mut()
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         std.tasks.par_for_chunks_mut<MsOptJob>(mut all, chunk, |_c: u64, mut part: [MsOptJob]| -> () {
             let local = SsaOptStats {}
-            for j in 0..part.len() { ms_pre_inline(mut part[j].func, cheap, mut local) }
+            for j in 0..part.len() {
+                let taken = std.mem.replace(mut part[j].func, Option.None)
+                match move taken {
+                    Option.Some(f) => {
+                        ms_pre_inline(mut f, cheap, mut local)
+                        part[j].func = Option.Some(move f)
+                    },
+                    Option.None => ()
+                }
+            }
             part[0].stats = local
         })
     }
-    let out: Vec<SsaFunc> = Vec.with_capacity(jobs.len())
+    let n_jobs = jobs.len()
+    let out_opt: Vec<Option<SsaFunc>> = Vec.filled(n_jobs, Option.None)
     for job in move jobs {
         ms_add_stats(mut stats, job.stats)
-        out.push(move job.func)
+        let orig = job.orig_idx
+        out_opt[orig] = move job.func
+    }
+    let out: Vec<SsaFunc> = Vec.with_capacity(n_jobs)
+    for opt in move out_opt {
+        match move opt {
+            Option.Some(f) => out.push(move f),
+            Option.None => ()
+        }
     }
     out
 }
@@ -262,6 +325,7 @@ priv enum MsEmitSlot {
 priv struct MsEmitJob {
     priv func: Option<SsaFunc> = Option.None
     priv pre_opted: bool = false
+    priv orig_idx: u64 = 0
     priv summary: Option<MsEdgeSummary> = Option.None
     priv output: MsEmitSlot = MsEmitSlot.Empty
 }
@@ -341,10 +405,16 @@ priv fn ms_emit_chunk(mut part: [MsEmitJob], optimize: bool, defined: Map<str, b
 priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym: str, optimize: bool, defined: Map<str, bool>,
     mut stats: SsaOptStats, mut call_syms: Vec<str>, mut mir_stats: MirOptStats, mut fn_count_live: u64) -> Vec<MachoFunc> fails { MSeriesBuildError } {
     let chunk = ms_chunk_size(funcs.len())
-    let jobs: Vec<MsEmitJob> = Vec.with_capacity(funcs.len())
+    let weights: Vec<u64> = Vec.with_capacity(funcs.len())
+    for f in funcs { weights.push(ms_func_weight(f)) }
+    let order = ms_balanced_order(weights, chunk)
+    let jobs: Vec<MsEmitJob> = Vec.filled(funcs.len(), MsEmitJob {})
     let fi: u64 = 0
     for f in move funcs {
-        jobs.push(MsEmitJob { func: Option.Some(f), pre_opted: pre_opted[fi] })
+        let slot = order[fi]
+        jobs[slot].func = Option.Some(f)
+        jobs[slot].pre_opted = pre_opted[fi]
+        jobs[slot].orig_idx = fi
         fi += 1
     }
     let all: [MsEmitJob] = jobs.view_of_mut()
@@ -360,14 +430,30 @@ priv fn ms_emit_module(move funcs: Vec<SsaFunc>, pre_opted: Vec<bool>, entry_sym
     // The final pipeline can remove edges. Count every pass, but link only live results.
     // Jobs no longer hold `SsaFunc`s (dropped during emission); reachability
     // runs on the compact edge summaries only, in the original job order.
-    let summaries: Vec<MsEdgeSummary> = Vec.with_capacity(jobs.len())
-    let slots: Vec<MsEmitSlot> = Vec.with_capacity(jobs.len())
+    let n_jobs = jobs.len()
+    let summaries_opt: Vec<Option<MsEdgeSummary>> = Vec.filled(n_jobs, Option.None)
+    let outputs_opt: Vec<Option<MsEmitSlot>> = Vec.filled(n_jobs, Option.None)
     for job in move jobs {
+        let orig = job.orig_idx
         match move job.summary {
+            Option.Some(sum) => { summaries_opt[orig] = Option.Some(move sum) }
+            Option.None => ()
+        }
+        outputs_opt[orig] = Option.Some(move job.output)
+    }
+    let summaries: Vec<MsEdgeSummary> = Vec.with_capacity(n_jobs)
+    for opt in move summaries_opt {
+        match move opt {
             Option.Some(sum) => summaries.push(move sum),
             Option.None => summaries.push(MsEdgeSummary { name: "", exported: false, edges: [] })
         }
-        slots.push(move job.output)
+    }
+    let slots: Vec<MsEmitSlot> = Vec.with_capacity(n_jobs)
+    for opt in move outputs_opt {
+        match move opt {
+            Option.Some(slot) => slots.push(move slot),
+            Option.None => slots.push(MsEmitSlot.Empty)
+        }
     }
     let live = ms_live_mask_edges(summaries, entry_sym)
     for li in 0..live.len() {
@@ -586,17 +672,10 @@ priv fn ms_build_refs(
 priv enum MsDecodeSlot {
     Empty,
     Ok {
-        func: compiler.BirFunction,
-        refs: Vec<Option<blood.link.DefRef>>,
         abi: blood.link.CalleeAbi,
         failure: Option<blood.link.FailureSet>,
     },
     Err { msg: str },
-}
-
-priv struct MsDecodedUnit {
-    priv func: compiler.BirFunction
-    priv refs: Vec<Option<blood.link.DefRef>>
 }
 
 priv fn ms_decode_chunk(lo: u64, mut part: [MsDecodeSlot], prog: blood.query.ClosedBundle,
@@ -622,14 +701,14 @@ priv fn ms_decode_chunk(lo: u64, mut part: [MsDecodeSlot], prog: blood.query.Clo
                 continue
             }
         }
-        part[j] = MsDecodeSlot.Ok { func: f, refs: refs, abi: abi, failure: fs }
+        part[j] = MsDecodeSlot.Ok { abi: abi, failure: fs }
     }
 }
 
 priv fn ms_build_env(
     prog: blood.query.ClosedBundle,
     const_by_hash: Map<blood.Hash, blood.link.UnitId>,
-) -> (blood.link.DirectEmitEnv, Vec<compiler.UnitRtDecl>, Vec<MsDecodedUnit>) fails { MSeriesBuildError } {
+) -> (blood.link.DirectEmitEnv, Vec<compiler.UnitRtDecl>) fails { MSeriesBuildError } {
     let target = match compiler.target_from_triple(prog.target) {
         Option.Some(t) => t,
         Option.None => fail ms_build_fail("unknown target triple ${prog.target}"),
@@ -653,18 +732,16 @@ priv fn ms_build_env(
     } else {
         ms_decode_chunk(0, mut all, prog, const_by_hash)
     }
-    let decoded: Vec<MsDecodedUnit> = Vec.with_capacity(prog.units.len())
     let ui: u64 = 0
     for slot in move slots {
         match move slot {
-            .Ok { func, refs, abi, failure } => {
+            .Ok { abi, failure } => {
                 let uid = prog.units[ui].id
                 callee_by_id.insert(uid, abi)
                 if failure is Option.Some(fsval) {
                     blood.link.direct_env_register_failure_nominal(mut nominal_by_id, fsval)
                     failure_by_id.insert(uid, fsval)
                 }
-                decoded.push(MsDecodedUnit { func: func, refs: refs })
             }
             .Err { msg } => fail MSeriesBuildError { msg }
             .Empty => fail ms_build_fail("missing unit decode result")
@@ -693,7 +770,7 @@ priv fn ms_build_env(
         nominal_hash_by_id,
         switch_arm_inline_ids: Set.new(),
     }
-    (env, rt_table, decoded)
+    (env, rt_table)
 }
 
 // MachoData has no pointer relocations. Keep the baked bytes immutable and
@@ -843,30 +920,20 @@ priv fn ms_lower_unit(ui: u64, cu: blood.query.FinalUnit, prog: blood.query.Clos
 }
 
 priv struct MsLowerJob {
-    priv func: Option<compiler.BirFunction> = Option.None
-    priv refs: Option<Vec<Option<blood.link.DefRef>>> = Option.None
     priv output: MsLowerSlot = MsLowerSlot.Empty
 }
 
 priv fn ms_lower_chunk(lo: u64, mut part: [MsLowerJob], prog: blood.query.ClosedBundle,
+    const_by_hash: Map<blood.Hash, blood.link.UnitId>,
     env: blood.link.DirectEmitEnv, rt_table: Vec<compiler.UnitRtDecl>,
     opts: blood.link.UnitDirectOptions, rows: MsConstRows, entry_unit: blood.link.UnitId) {
     for j in 0..part.len() {
         let ui = lo + j
         let cu = prog.units[ui]
-        let func_opt = std.mem.replace(mut part[j].func, Option.None)
-        let refs_opt = std.mem.replace(mut part[j].refs, Option.None)
-        let f = match move func_opt {
-            Option.Some(v) => v,
-            Option.None => {
-                part[j].output = MsLowerSlot.Err { msg: "missing decoded unit body" }
-                continue
-            }
-        }
-        let refs = match move refs_opt {
-            Option.Some(v) => v,
-            Option.None => {
-                part[j].output = MsLowerSlot.Err { msg: "missing decoded unit refs" }
+        let refs = ms_build_refs(cu, prog, const_by_hash)
+        let f = try { blood.link.decode_unit_body(cu.unit)? } catch {
+            _ => {
+                part[j].output = MsLowerSlot.Err { msg: "failed to decode unit body" }
                 continue
             }
         }
@@ -896,8 +963,8 @@ pub fn build_closed_bundle_mseries_with_ffi(
     if entry_idx >= prog.units.len() { fail ms_build_fail("entry unit index out of range") }
     // Phase telemetry: `std.perf.now_ns` needs no capability, so recording it
     // here never widens `needs { std.sys.Fs }`. `prog` is borrowed across all
-    // phases and cannot be freed early; per-unit payloads (`decoded`, lower
-    // jobs, emit jobs) are moved out and dropped phase by phase below.
+    // phases and cannot be freed early; per-unit payloads (lower jobs, emit
+    // jobs) are decoded/consumed and dropped per unit below.
     let build_started = std.perf.now_ns()
     let phases = MSeriesPhaseStats {}
     let phase_mark = build_started
@@ -912,7 +979,7 @@ pub fn build_closed_bundle_mseries_with_ffi(
     let entry_sym = ""
     let ret_u8 = false
     {
-    let (env, rt_table, decoded) = ms_build_env(prog, const_by_hash)?
+    let (env, rt_table) = ms_build_env(prog, const_by_hash)?
     phases.decode_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()
     let rows = MsConstRows {}
@@ -948,19 +1015,16 @@ pub fn build_closed_bundle_mseries_with_ffi(
         target_attrs: compiler.TargetCpuAttrs {},
     }
     let chunk = ms_chunk_size(prog.units.len())
-    let jobs: Vec<MsLowerJob> = Vec.with_capacity(decoded.len())
-    for d in move decoded {
-        jobs.push(MsLowerJob { func: Option.Some(d.func), refs: Option.Some(d.refs) })
-    }
+    let jobs: Vec<MsLowerJob> = Vec.filled(prog.units.len(), MsLowerJob {})
     let all: [MsLowerJob] = jobs.view_of_mut()
     if chunk > 0 {
         provide { std.tasks.Tasks = std.tasks.PoolTasks } {
             std.tasks.par_for_chunks_mut<MsLowerJob>(mut all, chunk, |c: u64, mut part: [MsLowerJob]| -> () {
-                ms_lower_chunk(c * chunk, mut part, prog, env, rt_table, opts, rows, entry_unit)
+                ms_lower_chunk(c * chunk, mut part, prog, const_by_hash, env, rt_table, opts, rows, entry_unit)
             })
         }
     } else {
-        ms_lower_chunk(0, mut all, prog, env, rt_table, opts, rows, entry_unit)
+        ms_lower_chunk(0, mut all, prog, const_by_hash, env, rt_table, opts, rows, entry_unit)
     }
     phases.lower_ns = std.perf.now_ns() - phase_mark
     phase_mark = std.perf.now_ns()

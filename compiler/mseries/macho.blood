@@ -307,6 +307,101 @@ priv fn func_order_bucket(f: MachoFunc, entry_sym: str) -> u8 {
     1u8
 }
 
+priv const BRANCH_ISLAND_LIMIT: u64 = 120 * 1024 * 1024
+
+priv struct IslandBranch {
+    priv symbol: str
+    priv addend: i64
+    priv site: u64
+}
+
+// Reverse insertion keeps the first definition for each normalized spelling.
+priv fn macho_func_addresses(funcs: Vec<MachoFunc>, func_offs: Vec<u64>) -> std.Map<str, u64> {
+    let addresses: std.Map<str, u64> = std.Map.with_capacity<str, u64>(funcs.len())
+    let i: u64 = funcs.len()
+    while i > 0 {
+        i -= 1
+        addresses.insert(norm_sym(funcs[i].name), BASE_VM + func_offs[i])
+    }
+    addresses
+}
+
+priv fn macho_import_indices(imports: Vec<MachoImport>) -> std.Map<str, u64> {
+    let indices: std.Map<str, u64> = std.Map.with_capacity<str, u64>(imports.len())
+    let i: u64 = imports.len()
+    while i > 0 {
+        i -= 1
+        indices.insert(norm_sym(imports[i].name), i)
+    }
+    indices
+}
+
+// Compare against the original layout. Leave half the range for island growth.
+// A function is indivisible, so an oversized function gets its own region.
+priv fn place_branch_islands(funcs: Vec<MachoFunc>, imports: Vec<MachoImport>, stub_off: u64, limit: u64, mut func_offs: Vec<u64>, mut redirects: std.Map<u64, u64>) -> u64 fails { MachoError } {
+    let addresses = macho_func_addresses(funcs, func_offs)
+    let indices = macho_import_indices(imports)
+    let other: std.Map<str, u64> = std.Map.new<str, u64>()
+    let span: u64 = limit / 2
+    let first: u64 = 0
+    let cur: u64 = func_offs[0]
+    while first < funcs.len() {
+        let start: u64 = func_offs[first]
+        let end: u64 = first + 1
+        while end < funcs.len() && func_offs[end] + funcs[end].code.len() - start <= span {
+            end += 1
+        }
+        let branches: Vec<IslandBranch> = []
+        let i: u64 = first
+        while i < end {
+            let pc: i64 = (BASE_VM + func_offs[i]).to_i64()
+            cur = round_up(cur, 16)
+            func_offs[i] = cur
+            for r in funcs[i].relocs {
+                if r.kind != .Branch26 { continue }
+                // Other sections have no address yet. Reserve a veneer for them
+                // and let final resolution diagnose undefined symbols as usual.
+                if resolve_target(addresses, indices, other, stub_off, 0, r.symbol, r.kind) is .Some(addr) {
+                    let delta: i64 = addr.to_i64() + r.addend - pc - r.offset.to_i64()
+                    if delta >= -span.to_i64() && delta < span.to_i64() { continue }
+                }
+                branches.push(IslandBranch { symbol: norm_sym(r.symbol), addend: r.addend, site: cur + r.offset })
+            }
+            cur += funcs[i].code.len()
+            i += 1
+        }
+        if !branches.is_empty() {
+            branches.sort_by(|a: IslandBranch, b: IslandBranch| -> Ordering {
+                if a.symbol != b.symbol { return std.Ord.cmp(a.symbol, b.symbol) }
+                std.Ord.cmp(a.addend, b.addend)
+            })
+            cur = round_up(cur, 16)
+            let j: u64 = 0
+            while j < branches.len() {
+                if j == 0 || branches[j].symbol != branches[j - 1].symbol || branches[j].addend != branches[j - 1].addend {
+                    cur += 12
+                }
+                redirects.insert(branches[j].site, cur - 12)
+                j += 1
+            }
+        }
+        if cur > 0xFFFF_FFFF { fail bad("text exceeds Mach-O offsets") }
+        first = end
+    }
+    cur
+}
+
+// BR preserves the link register set by BL and also serves tail calls via B.
+priv fn emit_branch_veneer(mut b: std.bytes.Bytes, off: u64, target: u64) -> u64 fails { MachoError } {
+    if target % 4 != 0 { fail bad("unaligned branch target") }
+    let vm: u64 = BASE_VM + off
+    let adrp: u32 = patch_adrp(0x9000_0010u32, vm, target) ?? (fail bad("branch veneer adrp out of range"))
+    b.put_u32_le(off, adrp)
+    b.put_u32_le(off + 4, patch_imm12(0x9100_0210u32, target))
+    b.put_u32_le(off + 8, 0xD61F_0200u32)
+    vm
+}
+
 /// Links a standalone ARM64 `MH_EXECUTE`. Names are bucketed hot-first and
 /// sorted before any placement, so the output bytes never depend on caller
 /// map order and cold pages stay out of the entry page.
@@ -314,6 +409,10 @@ priv fn func_order_bucket(f: MachoFunc, entry_sym: str) -> u8 {
 /// sorted in place and linked from the caller's allocation, so a 50-100 MB
 /// module payload is never cloned.
 pub fn link_macho64_exe(move inp: MachoLinkInput) -> MachoLinked fails { MachoError } {
+    link_macho64_exe_with_branch_limit(move inp, BRANCH_ISLAND_LIMIT)?
+}
+
+priv fn link_macho64_exe_with_branch_limit(move inp: MachoLinkInput, limit: u64) -> MachoLinked fails { MachoError } {
     let entry_sym: str = inp.entry_sym
     let min_major: u16 = inp.min_macos_major
     let min_minor: u16 = inp.min_macos_minor
@@ -405,6 +504,10 @@ pub fn link_macho64_exe(move inp: MachoLinkInput) -> MachoLinked fails { MachoEr
         cur += f.code.len()
         if cur > 0xFFFF_FFFF { fail bad("text exceeds Mach-O offsets") }
     }
+    let redirects: std.Map<u64, u64> = std.Map.new<u64, u64>()
+    if cur - text_off + 12 * nimp >= limit {
+        cur = place_branch_islands(funcs, eff_imports, stub_off, limit, mut func_offs, mut redirects)?
+    }
     let text_size: u64 = cur - text_off
     let entry_idx: u64 = funcs.len()
     let i: u64 = 0
@@ -487,10 +590,10 @@ pub fn link_macho64_exe(move inp: MachoLinkInput) -> MachoLinked fails { MachoEr
     let data_seg_vmsize: u64 = round_up(if data_seg_vm_end > data_seg_off { data_seg_vm_end - data_seg_off } else { 1 }, PAGE)
     if data_seg_off + data_seg_vmsize > 0xFFFF_FFFF { fail bad("data exceeds Mach-O offsets") }
     let linkedit_off: u64 = data_seg_off + data_seg_vmsize
-    link_macho64_finish(entry_sym, dylibs, eff_imports, funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_idx, min_major, min_minor, cmds_size)?
+    link_macho64_finish(entry_sym, dylibs, eff_imports, funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_idx, min_major, min_minor, cmds_size)?
 }
 
-priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_idx: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
+priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_idx: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
     let entry_off: u64 = func_offs[entry_idx]
     let nimp: u64 = eff_imports.len()
     let text_seg_filesize: u64 = const_off + const_size
@@ -585,10 +688,10 @@ priv fn link_macho64_finish(entry_sym: str, dylibs: Vec<str>, eff_imports: Vec<M
     if final_size > 0xFFFF_FFFF { fail bad("image exceeds Mach-O offsets") }
     let linkedit_filesize: u64 = final_size - linkedit_off
     let linkedit_vmsize: u64 = round_up(linkedit_filesize, PAGE)
-    emit_macho_image(dylibs, eff_imports, funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_off, text_seg_filesize, text_seg_vmsize, chained_off, chained_size, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, trie, trie_off, trie_size, syms, str_offs, ext_start, undef_start, symtab_off, indirect_off, strings_off, strings_size, sig_off, sig_size, final_size, linkedit_filesize, linkedit_vmsize, min_major, min_minor, cmds_size)?
+    emit_macho_image(dylibs, eff_imports, funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, text_off, text_size, const_off, const_size, got_off, got_size, dc_vmsize, data_seg_off, data_size, thread_vars_off, thread_vars_size, thread_bss_off, thread_bss_size, bss_sect_off, bss_size, data_seg_filesize, data_seg_vmsize, linkedit_off, entry_off, text_seg_filesize, text_seg_vmsize, chained_off, chained_size, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, trie, trie_off, trie_size, syms, str_offs, ext_start, undef_start, symtab_off, indirect_off, strings_off, strings_size, sig_off, sig_size, final_size, linkedit_filesize, linkedit_vmsize, min_major, min_minor, cmds_size)?
 }
 
-priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_off: u64, text_seg_filesize: u64, text_seg_vmsize: u64, chained_off: u64, chained_size: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, trie: Vec<u8>, trie_off: u64, trie_size: u64, syms: Vec<Sym>, str_offs: Vec<u64>, ext_start: u64, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, strings_size: u64, sig_off: u64, sig_size: u64, final_size: u64, linkedit_filesize: u64, linkedit_vmsize: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
+priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, text_off: u64, text_size: u64, const_off: u64, const_size: u64, got_off: u64, got_size: u64, dc_vmsize: u64, data_seg_off: u64, data_size: u64, thread_vars_off: u64, thread_vars_size: u64, thread_bss_off: u64, thread_bss_size: u64, bss_sect_off: u64, bss_size: u64, data_seg_filesize: u64, data_seg_vmsize: u64, linkedit_off: u64, entry_off: u64, text_seg_filesize: u64, text_seg_vmsize: u64, chained_off: u64, chained_size: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, trie: Vec<u8>, trie_off: u64, trie_size: u64, syms: Vec<Sym>, str_offs: Vec<u64>, ext_start: u64, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, strings_size: u64, sig_off: u64, sig_size: u64, final_size: u64, linkedit_filesize: u64, linkedit_vmsize: u64, min_major: u16, min_minor: u16, cmds_size: u64) -> MachoLinked fails { MachoError } {
     let nimp: u64 = eff_imports.len()
     let ndata_sect: u32 = if has_tlv { 4 } else { 2 }
     let b: std.bytes.Bytes = std.bytes.Bytes.zeroed(final_size)
@@ -703,7 +806,7 @@ priv fn emit_macho_image(dylibs: Vec<str>, eff_imports: Vec<MachoImport>, funcs:
     put_linkedit_data(mut b, lc, binfmt.LC_CODE_SIGNATURE, sig_off, sig_size)
     lc += 16
     if lc != 32 + cmds_size { fail bad("internal load command layout mismatch") }
-    emit_macho_body(move b, eff_imports, funcs, func_offs, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, got_off, thread_bss_off, chained_off, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, data_seg_off, trie, trie_off, syms, str_offs, undef_start, symtab_off, indirect_off, strings_off, entry_off, text_size)?
+    emit_macho_body(move b, eff_imports, funcs, func_offs, redirects, data, data_offs, bss, bss_offs, tlvs, tlv_offs, tlv_bss_offs, has_tlv, stub_off, got_off, thread_bss_off, chained_off, imports_off, symbols_off, dc_info_size, data_info_rel, data_info_size, dc_pages, data_pages, data_seg_off, trie, trie_off, syms, str_offs, undef_start, symtab_off, indirect_off, strings_off, entry_off, text_size)?
 }
 
 priv fn put_starts_segment(mut b: std.bytes.Bytes, at: u64, size: u64, segment_offset: u64, page_count: u64) {
@@ -715,7 +818,7 @@ priv fn put_starts_segment(mut b: std.bytes.Bytes, at: u64, size: u64, segment_o
     b.put_u16_le(at + 20, page_count.to_u16())
 }
 
-priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, got_off: u64, thread_bss_off: u64, chained_off: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, data_seg_off: u64, trie: Vec<u8>, trie_off: u64, syms: Vec<Sym>, str_offs: Vec<u64>, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, entry_off: u64, text_size: u64) -> MachoLinked fails { MachoError } {
+priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, funcs: Vec<MachoFunc>, func_offs: Vec<u64>, redirects: std.Map<u64, u64>, data: Vec<MachoData>, data_offs: Vec<u64>, bss: Vec<MachoBss>, bss_offs: Vec<u64>, tlvs: Vec<MachoTlv>, tlv_offs: Vec<u64>, tlv_bss_offs: Vec<u64>, has_tlv: bool, stub_off: u64, got_off: u64, thread_bss_off: u64, chained_off: u64, imports_off: u64, symbols_off: u64, dc_info_size: u64, data_info_rel: u64, data_info_size: u64, dc_pages: u64, data_pages: u64, data_seg_off: u64, trie: Vec<u8>, trie_off: u64, syms: Vec<Sym>, str_offs: Vec<u64>, undef_start: u64, symtab_off: u64, indirect_off: u64, strings_off: u64, entry_off: u64, text_size: u64) -> MachoLinked fails { MachoError } {
     let nimp: u64 = eff_imports.len()
     let i: u64 = 0
     while i < funcs.len() {
@@ -819,18 +922,8 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
     // `norm_sym` key wins, exactly as the old forward linear scans did: `func_addr` first,
     // then `imp_idx`, then `other_addr` filling tlvs, bss and data in that order and finally
     // `HEADER_NAME` only when no object already claims its label.
-    let func_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(funcs.len())
-    let func_k: u64 = funcs.len()
-    while func_k > 0 {
-        func_k -= 1
-        func_addr.insert(norm_sym(funcs[func_k].name), BASE_VM + func_offs[func_k])
-    }
-    let imp_idx: std.Map<str, u64> = std.Map.with_capacity<str, u64>(nimp)
-    let imp_k: u64 = nimp
-    while imp_k > 0 {
-        imp_k -= 1
-        imp_idx.insert(norm_sym(eff_imports[imp_k].name), imp_k)
-    }
+    let func_addr = macho_func_addresses(funcs, func_offs)
+    let imp_idx = macho_import_indices(eff_imports)
     let other_addr: std.Map<str, u64> = std.Map.with_capacity<str, u64>(data.len() + bss.len() + tlvs.len() + 1)
     let addr_k: u64 = tlvs.len()
     while addr_k > 0 {
@@ -861,7 +954,15 @@ priv fn emit_macho_body(move b: std.bytes.Bytes, eff_imports: Vec<MachoImport>, 
             let pc_vm: u64 = BASE_VM + at_off
             let word: u32 = std.bytes.load_u32_le(b.view_of(), at_off)
             let patched: u32 = match r.kind {
-                .Branch26 => patch_branch26(word, pc_vm, target) ?? (fail bad("branch relocation out of range")),
+                .Branch26 => {
+                    let dest: u64 = target
+                    if redirects.len() > 0 {
+                        if redirects.lookup(at_off) is .Some(off) {
+                            dest = emit_branch_veneer(mut b, off, target)?
+                        }
+                    }
+                    patch_branch26(word, pc_vm, dest) ?? (fail bad("branch relocation out of range"))
+                },
                 .AdrpPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("adrp relocation out of range")),
                 .TlvPage21 => patch_adrp(word, pc_vm, target) ?? (fail bad("tlv adrp relocation out of range")),
                 .AddPageOff12 => patch_imm12(word, target & 0xFFF),
