@@ -320,6 +320,75 @@ test "integer updates preserve intervening writes and rewrite terminator uses" {
     assert !scan.seen[2]
 }
 
+test "a two-step unrolled accumulator folds the trailing copy into the accumulator" {
+    let f = fixture("unrolled_acc")
+    f.next_vreg = 5
+    let acc = MReg.Virt { id: 0 }
+    let v1 = MReg.Virt { id: 1 }
+    let t1 = MReg.Virt { id: 2 }
+    let v2 = MReg.Virt { id: 3 }
+    let t2 = MReg.Virt { id: 4 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: t1, lhs: acc, rhs: v1 },
+        MInst.AluRR { op: .Add, dst: t2, lhs: t1, rhs: v2 },
+        MInst.CmpRI { lhs: v1, imm: 0 },
+        MInst.Mov { dst: acc, src: t2 },
+    ], MTerm.BrCond { cond: .Eq, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.Store { width: .B8, src: t2, base: v1, offset: 0 },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 1) == acc
+    assert f.blocks[0].insts[3] is .Nop
+    assert f.blocks[1].insts[0] is .Store { src: MReg.Virt { id: 0 }, .. }
+    assert !scan.seen[4]
+}
+
+test "an unrolled induction step folds the trailing copy into the index" {
+    let f = fixture("unrolled_iv")
+    f.next_vreg = 3
+    let i = MReg.Virt { id: 0 }
+    let t = MReg.Virt { id: 1 }
+    let limit = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.CmpRI { lhs: i, imm: 0 },
+        MInst.AluRI { op: .Add, dst: t, lhs: i, imm: 2 },
+        MInst.CmpRR { lhs: t, rhs: limit },
+        MInst.Mov { dst: i, src: t },
+    ], MTerm.BrCond { cond: .Ls, then_bb: 0, else_bb: 1 }))
+    f.blocks.push(mk_block(1, [
+        MInst.CmpRR { lhs: t, rhs: limit },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 1) == i
+    assert f.blocks[0].insts[3] is .Nop
+    assert f.blocks[0].insts[2] is .CmpRR { lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } }
+    assert f.blocks[1].insts[0] is .CmpRR { lhs: MReg.Virt { id: 0 }, rhs: MReg.Virt { id: 2 } }
+    assert !scan.seen[1]
+}
+
+test "an update whose producer ignores a still-live accumulator keeps the copy" {
+    let f = fixture("live_acc")
+    f.next_vreg = 4
+    let acc = MReg.Virt { id: 0 }
+    let t1 = MReg.Virt { id: 1 }
+    let t2 = MReg.Virt { id: 2 }
+    let other = MReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.AluRR { op: .Add, dst: t1, lhs: acc, rhs: other },
+        MInst.AluRR { op: .Add, dst: t2, lhs: t1, rhs: other },
+        MInst.CmpRR { lhs: acc, rhs: other },
+        MInst.Mov { dst: acc, src: t2 },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    assert dest_gpr(f, 0, 1) == t2
+    assert f.blocks[0].insts[3] is .Mov
+    assert scan.seen[2]
+}
+
 test "floating updates cross integer comparisons but preserve reads of the old accumulator" {
     let f = fixture("floating_updates")
     f.next_vfreg = 3
@@ -954,4 +1023,36 @@ test "atomic operations and unsigned high multiply allocate as a leaf" {
     verify_mir(f, true)?
     let (_, base, _) = frame_info(f)?
     assert !f.has_calls && base == Gpr.Sp
+}
+
+test "fast dead-accumulator update extends acc interval to cover intervening live values" {
+    let f = fixture("fast_dead_acc_interference")
+    f.next_vreg = 6
+    let ptr = MReg.Virt { id: 0 }
+    let start = MReg.Virt { id: 1 }
+    let end = MReg.Virt { id: 2 }
+    let tmp = MReg.Virt { id: 3 }
+    let out_ptr = MReg.Virt { id: 4 }
+    let out_len = MReg.Virt { id: 5 }
+    f.blocks.push(mk_block(0, [
+        MInst.Mov { dst: ptr, src: MReg.Phys { id: 0 } },
+        MInst.Mov { dst: start, src: MReg.Phys { id: 1 } },
+        MInst.AluRI { op: .Add, dst: end, lhs: start, imm: 10 },
+        MInst.AluRR { op: .Add, dst: tmp, lhs: ptr, rhs: start },
+        MInst.AluRR { op: .Sub, dst: out_len, lhs: end, rhs: start },
+        MInst.Mov { dst: out_ptr, src: tmp },
+        MInst.Mov { dst: MReg.Phys { id: 0 }, src: out_ptr },
+        MInst.Mov { dst: MReg.Phys { id: 1 }, src: out_len },
+    ], MTerm.Ret))
+    let scan = scan_func(f)
+    coalesce_updates(mut f, mut scan)
+    // out_ptr (4) folded into inst 3; its live range must now start at or before end's last use (inst 4).
+    assert scan.lo[4] <= scan.lo[3]
+    assert scan.lo[4] < scan.hi[2]
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    // Physical reg written by inst 3 (out_ptr) must not clobber inst 4's lhs (end).
+    let MInst.AluRR { dst: d3, .. } = f.blocks[0].insts[3] else { assert false; return }
+    let MInst.AluRR { lhs: l4, .. } = f.blocks[0].insts[4] else { assert false; return }
+    assert d3 != l4
 }

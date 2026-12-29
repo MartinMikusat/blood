@@ -1287,6 +1287,78 @@ priv fn b2s_is_immutable_hdr_slot(ctx: B2sCtx, sidx: u32) -> bool {
     ty < ctx.types.len() && (ctx.types[ty] is compiler.BirTypeNode.Slice || ctx.types[ty] is compiler.BirTypeNode.Str)
 }
 
+priv fn b2s_hdr_mark(mut mutated: Vec<bool>, ctx: B2sCtx, root: u32) {
+    let r = root.to_u64()
+    if r < ctx.slot_idx_by_id.len() {
+        let si = ctx.slot_idx_by_id[r].to_u64()
+        if si < mutated.len() { mutated[si] = true }
+    }
+}
+
+priv fn b2s_is_inout_hdr_slot(ctx: B2sCtx, sidx: u32, mutated: Vec<bool>) -> bool {
+    let i = sidx.to_u64()
+    if i >= ctx.slots.len() || i >= mutated.len() || mutated[i] { return false }
+    if !(ctx.slots[i].kind is compiler.BirSlotKind.ParamInout) { return false }
+    let ty = ctx.slots[i].ty.to_u64()
+    ty < ctx.types.len() && ctx.types[ty] is compiler.BirTypeNode.Slice
+}
+
+// A `ParamInout` slice header lives in the caller's storage, disjoint from
+// the backing buffer. Element writes (`Index` projections, `StoreLe`,
+// `VolatileZero`) go through the data pointer and never touch it; only a
+// whole-header write or an escape of the header address itself can change
+// the `(ptr, len)` pair, so only those disqualify invariant header loads.
+priv fn b2s_inout_hdr_mutated(ctx: B2sCtx, f: compiler.BirFunction) -> Vec<bool> {
+    let mutated: Vec<bool> = Vec.filled(ctx.slots.len(), false)
+    for block in f.blocks {
+        for inst in block.insts {
+            match inst.op {
+                compiler.BirOp.StorePlace { place, .. } => {
+                    if place.projections.len() == 0 { b2s_hdr_mark(mut mutated, ctx, place.root) }
+                }
+                compiler.BirOp.SwapPlaces { a, b } => {
+                    if a.projections.len() == 0 { b2s_hdr_mark(mut mutated, ctx, a.root) }
+                    if b.projections.len() == 0 { b2s_hdr_mark(mut mutated, ctx, b.root) }
+                }
+                compiler.BirOp.LendPlace { place, .. } | compiler.BirOp.AtomicAddr { place, .. } => {
+                    if place.projections.len() == 0 { b2s_hdr_mark(mut mutated, ctx, place.root) }
+                }
+                compiler.BirOp.LoadPlace { place, .. } => {
+                    if place.projections.len() == 0 && inst.ownership is .Some(.Take { .. }) {
+                        b2s_hdr_mark(mut mutated, ctx, place.root)
+                    }
+                }
+                compiler.BirOp.DropSlot { slot } | compiler.BirOp.TakeSlot { slot, .. } => {
+                    b2s_hdr_mark(mut mutated, ctx, slot)
+                }
+                compiler.BirOp.TakeRec { owner, .. } => {
+                    b2s_hdr_mark(mut mutated, ctx, owner)
+                }
+                compiler.BirOp.StrPush { place, .. } | compiler.BirOp.BufSet { place, .. }
+                | compiler.BirOp.BufPush { place, .. } | compiler.BirOp.BufPushWithinCap { place, .. }
+                | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
+                | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.BufCopyBytes { place, .. }
+                | compiler.BirOp.BufGrowU8 { place, .. } | compiler.BirOp.BufSlice { place, .. }
+                | compiler.BirOp.BufStrView { place, .. } => {
+                    b2s_hdr_mark(mut mutated, ctx, place.root)
+                }
+                compiler.BirOp.Call { args, .. } | compiler.BirOp.CCall { args, .. } | compiler.BirOp.CallFn { args, .. } => {
+                    for a in args {
+                        match a {
+                            compiler.BirCallArg.ByPlace { place, .. } => {
+                                if place.projections.len() == 0 { b2s_hdr_mark(mut mutated, ctx, place.root) }
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    mutated
+}
+
 // Share the string alias scan's definition counts. Resolve copy chains even
 // when the defining block follows its uses in storage order.
 priv fn b2s_header_regs(ctx: B2sCtx, f: compiler.BirFunction, defs: Vec<u32>) -> Vec<Option<SsaVal>> {
@@ -6542,6 +6614,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
     let param_stores: Vec<(u32, SsaVal, u64, bool, SsaTy)> = Vec.with_capacity(f.params.len())
     ctx.header_slots = Vec.filled(ctx.slots.len(), Option.None)
     ctx.header_params = Vec.filled(f.params.len() + 1, false)
+    let inout_hdr_mutated = b2s_inout_hdr_mutated(ctx, f_for_direct)
     for p in f.params {
         let sidx = b2s_bir_slot_index(ctx, p.slot)?
         let is_ptr = b2s_is_ptr_slot(ctx, sidx)
@@ -6553,7 +6626,7 @@ pub fn lower_unit_input_to_ssa_with_thunks(
         let pass_ty = b2s_pass_ty(pty, is_ptr || by_addr)
         params.push(SsaBlockParam { val, ty: pass_ty })
         param_stores.push((sidx, val, psz, !is_ptr && by_addr, pty))
-        if b2s_is_immutable_hdr_slot(ctx, sidx) {
+        if b2s_is_immutable_hdr_slot(ctx, sidx) || b2s_is_inout_hdr_slot(ctx, sidx, inout_hdr_mutated) {
             ctx.header_slots[sidx.to_u64()] = .Some(val)
             ctx.header_params[val.id.to_u64()] = true
         }

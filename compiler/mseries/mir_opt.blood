@@ -1437,12 +1437,193 @@ priv fn mir_opt_elim_zext(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptSta
     }
 }
 
+// Known bitmask of a single-definition virtual: 0 bits are guaranteed zero.
+priv fn mask_of(known: Vec<u64>, seeded: Vec<bool>, writes: Vec<u64>, r: MReg) -> u64 {
+    if r is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < known.len() && k < writes.len() && writes[k] == 1 && seeded[k] {
+            return known[k]
+        }
+    }
+    std.u64.MAX
+}
+
+priv fn mask_dst(dst: MReg, writes: Vec<u64>, nv: u64) -> Option<u64> {
+    if dst is MReg.Virt { id } {
+        let k = id.to_u64()
+        if k < nv && writes[k] == 1 { return .Some(k) }
+    }
+    .None
+}
+
+// Track which bits of single-definition virtuals are known zero, then collapse
+// redundant `And` masks, fold chained `And`s, and drop now-redundant zero extends.
+priv fn mir_opt_fold_and_masks(mut f: MirFunc, writes: Vec<u64>, mut stats: MirOptStats) {
+    let nv = writes.len()
+    let known = Vec.filled(nv, std.u64.MAX)
+    let seeded = Vec.filled(nv, false)
+    let has_and = Vec.filled(nv, false)
+    let and_base: Vec<MReg> = Vec.filled(nv, MReg.Phys { id: 32 })
+    let and_mask = Vec.filled(nv, 0u64)
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            match f.blocks[b].insts[i] {
+                MInst.MovImm { dst, imm } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        known[k] = imm
+                        seeded[k] = true
+                    }
+                }
+                MInst.Load { width, dst, .. } | MInst.LoadIdx { width, dst, .. } |
+                MInst.LoadSlot { width, dst, .. } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        known[k] = match width {
+                            MWidth.B1 => 0xffu64,
+                            MWidth.B2 => 0xffffu64,
+                            MWidth.B4 => 0xffff_ffffu64,
+                            MWidth.B8 => std.u64.MAX,
+                        }
+                        seeded[k] = true
+                    }
+                }
+                MInst.Unary { op, dst, src } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        known[k] = match op {
+                            MUnaryOp.Uxtb => 0xffu64,
+                            MUnaryOp.Uxth => 0xffffu64,
+                            MUnaryOp.Uxtw => 0xffff_ffffu64,
+                            MUnaryOp.Clz | MUnaryOp.Ctz | MUnaryOp.Popcnt => 0x7fu64,
+                            _ => std.u64.MAX,
+                        }
+                        seeded[k] = true
+                    }
+                }
+                MInst.CSet { dst, .. } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        known[k] = 1u64
+                        seeded[k] = true
+                    }
+                }
+                MInst.Mov { dst, src } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        known[k] = mask_of(known, seeded, writes, src)
+                        seeded[k] = true
+                    }
+                }
+                MInst.AluRI { op, dst, lhs, imm } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        let lm = mask_of(known, seeded, writes, lhs)
+                        known[k] = match op {
+                            MAluOp.And => lm & imm,
+                            MAluOp.Lsr => if imm < 64 { lm >> imm } else { std.u64.MAX },
+                            MAluOp.Lsl => if imm < 64 { lm << imm } else { std.u64.MAX },
+                            MAluOp.Or => lm | imm,
+                            _ => std.u64.MAX,
+                        }
+                        seeded[k] = true
+                        if op == MAluOp.And {
+                            has_and[k] = true
+                            and_base[k] = lhs
+                            and_mask[k] = imm
+                        }
+                    }
+                }
+                MInst.AluRR { op, dst, lhs, rhs } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        let l = mask_of(known, seeded, writes, lhs)
+                        let r = mask_of(known, seeded, writes, rhs)
+                        known[k] = match op {
+                            MAluOp.And => l & r,
+                            MAluOp.Or => l | r,
+                            _ => std.u64.MAX,
+                        }
+                        seeded[k] = true
+                    }
+                }
+                MInst.CSel { dst, lhs, rhs, .. } => {
+                    if mask_dst(dst, writes, nv) is .Some(k) {
+                        let l = mask_of(known, seeded, writes, lhs)
+                        let r = mask_of(known, seeded, writes, rhs)
+                        known[k] = l | r
+                        seeded[k] = true
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    for b in 0..f.blocks.len() {
+        for i in 0..f.blocks[b].insts.len() {
+            let repl: Option<MInst> = .None
+            match f.blocks[b].insts[i] {
+                MInst.AluRI { op: .And, dst, lhs, imm } => {
+                    if lhs is MReg.Virt { id } {
+                        let lk = id.to_u64()
+                        if lk < nv && writes[lk] == 1 {
+                            let lm = if seeded[lk] { known[lk] } else { std.u64.MAX }
+                            if (lm & ~imm) == 0 {
+                                repl = .Some(MInst.Mov { dst: dst, src: lhs })
+                                stats.extend_removed += 1
+                            } else if has_and[lk] {
+                                let newm = and_mask[lk] & imm
+                                if mir_opt_imm_fits(MAluOp.And, newm) {
+                                    if newm == 0 {
+                                        repl = .Some(MInst.MovImm { dst: dst, imm: 0 })
+                                        stats.imm_folded += 1
+                                    } else if and_base[lk] is MReg.Virt { id: bid } {
+                                        let bk = bid.to_u64()
+                                        if bk < nv && bk != lk && writes[bk] == 1 {
+                                            repl = .Some(MInst.AluRI {
+                                                op: MAluOp.And, dst: dst,
+                                                lhs: and_base[lk], imm: newm,
+                                            })
+                                            stats.imm_folded += 1
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                MInst.Unary { op, dst, src } => {
+                    let limit: u64 = match op {
+                        MUnaryOp.Uxtb => 0xffu64,
+                        MUnaryOp.Uxth => 0xffffu64,
+                        MUnaryOp.Uxtw => 0xffff_ffffu64,
+                        _ => 0u64,
+                    }
+                    if limit != 0 {
+                        let sm = mask_of(known, seeded, writes, src)
+                        if (sm & ~limit) == 0 {
+                            repl = .Some(MInst.Mov { dst: dst, src: src })
+                            stats.extend_removed += 1
+                        }
+                    }
+                }
+                _ => ()
+            }
+            if repl is .Some(new_inst) {
+                f.blocks[b].insts[i] = new_inst
+            }
+        }
+    }
+}
+
 // Whether `inst` only observes the low `bits` bits of `tmp`, so an unsigned
 // extend to that width before it is redundant.
 priv fn narrow_consumer_ok(inst: MInst, tmp: MReg, bits: u8) -> bool {
     let limit: u64 = if bits >= 32 { 0xffffffff } else if bits >= 16 { 0xffff } else { 0xff }
     match inst {
         MInst.AluRI { op, lhs, imm, .. } => op == MAluOp.And && lhs == tmp && imm <= limit,
+        MInst.Unary { op, src, .. } => {
+            if src != tmp { return false }
+            match op {
+                MUnaryOp.Uxtb => bits >= 8,
+                MUnaryOp.Uxth => bits >= 16,
+                MUnaryOp.Uxtw => bits >= 32,
+                _ => false,
+            }
+        }
         MInst.Store { width, src, base, .. } => {
             if src != tmp || base == tmp { return false }
             match width {
@@ -1569,8 +1750,31 @@ priv fn fold_chained_add_sub(mut block: MBlock, writes: Vec<u64>, mut stats: Mir
     }
 }
 
-// A single-use unsigned extend feeding only a truncating consumer becomes a
-// plain copy, so copy propagation and regalloc remove it.
+// An ALU op whose low `bits` of output depend only on the low `bits` of its
+// inputs, so a narrow extend on an operand can move past it.
+priv fn narrow_through_alu(inst: MInst, tmp: MReg) -> Option<MReg> {
+    match inst {
+        MInst.AluRI { op: .Lsl, dst, lhs, imm } => {
+            if lhs == tmp && imm < 64 { .Some(dst) } else { .None }
+        }
+        MInst.AluRR { op, dst, lhs, rhs } => {
+            if lhs == tmp || rhs == tmp {
+                match op {
+                    MAluOp.Add | MAluOp.Sub | MAluOp.Mul | MAluOp.And |
+                    MAluOp.Or | MAluOp.Xor => .Some(dst),
+                    _ => .None,
+                }
+            } else {
+                .None
+            }
+        }
+        _ => .None
+    }
+}
+
+// A single-use unsigned extend feeding only a truncating consumer (possibly
+// through one low-bits-only ALU op) becomes a plain copy, so copy propagation
+// and regalloc remove it.
 priv fn mir_opt_elim_narrow_consumer(mut f: MirFunc, writes: Vec<u64>, uses: Vec<u64>, mut stats: MirOptStats) {
     let nv = writes.len()
     for b in 0..f.blocks.len() {
@@ -1589,7 +1793,25 @@ priv fn mir_opt_elim_narrow_consumer(mut f: MirFunc, writes: Vec<u64>, uses: Vec
             let j = i + 1
             while j < n {
                 if mir_opt_reads_reg(f.blocks[b].insts[j], dst) {
-                    if narrow_consumer_ok(f.blocks[b].insts[j], dst, bits) {
+                    let ok = narrow_consumer_ok(f.blocks[b].insts[j], dst, bits)
+                    if !ok {
+                        if narrow_through_alu(f.blocks[b].insts[j], dst) is .Some(d2) {
+                            if d2 is MReg.Virt { id: d2id } {
+                                let d2k = d2id.to_u64()
+                                if d2k < nv && d2k != k && writes[d2k] == 1 && uses[d2k] == 1 {
+                                    let m = j + 1
+                                    while m < n {
+                                        if mir_opt_reads_reg(f.blocks[b].insts[m], d2) {
+                                            if narrow_consumer_ok(f.blocks[b].insts[m], d2, bits) { ok = true }
+                                            break
+                                        }
+                                        m += 1
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ok {
                         f.blocks[b].insts[i] = MInst.Mov { dst: dst, src: src }
                         stats.extend_removed += 1
                     }
@@ -1748,6 +1970,7 @@ pub fn mir_optimize_pre_ra(mut f: MirFunc, mut stats: MirOptStats) {
         }
     }
 
+    mir_opt_fold_and_masks(mut f, writes, mut stats)
     mir_opt_elim_narrow_consumer(mut f, writes, uses, mut stats)
 
     // Finish folding in every block before deciding whether a preheader
@@ -2498,8 +2721,15 @@ priv fn cse_clear_imm(mut has_imm: Vec<bool>) {
     for k in 0..has_imm.len() { has_imm[k] = false }
 }
 
+priv fn cse_clear_scratch(mut has_imm: Vec<bool>) {
+    has_imm[16] = false
+    has_imm[17] = false
+}
+
 // Block-local CSE for physical MovImm: regalloc can rematerialize the same
 // constant into the same register when nothing clobbered it in between.
+// Must invalidate x16/x17 on every instruction whose mir_emit lowering may use
+// x16/x17 as an address or immediate materialization scratch register.
 priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
     let has_imm = Vec.filled(33, false)
     let imm_val = Vec.filled(33, 0u64)
@@ -2508,7 +2738,7 @@ priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
             MInst.Nop => ()
             MInst.MovImm { dst, imm } => {
                 if dst is MReg.Phys { id } {
-                    if id < 33 {
+                    if id < 31 {
                         let k = id.to_u64()
                         if has_imm[k] && imm_val[k] == imm {
                             insts[i] = MInst.Nop
@@ -2522,25 +2752,71 @@ priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
                 }
                 cse_clear_imm(mut has_imm)
             }
-            MInst.CallDirect { .. } | MInst.CallIndirect { .. } => cse_clear_imm(mut has_imm)
-            MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } |
-            MInst.MSub { dst, .. } | MInst.AluRI { dst, .. } | MInst.Unary { dst, .. } |
-            MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
-            MInst.AtomicLoad { dst, .. } | MInst.AtomicAdd { dst, .. } | MInst.Load { dst, .. } |
-            MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } | MInst.AddrSym { dst, .. } |
-            MInst.TlvAddr { dst, .. } | MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } |
-            MInst.VMovemask { dst, .. } | MInst.VReduceAdd { dst, .. } => {
+            MInst.CallDirect { .. } | MInst.CallIndirect { .. } | MInst.TlvAddr { .. } => {
+                cse_clear_imm(mut has_imm)
+            }
+            MInst.LoadSlot { dst, .. } | MInst.AddrSlot { dst, .. } | MInst.VMovemask { dst, .. } => {
+                cse_clear_scratch(mut has_imm)
                 if dst is MReg.Phys { id } {
-                    if id < 33 { has_imm[id.to_u64()] = false }
+                    if id < 31 { has_imm[id.to_u64()] = false }
                 }
             }
-            MInst.CmpRR { .. } | MInst.CmpRI { .. } | MInst.StoreIdx { .. } |
-            MInst.AtomicStore { .. } | MInst.AtomicFence | MInst.Store { .. } |
-            MInst.StoreSlot { .. } | MInst.FMovFromGpr { .. } | MInst.FAlu { .. } |
+            MInst.StoreSlot { .. } | MInst.VLoadSlot { .. } | MInst.VStoreSlot { .. } => {
+                cse_clear_scratch(mut has_imm)
+            }
+            MInst.Load { width, dst, offset, .. } => {
+                if !slot_cache_off_direct(offset, mir_opt_width_scale(width)) {
+                    cse_clear_scratch(mut has_imm)
+                }
+                if dst is MReg.Phys { id } {
+                    if id < 31 { has_imm[id.to_u64()] = false }
+                }
+            }
+            MInst.Store { width, offset, .. } => {
+                if !slot_cache_off_direct(offset, mir_opt_width_scale(width)) {
+                    cse_clear_scratch(mut has_imm)
+                }
+            }
+            MInst.FLoad { offset, is_f32, .. } | MInst.FStore { offset, is_f32, .. } => {
+                let sc: i64 = if is_f32 { 4 } else { 8 }
+                if !slot_cache_off_direct(offset, sc) { cse_clear_scratch(mut has_imm) }
+            }
+            MInst.VLoad { offset, .. } | MInst.VStore { offset, .. } => {
+                if !slot_cache_off_direct(offset, 16) { cse_clear_scratch(mut has_imm) }
+            }
+            MInst.CmpRI { lhs, imm } => {
+                if !mir_opt_imm_fits(MAluOp.Sub, imm) || lhs == (MReg.Phys { id: 32 }) {
+                    cse_clear_scratch(mut has_imm)
+                }
+            }
+            MInst.AluRI { op, dst, lhs, imm } => {
+                let sp = MReg.Phys { id: 31 }
+                let zero = MReg.Phys { id: 32 }
+                let direct = mir_opt_imm_fits(op, imm)
+                    && (!(op == MAluOp.Add || op == MAluOp.Sub) || (dst != zero && lhs != zero))
+                    && (!(op == MAluOp.And || op == MAluOp.Or || op == MAluOp.Xor) || (dst != zero && lhs != sp))
+                if !direct { cse_clear_scratch(mut has_imm) }
+                if dst is MReg.Phys { id } {
+                    if id < 31 { has_imm[id.to_u64()] = false }
+                }
+            }
+            MInst.Mov { dst, .. } | MInst.AluRR { dst, .. } | MInst.AluShift { dst, .. } |
+            MInst.MSub { dst, .. } | MInst.Unary { dst, .. } |
+            MInst.CSet { dst, .. } | MInst.CSel { dst, .. } | MInst.LoadIdx { dst, .. } |
+            MInst.AtomicLoad { dst, .. } | MInst.AtomicAdd { dst, .. } |
+            MInst.AddrSym { dst, .. } |
+            MInst.FMovToGpr { dst, .. } | MInst.FCvtToInt { dst, .. } |
+            MInst.VReduceAdd { dst, .. } => {
+                if dst is MReg.Phys { id } {
+                    if id < 31 { has_imm[id.to_u64()] = false }
+                }
+            }
+            MInst.CmpRR { .. } | MInst.StoreIdx { .. } |
+            MInst.AtomicStore { .. } | MInst.AtomicFence |
+            MInst.FMovFromGpr { .. } | MInst.FAlu { .. } |
             MInst.FMAdd { .. } | MInst.FUnary { .. } | MInst.FCmp { .. } | MInst.SCvtF { .. } |
-            MInst.FLoad { .. } | MInst.FStore { .. } | MInst.VLoad { .. } | MInst.VStore { .. } |
             MInst.FLoadIdx { .. } | MInst.FStoreIdx { .. } | MInst.VLoadIdx { .. } |
-            MInst.VStoreIdx { .. } | MInst.VLoadSlot { .. } | MInst.VStoreSlot { .. } |
+            MInst.VStoreIdx { .. } |
             MInst.VMov { .. } | MInst.VDup { .. } | MInst.VBin { .. } | MInst.VFma { .. } |
             MInst.VSwizzle { .. } | MInst.VShrImm { .. } | MInst.VShlImm { .. } | MInst.VRorImm { .. } => ()
         }

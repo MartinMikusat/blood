@@ -2001,7 +2001,9 @@ priv fn record_back_edge(mut s: RegScan, base: Vec<u32>, b: u64, target: u32, at
 /// read and write. The next instruction starts at def + 2, so any intervening
 /// touch rules out retargeting. Jump directly to the producer within this block.
 priv fn update_index(s: RegScan, def: u32, dst_end: u32, at: u32, i: u64) -> Option<u64> {
-    if def >= at || at - def > 16 || dst_end > def + 1 { return .None }
+    // A wide window is free: `coalesce_gpr_slow_ok` re-checks every instruction between the
+    // producer and this copy, so the distance only bounds how often we look back at all.
+    if def >= at || at - def > 32 || dst_end > def + 1 { return .None }
     let distance = (at - def).to_u64() / 2
     if distance > i || (!s.calls.is_empty() && s.calls[s.calls.len() - 1] > def) { return .None }
     Option.Some(i - distance)
@@ -2659,7 +2661,10 @@ priv fn coalesce_fpr_slow_ok(f: MirFunc, b: u64, j: u64, hint_index: u64, acc: M
 
 // A loop-carried accumulator spans the back edge, so a normal copy hint cannot
 // reuse it. Retarget the update before extending loops. The accumulator
-// already covers both positions and the temporary has no other definition or use.
+// already covers both positions and the temporary has no other definition. The
+// producer may ignore the accumulator entirely (a two-step unrolled sum, an
+// induction step): the copy pins the accumulator either way, so that form folds
+// too once the accumulator is proven dead between the producer and the copy.
 priv fn coalesce_updates(mut f: MirFunc, mut s: RegScan) {
     let preds: Vec<u32> = []
     let preds_ready = false
@@ -2671,24 +2676,44 @@ priv fn coalesce_updates(mut f: MirFunc, mut s: RegScan) {
         let b = hint.block
         let acc = MReg.Virt { id: hint.dst }
         let tmp = MReg.Virt { id: hint.src }
+        // A producer that never reads `acc` is still a valid update: the copy at `hint.index`
+        // pins `acc` to `tmp` on every path, so retargeting the producer is sound as long as
+        // `acc` is untouched between the producer and that copy.
         let candidate: Option<MInst> = match f.blocks[b].insts[j] {
             .AluRR { op, dst, lhs, rhs } => {
-                if dst != tmp || (lhs != acc && rhs != acc) || lhs == tmp || rhs == tmp { Option.None }
+                if dst != tmp || lhs == tmp || rhs == tmp { Option.None }
                 else { Option.Some(MInst.AluRR { op, dst: acc, lhs, rhs }) }
             }
             .AluShift { op, shift, amount, dst, lhs, rhs } => {
-                if dst != tmp || (lhs != acc && rhs != acc) || lhs == tmp || rhs == tmp { Option.None }
+                if dst != tmp || lhs == tmp || rhs == tmp { Option.None }
                 else { Option.Some(MInst.AluShift { op, shift, amount, dst: acc, lhs, rhs }) }
             }
             .AluRI { op, dst, lhs, imm } => {
-                if dst != tmp || lhs != acc { Option.None }
+                if dst != tmp || lhs == tmp { Option.None }
                 else { Option.Some(MInst.AluRI { op, dst: acc, lhs, imm }) }
+            }
+            .MSub { dst, mul_l, mul_r, sub_from } => {
+                if dst != tmp || mul_l == tmp || mul_r == tmp || sub_from == tmp { Option.None }
+                else { Option.Some(MInst.MSub { dst: acc, mul_l, mul_r, sub_from }) }
+            }
+            .Unary { op, dst, src } => {
+                if dst != tmp || src == tmp { Option.None }
+                else { Option.Some(MInst.Unary { op, dst: acc, src }) }
+            }
+            .CSel { dst, cond, lhs, rhs } => {
+                if dst != tmp || lhs == tmp || rhs == tmp { Option.None }
+                else { Option.Some(MInst.CSel { dst: acc, cond, lhs, rhs }) }
             }
             _ => Option.None,
         }
         let .Some(updated) = candidate else { continue }
+        // The retargeted form keeps the producer's read operands, so this is exactly
+        // "the producer ignores the accumulator".
+        let ignores_acc = !gpr_reads_in_inst(updated, acc)
         let fast = s.first_use[k] == s.hi[k]
-        if !fast {
+        // The slow path also covers the dead-accumulator case: even when the temporary is
+        // used once, `acc` must stay untouched from the producer up to the copy.
+        if !fast || ignores_acc {
             if !preds_ready {
                 preds = compute_pred_counts(f)
                 preds_ready = true
@@ -2720,12 +2745,16 @@ priv fn coalesce_updates(mut f: MirFunc, mut s: RegScan) {
                 }
             }
             let ai = hint.dst.to_u64()
-            if s.lo[k] < s.lo[ai] { s.lo[ai] = s.lo[k] }
-            if s.hi[k] > s.hi[ai] { s.hi[ai] = s.hi[k] }
-            if s.first_def[k] < s.first_def[ai] { s.first_def[ai] = s.first_def[k] }
             if s.first_use[k] < s.first_use[ai] { s.first_use[ai] = s.first_use[k] }
-            if k < s.weight.len() && ai < s.weight.len() { s.weight[ai] += s.weight[k] }
         }
+        // Always extend `acc`'s interval to cover `tmp`'s producer position `j`:
+        // when `j` ignores `acc`, `acc`'s live range now starts at `j` rather than
+        // `hint.index`, so it must interfere with values live across `j..hint.index`.
+        let ai = hint.dst.to_u64()
+        if s.lo[k] < s.lo[ai] { s.lo[ai] = s.lo[k] }
+        if s.hi[k] > s.hi[ai] { s.hi[ai] = s.hi[k] }
+        if s.first_def[k] < s.first_def[ai] { s.first_def[ai] = s.first_def[k] }
+        if k < s.weight.len() && ai < s.weight.len() { s.weight[ai] += s.weight[k] }
         s.seen[k] = false
     }
 }
