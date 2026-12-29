@@ -964,6 +964,100 @@ test "unanchored and saturated tagged starts are suppressed on exit" {
     }
 }
 
+test "span across the counter anchor that floors below the minimum is suppressed" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_tick_floor_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "floor.btr"), 125)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        trace_store(g + TG_TICK_FREQ, 24_000_000)
+        trace_store(g + TG_TICK_BASE_TICKS, 10_000)
+        trace_store(g + TG_TICK_BASE_NS, 1_000_000_000)
+        rt_trace_auto_enter(42, 9_999)
+        let t = rt_trace_thread_ptr()
+        assert t >= 4096 && rt_load_u64(t, TT_MIN_CACHE) == 3
+        // Three ticks are 125 ns, but the endpoints floor to -41 ns and +83 ns.
+        rt_trace_auto_exit(42, 10_002)
+        assert trace_load(t + TT_SUPPRESSED) == 1
+        assert trace_load(t + TT_AUTO_HW) == 0
+        assert trace_load(t + TT_AUTO_DEPTH) == 0
+        assert trace_load(t + TT_IN_FLIGHT) == 0
+    }
+}
+
+test "catalog registration anchors the counter sample it receives" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_tick_anchor_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "anchor.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let saved_freq = trace_load(g + TG_TICK_FREQ)
+        defer trace_store(g + TG_TICK_FREQ, saved_freq)
+        assert trace_load(g + TG_TICK_BASE_NS) == 0
+        let before = monotonic_ns()
+        assert rt_trace_register_catalog(0, 0, 24_000_000, 50_000)
+        let base = trace_load(g + TG_TICK_BASE_NS)
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 50_000
+        assert base != 0 && base >= before && base <= monotonic_ns()
+        // The first anchor stays for the whole capture.
+        assert rt_trace_register_catalog(0, 0, 24_000_000, 60_000)
+        assert trace_load(g + TG_TICK_BASE_TICKS) == 50_000
+        assert trace_load(g + TG_TICK_BASE_NS) == base
+    }
+}
+
+test "crash flush marks a live capture while another flush holds the lock" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_crash_busy_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "busy.btrm"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let live = trace_load(g + TG_LIVE_BASE)
+        assert live != 0 && trace_load(g + TG_OFF) == 0
+        let crash = TRACE_HEADER_FLAG_CRASH.to_u64() << 32
+        let before = trace_load(live + BTRM_VERSION)
+        trace_store(g + TG_BUSY, 1)
+        rt_trace_flush_crash()
+        let held = trace_load(g + TG_BUSY)
+        trace_store(g + TG_BUSY, 0)
+        assert (before & crash) == 0
+        assert held == 1
+        assert trace_load(live + BTRM_VERSION) == (before | crash)
+    }
+}
+
+test "stopping abandons the slot and mapping of a stalled writer" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btrm_stalled_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "stalled.btrm")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let live = trace_load(g + TG_LIVE_BASE)
+        let t = trace_thread(g)
+        assert live != 0 && t >= 4096
+        trace_store(t + TT_IN_FLIGHT, 1)
+        rt_trace_test_disable()
+        assert trace_load(g + TG_LIVE_BASE) == 0
+        assert rt_load_u64(g, TG_LIVE_RETIRED) == 0
+        // The stalled writer can still reach its mapping, and no later thread reuses its slot.
+        assert trace_load(live) == BTRM_MAGIC
+        assert rt_load_u64(t, TT_LIVE_SLOT) != 0
+        assert rt_trace_test_enable(path, 0)
+        assert trace_thread(g) != t
+    }
+}
+
 test "trace ring auto duration filter suppresses short spans and isolates dual rings" {
     defer rt_trace_test_disable()
     provide { std.sys.Host } {
@@ -1385,11 +1479,11 @@ test "trace ring auto catalog shares one text base with the auto records" {
         assert (trace_init_tag() & 7) == 2
         let flags = tls_get(TLS_FLAGS)
         tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
-        let busy = blood_rt_trace_register_catalog(table, table + 32, 0)
+        let busy = blood_rt_trace_register_catalog(table, table + 32, 0, 0)
         tls_set(TLS_FLAGS, flags)
         assert busy == 0
-        assert blood_rt_trace_register_catalog(0, 0, 0) == 1
-        assert blood_rt_trace_register_catalog(table, table + 32, 0) == 1
+        assert blood_rt_trace_register_catalog(0, 0, 0, 0) == 1
+        assert blood_rt_trace_register_catalog(table, table + 32, 0, 0) == 1
         let g = trace_load(root_at(ROOT_TRACE_STATE))
         assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_END, .Acquire) == table + 32
         assert std.rt.atomic_load_at<u64>(g + TG_CATALOG_START, .Acquire) == table
@@ -1512,7 +1606,7 @@ test "auto catalog text_load_addr header field matches lowest registered functio
         rt_store_u64(desc1, 8, (file - desc1) | (42u64 << 32))
         let flags = tls_get(TLS_FLAGS)
         tls_set(TLS_FLAGS, flags | TLS_FLAG_TRACE_ACTIVE)
-        let busy = blood_rt_trace_register_catalog(table, table + 32, 0)
+        let busy = blood_rt_trace_register_catalog(table, table + 32, 0, 0)
         tls_set(TLS_FLAGS, flags)
         assert busy == 0
         assert rt_trace_register_catalog(table, table + 32)
@@ -1788,16 +1882,16 @@ test "trace global and thread layouts have unique aligned fields" {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }
     }
-    let thread: [u64; 62] = [
+    let thread: [u64; 64] = [
         TT_OWNER, 8, TT_TID, 8, TT_ALIVE, 8, TT_SUPPRESSED, 8, TT_OVERFLOW, 8, TT_MANUAL_HW, 8,
         TT_AUTO_HW, 8, TT_MANUAL_NEXT, 8, TT_AUTO_NEXT, 8, TT_OVERFLOW_ADDR, 8, TT_REG_GEN, 8,
         TT_STATS, 64, TT_LIVE_SLOT, 8, TT_MANUAL_PTR, 8, TT_MANUAL_CAP, 8, TT_MANUAL_HW_PTR, 8,
         TT_AUTO_PTR, 8, TT_AUTO_CAP, 8, TT_AUTO_HW_PTR, 8, TT_SUPPRESSED_PTR, 8,
         TT_OVERFLOW_PTR, 8, TT_MIN_CACHE, 8, TT_STACK, 4096, TT_MANUAL, 262144, TT_AUTO, 262144,
         TT_COPY, 524288, TT_ACTIVE_DEPTH, 8, TT_AUTO_DEPTH, 8, TT_ACTIVE_SEQ, 8, TT_TICK_FREQ, 8,
-        TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16,
+        TT_MANUAL_STACK, TT_MANUAL_STACK_CAP * 16, TT_IN_FLIGHT, 8,
     ]
-    trace_test_assert_layout(thread[0..62], TT_BYTES)
+    trace_test_assert_layout(thread[0..64], TT_BYTES)
     assert TT_MIN_CACHE + 8 <= TT_ACTIVE_DEPTH && TT_ACTIVE_DEPTH + 8 <= TT_AUTO_DEPTH
     assert TT_AUTO_DEPTH + 8 <= TT_ACTIVE_SEQ && TT_ACTIVE_SEQ + 8 <= TT_TICK_FREQ
     assert TT_TICK_FREQ == 312 && TT_TICK_FREQ + 8 <= TT_MANUAL_STACK
