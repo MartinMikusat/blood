@@ -53,15 +53,24 @@ pub struct PmuMedians {
     pub peak_rss_bytes: u64
 }
 
-/// Outcome of one spawned command: `ok` is `false` only when the spawn itself
-/// failed (`code` is then `-1`); a spawned command that exits nonzero still
-/// has `ok == true` with its real exit `code`.
+/// Outcome of one spawned command: `ok` is `false` when the spawn itself
+/// failed (`code` is then `-1`) or when the command hit its wall-clock
+/// timeout (`timed_out` is then `true`); a spawned command that exits
+/// nonzero still has `ok == true` with its real exit `code`.
 pub struct ExecResult {
     pub ok: bool
     pub code: i32
     pub stdout: str
     pub stderr: str
+    pub timed_out: bool = false
 }
+
+/// Wall-clock timeout for compiler builds spawned by this runner.
+pub const BUILD_TIMEOUT_MS: u64 = 180_000u64
+/// Wall-clock timeout for benchmark, duel, and scrub trials of a built binary.
+pub const TRIAL_TIMEOUT_MS: u64 = 60_000u64
+/// Wall-clock timeout for short-lived inspection tools (`nm`, `otool`, `size`).
+pub const TOOL_TIMEOUT_MS: u64 = 30_000u64
 
 /// One text symbol's approximate byte span from `nm -n`.
 pub struct SymSpan {
@@ -234,7 +243,10 @@ pub fn canonical_sym_name(raw: str) -> str {
 }
 
 /// Parses `nm -n` output into consecutive `t`/`T` text spans with canonical names.
-pub fn parse_nm_text_spans(nm_out: str) -> Vec<SymSpan> {
+/// When `text_end_addr` (the end of the Mach-O `__TEXT,__text` section) is
+/// supplied and lies past the last symbol, the highest-address symbol spans
+/// up to it instead of reporting `0` bytes; `0` keeps the legacy fallback.
+pub fn parse_nm_text_spans(nm_out: str, text_end_addr: u64 = 0u64) -> Vec<SymSpan> {
     let addrs: Vec<u64> = Vec.new()
     let names: Vec<str> = Vec.new()
     for raw in std.text.lines(nm_out) {
@@ -253,6 +265,8 @@ pub fn parse_nm_text_spans(nm_out: str) -> Vec<SymSpan> {
     while i < addrs.len() {
         let bytes: u64 = if i + 1 < addrs.len() && addrs[i + 1] >= addrs[i] {
             addrs[i + 1] - addrs[i]
+        } else if i + 1 == addrs.len() && text_end_addr > addrs[i] {
+            text_end_addr - addrs[i]
         } else {
             0
         }
@@ -260,6 +274,44 @@ pub fn parse_nm_text_spans(nm_out: str) -> Vec<SymSpan> {
         i += 1
     }
     out
+}
+
+/// Parses `otool -l` output for the Mach-O `__TEXT,__text` section and
+/// returns `addr + size` (its end address), or `0` when no such section
+/// with both fields is present.
+pub fn parse_text_end_addr(otool_out: str) -> u64 {
+    let in_text: bool = false
+    let addr: u64 = 0
+    let have_addr: bool = false
+    for raw in std.text.lines(otool_out) {
+        let parts: Vec<str> = std.text.split_whitespace(std.text.trim(raw))
+        if parts.len() < 2 { continue }
+        if parts[0] == "sectname" {
+            in_text = parts[1] == "__text"
+            addr = 0
+            have_addr = false
+        } else if in_text && parts[0] == "segname" {
+            if parts[1] != "__TEXT" { in_text = false }
+        } else if in_text && parts[0] == "addr" {
+            let tok: str = if std.text.starts_with(parts[1], "0x") { parts[1][2..parts[1].len] } else { parts[1] }
+            match parse_hex_u64(tok) {
+                .Some(v) => { addr = v; have_addr = true },
+                .None => {},
+            }
+        } else if in_text && parts[0] == "size" && have_addr {
+            let tok: str = if std.text.starts_with(parts[1], "0x") { parts[1][2..parts[1].len] } else { parts[1] }
+            match parse_hex_u64(tok) {
+                .Some(v) => return addr + v,
+                .None => {},
+            }
+        }
+    }
+    0
+}
+
+/// Whether a `--json` CLI flag was supplied with an empty path value.
+pub fn json_path_rejected(has_json: bool, json_path: str) -> bool {
+    has_json && json_path.len == 0
 }
 
 priv fn add_span(mut map: Map<str, u64>, mut names: Vec<str>, mut vals: Vec<u64>, mut present: Vec<bool>, name: str, bytes: u64) {
@@ -436,6 +488,7 @@ priv fn exit_code_of(status: std.sys.Exit) -> u64 {
 /// the code must be `0` and the BLAKE3 hash of stdout must match `base_hash`.
 /// In exit mode the hash is never computed.
 pub fn parity_ok(res: ExecResult, exit_only: bool, base_code: i32, base_hash: str) -> bool {
+    if res.timed_out { return false }
     if !res.ok { return false }
     if !exit_only && res.code != 0 { return false }
     if res.code != base_code { return false }
@@ -649,16 +702,40 @@ priv fn build_command(program: str, args: [str], env: Option<Vec<str>>) -> std.s
     }
 }
 
-priv fn run_full(program: str, args: [str], env: Option<Vec<str>>) -> ExecResult needs { std.sys.Process } {
+priv fn run_full(program: str, args: [str], env: Option<Vec<str>>, timeout_ms: u64) -> ExecResult needs { std.sys.Process } {
     let cmd: std.sys.Command = build_command(program, args, env)
     cmd.env = Option.None
-    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return ExecResult { ok: false, code: -1, stdout: "", stderr: "" } }
+    if timeout_ms > 0 {
+        std.sys.timeout(mut cmd, timeout_ms * 1_000_000u64)
+    }
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut {
+                return ExecResult { ok: false, code: -1, stdout: "", stderr: "timeout: $program timed out after ${timeout_ms}ms", timed_out: true }
+            }
+            return ExecResult { ok: false, code: -1, stdout: "", stderr: "", timed_out: false }
+        }
+    }
+    let stderr: str = if out.timed_out {
+        "timeout: $program timed out after ${timeout_ms}ms\n${out.stderr}"
+    } else {
+        out.stderr.clone()
+    }
     ExecResult {
-        ok: true,
+        ok: !out.timed_out,
         code: exit_code_of(out.status).to_i64().to_i32(),
         stdout: out.stdout.clone(),
-        stderr: out.stderr.clone(),
+        stderr: stderr,
+        timed_out: out.timed_out,
     }
+}
+
+/// End address of the `__TEXT,__text` section in `bin` via `otool -l`,
+/// or `0` when `otool` is unavailable or its output does not parse.
+priv fn text_end_addr_for(bin: str) -> u64 needs { std.sys.Process } {
+    let res: ExecResult = run_full("/usr/bin/otool", ["-l", bin.clone()], Option.None, TOOL_TIMEOUT_MS)
+    if !res.ok || res.code != 0 { return 0 }
+    parse_text_end_addr(res.stdout)
 }
 
 priv fn median_u64(mut xs: Vec<u64>) -> u64 {
@@ -721,14 +798,14 @@ priv fn make_duel_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     .Some(std.r#test.TempDir.keep(move td))
 }
 
-priv fn timed_trial(bin: str, run_args: [str]) -> (ExecResult, PmuSample) needs { std.sys.Process } {
+priv fn timed_trial(bin: str, run_args: [str], timeout_ms: u64) -> (ExecResult, PmuSample) needs { std.sys.Process } {
     let args: Vec<str> = Vec.with_capacity<str>(run_args.len() + 2)
     args.push("-l")
     args.push(bin.clone())
     for a in run_args {
         args.push(a.clone())
     }
-    let res: ExecResult = run_full("/usr/bin/time", args.view_of(), Option.None)
+    let res: ExecResult = run_full("/usr/bin/time", args.view_of(), Option.None, timeout_ms)
     let sample: PmuSample = parse_time_l(res.stderr)
     (res, sample)
 }
@@ -757,7 +834,7 @@ priv fn run_duel(blood: str, entry: str, run_args: Vec<str>, rounds: u64, top_bl
     llvm_args.push("-o")
     llvm_args.push(llvm_bin.clone())
     let t0: u64 = std.perf.now_ns()
-    let ll_res: ExecResult = run_full(blood, llvm_args.view_of(), Option.None)
+    let ll_res: ExecResult = run_full(blood, llvm_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
     let ll_build_ns: u64 = std.perf.now_ns() - t0
     if !ll_res.ok || ll_res.code != 0 {
         std.sys.Stdio.eprintln("mseries-duel: llvm build failed (exit ${ll_res.code}): ${ll_res.stdout}${ll_res.stderr}")
@@ -772,7 +849,7 @@ priv fn run_duel(blood: str, entry: str, run_args: Vec<str>, rounds: u64, top_bl
     ms_args.push("-o")
     ms_args.push(ms_bin.clone())
     let t1: u64 = std.perf.now_ns()
-    let ms_res: ExecResult = run_full(blood, ms_args.view_of(), Option.None)
+    let ms_res: ExecResult = run_full(blood, ms_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
     let ms_build_ns: u64 = std.perf.now_ns() - t1
     if !ms_res.ok || ms_res.code != 0 {
         std.sys.Stdio.eprintln("mseries-duel: mseries build failed (exit ${ms_res.code}): ${ms_res.stdout}${ms_res.stderr}")
@@ -795,7 +872,11 @@ priv fn run_duel(blood: str, entry: str, run_args: Vec<str>, rounds: u64, top_bl
         while k < 4 {
             let is_llvm: bool = k == 0 || k == 3
             let bin: str = if is_llvm { llvm_bin.clone() } else { ms_bin.clone() }
-            let (res, sample): (ExecResult, PmuSample) = timed_trial(bin.clone(), run_args.view_of())
+            let (res, sample): (ExecResult, PmuSample) = timed_trial(bin.clone(), run_args.view_of(), TRIAL_TIMEOUT_MS)
+            if res.timed_out {
+                std.sys.Stdio.eprintln("mseries-duel: timed out after ${TRIAL_TIMEOUT_MS}ms running $bin: ${res.stderr}")
+                return 1u8
+            }
             if !res.ok {
                 std.sys.Stdio.eprintln("mseries-duel: failed to spawn /usr/bin/time for $bin")
                 return 1u8
@@ -827,7 +908,11 @@ priv fn run_duel(blood: str, entry: str, run_args: Vec<str>, rounds: u64, top_bl
         let b: u64 = 0
         while b < 2 {
             let bin: str = if b == 0 { llvm_bin.clone() } else { ms_bin.clone() }
-            let res: ExecResult = run_full(bin.clone(), run_args.view_of(), Option.Some(envs.clone()))
+            let res: ExecResult = run_full(bin.clone(), run_args.view_of(), Option.Some(envs.clone()), TRIAL_TIMEOUT_MS)
+            if res.timed_out {
+                std.sys.Stdio.eprintln("mseries-duel: scrub timed out after ${TRIAL_TIMEOUT_MS}ms running $bin: ${res.stderr}")
+                return 1u8
+            }
             if !res.ok {
                 std.sys.Stdio.eprintln("mseries-duel: scrub spawn failed for $bin")
                 return 1u8
@@ -919,19 +1004,19 @@ priv fn run_duel(blood: str, entry: str, run_args: Vec<str>, rounds: u64, top_bl
         sym_args.push(entry.clone())
         sym_args.push("-o")
         sym_args.push(llvm_sym_bin.clone())
-        let sym_res: ExecResult = run_full(blood, sym_args.view_of(), Option.None)
+        let sym_res: ExecResult = run_full(blood, sym_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
         if !sym_res.ok || sym_res.code != 0 {
             std.sys.Stdio.eprintln("mseries-duel: llvm symbols build failed (exit ${sym_res.code}): ${sym_res.stdout}${sym_res.stderr}")
             return 1u8
         }
-        let nm_ll_res: ExecResult = run_full("/usr/bin/nm", ["-n", llvm_sym_bin.clone()], Option.None)
-        let nm_ms_res: ExecResult = run_full("/usr/bin/nm", ["-n", ms_bin.clone()], Option.None)
+        let nm_ll_res: ExecResult = run_full("/usr/bin/nm", ["-n", llvm_sym_bin.clone()], Option.None, TOOL_TIMEOUT_MS)
+        let nm_ms_res: ExecResult = run_full("/usr/bin/nm", ["-n", ms_bin.clone()], Option.None, TOOL_TIMEOUT_MS)
         if !nm_ll_res.ok || nm_ll_res.code != 0 || !nm_ms_res.ok || nm_ms_res.code != 0 {
             std.sys.Stdio.eprintln("mseries-duel: nm failed (llvm ${nm_ll_res.code}, mseries ${nm_ms_res.code})")
             return 1u8
         }
-        let ll_spans: Vec<SymSpan> = parse_nm_text_spans(nm_ll_res.stdout)
-        let ms_spans: Vec<SymSpan> = parse_nm_text_spans(nm_ms_res.stdout)
+        let ll_spans: Vec<SymSpan> = parse_nm_text_spans(nm_ll_res.stdout, text_end_addr_for(llvm_sym_bin.clone()))
+        let ms_spans: Vec<SymSpan> = parse_nm_text_spans(nm_ms_res.stdout, text_end_addr_for(ms_bin.clone()))
         if ll_spans.len() == 0 || ms_spans.len() == 0 {
             std.sys.Stdio.eprintln("mseries-duel: nm produced no text symbols (llvm ${ll_spans.len()}, mseries ${ms_spans.len()})")
             return 1u8
@@ -1103,6 +1188,10 @@ pub fn main() -> u8 {
             std.sys.Stdio.eprintln("mseries-runner: --duel requires a non-empty entry")
             return 2u8
         }
+        if json_path_rejected(has_json, json_path) {
+            std.sys.Stdio.eprintln("mseries-runner: --json requires a non-empty path")
+            return 2u8
+        }
         if has_duel {
             if has_json || json_path.len > 0 {
                 std.sys.Stdio.eprintln("mseries-runner: --duel cannot be combined with --json")
@@ -1200,7 +1289,7 @@ pub fn main() -> u8 {
             build_args.push("-o")
             build_args.push(bin_path.clone())
             let t0: u64 = std.perf.now_ns()
-            let build_res: ExecResult = run_full(blood, build_args.view_of(), Option.None)
+            let build_res: ExecResult = run_full(blood, build_args.view_of(), Option.None, BUILD_TIMEOUT_MS)
             let build_ns: u64 = std.perf.now_ns() - t0
             if !build_res.ok || build_res.code != 0 {
                 std.sys.Stdio.eprintln("mseries-runner: build failed for ${spec.label} (exit ${build_res.code}): ${build_res.stdout}${build_res.stderr}")
@@ -1209,14 +1298,14 @@ pub fn main() -> u8 {
             let bytes: Vec<u8> = try { std.sys.Fs.read(bin_path)? } catch { std.sys.IoError { .. } => return 1u8 }
             let file_bytes: u64 = bytes.len()
             let text_bytes: u64 = macho_text_size(bytes.view_of())
-            let all_res: ExecResult = run_full(bin_path.clone(), ["--all"], Option.None)
+            let all_res: ExecResult = run_full(bin_path.clone(), ["--all"], Option.None, TRIAL_TIMEOUT_MS)
             if !all_res.ok || all_res.code != 0 {
                 std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --all exited ${all_res.code}")
                 return 1u8
             }
             let all_hash: str = blake3_hex(std.bytes.of_str(all_res.stdout).view_of())
-            let bounds_res: ExecResult = run_full(bin_path.clone(), ["--trap", "trap_bounds"], Option.None)
-            let overflow_res: ExecResult = run_full(bin_path.clone(), ["--trap", "trap_overflow"], Option.None)
+            let bounds_res: ExecResult = run_full(bin_path.clone(), ["--trap", "trap_bounds"], Option.None, TRIAL_TIMEOUT_MS)
+            let overflow_res: ExecResult = run_full(bin_path.clone(), ["--trap", "trap_overflow"], Option.None, TRIAL_TIMEOUT_MS)
             let traps_ok: bool = bounds_res.ok && bounds_res.code == 101 && bounds_res.stderr.contains("blood trap: bounds_check") && overflow_res.ok && overflow_res.code == 101 && overflow_res.stderr.contains("blood trap: integer_overflow")
             if !traps_ok {
                 std.sys.Stdio.eprintln("mseries-runner: ${spec.label} trap fixtures did not trap as expected (bounds ${bounds_res.code}: ${bounds_res.stderr}, overflow ${overflow_res.code}: ${overflow_res.stderr})")
@@ -1230,7 +1319,7 @@ pub fn main() -> u8 {
                 margs.push(u64_str(iters_for(kspec, scale)))
                 margs.push(u64_str(warmup))
                 margs.push(u64_str(samples))
-                let m_res: ExecResult = run_full(bin_path.clone(), margs.view_of(), Option.None)
+                let m_res: ExecResult = run_full(bin_path.clone(), margs.view_of(), Option.None, TRIAL_TIMEOUT_MS)
                 if !m_res.ok || m_res.code != 0 {
                     std.sys.Stdio.eprintln("mseries-runner: ${spec.label} --measure ${kspec.name} exited ${m_res.code}: ${m_res.stdout}${m_res.stderr}")
                     return 1u8

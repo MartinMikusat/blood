@@ -170,7 +170,7 @@ test "CParam.Handle nullable unwraps Option<TaggedHandle> payload offset" {
     let sig = compiler.CSignature {
         symbol: "dummy_create",
         kind: compiler.FfiKind.Plain,
-        params: [compiler.CParam.Handle { nullable: true }],
+        params: [compiler.CParam.Handle { nullable: true }, .HandlePtr { nullable: true }],
         ret: compiler.CRet.Void,
         errno: false,
         variadic_from: Option.None,
@@ -183,7 +183,7 @@ test "CParam.Handle nullable unwraps Option<TaggedHandle> payload offset" {
                 dst: 1,
                 errno: Option.None,
                 sig,
-                args: [compiler.BirCallArg.ByValue { reg: 0, convention: compiler.ParamConvention.Read }],
+                args: [.ByValue { reg: 0, convention: .Read }, .ByValue { reg: 0, convention: .Inout }],
             },
             body_start: 0,
             body_len: 0,
@@ -234,13 +234,24 @@ test "CParam.Handle nullable unwraps Option<TaggedHandle> payload offset" {
     let func = lower_unit_input_to_ssa(input, "b2s.opt_handle", false, mut data)?
     let saw_off16 = false
     let saw_select = false
+    let scratch = std.u32.MAX
+    let returned = std.u32.MAX
+    let tag = false
+    let payload = false
     for b in func.blocks {
         for inst in b.insts {
             if inst.op is SsaOp.Load { offset: 16, .. } { saw_off16 = true }
             if inst.op is SsaOp.Select { .. } { saw_select = true }
+            if inst.op is .Call { sym, args, .. } && sym == "dummy_create" { scratch = args[1].id }
+            if inst.op is .Load { ptr, offset: 0 } && ptr.id == scratch && inst.dst is .Some(v) { returned = v.id }
+            if inst.op is .Store { offset, val, .. } && returned != std.u32.MAX {
+                if offset == 0 { tag = true }
+                if offset == 16 && val.id == returned { payload = true }
+            }
         }
     }
     assert saw_off16
+    assert tag && payload
     assert saw_select
 }
 
@@ -942,9 +953,10 @@ priv fn b2s_lowered_vec_fn(
     return_type: u32,
     return_value: u32,
     name: str,
+    counted: Option<compiler.FnOwnership> = .None,
 ) -> SsaFunc fails { compiler.BodyGap, BirLowerError } {
     let data: Vec<SsaData> = []
-    b2s_lowered_vec_data(types, insts, slots, reg_types, return_type, return_value, name, mut data)?
+    b2s_lowered_vec_data(types, insts, slots, reg_types, return_type, return_value, name, mut data, counted)?
 }
 
 priv fn b2s_lowered_vec_data(
@@ -956,6 +968,7 @@ priv fn b2s_lowered_vec_data(
     return_value: u32,
     name: str,
     mut data: Vec<SsaData>,
+    counted: Option<compiler.FnOwnership> = .None,
 ) -> SsaFunc fails { compiler.BodyGap, BirLowerError } {
     let block = compiler.BirBlock {
         id: 0,
@@ -988,6 +1001,7 @@ priv fn b2s_lowered_vec_data(
         wired: [],
         needs: [],
         call_caps: [],
+        counted: counted.clone(),
     }
     let input = compiler.UnitInput {
         target: "aarch64-apple-darwin",
@@ -2516,11 +2530,14 @@ test "indirect CCall consumes params[0] for the function pointer so out-params s
     let f = b2s_lowered_vec_fn(types, insts, slots, [1, 0], 0, 1, "b2s.indirect_ccall_align")?
     let val_is_slot_addr: Vec<bool> = Vec.filled(f.next_val.to_u64(), false)
     let found_call = false
+    let guarded = false
     for inst in f.blocks[0].insts {
         if inst.op is .SlotAddr { .. } && inst.dst is .Some(v) {
             val_is_slot_addr[v.id.to_u64()] = true
         }
+        if inst.op is .BoundsCheck { trap_kind, .. } && trap_kind == std.rt.TRAP_ASSERTION_FAILED { guarded = true }
         if inst.op is .CallIndirect { args, is_c_abi, .. } {
+            assert guarded
             assert is_c_abi && args.len() == 3
             assert val_is_slot_addr[args[0].id.to_u64()]
             assert val_is_slot_addr[args[1].id.to_u64()]
@@ -2649,4 +2666,168 @@ test "borrowed LoadPlace of an enum holding an inline str emits a rehome thunk" 
         }
     }
     assert saw_thunk
+}
+
+priv fn b2s_test_inst(op: compiler.BirOp) -> compiler.BirInst {
+    compiler.BirInst { origin: .None, body_start: 0, body_len: 0, op: op.clone() }
+}
+
+test "dereferenced view str reads only the pair and materializes borrowed capacity" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Str, .View { elem: 1 }, .Scalar { scalar: .U64 }, .Scalar { scalar: .U8 }, .Slice { elem: 4 }]
+    let p = compiler.BirPlace { root: 0, projections: [.Deref { elem_ty: 1, mutable: false }] }
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.LoadPlace { dst: 0, place: p.clone() }),
+        b2s_test_inst(.LendPlace { dst: 1, place: p.clone() }),
+        b2s_test_inst(.SliceLen { dst: 2, place: p.clone() }),
+        b2s_test_inst(.Const { dst: 3, value: .Scalar { scalar: .U64, bits: 0 } }),
+        b2s_test_inst(.CheckBounds { place: p.clone(), index: 3 }),
+        b2s_test_inst(.BufSlice { dst: 4, elem_ty: 4, place: p.clone(), start: 3, end: 2, writable: false, bounds: .Proved }),
+        b2s_test_inst(.BufStrView { dst: 5, place: p, from: 3, to: 2, bounds: .Proved }),
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, [compiler.BirSlot { id: 0, name: "s", ty: 2, kind: .Local }], [1, 2, 3, 3, 5, 2], 3, 2, "b2s.deref_str")?
+    let constants: Vec<u64> = Vec.filled(f.next_val.to_u64(), 0u64)
+    let copied = false
+    let borrowed = false
+    for i in f.blocks[0].insts {
+        match i.op {
+            .ConstInt { val } => if i.dst is .Some(v) { constants[v.id.to_u64()] = val }
+            .Memcpy { len, .. } => copied = constants[len.id.to_u64()] == 16
+            .SlotStore { offset: 16, val, .. } => borrowed = constants[val.id.to_u64()] == std.rt.STR_CAP_BORROWED
+            .Load { offset, .. } => { assert offset < 16 }
+            .Call { sym, .. } => { assert !sym.starts_with("__blood_ms_str_") }
+            _ => ()
+        }
+    }
+    assert copied && borrowed
+}
+
+test "CallFn stages view str and adds thin view levels to values and places" {
+    let types: Vec<compiler.BirTypeNode> = [
+        .Unit, .Str, .View { elem: 1 }, .Scalar { scalar: .U64 }, .View { elem: 3 }, .View { elem: 4 },
+        .Fn { params: [
+            compiler.BirFnParam { ty: 2, convention: .Read },
+            compiler.BirFnParam { ty: 4, convention: .Read },
+            compiler.BirFnParam { ty: 5, convention: .Read },
+        ], ret: 0 },
+    ]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "s", ty: 1, kind: .Local },
+        compiler.BirSlot { id: 1, name: "x", ty: 3, kind: .Local },
+    ]
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.Const { dst: 1, value: .Scalar { scalar: .U64, bits: 42 } }),
+        b2s_test_inst(.CallFn { dst: 2, callee: 0, args: [
+            .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Read },
+            .ByValue { reg: 1, convention: .Read },
+            .ByPlace { place: compiler.BirPlace { root: 1, projections: [] }, convention: .Read },
+        ] }),
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [6, 3, 0], 0, 2, "b2s.call_views")?
+    let addresses: Vec<u32> = Vec.filled(f.next_val.to_u64(), std.u32.MAX)
+    let wrapped = std.u32.MAX
+    let called = false
+    for i in f.blocks[0].insts {
+        if i.op is .SlotAddr { slot } && i.dst is .Some(v) { addresses[v.id.to_u64()] = slot.id }
+        if i.op is .Store { ptr, val, .. } && addresses[val.id.to_u64()] == 1 { wrapped = ptr.id }
+        if i.op is .CallIndirect { args, .. } {
+            assert args.len() == 4
+            assert f.slots[addresses[args[0].id.to_u64()].to_u64()].size == 16
+            assert addresses[args[1].id.to_u64()] == 3
+            assert args[2].id == wrapped
+            called = true
+        }
+    }
+    assert called
+}
+
+test "StoreLe checks bounds before detaching a counted buffer and reloads data in the join" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U8 }, .Buf { elem: 1 }, .Scalar { scalar: .U64 }]
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.Const { dst: 0, value: .Scalar { scalar: .U64, bits: 0 } }),
+        b2s_test_inst(.StoreLe { place: compiler.BirPlace { root: 0, projections: [] }, width: .U64, value: 0, index: 0, bounds: .Checked }),
+    ]
+    let own = compiler.FnOwnership {
+        slots: [compiler.RcFlags { needs_zero: false, borrowed: true }],
+        regs: [compiler.RcFlags { needs_zero: false, borrowed: false }],
+        blocks: [compiler.BlockOwnership { entry: [.Init], dead_on_entry: [], insts: [
+            compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] },
+            compiler.InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] },
+        ] }],
+    }
+    let f = b2s_lowered_vec_fn(types, insts, [compiler.BirSlot { id: 0, name: "bytes", ty: 2, kind: .ParamInout }], [3], 3, 0, "b2s.store_detach", .Some(own))?
+    let checked = false
+    let detached = false
+    let reloaded = false
+    let join = std.u32.MAX
+    for b in f.blocks {
+        if b.term is .Branch { then_bb, .. } { join = then_bb.id }
+        for i in b.insts {
+            if i.op is .BoundsCheck { .. } && b.id.id == 0 { checked = true }
+            if i.op is .Call { sym, .. } && sym == "__blood_ms_retain_range" { detached = true }
+            if b.id.id == join && i.op is .Load { offset: 0, .. } && i.ty == SsaTy.Ptr { reloaded = true }
+        }
+    }
+    assert checked && detached && reloaded
+}
+
+test "volatile zero scales slice length and passes the byte count twice to memset_s" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U64 }, .Slice { elem: 1 }]
+    let insts: Vec<compiler.BirInst> = [
+        b2s_test_inst(.VolatileZero { place: compiler.BirPlace { root: 0, projections: [] } }),
+        b2s_test_inst(.Const { dst: 0, value: .Unit }),
+    ]
+    let f = b2s_lowered_vec_fn(types, insts, [compiler.BirSlot { id: 0, name: "words", ty: 2, kind: .Local }], [0], 0, 0, "b2s.wipe")?
+    let width = std.u32.MAX
+    let bytes = std.u32.MAX
+    let wiped = false
+    for b in f.blocks {
+        for i in b.insts {
+            if i.op is .ConstInt { val: 8 } && i.dst is .Some(v) { width = v.id }
+            if i.op is .CheckedMul { rhs, signed: false, .. } && rhs.id == width && i.dst is .Some(v) { bytes = v.id }
+            if i.op is .Call { sym, args, is_c_abi } && sym == "memset_s" {
+                assert is_c_abi && args.len() == 4
+                assert args[1].id == bytes && args[3].id == bytes
+                wiped = true
+            }
+        }
+    }
+    assert wiped
+}
+
+test "Darwin CCall expands iovecs and narrows nfds values and inout cells" {
+    let types: Vec<compiler.BirTypeNode> = [.Unit, .Scalar { scalar: .U64 }, .Slice { elem: 1 }]
+    let slots: Vec<compiler.BirSlot> = [
+        compiler.BirSlot { id: 0, name: "vectors", ty: 2, kind: .Local },
+        compiler.BirSlot { id: 1, name: "count", ty: 1, kind: .Local },
+    ]
+    let sig = compiler.CSignature {
+        symbol: "vectors", kind: .Plain, errno: false, variadic_from: .None, callbacks: [], ret: .Void,
+        params: [.IoVecs, .TargetInt { kind: .Nfds, signed: false }, .TargetIntPtr { kind: .Nfds, signed: false }],
+    }
+    let insts: Vec<compiler.BirInst> = [b2s_test_inst(.CCall { dst: 0, errno: .None, sig, args: [
+        .ByPlace { place: compiler.BirPlace { root: 0, projections: [] }, convention: .Read },
+        .ByPlace { place: compiler.BirPlace { root: 1, projections: [] }, convention: .Read },
+        .ByPlace { place: compiler.BirPlace { root: 1, projections: [] }, convention: .Inout },
+    ] })]
+    let f = b2s_lowered_vec_fn(types, insts, slots, [0], 0, 0, "b2s.nfds")?
+    let checks = 0u64
+    let cell = std.u32.MAX
+    let loaded = std.u32.MAX
+    let widened = std.u32.MAX
+    let stored = false
+    let tys: Vec<SsaTy> = Vec.filled(f.next_val.to_u64(), SsaTy.Unit)
+    for i in f.blocks[0].insts {
+        if i.dst is .Some(v) { tys[v.id.to_u64()] = i.ty }
+        if i.op is .BoundsCheck { trap_kind, .. } && trap_kind == std.rt.TRAP_INTEGER_OVERFLOW { checks += 1 }
+        if i.op is .Call { sym, args, .. } && sym == "vectors" {
+            assert checks == 2 && args.len() == 4
+            assert tys[args[0].id.to_u64()] == SsaTy.Ptr && tys[args[1].id.to_u64()] == SsaTy.I32
+            assert tys[args[2].id.to_u64()] == SsaTy.U32
+            cell = args[3].id
+        }
+        if i.op is .Load { ptr, .. } && ptr.id == cell && i.ty == SsaTy.U32 && i.dst is .Some(v) { loaded = v.id }
+        if i.op is .Cast { op: .Zext, src } && src.id == loaded && i.dst is .Some(v) { widened = v.id }
+        if i.op is .Store { val, .. } && val.id == widened { stored = true }
+    }
+    assert stored
 }

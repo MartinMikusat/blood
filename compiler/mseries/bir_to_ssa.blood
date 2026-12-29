@@ -595,6 +595,7 @@ priv fn b2s_const_alias_maps(
                 compiler.BirOp.BufCopyBytes { place, .. } => { bad_slots.insert(place.root, true) }
                 compiler.BirOp.BufGrowU8 { place, .. } => { bad_slots.insert(place.root, true) }
                 compiler.BirOp.BufSlice { place, .. } => { bad_slots.insert(place.root, true) }
+                compiler.BirOp.VolatileZero { place } => { bad_slots.insert(place.root, true) }
                 compiler.BirOp.BufStrView { place, .. } => { bad_slots.insert(place.root, true) }
                 compiler.BirOp.TakeRec { owner, .. } => { bad_slots.insert(owner, true) }
                 compiler.BirOp.Call { args, .. } => {
@@ -1343,6 +1344,16 @@ priv fn b2s_place_ty(ctx: B2sCtx, place: compiler.BirPlace) -> u32 fails { BirLo
     cur_ty
 }
 
+// A dereferenced view str still points at the pair, even though its place type is str.
+priv fn b2s_place_is_deref_view_str(ctx: B2sCtx, place: compiler.BirPlace) -> bool {
+    let n = place.projections.len()
+    if n == 0 { return false }
+    match place.projections[n - 1] {
+        compiler.BirProj.Deref { elem_ty, .. } => b2s_is_str_ty(ctx, elem_ty.to_u64()),
+        _ => false,
+    }
+}
+
 priv fn b2s_container_len(
     mut ctx: B2sCtx,
     mut insts: Vec<SsaInst>,
@@ -1443,6 +1454,7 @@ priv fn b2s_inout_hdr_mutated(ctx: B2sCtx, f: compiler.BirFunction) -> Vec<bool>
                 | compiler.BirOp.BufPop { place, .. } | compiler.BirOp.BufTruncate { place, .. }
                 | compiler.BirOp.BufDropFrom { place, .. } | compiler.BirOp.BufCopyBytes { place, .. }
                 | compiler.BirOp.BufGrowU8 { place, .. } | compiler.BirOp.BufSlice { place, .. }
+                | compiler.BirOp.StoreLe { place, .. } | compiler.BirOp.VolatileZero { place }
                 | compiler.BirOp.BufStrView { place, .. } => {
                     b2s_hdr_mark(mut mutated, ctx, place.root)
                 }
@@ -1676,6 +1688,18 @@ priv fn b2s_place_ptr(
     ptr
 }
 
+priv fn b2s_c_struct_ty(mut ctx: B2sCtx, def: u32) -> SsaTy fails { BirLowerError } {
+    let .Some(plan) = compiler.struct_plan(ctx.m, mut ctx.memo, def) else {
+        fail BirLowerError { unit: ctx.unit.clone(), msg: "C struct $def layout failed" }
+    }
+    let leaves = compiler.leaves_of(ctx.m, mut ctx.memo, def)
+    let pass = compiler.aapcs_pass_aligned(plan.total, leaves, .Allow, plan.total.align)
+    if !(pass is .Word) {
+        fail BirLowerError { unit: ctx.unit.clone(), msg: "unsupported Darwin C struct $def argument or result classification" }
+    }
+    SsaTy.Agg { size: plan.total.size, align: plan.total.align }
+}
+
 priv fn b2s_cret_ty(mut ctx: B2sCtx, ret: compiler.CRet) -> SsaTy fails { BirLowerError } {
     match ret {
         compiler.CRet.Void => SsaTy.Unit,
@@ -1683,17 +1707,7 @@ priv fn b2s_cret_ty(mut ctx: B2sCtx, ret: compiler.CRet) -> SsaTy fails { BirLow
         compiler.CRet.Float { scalar } => b2s_scalar_ty(scalar),
         compiler.CRet.Handle { .. } | compiler.CRet.NullableCStr => SsaTy.Ptr,
         compiler.CRet.TargetInt { .. } => SsaTy.U64,
-        compiler.CRet.StructVal { def } => {
-            for s in ctx.m.structs {
-                if s.def == def {
-                    match compiler.struct_plan(ctx.m, mut ctx.memo, def) {
-                        Option.Some(plan) => return SsaTy.Agg { size: plan.total.size, align: plan.total.align },
-                        Option.None => fail BirLowerError { unit: ctx.unit.clone(), msg: "C struct return layout failed" },
-                    }
-                }
-            }
-            fail BirLowerError { unit: ctx.unit.clone(), msg: "C struct return def $def missing" }
-        }
+        compiler.CRet.StructVal { def } => b2s_c_struct_ty(mut ctx, def)?,
     }
 }
 
@@ -1752,6 +1766,80 @@ priv fn b2s_c_option_layout(mut ctx: B2sCtx, ty: u32) -> Option<(compiler.EnumLa
     Option.Some((lay, inner_ty))
 }
 
+priv fn b2s_scratch(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, ty: SsaTy, initial: SsaVal) -> SsaVal {
+    let id = b2s_slot(ctx.bir_slot_count + ctx.non_direct_reg_count + ctx.extra_slots.len().to_u32())
+    ctx.extra_slots.push(SsaSlot { id, ty, size: ssa_ty_size(ty), align: b2s_align(ty), no_alias: false })
+    let ptr = b2s_emit(mut insts, mut next_val, .Ptr, .SlotAddr { slot: id }, SsaFacts {})
+    b2s_store_at(mut insts, ptr, 0, initial)
+    ptr
+}
+
+@derive(Copy)
+priv enum B2sCOut {
+    Handle { cell: SsaVal, dst: SsaVal, ty: u32, nullable: bool }
+    Nfds { cell: SsaVal, dst: SsaVal }
+}
+
+priv fn b2s_check_nonzero(mut insts: Vec<SsaInst>, mut next_val: u32, val: SsaVal, site: u64) {
+    let zero_p = b2s_const_int(mut insts, mut next_val, .Ptr, 0)
+    let nonzero = b2s_bin(mut insts, mut next_val, .Bool, .Ne, val, zero_p)
+    let zero = b2s_const_int(mut insts, mut next_val, .U64, 0)
+    let limit = b2s_emit(mut insts, mut next_val, .U64, .Cast { op: .Zext, src: nonzero }, SsaFacts {})
+    b2s_bounds_emit(mut insts, zero, limit, site, false, std.rt.TRAP_ASSERTION_FAILED)
+}
+
+priv fn b2s_load_c_handle(
+    mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32,
+    hdr: SsaVal, arg_ty_idx: u32, nullable: bool,
+) -> SsaVal {
+    if nullable && b2s_c_option_layout(mut ctx, arg_ty_idx) is Option.Some((lay, inner_opt)) {
+        let tag_ty = b2s_scalar_ty(lay.tag)
+        let tag_v = b2s_load_at(mut insts, mut next_val, tag_ty, hdr, 0)
+        let z = b2s_const_int(mut insts, mut next_val, tag_ty, 0)
+        let is_none = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, tag_v, z)
+        let inner_off = match inner_opt {
+            Option.Some(inner_ty) => b2s_handle_addr_off(mut ctx, inner_ty),
+            Option.None => 0i64,
+        }
+        let raw_p = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, hdr, lay.payload_offset.to_i64() + inner_off)
+        let null_p = b2s_const_int(mut insts, mut next_val, SsaTy.Ptr, 0)
+        b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.Select { cond: is_none, then_v: null_p, else_v: raw_p }, SsaFacts {})
+    } else {
+        let off = b2s_handle_addr_off(mut ctx, arg_ty_idx)
+        b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, hdr, off)
+    }
+}
+
+priv fn b2s_c_writeback(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, item: B2sCOut, site: u64) fails { BirLowerError } {
+    match item {
+        .Nfds { cell, dst } => {
+            let src = b2s_load_at(mut insts, mut next_val, .U32, cell, 0)
+            let word = b2s_emit(mut insts, mut next_val, .U64, .Cast { op: .Zext, src }, SsaFacts {})
+            b2s_store_at(mut insts, dst, 0, word)
+        }
+        .Handle { cell, dst, ty, nullable } => {
+            let raw = b2s_load_at(mut insts, mut next_val, .Ptr, cell, 0)
+            let offset = if nullable {
+                let .Some((lay, .Some(inner))) = b2s_c_option_layout(mut ctx, ty) else {
+                    fail BirLowerError { unit: ctx.unit.clone(), msg: "nullable C handle output requires a tagged Option" }
+                }
+                let null_p = b2s_const_int(mut insts, mut next_val, .Ptr, 0)
+                let present = b2s_bin(mut insts, mut next_val, .Bool, .Ne, raw, null_p)
+                let tag_ty = b2s_scalar_ty(lay.tag)
+                let one = b2s_const_int(mut insts, mut next_val, tag_ty, 1)
+                let zero = b2s_const_int(mut insts, mut next_val, tag_ty, 0)
+                let tag = b2s_pick(mut insts, mut next_val, tag_ty, present, one, zero)
+                b2s_store_at(mut insts, dst, 0, tag)
+                lay.payload_offset.to_i64() + b2s_handle_addr_off(mut ctx, inner)
+            } else {
+                b2s_check_nonzero(mut insts, mut next_val, raw, site)
+                b2s_handle_addr_off(mut ctx, ty)
+            }
+            b2s_store_at(mut insts, dst, offset, raw)
+        }
+    }
+}
+
 priv fn b2s_load_c_args(
     mut ctx: B2sCtx,
     mut insts: Vec<SsaInst>,
@@ -1761,6 +1849,8 @@ priv fn b2s_load_c_args(
     skip_first_param_match: bool,
     mut cstr_tmps: Vec<SsaVal>,
     mut argv_tmps: Vec<SsaVal>,
+    mut outputs: Vec<B2sCOut>,
+    site: u64,
 ) -> Vec<SsaVal> fails { BirLowerError } {
     let out: Vec<SsaVal> = []
     let pi: u64 = 0
@@ -1780,13 +1870,16 @@ priv fn b2s_load_c_args(
             let cp = params[pi]
             pi += 1
             match cp {
-                compiler.CParam.Slice { .. } => {
-                    let hdr = match args[ai] {
-                        compiler.BirCallArg.ByPlace { place, .. } => b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?,
-                        compiler.BirCallArg.ByValue { reg, .. } => b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?,
-                    }
-                    out.push(b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, hdr, 0))
-                    out.push(b2s_load_at(mut insts, mut next_val, SsaTy.U64, hdr, 8))
+                .Slice { .. } | .IoVecs => {
+                    let (hdr, _) = b2s_c_arg_addr_and_ty(mut ctx, mut insts, mut next_val, args[ai])?
+                    out.push(b2s_load_at(mut insts, mut next_val, .Ptr, hdr, 0))
+                    let len = b2s_load_at(mut insts, mut next_val, .U64, hdr, 8)
+                    if cp is .IoVecs {
+                        let max = b2s_const_int(mut insts, mut next_val, .U64, 0x7fff_ffff)
+                        let large = b2s_bin(mut insts, mut next_val, .Bool, .GtU, len, max)
+                        let count = b2s_pick(mut insts, mut next_val, .U64, large, max, len)
+                        out.push(b2s_narrow_to(mut insts, mut next_val, .I32, count))
+                    } else { out.push(len) }
                 }
                 compiler.CParam.CStr => {
                     let (hdr, arg_ty) = match args[ai] {
@@ -1799,8 +1892,8 @@ priv fn b2s_load_c_args(
                             if reg.to_u64() < ctx.reg_types.len() { ctx.reg_types[reg.to_u64()].to_u64() } else { ctx.types.len() },
                         ),
                     }
-                    let is_view = arg_ty < ctx.types.len() && (match ctx.types[arg_ty] {
-                        compiler.BirTypeNode.View { elem } => elem.to_u64() < ctx.types.len() && (ctx.types[elem.to_u64()] is compiler.BirTypeNode.Str),
+                    let is_view = b2s_is_view_str_ty(ctx, arg_ty) || (match args[ai] {
+                        .ByPlace { place, .. } => b2s_place_is_deref_view_str(ctx, place),
                         _ => false,
                     })
                     let ptr = if is_view {
@@ -1859,22 +1952,30 @@ priv fn b2s_load_c_args(
                 }
                 compiler.CParam.Handle { nullable } => {
                     let (hdr, arg_ty_idx) = b2s_c_arg_addr_and_ty(mut ctx, mut insts, mut next_val, args[ai])?
-                    if nullable && b2s_c_option_layout(mut ctx, arg_ty_idx) is Option.Some((lay, inner_opt)) {
-                        let tag_ty = b2s_scalar_ty(lay.tag)
-                        let tag_v = b2s_load_at(mut insts, mut next_val, tag_ty, hdr, 0)
-                        let z = b2s_const_int(mut insts, mut next_val, tag_ty, 0)
-                        let is_none = b2s_bin(mut insts, mut next_val, SsaTy.Bool, SsaBinOp.Eq, tag_v, z)
-                        let inner_off = match inner_opt {
-                            Option.Some(inner_ty) => b2s_handle_addr_off(mut ctx, inner_ty),
-                            Option.None => 0i64,
-                        }
-                        let raw_p = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, hdr, lay.payload_offset.to_i64() + inner_off)
-                        let null_p = b2s_const_int(mut insts, mut next_val, SsaTy.Ptr, 0)
-                        out.push(b2s_emit(mut insts, mut next_val, SsaTy.Ptr, SsaOp.Select { cond: is_none, then_v: null_p, else_v: raw_p }, SsaFacts {}))
-                    } else {
-                        let off = b2s_handle_addr_off(mut ctx, arg_ty_idx)
-                        out.push(b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, hdr, off))
-                    }
+                    out.push(b2s_load_c_handle(mut ctx, mut insts, mut next_val, hdr, arg_ty_idx, nullable))
+                }
+                .HandlePtr { nullable } => {
+                    let (dst, ty) = b2s_c_arg_addr_and_ty(mut ctx, mut insts, mut next_val, args[ai])?
+                    let init_p = b2s_load_c_handle(mut ctx, mut insts, mut next_val, dst, ty, nullable)
+                    let cell = b2s_scratch(mut ctx, mut insts, mut next_val, .Ptr, init_p)
+                    outputs.push(.Handle { cell, dst, ty, nullable })
+                    out.push(cell)
+                }
+                .TargetInt { kind: .Nfds, .. } | .TargetIntPtr { kind: .Nfds, .. } => {
+                    let (dst, _) = b2s_c_arg_addr_and_ty(mut ctx, mut insts, mut next_val, args[ai])?
+                    let word = b2s_load_at(mut insts, mut next_val, .U64, dst, 0)
+                    let limit = b2s_const_int(mut insts, mut next_val, .U64, 0x1_0000_0000)
+                    b2s_bounds_emit(mut insts, word, limit, site, false, std.rt.TRAP_INTEGER_OVERFLOW)
+                    let count = b2s_narrow_to(mut insts, mut next_val, .U32, word)
+                    if cp is .TargetIntPtr {
+                        let cell = b2s_scratch(mut ctx, mut insts, mut next_val, .U32, count)
+                        outputs.push(.Nfds { cell, dst })
+                        out.push(cell)
+                    } else { out.push(count) }
+                }
+                .TargetIntPtr { .. } => {
+                    let (dst, _) = b2s_c_arg_addr_and_ty(mut ctx, mut insts, mut next_val, args[ai])?
+                    out.push(dst)
                 }
                 compiler.CParam.Int { .. } | compiler.CParam.Float { .. } | compiler.CParam.TargetInt { .. } => {
                     let ty = b2s_cparam_scalar_ty(cp)
@@ -1886,19 +1987,14 @@ priv fn b2s_load_c_args(
                         }
                     }
                 }
-                _ => {
-                    match args[ai] {
-                        compiler.BirCallArg.ByValue { reg, .. } => {
-                            let rty = b2s_reg_ty(ctx, reg)?
-                            if ssa_ty_size(rty) > 8 {
-                                out.push(b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?)
-                            } else {
-                                out.push(b2s_load_reg(ctx, mut insts, mut next_val, reg)?)
-                            }
-                        }
-                        compiler.BirCallArg.ByPlace { place, .. } => out.push(b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?),
-                    }
+                .StructVal { def } => {
+                    let ty = b2s_c_struct_ty(mut ctx, def)?
+                    let (addr, _) = b2s_c_arg_addr_and_ty(mut ctx, mut insts, mut next_val, args[ai])?
+                    out.push(b2s_load_at(mut insts, mut next_val, ty, addr, 0))
                 }
+                .Callback { .. } | .Block { .. } => fail BirLowerError {
+                    unit: ctx.unit.clone(), msg: "C callback and block arguments are unsupported",
+                },
             }
         } else {
             match args[ai] {
@@ -2143,6 +2239,15 @@ priv fn b2s_peel_thin_ptr(
     (cur_p, cur_ty)
 }
 
+// The value's own slot supplies the first address. Further levels need pointer cells.
+priv fn b2s_wrap_thin_ptr(mut ctx: B2sCtx, mut insts: Vec<SsaInst>, mut next_val: u32, addr: SsaVal, levels: u64) -> SsaVal {
+    let ptr = addr
+    for _ in 1..levels {
+        ptr = b2s_scratch(mut ctx, mut insts, mut next_val, .Ptr, ptr)
+    }
+    ptr
+}
+
 /// an address for every `Inout`, every `Read` that `compiler.reads_by_value_in` rejects
 /// (`ParamBorrow`), and anything over 8 bytes; otherwise the value itself.
 priv fn b2s_load_abi_args_for(
@@ -2176,6 +2281,11 @@ priv fn b2s_load_abi_args_for(
                     }
                 }
                 let have_depth = b2s_thin_depth(ctx, bir_ty)
+                if want_depth > have_depth {
+                    let addr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?
+                    out.push(b2s_wrap_thin_ptr(mut ctx, mut insts, mut next_val, addr, want_depth - have_depth))
+                    continue
+                }
                 if have_depth > want_depth {
                     let raw_ptr = b2s_slot_addr_reg(ctx, mut insts, mut next_val, reg)?
                     let (ptr, eff_ty) = b2s_peel_thin_ptr(ctx, mut insts, mut next_val, raw_ptr, bir_ty, want_depth)
@@ -2217,14 +2327,20 @@ priv fn b2s_load_abi_args_for(
                 let conv = if i < callee_convs.len() { callee_convs[i] } else { convention }
                 let want_depth = if i < callee_tys.len() { b2s_thin_depth(ctx, callee_tys[i]) } else { b2s_thin_depth(ctx, bir_ty) }
                 let raw_ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
+                let have_depth = b2s_thin_depth(ctx, bir_ty)
+                if want_depth > have_depth {
+                    out.push(b2s_wrap_thin_ptr(mut ctx, mut insts, mut next_val, raw_ptr, want_depth - have_depth))
+                    continue
+                }
                 let (ptr, eff_ty) = b2s_peel_thin_ptr(ctx, mut insts, mut next_val, raw_ptr, bir_ty, want_depth)
                 let pty = b2s_ty(ctx, eff_ty)?
                 let size = ssa_ty_size(pty)
                 let by_addr = b2s_arg_by_addr(mut ctx, eff_ty, conv)
                 if by_addr || size > 8 || size == 0 {
-                    let arg_p = if i < callee_tys.len() && b2s_is_str_ty(ctx, eff_ty.to_u64()) && b2s_is_view_str_ty(ctx, callee_tys[i].to_u64()) {
+                    let pair = b2s_place_is_deref_view_str(ctx, place) || b2s_is_view_str_ty(ctx, eff_ty.to_u64())
+                    let arg_p = if i < callee_tys.len() && !pair && b2s_is_str_ty(ctx, eff_ty.to_u64()) && b2s_is_view_str_ty(ctx, callee_tys[i].to_u64()) {
                         b2s_stage_view_str_from_str(mut ctx, mut insts, mut next_val, ptr)
-                    } else if i < callee_tys.len() && b2s_is_view_str_ty(ctx, eff_ty.to_u64()) && b2s_is_str_ty(ctx, callee_tys[i].to_u64()) {
+                    } else if i < callee_tys.len() && pair && b2s_is_str_ty(ctx, callee_tys[i].to_u64()) {
                         b2s_stage_str_from_view(mut ctx, mut insts, mut next_val, ptr)
                     } else {
                         ptr
@@ -2238,15 +2354,6 @@ priv fn b2s_load_abi_args_for(
         }
     }
     out
-}
-
-priv fn b2s_load_abi_args(
-    mut ctx: B2sCtx,
-    mut insts: Vec<SsaInst>,
-    mut next_val: u32,
-    args: Vec<compiler.BirCallArg>,
-) -> Vec<SsaVal> fails { BirLowerError } {
-    b2s_load_abi_args_for(mut ctx, mut insts, mut next_val, args, [], [])?
 }
 
 /// Whether the callee binds a parameter of `ty` to a pointer slot regardless of its size.
@@ -4736,9 +4843,10 @@ priv fn b2s_lower_op(
             let pt = b2s_place_ty(ctx, place)?
             let ssa_ty = b2s_ty(ctx, pt)?
             let sz = ssa_ty_size(ssa_ty)
+            let deref_str = b2s_place_is_deref_view_str(ctx, place)
             if b2s_needs_copy(sz) {
                 let dsz = ssa_ty_size(b2s_reg_ty(ctx, dst)?)
-                let csz = if dsz > 0 && dsz < sz { dsz } else { sz }
+                let csz = if deref_str { 16u64 } else if dsz > 0 && dsz < sz { dsz } else { sz }
                 let dp = b2s_slot_addr_reg(ctx, mut insts, mut next_val, dst)?
                 let sp = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 let nb = b2s_const_int(mut insts, mut next_val, SsaTy.U64, csz)
@@ -4749,7 +4857,7 @@ priv fn b2s_lower_op(
                 }
                 if inst.ownership is Option.Some(compiler.OwnershipOp.Copy { .. }) {
                     b2s_call_retain(mut ctx, mut insts, mut next_val, pt, dp)?
-                } else if csz == sz && !(inst.ownership is Option.Some(compiler.OwnershipOp.Take { .. }))
+                } else if !deref_str && csz == sz && !(inst.ownership is Option.Some(compiler.OwnershipOp.Take { .. }))
                     && ctx.counted && dst.to_u64() < ctx.borrowed.len() && ctx.borrowed[dst.to_u64()]
                 {
                     b2s_call_rehome(mut ctx, mut insts, mut next_val, pt, dp, sp)?
@@ -4774,7 +4882,7 @@ priv fn b2s_lower_op(
                 }
                 b2s_store_reg_direct(mut ctx, mut insts, mut next_val, dst, val)?
             }
-            if ctx.counted && inst.ownership is .Some(.Take { .. }) && compiler.owns_buf(ctx.m, pt, mut ctx.memo) && !ctx.const_slot_syms.contains(place.root) {
+            if !deref_str && ctx.counted && inst.ownership is .Some(.Take { .. }) && compiler.owns_buf(ctx.m, pt, mut ctx.memo) && !ctx.const_slot_syms.contains(place.root) {
                 let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 b2s_zero(mut insts, mut next_val, ptr, sz)
             } else if sz == 8 && inst.ownership is .Some(.Copy { .. }) && b2s_own_reg(mut ctx, dst) {
@@ -4913,7 +5021,7 @@ priv fn b2s_lower_op(
             if is_pair_view {
                 let src_p = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
                 let src_pt = b2s_place_ty(ctx, place)?.to_u64()
-                let src_is_owned_str = src_pt < ctx.types.len() && (ctx.types[src_pt] is compiler.BirTypeNode.Str)
+                let src_is_owned_str = b2s_is_str_ty(ctx, src_pt) && !b2s_place_is_deref_view_str(ctx, place)
                 let d_ptr = if src_is_owned_str {
                     b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [src_p], false)
                 } else {
@@ -4938,6 +5046,8 @@ priv fn b2s_lower_op(
             let len = if b2s_is_box_slot_place(ctx, place) {
                 let (_, blen, _) = b2s_box_unpack(mut insts, mut next_val, ptr)
                 blen
+            } else if b2s_place_is_deref_view_str(ctx, place) {
+                b2s_header_load(ctx, mut insts, mut next_val, .U64, ptr, 8)
             } else {
                 b2s_container_len(mut ctx, mut insts, mut next_val, pt, ptr)?
             }
@@ -4998,7 +5108,8 @@ priv fn b2s_lower_op(
             let is_ind = sig.kind is compiler.FfiKind.Indirect
             let cstr_tmps: Vec<SsaVal> = []
             let argv_tmps: Vec<SsaVal> = []
-            let arg_vals = b2s_load_c_args(mut ctx, mut insts, mut next_val, sig.params, args, is_ind, mut cstr_tmps, mut argv_tmps)?
+            let outputs: Vec<B2sCOut> = []
+            let arg_vals = b2s_load_c_args(mut ctx, mut insts, mut next_val, sig.params, args, is_ind, mut cstr_tmps, mut argv_tmps, mut outputs, site)?
             let var_from: u32 = match sig.variadic_from {
                 Option.None => 0,
                 Option.Some(k) => {
@@ -5015,6 +5126,7 @@ priv fn b2s_lower_op(
             let cstr_result: Option<SsaVal> = .None
             if is_ind && arg_vals.len() >= 1 {
                 let callee_v = arg_vals[0]
+                b2s_check_nonzero(mut insts, mut next_val, callee_v, site)
                 let call_args: Vec<SsaVal> = []
                 let ai: u64 = 1
                 while ai < arg_vals.len() {
@@ -5049,6 +5161,7 @@ priv fn b2s_lower_op(
                 let ev = b2s_load_at(mut insts, mut next_val, SsaTy.I32, ep, 0)
                 b2s_store_reg(ctx, mut insts, mut next_val, ereg, ev)?
             }
+            for item in outputs { b2s_c_writeback(mut ctx, mut insts, mut next_val, item, site)? }
             if cstr_result is .Some(raw) { b2s_nullable_str(mut ctx, mut insts, mut next_val, dst, raw, site)? }
             for tmp in cstr_tmps {
                 b2s_call_void(mut insts, "free", [tmp], true)
@@ -5679,18 +5792,45 @@ priv fn b2s_lower_op(
             let val = b2s_load_reg_direct(mut ctx, mut insts, mut next_val, value)?
             let val = b2s_narrow_to(mut insts, mut next_val, wty, val)
             let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
-            let data = b2s_header_load(ctx, mut insts, mut next_val, SsaTy.Ptr, ptr, 0)
             let len_v = b2s_header_load(ctx, mut insts, mut next_val, SsaTy.U64, ptr, 8)
             b2s_word_bounds(mut insts, mut next_val, idx_v, len_v, wbytes, site, b2s_proved(bounds))
+            b2s_detach_buf(mut ctx, mut insts, mut next_val, place, ptr)?
+            let data = b2s_header_load(ctx, mut insts, mut next_val, SsaTy.Ptr, ptr, 0)
             let addr = b2s_elem_addr(mut insts, mut next_val, data, idx_v, 1)
             b2s_store_at(mut insts, addr, 0, val)
         }
         compiler.BirOp.VolatileZero { place } => {
             let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
-            let data = b2s_header_load(ctx, mut insts, mut next_val, SsaTy.Ptr, ptr, 0)
-            let len_v = b2s_header_load(ctx, mut insts, mut next_val, SsaTy.U64, ptr, 8)
-            let zero = b2s_const_int(mut insts, mut next_val, SsaTy.U64, 0)
-            b2s_call_void(mut insts, "memset", [data, zero, len_v], true)
+            let pt = b2s_place_ty(ctx, place)?
+            let esz = if b2s_is_str_ty(ctx, pt.to_u64()) { 1u64 } else {
+                let elem = b2s_type_elem_ty(ctx, pt)?
+                ssa_ty_size(b2s_ty(ctx, elem)?)
+            }
+            if esz == 0 { return }
+            b2s_detach_buf(mut ctx, mut insts, mut next_val, place, ptr)?
+            let (data, len_v) = match ctx.types[pt.to_u64()] {
+                .Array { len, .. } => (ptr, b2s_const_int(mut insts, mut next_val, .U64, len.to_u64())),
+                .Str if !b2s_place_is_deref_view_str(ctx, place) => (
+                    b2s_str_data_inline(ctx, mut insts, mut next_val, ptr),
+                    b2s_str_len_inline(ctx, mut insts, mut next_val, ptr),
+                ),
+                .Buf | .Slice | .Str => (
+                    b2s_header_load(ctx, mut insts, mut next_val, .Ptr, ptr, 0),
+                    b2s_header_load(ctx, mut insts, mut next_val, .U64, ptr, 8),
+                ),
+                _ => fail BirLowerError { unit: ctx.unit.clone(), msg: "volatile_zero requires a sequence place" },
+            }
+            let bytes = if esz == 1 { len_v } else {
+                let width = b2s_const_int(mut insts, mut next_val, .U64, esz)
+                b2s_emit(mut insts, mut next_val, .U64, .CheckedMul { lhs: len_v, rhs: width, signed: false, site }, SsaFacts {})
+            }
+            // Empty slices can carry a null pointer, which memset_s rejects even for n == 0.
+            let zero = b2s_const_int(mut insts, mut next_val, .U64, 0)
+            let nonempty = b2s_bin(mut insts, mut next_val, .Bool, .Ne, bytes, zero)
+            let wipe: Vec<SsaInst> = []
+            let fill = b2s_const_int(mut wipe, mut next_val, .I32, 0)
+            b2s_call_void(mut wipe, "memset_s", [data, bytes, fill, bytes], true)
+            b2s_emit_split(mut ctx, mut insts, nonempty, move wipe, [])
         }
         compiler.BirOp.CarryArith { dst, scalar, op, lhs, rhs, carry } => {
             let ty = b2s_scalar_ty(scalar)
@@ -6151,7 +6291,7 @@ priv fn b2s_lower_op(
                     compiler.BirTypeNode.Array { len, .. } => {
                         (buf_ptr, b2s_const_int(mut insts, mut next_val, SsaTy.U64, len.to_u64()))
                     }
-                    compiler.BirTypeNode.Str => {
+                    compiler.BirTypeNode.Str if !b2s_place_is_deref_view_str(ctx, place) => {
                         (
                             b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [buf_ptr], false),
                             b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [buf_ptr], false),
@@ -6181,7 +6321,7 @@ priv fn b2s_lower_op(
             let raw_ty = b2s_place_ty(ctx, place)?
             let raw_ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
             let (buf_ptr, pt) = b2s_deref_thin_view(ctx, mut insts, mut next_val, raw_ptr, raw_ty)
-            let (data, len_v) = if b2s_is_str_ty(ctx, pt.to_u64()) {
+            let (data, len_v) = if b2s_is_str_ty(ctx, pt.to_u64()) && !b2s_place_is_deref_view_str(ctx, place) {
                 (
                     b2s_call(mut insts, mut next_val, SsaTy.Ptr, "__blood_ms_str_data", [buf_ptr], false),
                     b2s_call(mut insts, mut next_val, SsaTy.U64, "__blood_ms_str_len", [buf_ptr], false),
@@ -6226,7 +6366,7 @@ priv fn b2s_lower_op(
             let pt = b2s_place_ty(ctx, place)?
             let ptr = b2s_place_ptr(mut ctx, mut insts, mut next_val, place)?
             let (hdr, eff_ty) = b2s_deref_thin_view(ctx, mut insts, mut next_val, ptr, pt)
-            let len_v = if b2s_is_str_ty(ctx, eff_ty.to_u64()) {
+            let len_v = if b2s_is_str_ty(ctx, eff_ty.to_u64()) && !b2s_place_is_deref_view_str(ctx, place) {
                 b2s_str_len_inline(ctx, mut insts, mut next_val, hdr)
             } else {
                 b2s_header_load(ctx, mut insts, mut next_val, SsaTy.U64, hdr, 8)
@@ -6556,7 +6696,18 @@ priv fn b2s_lower_op(
             let pair = b2s_slot_addr_reg(ctx, mut insts, mut next_val, callee)?
             let code_v = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, pair, 0)
             let env = b2s_load_at(mut insts, mut next_val, SsaTy.Ptr, pair, 8)
-            let rest = b2s_load_abi_args(mut ctx, mut insts, mut next_val, args)?
+            let callee_convs: Vec<compiler.ParamConvention> = []
+            let callee_tys: Vec<u32> = []
+            match ctx.types[ctx.reg_types[callee.to_u64()].to_u64()] {
+                .Fn { params, .. } | .Closure { params, .. } => {
+                    for p in params {
+                        callee_convs.push(p.convention)
+                        callee_tys.push(p.ty)
+                    }
+                }
+                _ => fail BirLowerError { unit: ctx.unit.clone(), msg: "CallFn requires a function or closure" },
+            }
+            let rest = b2s_load_abi_args_for(mut ctx, mut insts, mut next_val, args, callee_convs, callee_tys)?
             let ret_ty = b2s_reg_ty(ctx, dst)?
             let has_sret = ssa_ty_size(ret_ty) > 8
             let arg_vals: Vec<SsaVal> = []
