@@ -64,6 +64,18 @@ void blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64
 }
 __attribute__((weak, visibility("hidden")))
 uint64_t blood_trace_generation(void) { return 0uLL; }
+// Display refresh cadence for frame deadlines. The weak pair shares one store so the
+// budget works even when std/rt/trace_ring.blood is not linked; its strong pair wins otherwise.
+static _Atomic uint64_t g_ui_refresh_period_ns = 16666667uLL;
+__attribute__((weak, visibility("hidden")))
+void blood_trace_set_refresh_period_ns(uint64_t ns) {
+    if (ns != 0uLL) atomic_store_explicit(&g_ui_refresh_period_ns, ns, memory_order_relaxed);
+}
+__attribute__((weak, visibility("hidden")))
+uint64_t blood_trace_refresh_period_ns(void) {
+    uint64_t ns = atomic_load_explicit(&g_ui_refresh_period_ns, memory_order_relaxed);
+    return ns != 0uLL ? ns : 16666667uLL;
+}
 // Site IDs are valid for one capture, so each slot packs the capture generation above the ID.
 // The generation's high half is the PID, so fold it in: a forked child must not reuse cached IDs.
 // A zero `trace_gen` means tracing is off and does no string or intern work.
@@ -100,6 +112,47 @@ static inline os_log_t ui_signpost_active_log(void) {
     return log != NULL && os_signpost_enabled(log) ? log : NULL;
 }
 
+// Points of Interest lane: hitches and dropped frames only, so they stand out in Instruments.
+static os_log_t ui_signpost_poi_log_if_enabled(void) {
+    static dispatch_once_t once;
+    static os_log_t log;
+    dispatch_once(&once, ^{
+        const char *v = getenv("BLOOD_TRACE_SIGNPOST");
+        if (v != NULL && strcmp(v, "1") == 0) {
+            log = os_log_create("org.blood.ui", OS_LOG_CATEGORY_POINTS_OF_INTEREST);
+        }
+    });
+    return log;
+}
+
+static inline os_log_t ui_signpost_poi_active_log(void) {
+    os_log_t log = ui_signpost_poi_log_if_enabled();
+    return log != NULL && os_signpost_enabled(log) ? log : NULL;
+}
+
+static inline uint64_t ui_trace_refresh_budget_ns(void) {
+    uint64_t budget_ns = blood_trace_refresh_period_ns();
+    if (budget_ns == 0uLL) budget_ns = 16666667uLL;
+    if (budget_ns < 1000000uLL) budget_ns = 1000000uLL;
+    if (budget_ns > 100000000uLL) budget_ns = 100000000uLL;
+    return budget_ns;
+}
+
+// mach_absolute_time nanoseconds for hitch duration; the trace start stamp uses the same domain.
+static inline uint64_t ui_trace_now_ns(void) {
+    static dispatch_once_t once;
+    static uint64_t numer = 1u;
+    static uint64_t denom = 1u;
+    dispatch_once(&once, ^{
+        mach_timebase_info_data_t tb;
+        if (mach_timebase_info(&tb) == KERN_SUCCESS && tb.numer != 0u && tb.denom != 0u) {
+            numer = tb.numer;
+            denom = tb.denom;
+        }
+    });
+    return (uint64_t)(((__uint128_t)mach_absolute_time() * numer) / denom);
+}
+
 static inline int ui_signpost_id_reserved(os_signpost_id_t sid) {
     return sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID || sid == OS_SIGNPOST_ID_EXCLUSIVE;
 }
@@ -120,9 +173,20 @@ static inline os_signpost_id_t ui_signpost_id(os_log_t log, uint64_t flow_id) {
 
 static inline void ui_trace_frame_end(uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
                                       uint64_t sub, os_log_t sp, os_signpost_id_t spid) {
+    uint64_t budget_ns = ui_trace_refresh_budget_ns();
     if (sp) os_signpost_interval_end(sp, spid, "ui.metal.frame", "frame=%llu sub=%llu",
                                      (unsigned long long)frame, (unsigned long long)sub);
-    ui_trace_end(site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, 16666667uLL);
+    os_log_t poi = ui_signpost_poi_active_log();
+    if (poi != NULL && start != 0uLL) {
+        uint64_t now_ns = ui_trace_now_ns();
+        if (now_ns > start && now_ns - start > budget_ns) {
+            os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi, flow) : spid;
+            os_signpost_event_emit(poi, poi_id, "ui.metal.hitch", "dur_ns=%llu budget_ns=%llu frame=%llu",
+                                   (unsigned long long)(now_ns - start), (unsigned long long)budget_ns,
+                                   (unsigned long long)frame);
+        }
+    }
+    ui_trace_end(site, start, flow, frame, sub, (uint8_t)BLOOD_TRACE_FLAG_DEADLINE, budget_ns);
 }
 
 static inline void ui_trace_encode_end(uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,
@@ -581,6 +645,10 @@ struct UiMetal {
     // allocation. Storage failures discard the frame, never an overlay suffix.
     uint64_t                   dropped_frames;
     uint64_t                   dropped_quads;
+    // Shell-pushed display timing (main thread writes, render/GPU callbacks read): latest
+    // CADisplayLink target timestamp in mach ns (0 = unknown) and window occlusion bit.
+    _Atomic uint64_t           display_target_ns;
+    _Atomic uint8_t            window_occluded;
     // Glyphs reset only on face/scale changes; icons also reset on atlas exhaustion.
     // Atomic so concurrent replace_face / eviction cannot race or lose a reset.
     _Atomic uint32_t           atlas_reset_bits;
@@ -4840,6 +4908,12 @@ void ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx) {
 }
 
 // Must not be called from inside the hook itself: the render thread holds post_pass_mu around it.
+void ui_metal_set_display_timing(UiMetal *m, uint64_t target_ns, uint8_t occluded) {
+    if (!m) return;
+    atomic_store_explicit(&m->display_target_ns, target_ns, memory_order_relaxed);
+    atomic_store_explicit(&m->window_occluded, occluded != 0u ? 1u : 0u, memory_order_relaxed);
+}
+
 void ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx) {
     if (!m) return;
     pthread_mutex_lock(&m->post_pass_mu);
@@ -7320,22 +7394,43 @@ uint64_t ui_metal_render_frame(
             uint64_t trace_pflow_id = flow_id;
             uint64_t trace_psubmission_id = submission_id;
             uint64_t trace_pframe_id = frame_id;
+            // Capture timing before submit: presentedTime <= 0 on an occluded window is
+            // expected, not a drop; lateness is measured against this target timestamp.
+            bool trace_occluded = atomic_load_explicit(&m->window_occluded, memory_order_relaxed) != 0u;
+            uint64_t trace_target_ns = atomic_load_explicit(&m->display_target_ns, memory_order_relaxed);
+            uint64_t trace_budget_ns = ui_trace_refresh_budget_ns();
+            __unsafe_unretained os_log_t poi = ui_signpost_poi_active_log();
             [drawable addPresentedHandler:^(id<MTLDrawable> _Nonnull presented) {
                 CFTimeInterval pt = presented.presentedTime;
                 uint64_t pt_ns = 0uLL;
+                uint64_t lateness_ns = 0uLL;
                 if (pt > 0.0) {
                     pt_ns = (uint64_t)(pt * 1e9);
+                    lateness_ns = (trace_target_ns != 0uLL && pt_ns > trace_target_ns) ? (pt_ns - trace_target_ns) : 0uLL;
                     if (sp) os_signpost_event_emit(sp, spid, "ui.metal.present", "presented_ns=%llu sub=%llu frame=%llu",
                                                    (unsigned long long)pt_ns, (unsigned long long)trace_psubmission_id,
                                                    (unsigned long long)trace_pframe_id);
+                    if (poi != NULL && lateness_ns > trace_budget_ns) {
+                        os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi, trace_pflow_id) : spid;
+                        os_signpost_event_emit(poi, poi_id, "ui.metal.present_late", "lateness_ns=%llu budget_ns=%llu sub=%llu frame=%llu",
+                                               (unsigned long long)lateness_ns, (unsigned long long)trace_budget_ns,
+                                               (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
+                    }
+                } else if (poi != NULL && !trace_occluded) {
+                    os_signpost_id_t poi_id = ui_signpost_id_reserved(spid) ? ui_signpost_id(poi, trace_pflow_id) : spid;
+                    os_signpost_event_emit(poi, poi_id, "ui.metal.dropped_frame", "sub=%llu frame=%llu",
+                                           (unsigned long long)trace_psubmission_id, (unsigned long long)trace_pframe_id);
                 }
                 if (trace_pflow_id != 0uLL && trace_gen != 0uLL && blood_trace_generation() == trace_gen) {
                     if (pt > 0.0) {
-                        ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
-                    } else {
-                        // An occluded or never-shown drawable reports presentedTime <= 0, so stamp the
-                        // end now: the encode flow closes instead of dangling in the capture.
+                        // arg0=sub, arg1=frame unchanged; lateness rides arg_meta.
+                        ui_trace_event_at(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, pt_ns, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, lateness_ns);
+                    } else if (trace_occluded) {
+                        // Occluded windows report presentedTime <= 0 by design: close cleanly, no drop.
                         blood_trace_event(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 0uLL);
+                    } else {
+                        // Never presented while visible: dropped frame (arg_meta = 1), flow still closes.
+                        blood_trace_event(trace_site_present, (uint8_t)BLOOD_TRACE_REC_FLOW_END, trace_pflow_id, trace_psubmission_id, trace_pframe_id, (uint8_t)BLOOD_TRACE_FLAG_GPU, 1uLL);
                     }
                 }
             }];

@@ -186,6 +186,10 @@ typedef struct MacShell {
     uint32_t           inbox_tail;
     // Guarded by s->mu: highest timestamp emitted on EV_TICK/EV_RESIZE so frame clocks stay monotonic.
     uint64_t           last_tick_ns;
+    // Latest CADisplayLink target timestamp (mach ns) + occlusion, mirrored into UiMetal
+    // atomics so the renderer never touches AppKit off the main thread.
+    _Atomic uint64_t   display_target_ns;
+    _Atomic uint8_t    window_occluded;
 
     EventHandlerRef    hotkey_handler;
     // Carbon EventHotKeyID.signature for this shell/generation; atomic for cross-thread headless adopt.
@@ -405,6 +409,37 @@ static inline uint64_t shell_display_link_ns(double target_s, uint64_t now_ns, u
         }
     }
     return ts < last_ns ? last_ns : ts;
+}
+
+static uint64_t ui_clamp_refresh_period_ns(uint64_t ns) {
+    if (ns < 1000000uLL) return 1000000uLL;
+    if (ns > 100000000uLL) return 100000000uLL;
+    return ns;
+}
+
+#if TARGET_OS_OSX
+static uint64_t ui_window_refresh_period_ns(NSWindow *win) {
+    double fps = win != nil ? win.screen.maximumFramesPerSecond : 0.0;
+    if (isfinite(fps) && fps > 0.0) return ui_clamp_refresh_period_ns((uint64_t)llround(1e9 / fps));
+    return 16666667uLL;
+}
+static bool ui_window_occluded(NSWindow *win) {
+    return win != nil && (win.occlusionState & NSWindowOcclusionStateVisible) == 0;
+}
+#else
+static uint64_t ui_window_refresh_period_ns(NSWindow *win) { (void)win; return 16666667uLL; }
+static bool ui_window_occluded(NSWindow *win) { (void)win; return false; }
+#endif
+
+// period_ns == 0 derives the cadence from the window's screen. Main thread only.
+static void shell_sync_display_timing(MacShell *s, uint64_t target_ns, uint64_t period_ns) {
+    if (!s) return;
+    atomic_store_explicit(&s->display_target_ns, target_ns, memory_order_relaxed);
+    uint8_t occluded = ui_window_occluded(s->window) ? 1u : 0u;
+    atomic_store_explicit(&s->window_occluded, occluded, memory_order_relaxed);
+    ui_trace_set_refresh_period_ns(period_ns != 0uLL ? ui_clamp_refresh_period_ns(period_ns)
+                                                     : ui_window_refresh_period_ns(s->window));
+    if (s->metal) ui_metal_set_display_timing(s->metal, target_ns, occluded);
 }
 
 static bool inbox_push_core_locked(MacShell *s, HostEvent ev) {
@@ -2344,13 +2379,35 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
     }
     if (resync) sync_close_menu_for_key_window(win);
 }
+- (void)windowDidChangeScreen:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && s->window == target) {
+        shell_sync_display_timing(s, atomic_load_explicit(&s->display_target_ns, memory_order_relaxed), 0uLL);
+    }
+}
+- (void)windowDidChangeOcclusionState:(NSNotification *)n {
+    NSWindow *target = n ? (NSWindow *)n.object : nil;
+    if (!target) return;
+    BORROW_SHELL(s, self.shellHandle);
+    if (s && s->window == target) {
+        shell_sync_display_timing(s, atomic_load_explicit(&s->display_target_ns, memory_order_relaxed), 0uLL);
+    }
+}
 - (void)onDisplayLink:(id)link {
     BORROW_SHELL(s, self.shellHandle);
     if (!s || !s->link_running) return;
     double target_s = 0.0;
+    double duration_s = 0.0;
     if (@available(macOS 14.0, *)) {
         CADisplayLink *dl = (CADisplayLink *)link;
-        if (dl) target_s = dl.targetTimestamp;
+        if (dl) {
+            target_s = dl.targetTimestamp;
+            if ([dl respondsToSelector:@selector(duration)]) {
+                duration_s = dl.duration;
+            }
+        }
     }
     uint64_t now_ns = shell_now_ns(s);
     bool live_modal = tl_live_poll.active && tl_live_poll.fn && !tl_live_poll.in_callback &&
@@ -2364,6 +2421,11 @@ static void notify_fullscreen_transition_failed(uint64_t handle, NSWindow *windo
         (void)inbox_push_locked(s, ev);
     }
     pthread_mutex_unlock(&s->mu);
+    uint64_t period_ns = 0uLL;
+    if (isfinite(duration_s) && duration_s > 0.0 && duration_s < 0x1p63 / 1e9) {
+        period_ns = ui_clamp_refresh_period_ns((uint64_t)llround(duration_s * 1e9));
+    }
+    shell_sync_display_timing(s, ts, period_ns);
     if (live_modal) {
         uint64_t target_handle = s->handle;
         bool queued = dispatch_live_modal_event(&s, ev);
@@ -2891,6 +2953,7 @@ uint64_t blood_ui_open(uint64_t w, uint64_t h, const uint8_t *title, uint64_t ti
         }
 
         s->a11y = ui_mac_a11y_create((__bridge void *)mv, on_a11y_action, s);
+        shell_sync_display_timing(s, 0uLL, 0uLL);
         ui_metal_set_icon_ready_cb(s->metal, on_icon_ready, s);
         ui_metal_set_shader_ready_cb(s->metal, on_shader_ready, s);
 

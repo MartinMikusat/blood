@@ -70,7 +70,24 @@ priv const TG_CATALOG_END: u64 = TG_HOT + 32
 priv const TG_GEN: u64 = TG_HOT + 40
 // Shared `.btrm` mapping of the active capture, or `0` when it writes `.btr` snapshots.
 priv const TG_LIVE_BASE: u64 = TG_HOT + 48
+// Hitch settings, alone on a read-mostly line. A mapping keeps its refresh period across captures.
+priv const TG_REFRESH_NS: u64 = 2688
+priv const TG_HITCH_RATIO_DUMP_NS: u64 = 2696
+// Written only after a missed deadline, two lines or more past `TG_HOT`. `TG_HITCH_LOCK` is a
+// try-lock over the peak and the buckets, which are `{ epoch_100ms: u64, excess_ns: u64 }` pairs.
+priv const TG_HITCH_CRITICALS: u64 = 2816
+priv const TG_HITCH_RATIO_PEAK_NS: u64 = 2824
+priv const TG_HITCH_LOCK: u64 = 2832
+priv const TG_HITCH_BUCKETS: u64 = 2944
+priv const HITCH_BUCKET_COUNT: u64 = 10
+priv const HITCH_BUCKET_NS: u64 = 100_000_000
 priv const DEFAULT_HITCH_DUMP_NS: u64 = 100_000_000
+/// Excess hitch time per second that triggers a snapshot: 10 ms/s, Apple's "critical" ratio.
+priv const DEFAULT_HITCH_RATIO_DUMP_NS: u64 = 10_000_000
+/// One 60 Hz frame.
+priv const DEFAULT_REFRESH_PERIOD_NS: u64 = 16_666_667
+priv const MIN_REFRESH_PERIOD_NS: u64 = 1_000_000
+priv const MAX_REFRESH_PERIOD_NS: u64 = 100_000_000
 priv const TG_PATH: u64 = 4096
 priv const TG_SITES: u64 = 8192
 priv const MAX_MANUAL_SITES: u64 = 1024
@@ -824,6 +841,7 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     if g != reused {
         rt_store_u64(g, TG_IMAGE, 0x31525442)
         rt_store_u64(g, TG_IMAGE + 8, 0)
+        trace_store(g + TG_REFRESH_NS, DEFAULT_REFRESH_PERIOD_NS)
     }
     rt_memcpy(g, TG_PATH, path, 0, n)
     rt_store_u8(g, TG_PATH + n, 0)
@@ -843,6 +861,8 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     trace_store(g + TG_LAST_HITCH_DUMP_NS, 0)
     trace_store(g + TG_HITCH_WARNINGS, 0)
     trace_store(g + TG_HITCH_DUMPS, 0)
+    trace_store(g + TG_HITCH_RATIO_DUMP_NS, DEFAULT_HITCH_RATIO_DUMP_NS)
+    trace_hitch_reset(g)
     let tmp = ProfOutBuf { bytes: [0u8; 4096] }
     let tmp_path = prof_out_buf_addr(tmp)
     let live = 0u64
@@ -1139,6 +1159,7 @@ pub fn rt_trace_test_disable() {
     trace_store(g + TG_COUNT, 0)
     trace_store(g + TG_FLOW, 0)
     trace_store(g + TG_DROPPED, 0)
+    trace_hitch_reset(g)
 }
 
 pub fn rt_trace_test_enable(path: str, min_auto_dur_ns: u64) -> bool {
@@ -1169,6 +1190,50 @@ pub fn rt_trace_test_set_hitch(dump_ns: u64, cooldown_ns: u64) {
     if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return () }
     trace_store(g + TG_HITCH_DUMP_NS, dump_ns)
     trace_store(g + TG_HITCH_COOLDOWN_NS, cooldown_ns)
+}
+
+/// Change the active test capture's hitch time ratio threshold in ns/s. Zero turns that trigger off.
+pub fn rt_trace_test_set_hitch_ratio(ratio_dump_ns: u64) {
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return () }
+    trace_store(g + TG_HITCH_RATIO_DUMP_NS, ratio_dump_ns)
+}
+
+/// Set the display refresh period that deadline spans with a zero deadline inherit, clamped to
+/// 1..100 ms. It lives in the trace mapping, so it survives a stop and restart, but a call made
+/// before the process's first capture has no effect.
+pub fn rt_trace_set_refresh_period_ns(ns: u64) {
+    if trace_guard() {
+        // Read the environment first, so a call made before any span still reaches its capture.
+        let _ = trace_global()
+        trace_leave()
+    }
+    let g = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
+    if !trace_ready(g) { return () }
+    let period = if ns < MIN_REFRESH_PERIOD_NS { MIN_REFRESH_PERIOD_NS }
+        else if ns > MAX_REFRESH_PERIOD_NS { MAX_REFRESH_PERIOD_NS }
+        else { ns }
+    trace_store(g + TG_REFRESH_NS, period)
+}
+
+/// Display refresh period in nanoseconds, or the 60 Hz default before the first capture.
+pub fn rt_trace_refresh_period_ns() -> u64 {
+    let g = trace_mapping(trace_load(root_at(ROOT_TRACE_STATE)))
+    if !trace_ready(g) { return DEFAULT_REFRESH_PERIOD_NS }
+    std.rt.atomic_load_at<u64>(g + TG_REFRESH_NS, .Relaxed)
+}
+
+/// `(warnings, criticals, dumps, refresh_period_ns, ratio_ns_per_s, peak_ratio_ns_per_s)` for the
+/// current capture. The ratio covers the second before this call, so it decays without new hitches.
+pub fn rt_trace_hitch_metrics() -> (u64, u64, u64, u64, u64, u64) {
+    let refresh = rt_trace_refresh_period_ns()
+    let g = trace_load(root_at(ROOT_TRACE_STATE))
+    if !trace_ready(g) || trace_load(g + TG_OFF) != 0 { return (0, 0, 0, refresh, 0, 0) }
+    let (warnings, dumps) = rt_trace_hitch_stats()
+    let criticals = std.rt.atomic_load_at<u64>(g + TG_HITCH_CRITICALS, .Relaxed)
+    let ratio = trace_hitch_rolling(g, monotonic_ns() / HITCH_BUCKET_NS)
+    let peak = std.rt.atomic_load_at<u64>(g + TG_HITCH_RATIO_PEAK_NS, .Relaxed)
+    (warnings, criticals, dumps, refresh, ratio, peak)
 }
 
 /// Deadline misses and automatic dump attempts in the current capture.
@@ -1328,9 +1393,59 @@ pub fn rt_trace_manual_begin(site_id: u32, flow_id: u64, arg0: u64, arg1: u64, f
     monotonic_ns()
 }
 
-priv fn trace_hitch_dump(g: u64, now: u64, elapsed: u64) {
+/// Forget the capture's critical count, peak ratio and rolling window.
+priv fn trace_hitch_reset(g: u64) {
+    trace_store(g + TG_HITCH_CRITICALS, 0)
+    trace_store(g + TG_HITCH_RATIO_PEAK_NS, 0)
+    zero_bytes(g + TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16)
+    trace_store(g + TG_HITCH_LOCK, 0)
+}
+
+/// Excess nanoseconds in the ten 100 ms buckets ending at `epoch`: the hitch time ratio in ns/s.
+priv fn trace_hitch_rolling(g: u64, epoch: u64) -> u64 {
+    let sum = 0u64
+    let i = 0u64
+    while i < HITCH_BUCKET_COUNT {
+        let bucket = g + TG_HITCH_BUCKETS + i * 16
+        let at = trace_load(bucket)
+        if at <= epoch && epoch - at < HITCH_BUCKET_COUNT { sum = sum + trace_load(bucket + 8) }
+        i = i + 1
+    }
+    sum
+}
+
+/// Add `excess` to the rolling window and return the new ratio in ns/s. Never waits: when another
+/// thread holds the window, this hitch is left out of the ratio and the result is `0`.
+priv fn trace_hitch_add(g: u64, now: u64, excess: u64) -> u64 {
+    if !trace_claim(g + TG_HITCH_LOCK, 0, 1) { return 0 }
+    defer trace_store(g + TG_HITCH_LOCK, 0)
+    let epoch = now / HITCH_BUCKET_NS
+    let bucket = g + TG_HITCH_BUCKETS + (epoch % HITCH_BUCKET_COUNT) * 16
+    if trace_load(bucket) != epoch {
+        // Clear first, so an unlocked reader never pairs the new epoch with the old excess.
+        trace_store(bucket + 8, 0)
+        trace_store(bucket, epoch)
+    }
+    trace_store(bucket + 8, trace_load(bucket + 8) + excess)
+    let rolling = trace_hitch_rolling(g, epoch)
+    if rolling > trace_load(g + TG_HITCH_RATIO_PEAK_NS) {
+        trace_store(g + TG_HITCH_RATIO_PEAK_NS, rolling)
+    }
+    rolling
+}
+
+/// Account for a published hitch and snapshot when it is critical by itself or pushes the rolling
+/// ratio over its threshold. A zero `TG_HITCH_DUMP_NS` turns off both kinds of snapshot.
+priv fn trace_hitch(g: u64, now: u64, elapsed: u64, excess: u64) {
+    let rolling = trace_hitch_add(g, now, excess)
     let threshold = trace_load(g + TG_HITCH_DUMP_NS)
-    if threshold == 0 || elapsed < threshold { return () }
+    if threshold == 0 { return () }
+    if elapsed >= threshold {
+        let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_CRITICALS, 1, .Relaxed)
+    } else {
+        let ratio = trace_load(g + TG_HITCH_RATIO_DUMP_NS)
+        if ratio == 0 || rolling < ratio { return () }
+    }
     let at = g + TG_LAST_HITCH_DUMP_NS
     let prev = std.rt.atomic_load_at<u64>(at, .Acquire)
     if prev != 0 && (now < prev || now - prev < trace_load(g + TG_HITCH_COOLDOWN_NS)) { return () }
@@ -1350,20 +1465,24 @@ priv fn trace_manual(site: u32, kind: u8, start: u64, dur: u64, flow: u64, a: u6
     let ts = start
     let elapsed = dur
     let out_flags = flags
-    let hitch = false
+    // Time past the deadline, or `0` when the span met it.
+    let excess = 0u64
     if kind == TRACE_REC_MANUAL_SPAN {
         let now = monotonic_ns()
         if now >= start { elapsed = now - start }
-        if (flags & TRACE_FLAG_DEADLINE) != 0u8 && meta > 0 && elapsed > meta {
-            hitch = true
-            out_flags = flags | TRACE_FLAG_HITCH
-            let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
+        if (flags & TRACE_FLAG_DEADLINE) != 0u8 {
+            let deadline = if meta != 0 { meta } else { std.rt.atomic_load_at<u64>(g + TG_REFRESH_NS, .Relaxed) }
+            if elapsed > deadline {
+                excess = elapsed - deadline
+                out_flags = flags | TRACE_FLAG_HITCH
+                let _ = std.rt.atomic_fetch_add_at<u64>(g + TG_HITCH_WARNINGS, 1, .Relaxed)
+            }
         }
     } else if kind != TRACE_REC_ASYNC_INTERVAL && start == 0 {
         ts = monotonic_ns()
     }
     trace_publish(t, ts, elapsed, site, kind, out_flags, tls_get(TLS_TRACE_DEPTH), flow, a, b, meta)
-    if hitch { trace_hitch_dump(g, start + elapsed, elapsed) }
+    if excess != 0 { trace_hitch(g, start + elapsed, elapsed, excess) }
 }
 
 pub fn rt_trace_manual_end(site_id: u32, start_ns: u64, flow_id: u64, arg0: u64, arg1: u64, flags: u8, arg_meta: u64) {
@@ -1903,6 +2022,12 @@ pub fn blood_rt_trace_crash_flush() { rt_trace_flush_crash() }
 @c_fn("blood_trace_hitch_count")
 pub fn blood_trace_hitch_count() -> u64 { rt_trace_hitch_stats().0 }
 
+@c_fn("blood_trace_set_refresh_period_ns")
+pub fn blood_trace_set_refresh_period_ns(ns: u64) { rt_trace_set_refresh_period_ns(ns) }
+
+@c_fn("blood_trace_refresh_period_ns")
+pub fn blood_trace_refresh_period_ns() -> u64 { rt_trace_refresh_period_ns() }
+
 @c_fn("blood_trace_generation")
 pub fn blood_trace_generation() -> u64 { rt_trace_generation() }
 
@@ -1957,6 +2082,8 @@ pub fn blood_rt_trace_register_catalog(start: u64, end: u64) -> u32 {
 
 priv fn trace_root_c_hooks() {
     let _ = blood_trace_hitch_count()
+    blood_trace_set_refresh_period_ns(0)
+    let _ = blood_trace_refresh_period_ns()
     let _ = blood_trace_generation()
     let _ = blood_trace_intern(0, 0, 0, 0)
     let _ = blood_trace_next_flow_id()

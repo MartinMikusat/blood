@@ -261,6 +261,97 @@ test "trace deadline misses trigger atomic snapshots subject to cooldown" {
     }
 }
 
+test "refresh period clamps, survives a restart and backs zero deadlines" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_refresh_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "refresh.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        // The mapping outlives this test, so leave the default behind.
+        defer rt_trace_set_refresh_period_ns(DEFAULT_REFRESH_PERIOD_NS)
+        rt_trace_set_refresh_period_ns(0)
+        assert rt_trace_refresh_period_ns() == 1_000_000
+        rt_trace_set_refresh_period_ns(std.u64.MAX)
+        assert rt_trace_refresh_period_ns() == 100_000_000
+        blood_trace_set_refresh_period_ns(8_333_333)
+        assert blood_trace_refresh_period_ns() == 8_333_333
+        assert rt_trace_test_enable(path, 0)
+        assert rt_trace_refresh_period_ns() == 8_333_333
+
+        // 12 ms misses a 120 Hz frame but fits a 100 ms one.
+        let site = rt_trace_intern_site("present", "frame")
+        rt_trace_manual_end(site, monotonic_ns() - 12_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 0)
+        assert rt_trace_hitch_stats().0 == 1
+        rt_trace_set_refresh_period_ns(100_000_000)
+        rt_trace_manual_end(site, monotonic_ns() - 12_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 0)
+        assert rt_trace_hitch_stats().0 == 1
+    }
+}
+
+test "rolling hitch time ratio snapshots after many small hitches" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_ratio_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let path = std.path.join(td.path(), "ratio.btr")
+        assert rt_trace_test_enable(path, 0)
+        defer rt_trace_test_disable()
+        // Only the ratio can trigger: no single hitch comes near 60 s.
+        rt_trace_test_set_hitch(60_000_000_000, 30_000_000_000)
+        rt_trace_test_set_hitch_ratio(0)
+        let site = rt_trace_intern_site("present", "frame")
+        rt_trace_manual_end(site, monotonic_ns() - 2_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 1_000_000)
+        let (first, _, no_dumps, _, _, first_peak) = rt_trace_hitch_metrics()
+        assert first == 1 && no_dumps == 0 && first_peak >= 1_000_000
+
+        // One more hitch reaches the threshold only if the window still holds the first one.
+        let threshold = first_peak + 1_000_000
+        rt_trace_test_set_hitch_ratio(threshold)
+        rt_trace_manual_end(site, monotonic_ns() - 2_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 1_000_000)
+        let (warnings, criticals, dumps, _, _, peak) = rt_trace_hitch_metrics()
+        assert warnings == 2 && criticals == 0 && dumps == 1
+        assert peak >= threshold
+        let bytes = std.sys.Fs.read(path)?
+        assert (trace_test_rd32(bytes, 12) & TRACE_HEADER_FLAG_HITCH) != 0
+
+        // The cooldown gates ratio snapshots too, and a new capture starts from zero.
+        rt_trace_manual_end(site, monotonic_ns() - 2_000_000, 0, 0, 0, TRACE_FLAG_DEADLINE, 1_000_000)
+        let (cooled, cooled_dumps) = rt_trace_hitch_stats()
+        assert cooled == 3 && cooled_dumps == 1
+        assert rt_trace_test_enable(path, 0)
+        let (w, c, d, _, ratio, p) = rt_trace_hitch_metrics()
+        assert w == 0 && c == 0 && d == 0 && ratio == 0 && p == 0
+    }
+}
+
+test "rolling hitch window drops buckets older than one second" {
+    if std.os.target_os() >= 2 { return }
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btr_window_")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        assert rt_trace_test_enable(std.path.join(td.path(), "window.btr"), 0)
+        defer rt_trace_test_disable()
+        let g = trace_load(root_at(ROOT_TRACE_STATE))
+        let base = 1_000 * HITCH_BUCKET_NS
+        assert trace_hitch_add(g, base, 3) == 3
+        assert trace_hitch_add(g, base + 1, 4) == 7
+        assert trace_hitch_add(g, base + 9 * HITCH_BUCKET_NS, 5) == 12
+        // Ten buckets later the first slot is reused rather than added to.
+        assert trace_hitch_add(g, base + 10 * HITCH_BUCKET_NS, 6) == 11
+        assert trace_hitch_rolling(g, 1_018) == 11
+        assert trace_hitch_rolling(g, 1_019) == 6
+        assert trace_hitch_rolling(g, 1_020) == 0
+        assert trace_load(g + TG_HITCH_RATIO_PEAK_NS) == 12
+        // A held window is skipped, never waited on.
+        trace_store(g + TG_HITCH_LOCK, 1)
+        assert trace_hitch_add(g, base + 10 * HITCH_BUCKET_NS, 9) == 0
+        trace_store(g + TG_HITCH_LOCK, 0)
+        assert trace_hitch_rolling(g, 1_010) == 11
+    }
+}
+
 test "trace ring stays dormant when disabled" {
     defer rt_trace_test_disable()
     rt_trace_test_disable()
@@ -1239,7 +1330,7 @@ priv fn trace_test_assert_layout(fields: [u64], total: u64) {
 }
 
 test "trace global and thread layouts have unique aligned fields" {
-    let global: [u64; 78] = [
+    let global: [u64; 90] = [
         TG_MONO, 8, TG_WALL, 8, TG_PID, 8, TG_BASE, 8, TG_MIN, 8, TG_FLOW, 8, TG_DROPPED, 8,
         TG_BUSY, 8, TG_KEY, 8, TG_COUNT, 8, TG_CLOCK, 8, TG_IMAGE, 16, TG_FREQ, 8, TG_OFF, 8,
         TG_THREADS, 2048, TG_RETIRED_OVERWRITTEN, 8, TG_RETIRED_SUPPRESSED, 8,
@@ -1248,17 +1339,21 @@ test "trace global and thread layouts have unique aligned fields" {
         TG_HITCH_WARNINGS, 8, TG_HITCH_DUMPS, 8, TG_TEXT_LOAD, 8, TG_CATALOG_START, 8,
         TG_CATALOG_END, 8, TG_GEN, 8, TG_REG_SEQ, 8, TG_LIVE_BASE, 8, TG_LIVE_RETIRED, 8,
         TG_PATH, 4096, TG_SITES, 131072, TG_SNAPSHOT, 2048, TG_IDS, 8192, TG_INDEX, 8192,
-        TG_SPARES, 2048,
+        TG_SPARES, 2048, TG_REFRESH_NS, 8, TG_HITCH_RATIO_DUMP_NS, 8, TG_HITCH_CRITICALS, 8,
+        TG_HITCH_RATIO_PEAK_NS, 8, TG_HITCH_LOCK, 8, TG_HITCH_BUCKETS, HITCH_BUCKET_COUNT * 16,
     ]
-    trace_test_assert_layout(global[0..78], TG_BYTES)
+    trace_test_assert_layout(global[0..90], TG_BYTES)
     // Recording reads the hot words, so no counter or lock may share or neighbor their line.
     let hot = [TG_MIN, TG_OFF, TG_TEXT_LOAD, TG_CATALOG_START, TG_CATALOG_END, TG_GEN, TG_LIVE_BASE]
     let written = [
         TG_FLOW, TG_DROPPED, TG_BUSY, TG_COUNT, TG_RETIRED_OVERWRITTEN, TG_RETIRED_SUPPRESSED,
         TG_RETIRED_OVERFLOW, TG_DROPPED_THREADS, TG_REGISTRY, TG_LAST_HITCH_DUMP_NS,
-        TG_HITCH_WARNINGS, TG_HITCH_DUMPS, TG_REG_SEQ, TG_LIVE_RETIRED,
+        TG_HITCH_WARNINGS, TG_HITCH_DUMPS, TG_REG_SEQ, TG_LIVE_RETIRED, TG_HITCH_CRITICALS,
+        TG_HITCH_RATIO_PEAK_NS, TG_HITCH_LOCK, TG_HITCH_BUCKETS,
     ]
     assert TG_HOT % 128 == 0 && TG_HOT + 128 <= TG_PATH
+    // Every deadline span may read the refresh period, so hitch writes stay off its line.
+    assert TG_REFRESH_NS >= TG_HOT + 128 && TG_REFRESH_NS / 128 < TG_HITCH_CRITICALS / 128
     for h in hot {
         assert h >= TG_HOT && h + 8 <= TG_HOT + 128
         for w in written { assert w + 128 <= h || h + 128 <= w }

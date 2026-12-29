@@ -119,6 +119,10 @@ uint64_t ui_metal_evict_icon(UiMetal *m, const uint8_t *key, uint64_t key_len);
 void     ui_metal_set_icon_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_shader_ready_cb(UiMetal *m, void (*cb)(void *), void *ctx);
 void     ui_metal_set_post_pass(UiMetal *m, UiMetalPostPassFn fn, void *ctx);
+// Shell -> renderer display timing (main thread writes, any thread reads): latest
+// CADisplayLink target timestamp (mach_absolute_time ns, 0 = unknown) and window
+// occlusion (1 = occluded). Stored in atomics on UiMetal; never touches AppKit.
+void     ui_metal_set_display_timing(UiMetal *m, uint64_t target_ns, uint8_t occluded);
 void     ui_metal_set_overlay_layer(UiMetal *m, void *ca_metal_layer_or_null);
 bool     ui_metal_register_material(UiMetal *m, uint32_t slot, const char *msl_src, size_t msl_len, const char *fn_name, size_t fn_len, char *err_buf, size_t err_cap);
 bool     ui_metal_reload_shaders_from_source(UiMetal *m, const char *msl_src, size_t len, char *err_buf, size_t err_cap);
@@ -140,6 +144,11 @@ extern void     blood_trace_end(uint32_t site_id, uint64_t start_ns, uint64_t fl
 extern void     blood_trace_event(uint32_t site_id, uint8_t kind, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
 extern void     blood_trace_event_at(uint32_t site_id, uint8_t kind, uint64_t ts_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
 extern void     blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, uint64_t flow_id, uint64_t arg0, uint64_t arg1, uint8_t flags, uint64_t arg_meta) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_generation(void) __attribute__((visibility("hidden")));
+// Weak hidden defaults live in metal_mac.m only (shell_mac.m calls via the wrappers
+// below); strong definitions from std/rt/trace_ring.blood override them at link time.
+extern void     blood_trace_set_refresh_period_ns(uint64_t ns) __attribute__((visibility("hidden")));
+extern uint64_t blood_trace_refresh_period_ns(void) __attribute__((visibility("hidden")));
 #endif
 static inline uint32_t ui_trace_intern_cstr(const char *name, const char *cat) {
 #if defined(__APPLE__)
@@ -191,6 +200,21 @@ static inline void ui_trace_interval(uint32_t site_id, uint64_t start_ns, uint64
     if (site_id != 0u) blood_trace_interval(site_id, start_ns, dur_ns, flow_id, arg0, arg1, flags, arg_meta);
 #else
     (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
+#endif
+}
+static inline void ui_trace_set_refresh_period_ns(uint64_t ns) {
+#if defined(__APPLE__)
+    blood_trace_set_refresh_period_ns(ns);
+#else
+    (void)ns;
+#endif
+}
+static inline uint64_t ui_trace_refresh_period_ns(void) {
+#if defined(__APPLE__)
+    uint64_t ns = blood_trace_refresh_period_ns();
+    return ns != 0uLL ? ns : 16666667uLL;
+#else
+    return 16666667uLL;
 #endif
 }
 bool     ui_metal_save_png(UiMetal *m, const char *path);
