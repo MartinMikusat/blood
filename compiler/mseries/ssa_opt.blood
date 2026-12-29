@@ -61,6 +61,14 @@ priv fn opt_fold_bin(op: SsaBinOp, a: u64, b: u64) -> Option<u64> {
     }
 }
 
+/// Canonical 64-bit register image of `v` in an integer type of `bits` bits.
+priv fn opt_int_canon(v: u64, bits: u64, signed: bool) -> u64 {
+    if bits >= 64 { return v }
+    let m = (1u64 << bits) - 1
+    let low = v & m
+    if signed && low > (m >> 1) { low | (std.u64.MAX ^ m) } else { low }
+}
+
 /// Folds one unary op on a known constant, or `None` when the op is not foldable here.
 priv fn opt_fold_un(op: SsaUnOp, a: u64) -> Option<u64> {
     match op {
@@ -100,46 +108,93 @@ priv fn opt_const_of(consts: Vec<Option<u64>>, v: SsaVal) -> Option<u64> {
 
 /// One constant-folding sweep over every block; reports whether anything folded.
 priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
-    let consts: Vec<Option<u64>> = Vec.filled(opt_table_size(f), Option.None)
+    let size = opt_table_size(f)
+    let consts: Vec<Option<u64>> = Vec.filled(size, Option.None)
+    let const_tys: Vec<SsaTy> = Vec.filled(size, SsaTy.Unit)
     let const_count: u64 = 0
     for b in f.blocks {
         for inst in b.insts {
             if inst.dst is Option.Some(dst) {
                 if inst.op is SsaOp.ConstInt { val } {
-                    if dst.id.to_u64() < consts.len() { consts[dst.id.to_u64()] = Option.Some(val) }
+                    if dst.id.to_u64() < consts.len() {
+                        consts[dst.id.to_u64()] = Option.Some(val)
+                        const_tys[dst.id.to_u64()] = inst.ty
+                    }
                     const_count += 1
                 }
             }
         }
     }
-    if const_count == 0 { return false }
     let folded = false
     let bi: u64 = 0
     while bi < f.blocks.len() {
         let ii: u64 = 0
         while ii < f.blocks[bi].insts.len() {
             let replacement: Option<SsaOp> = Option.None
+            let dst_ty = f.blocks[bi].insts[ii].ty
             match f.blocks[bi].insts[ii].op {
                 SsaOp.Bin { op, lhs, rhs } => {
-                    let lv = opt_const_of(consts, lhs)
-                    let rv = opt_const_of(consts, rhs)
-                    if lv is Option.Some(a) {
-                        if rv is Option.Some(b) {
-                            if opt_fold_bin(op, a, b) is Option.Some(v) {
-                                replacement = Option.Some(SsaOp.ConstInt { val: v })
+                    if const_count > 0 {
+                        let lv = opt_const_of(consts, lhs)
+                        let rv = opt_const_of(consts, rhs)
+                        if lv is Option.Some(a) {
+                            if rv is Option.Some(b) {
+                                if opt_fold_bin(op, a, b) is Option.Some(v) {
+                                    replacement = Option.Some(SsaOp.ConstInt { val: v })
+                                }
                             }
                         }
                     }
                 }
                 SsaOp.Un { op, src } => {
-                    if opt_const_of(consts, src) is Option.Some(a) {
-                        if opt_fold_un(op, a) is Option.Some(v) {
+                    if const_count > 0 && opt_const_of(consts, src) is Option.Some(a) {
+                        if (op == SsaUnOp.Neg || op == SsaUnOp.BitNot) && ssa_ty_is_int(dst_ty) {
+                            if opt_fold_un(op, a) is Option.Some(v) {
+                                replacement = Option.Some(SsaOp.ConstInt {
+                                    val: opt_int_canon(v, optp_bits(dst_ty), !optp_ty_is_unsigned(dst_ty))
+                                })
+                            }
+                        } else if opt_fold_un(op, a) is Option.Some(v) {
                             replacement = Option.Some(SsaOp.ConstInt { val: v })
                         }
                     }
                 }
+                SsaOp.Cast { op, src } => {
+                    if const_count > 0 && ssa_ty_is_int(dst_ty) {
+                        if opt_const_of(consts, src) is Option.Some(c) {
+                            if src.id.to_u64() < const_tys.len() {
+                                let src_ty = const_tys[src.id.to_u64()]
+                                if ssa_ty_is_int(src_ty) {
+                                    let sb = optp_bits(src_ty)
+                                    let db = optp_bits(dst_ty)
+                                    let dsigned = !optp_ty_is_unsigned(dst_ty)
+                                    let folded_val: Option<u64> = Option.None
+                                    match op {
+                                        SsaCastOp.Zext => {
+                                            let low = opt_int_canon(c, sb, false)
+                                            folded_val = Option.Some(opt_int_canon(low, db, dsigned))
+                                        }
+                                        SsaCastOp.Trunc => {
+                                            folded_val = Option.Some(opt_int_canon(c, db, dsigned))
+                                        }
+                                        SsaCastOp.Sext => {
+                                            let sx = opt_int_canon(c, sb, true)
+                                            folded_val = Option.Some(opt_int_canon(sx, db, dsigned))
+                                        }
+                                        _ => ()
+                                    }
+                                    if folded_val is Option.Some(v) {
+                                        replacement = Option.Some(SsaOp.ConstInt { val: v })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 SsaOp.Select { cond, then_v, else_v } => {
-                    if opt_const_of(consts, cond) is Option.Some(c) {
+                    if then_v.id == else_v.id {
+                        replacement = Option.Some(SsaOp.Copy { src: then_v })
+                    } else if const_count > 0 && opt_const_of(consts, cond) is Option.Some(c) {
                         if c != 0 {
                             replacement = Option.Some(SsaOp.Copy { src: then_v })
                         } else {
@@ -161,7 +216,9 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
         let new_term: Option<SsaTerm> = Option.None
         match f.blocks[bi].term {
             SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, .. } => {
-                if opt_const_of(consts, cond) is Option.Some(c) {
+                if then_bb == else_bb && then_args == else_args {
+                    new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })
+                } else if const_count > 0 && opt_const_of(consts, cond) is Option.Some(c) {
                     if c != 0 {
                         new_term = Option.Some(SsaTerm.Jump { target: then_bb, args: then_args.clone() })
                     } else {
@@ -170,7 +227,7 @@ priv fn opt_fold_pass(mut f: SsaFunc, mut stats: SsaOptStats) -> bool {
                 }
             }
             SsaTerm.Switch { discr, cases, default_bb } => {
-                if opt_const_of(consts, discr) is Option.Some(c) {
+                if const_count > 0 && opt_const_of(consts, discr) is Option.Some(c) {
                     let chosen = default_bb
                     for item in cases {
                         if item.0 == c { chosen = item.1; break }

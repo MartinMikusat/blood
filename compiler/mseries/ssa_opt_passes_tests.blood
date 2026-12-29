@@ -772,6 +772,124 @@ test "mseries local CSE does not forward store across call or store" {
     verify_ssa_func(f2, true)?
 }
 
+/// `for i in 0..n { sum += i }`; the exit reads `sum` through an edge argument.
+priv fn optp_t_sum_loop() -> SsaFunc {
+    let limit = SsaVal { id: 0 }
+    let zero = SsaVal { id: 1 }
+    let one = SsaVal { id: 2 }
+    let iv = SsaVal { id: 3 }
+    let sum = SsaVal { id: 4 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: [
+            optp_t_inst(1, SsaTy.U64, SsaOp.ConstInt { val: 0 }),
+            optp_t_inst(2, SsaTy.U64, SsaOp.ConstInt { val: 1 })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [zero, zero] }
+    }
+    let header = SsaBlock {
+        id: SsaBlockId { id: 1 },
+        params: [SsaBlockParam { val: iv, ty: SsaTy.U64 }, SsaBlockParam { val: sum, ty: SsaTy.U64 }],
+        insts: [optp_t_inst(5, SsaTy.Bool, SsaOp.Bin { op: SsaBinOp.LtU, lhs: iv, rhs: limit })],
+        term: SsaTerm.Branch {
+            cond: SsaVal { id: 5 },
+            then_bb: SsaBlockId { id: 2 },
+            then_args: [],
+            else_bb: SsaBlockId { id: 3 },
+            else_args: [sum],
+            cold_else: false
+        }
+    }
+    let body = SsaBlock {
+        id: SsaBlockId { id: 2 },
+        params: [],
+        insts: [
+            optp_t_inst(6, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: sum, rhs: iv }),
+            optp_t_inst(7, SsaTy.U64, SsaOp.Bin { op: SsaBinOp.Add, lhs: iv, rhs: one })
+        ],
+        term: SsaTerm.Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 7 }, SsaVal { id: 6 }] }
+    }
+    let exit = SsaBlock {
+        id: SsaBlockId { id: 3 },
+        params: [SsaBlockParam { val: SsaVal { id: 8 }, ty: SsaTy.U64 }],
+        insts: [],
+        term: SsaTerm.Return { val: Option.Some(SsaVal { id: 8 }) }
+    }
+    SsaFunc {
+        name: "sum_loop",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: true,
+        params: [SsaBlockParam { val: limit, ty: SsaTy.U64 }],
+        ret_ty: SsaTy.U64,
+        slots: [],
+        blocks: [entry, header, body, exit],
+        next_val: 9
+    }
+}
+
+test "mseries rotates a summation loop to one branch per iteration" {
+    let f = optp_t_sum_loop()
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 1
+    verify_ssa_func(f, true)?
+    // The emptied header merged with the body: entry, loop, exit.
+    assert f.blocks.len() == 3
+    let header_id = SsaBlockId { id: 1 }
+    let .Branch { then_bb: guard_bb, else_args: guard_exit, .. } = f.blocks[0].term else { assert false }
+    assert guard_bb == header_id
+    assert guard_exit.len() == 1 && guard_exit[0].id == 1
+    assert f.blocks[1].id == header_id
+    assert f.blocks[1].params.len() == 2
+    let .Branch { cond, then_bb, then_args, else_bb, else_args, .. } = f.blocks[1].term else { assert false }
+    assert then_bb == header_id
+    assert else_bb.id == 3
+    assert then_args.len() == 2 && then_args[0].id == 7 && then_args[1].id == 6
+    assert else_args.len() == 1 && else_args[0].id == 6
+    // The bottom test reads the incremented index.
+    let .Some(.Bin { op, lhs, rhs }) = optp_t_find_op(f, cond.id) else { assert false }
+    assert op == SsaBinOp.LtU
+    assert lhs.id == 7
+    assert rhs.id == 0
+}
+
+test "mseries loop rotation maps permuted header params simultaneously" {
+    let f = optp_t_sum_loop()
+    // The latch passes the old index as the next sum.
+    f.blocks[2].term = .Jump { target: SsaBlockId { id: 1 }, args: [SsaVal { id: 7 }, SsaVal { id: 3 }] }
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 1
+    verify_ssa_func(f, true)?
+    let .Branch { else_args, .. } = f.blocks[1].term else { assert false }
+    assert else_args.len() == 1 && else_args[0].id == 3
+}
+
+test "mseries skips loop rotation when the exit reads a header param by dominance" {
+    let f = optp_t_sum_loop()
+    f.blocks[1].term = .Branch {
+        cond: SsaVal { id: 5 },
+        then_bb: SsaBlockId { id: 2 },
+        then_args: [],
+        else_bb: SsaBlockId { id: 3 },
+        else_args: [],
+        cold_else: false
+    }
+    f.blocks[3].params = []
+    f.blocks[3].term = .Return { val: Option.Some(SsaVal { id: 4 }) }
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let rotated = optp_invert_simple_loops(mut f, mut stats)
+    assert rotated == 0
+    assert f.blocks.len() == 4
+    assert f.blocks[1].insts.len() == 1
+    assert f.blocks[1].term is SsaTerm.Branch { .. }
+    assert f.blocks[2].term is SsaTerm.Jump { .. }
+    verify_ssa_func(f, true)?
+}
+
 test "mseries local CSE forwards slot store to slot load" {
     let f = optp_t_slot_store_fwd()
     let stats = SsaOptStats {}

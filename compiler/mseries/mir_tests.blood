@@ -106,6 +106,103 @@ test "high register pressure spills the tail and reloads through scratch registe
     assert f.frame_size >= 16 + f.slots.len() * 8
 }
 
+test "a dying add input releases its register at the result write" {
+    let f = fixture("last_input")
+    f.next_vreg = 3
+    let a = MReg.Virt { id: 0 }
+    let b = MReg.Virt { id: 1 }
+    let sum = MReg.Virt { id: 2 }
+    f.blocks.push(mk_block(0, [
+        MInst.MovImm { dst: a, imm: 1 },
+        MInst.MovImm { dst: b, imm: 2 },
+        MInst.AluRR { op: .Add, dst: sum, lhs: a, rhs: b },
+        MInst.Store { width: .B8, src: sum, base: b, offset: 0 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    assert dest_gpr(f, 0, 0) == dest_gpr(f, 0, 2)
+    assert dest_gpr(f, 0, 1) != dest_gpr(f, 0, 2)
+}
+
+test "a reduction updates its loop-carried register when only the copy uses the sum" {
+    for keep_sum in [false, true] {
+        let f = fixture("reduction")
+        f.next_vreg = 4
+        let acc = MReg.Virt { id: 1 }
+        let sum = MReg.Virt { id: 2 }
+        let step = MReg.Virt { id: 3 }
+        f.blocks.push(mk_block(0, [
+            MInst.MovImm { dst: acc, imm: 0 },
+            MInst.MovImm { dst: step, imm: 1 },
+        ], MTerm.Br { target: 1 }))
+        let body: Vec<MInst> = [
+            MInst.AluRR { op: .Add, dst: sum, lhs: acc, rhs: step },
+            MInst.Mov { dst: acc, src: sum },
+        ]
+        if keep_sum {
+            body.push(MInst.MovImm { dst: acc, imm: 7 })
+            body.push(MInst.Mov { dst: MReg.Phys { id: 0 }, src: sum })
+        }
+        f.blocks.push(mk_block(1, body, MTerm.Cbnz { reg: acc, then_bb: 1, else_bb: 2 }))
+        f.blocks.push(mk_block(2, [], MTerm.Ret))
+        mir_regalloc_linear(mut f)
+        verify_mir(f, true)?
+        let initial = dest_gpr(f, 0, 0)
+        let result = dest_gpr(f, 1, 0)
+        if keep_sum {
+            assert initial != result
+        } else {
+            assert initial == result
+            let stats = MirOptStats {}
+            mir_optimize_post_ra(mut f, mut stats)
+            assert f.blocks[1].insts.len() == 1
+            assert f.blocks[1].insts[0] is .AluRR { op: .Add, .. }
+            verify_mir(f, true)?
+        }
+    }
+}
+
+test "vector FMA preserves dying multipliers while seeding the destination" {
+    let f = fixture("vector_fma")
+    f.next_vfreg = 4
+    let base = MReg.Phys { id: 0 }
+    let left = MFReg.Virt { id: 0 }
+    let right = MFReg.Virt { id: 1 }
+    let acc = MFReg.Virt { id: 2 }
+    let result = MFReg.Virt { id: 3 }
+    f.blocks.push(mk_block(0, [
+        MInst.VLoad { dst: left, base, offset: 0 },
+        MInst.VLoad { dst: right, base, offset: 16 },
+        MInst.VLoad { dst: acc, base, offset: 32 },
+        MInst.VFma { lane: .F64, dst: result, mul_l: left, mul_r: right, add: acc },
+        MInst.VStore { src: result, base, offset: 48 },
+    ], MTerm.Ret))
+    mir_regalloc_linear(mut f)
+    verify_mir(f, true)?
+    match f.blocks[0].insts[3] {
+        .VFma { dst, mul_l, mul_r, add, .. } => {
+            assert dst == add && dst != mul_l && dst != mul_r
+        }
+        _ => fail MirVerifyError { func: "vector_fma", msg: "expected vector FMA" }
+    }
+}
+
+test "a spilled vector FMA shares its result scratch with the addend" {
+    let f = fixture("vector_fma_spill")
+    f.next_vfreg = 4
+    f.blocks.push(mk_block(0, [
+        MInst.VFma {
+            lane: .F32, dst: .Virt { id: 3 }, mul_l: .Virt { id: 0 },
+            mul_r: .Virt { id: 1 }, add: .Virt { id: 2 },
+        },
+    ], MTerm.Ret))
+    rewrite_block(mut f, 0, RegMap {}, RegMap { slot: [0, 1, 2, 3] })
+    assert f.blocks[0].insts[3] is .VFma {
+        dst: .Phys { id: 30 }, mul_l: .Phys { id: 31 }, mul_r: .Phys { id: 29 }, add: .Phys { id: 30 }, ..
+    }
+    assert f.blocks[0].insts[4] is .VStoreSlot { src: .Phys { id: 30 }, slot: 3, .. }
+}
+
 test "a back edge extends a loop-carried interval across the whole body" {
     let f = fixture("loop_carried")
     f.next_vreg = 2

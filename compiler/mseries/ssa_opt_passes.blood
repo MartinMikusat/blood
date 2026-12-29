@@ -2769,6 +2769,239 @@ pub fn ssa_prove_bounds_and_ranges(mut f: SsaFunc, mut stats: SsaOptStats) -> u6
     count
 }
 
+/// Ops cheap and safe enough to duplicate onto both edges into a loop header.
+priv fn optp_rotatable_op(op: SsaOp) -> bool {
+    match op {
+        SsaOp.ConstInt { .. } => true
+        SsaOp.Copy { .. } => true
+        SsaOp.Cast { .. } => true
+        SsaOp.Bin { .. } => opt_is_pure(op)
+        _ => false
+    }
+}
+
+/// Shape test for a rotatable header, before any dominator work: two
+/// predecessors that both jump here, a short pure body, and a two-way exit test.
+priv fn optp_rotate_shape(f: SsaFunc, h: u64, preds: Vec<Vec<u64>>) -> bool {
+    if h == 0 || preds[h].len() != 2 || f.blocks[h].insts.len() > 4 { return false }
+    if !(f.blocks[h].term is SsaTerm.Branch { .. }) { return false }
+    for p in preds[h] {
+        if p == h || !(f.blocks[p].term is SsaTerm.Jump { .. }) { return false }
+    }
+    for inst in f.blocks[h].insts {
+        if inst.dst is Option.None { return false }
+        if !optp_rotatable_op(inst.op) { return false }
+    }
+    // A forwarded header instruction would lose its definition.
+    if f.blocks[h].term is SsaTerm.Branch { then_args, .. } {
+        for a in then_args {
+            if optp_val_defined_in_block(f, h, a) {
+                let is_param = false
+                for p in f.blocks[h].params {
+                    if p.val == a { is_param = true }
+                }
+                if !is_param { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn optp_map_val(map: Vec<SsaVal>, v: SsaVal) -> SsaVal {
+    let i = v.id.to_u64()
+    if i < map.len() { map[i] } else { v }
+}
+
+/// Copies header `h`'s test onto the `Jump` edge leaving block `at`, so `at`
+/// branches straight to `h` or `exit`. `map` is the identity on entry and exit.
+priv fn optp_rotate_edge(
+    mut f: SsaFunc, at: u64, h: u64, cond: SsaVal,
+    exit: SsaBlockId, else_args: Vec<SsaVal>, mut map: Vec<SsaVal>,
+) {
+    // The map is simultaneous: a latch may pass header params back permuted.
+    if f.blocks[at].term is SsaTerm.Jump { args, .. } {
+        for k in 0..f.blocks[h].params.len() {
+            map[f.blocks[h].params[k].val.id.to_u64()] = args[k]
+        }
+    }
+    for ii in 0..f.blocks[h].insts.len() {
+        let ty = f.blocks[h].insts[ii].ty
+        let facts = f.blocks[h].insts[ii].facts
+        let op = match f.blocks[h].insts[ii].op {
+            SsaOp.ConstInt { val } => SsaOp.ConstInt { val: val }
+            SsaOp.Copy { src } => SsaOp.Copy { src: optp_map_val(map, src) }
+            SsaOp.Cast { op: cop, src } => SsaOp.Cast { op: cop, src: optp_map_val(map, src) }
+            SsaOp.Bin { op: bop, lhs, rhs } => SsaOp.Bin {
+                op: bop, lhs: optp_map_val(map, lhs), rhs: optp_map_val(map, rhs)
+            }
+            _ => continue
+        }
+        if f.blocks[h].insts[ii].dst is Option.Some(dst) {
+            let v = ssa_alloc_val(mut f)
+            map[dst.id.to_u64()] = v
+            f.blocks[at].insts.push(SsaInst { dst: Option.Some(v), ty: ty, op: op, facts: facts })
+        }
+    }
+    let exit_args: Vec<SsaVal> = Vec.with_capacity(else_args.len())
+    for a in else_args { exit_args.push(optp_map_val(map, a)) }
+    let header_id = f.blocks[h].id
+    let new_cond = optp_map_val(map, cond)
+    let old = std.mem.replace(mut f.blocks[at].term, SsaTerm.Trap { kind: 0, site: 0 })
+    match move old {
+        SsaTerm.Jump { target: _, args } => {
+            f.blocks[at].term = SsaTerm.Branch {
+                cond: new_cond, then_bb: header_id, then_args: args,
+                else_bb: exit, else_args: exit_args, cold_else: false
+            }
+        }
+        _ => ()
+    }
+    for p in f.blocks[h].params { map[p.val.id.to_u64()] = p.val }
+    for inst in f.blocks[h].insts {
+        if inst.dst is Option.Some(dst) { map[dst.id.to_u64()] = dst }
+    }
+}
+
+/// Rotates `while` loops into guarded bottom-tested loops: the header's test
+/// moves onto the entry and latch edges, and the header keeps its params but
+/// falls straight into the body. Returns the number of loops rotated.
+///
+/// Values defined in the header must not escape past the exit edge except
+/// through its arguments, because the exit is no longer dominated by the header.
+priv fn optp_invert_simple_loops(mut f: SsaFunc, mut stats: SsaOptStats) -> u64 {
+    let n = f.blocks.len()
+    if n < 4 { return 0 }
+    let id_to_idx = optp_block_indices(f)
+    let succs = optp_succs(f, id_to_idx)
+    let preds = optp_preds_from(n, succs)
+    let shaped: Vec<u64> = []
+    for h in 1..n {
+        if optp_rotate_shape(f, h, preds) { shaped.push(h) }
+    }
+    if shaped.is_empty() { return 0 }
+    let tree = optp_dom(n, succs, preds)
+    // Candidates as (header, body, entry predecessor, latch).
+    let cands: Vec<(u64, u64, u64, u64)> = []
+    let header_of: Vec<u64> = Vec.filled(n, n)
+    for h in shaped {
+        if f.blocks[h].term is SsaTerm.Branch { then_bb, else_bb, .. } {
+            let body = optp_block_index(id_to_idx, then_bb, n)
+            let exit = optp_block_index(id_to_idx, else_bb, n)
+            if body >= n || exit >= n || body == 0 || exit == 0 { continue }
+            if body == h || exit == h || body == exit || preds[body].len() != 1 { continue }
+            let a = preds[h][0]
+            let b = preds[h][1]
+            let latch = if optp_dominates(tree, body, a) { a } else { b }
+            let pre = if latch == a { b } else { a }
+            // A latch under `body` puts `body` in the loop and `exit` outside it.
+            if !optp_dominates(tree, body, latch) || !tree.reachable[pre] { continue }
+            if optp_dominates(tree, h, pre) || exit == latch || exit == pre { continue }
+            header_of[body] = h
+            cands.push((h, body, pre, latch))
+        }
+    }
+    if cands.is_empty() { return 0 }
+    optp_refresh_next_val(mut f)
+    let size = optp_table_size(f)
+    // One dominator-preorder walk counts uses. The count gained while inside a
+    // subtree is the number of uses that subtree dominates, so comparing it
+    // with the total finds escaping header values without a scan per loop.
+    let counts: Vec<u32> = Vec.filled(size, 0)
+    let mark: Vec<u32> = Vec.filled(size, 0)
+    let local: Vec<u32> = Vec.filled(size, 0)
+    let is_header: Vec<bool> = Vec.filled(n, false)
+    for c in cands { is_header[c.0] = true }
+    let enter: Vec<u64> = Vec.filled(2 * n + 1, n)
+    let leave: Vec<u64> = Vec.filled(2 * n + 1, n)
+    for b in 0..n {
+        if tree.reachable[b] {
+            enter[tree.tin[b]] = b
+            leave[tree.tout[b]] = b
+        } else {
+            for inst in f.blocks[b].insts { opt_count_op(inst.op, mut counts) }
+            opt_count_term(f.blocks[b].term, mut counts)
+        }
+    }
+    for t in 1..(2 * n + 1) {
+        let b = enter[t]
+        if b < n {
+            if header_of[b] < n {
+                for p in f.blocks[header_of[b]].params {
+                    let vi = p.val.id.to_u64()
+                    mark[vi] = counts[vi]
+                }
+            }
+            if is_header[b] {
+                for p in f.blocks[b].params {
+                    let vi = p.val.id.to_u64()
+                    local[vi] = counts[vi]
+                }
+                for inst in f.blocks[b].insts {
+                    if inst.dst is Option.Some(dst) { local[dst.id.to_u64()] = counts[dst.id.to_u64()] }
+                }
+            }
+            for inst in f.blocks[b].insts { opt_count_op(inst.op, mut counts) }
+            opt_count_term(f.blocks[b].term, mut counts)
+            if is_header[b] {
+                for p in f.blocks[b].params {
+                    let vi = p.val.id.to_u64()
+                    local[vi] = counts[vi] - local[vi]
+                }
+                for inst in f.blocks[b].insts {
+                    if inst.dst is Option.Some(dst) {
+                        let vi = dst.id.to_u64()
+                        local[vi] = counts[vi] - local[vi]
+                    }
+                }
+            }
+        }
+        let done = leave[t]
+        if done < n && header_of[done] < n {
+            for p in f.blocks[header_of[done]].params {
+                let vi = p.val.id.to_u64()
+                local[vi] += counts[vi] - mark[vi]
+            }
+        }
+    }
+    // Decide every loop from the original counts before any rewrite adds uses.
+    let ready: Vec<(u64, u64, u64, u64)> = []
+    for c in cands {
+        let ok = true
+        for p in f.blocks[c.0].params {
+            let vi = p.val.id.to_u64()
+            if counts[vi] != local[vi] { ok = false }
+        }
+        for inst in f.blocks[c.0].insts {
+            if inst.dst is Option.Some(dst) {
+                let vi = dst.id.to_u64()
+                if counts[vi] != local[vi] { ok = false }
+            }
+        }
+        if ok { ready.push(c) }
+    }
+    if ready.is_empty() { return 0 }
+    let map: Vec<SsaVal> = Vec.with_capacity(size)
+    for i in 0..size { map.push(SsaVal { id: i.to_u32() }) }
+    let rotated: u64 = 0
+    for c in ready {
+        let h = c.0
+        let old = std.mem.replace(mut f.blocks[h].term, SsaTerm.Trap { kind: 0, site: 0 })
+        match move old {
+            SsaTerm.Branch { cond, then_bb, then_args, else_bb, else_args, cold_else: _ } => {
+                optp_rotate_edge(mut f, c.2, h, cond, else_bb, else_args, mut map)
+                optp_rotate_edge(mut f, c.3, h, cond, else_bb, else_args, mut map)
+                f.blocks[h].insts.truncate(0)
+                f.blocks[h].term = SsaTerm.Jump { target: then_bb, args: then_args }
+                rotated += 1
+            }
+            _ => ()
+        }
+    }
+    // Merge each emptied header with its body so the loop has one branch.
+    if rotated > 0 { let _ = ssa_simplify_cfg(mut f, mut stats) }
+    rotated
+}
+
 /// Runs the full Stage 2 optimization pipeline when `optimize` is set.
 pub fn ssa_run_opt_pipeline(mut f: SsaFunc, optimize: bool, mut stats: SsaOptStats) {
     ssa_run_opt_pipeline_post(mut f, optimize, false, mut stats)
@@ -2798,5 +3031,7 @@ priv fn ssa_run_opt_pipeline_post(mut f: SsaFunc, optimize: bool, pre_opted: boo
         ssa_optimize(mut f, true, mut stats)
         let _ = ssa_simplify_cfg(mut f, mut stats)
     }
+    // Last, because bounds proofs and LICM match top-tested loops.
+    let _ = optp_invert_simple_loops(mut f, mut stats)
     ssa_order_blocks_for_loops(mut f)
 }

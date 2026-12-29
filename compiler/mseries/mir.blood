@@ -1788,7 +1788,8 @@ pub fn mir_layout_frame(mut f: MirFunc) {
     layout_frame_with_scan(mut f, scan)
 }
 
-/// One live interval of one virtual register, in instruction positions (`start <= end`).
+/// Half-open [start, end). Ordinary inputs die at the write position. A definition
+/// occupies at least one position, even when its result is unused.
 @derive(Copy, Eq)
 priv struct MInterval {
     priv vreg: u32 = 0
@@ -1825,7 +1826,7 @@ priv struct RegScan {
     priv weight: Vec<u64> = []
     priv weight_f: Vec<u64> = []
     priv cur_w: u64 = 1
-    priv movs: Vec<(u32, u32)> = []
+    priv movs: Vec<(u32, u32, u64, u64)> = []
     /// GPR-style copy pairs for FPRs: `(dst, src)` from `FUnary { op: .FMov }` and `VMov`.
     priv fmovs: Vec<(u32, u32)> = []
     /// Per-FPR-virtual `is_vec` flag: set when any `MInst.V*` defines or uses it.
@@ -1851,7 +1852,7 @@ priv fn gpr_def(mut s: RegScan, r: MReg, pos: u32) {
         s.defs[i] += 1
         if pos < s.first_def[i] { s.first_def[i] = pos }
         if pos < s.lo[i] { s.lo[i] = pos }
-        if pos > s.hi[i] { s.hi[i] = pos }
+        if pos >= s.hi[i] { s.hi[i] = pos + 1 }
     }
 }
 
@@ -1862,7 +1863,9 @@ priv fn gpr_use(mut s: RegScan, r: MReg, pos: u32) {
         if i < s.weight.len() { s.weight[i] += s.cur_w }
         if pos < s.first_use[i] { s.first_use[i] = pos }
         if pos < s.lo[i] { s.lo[i] = pos }
-        if pos > s.hi[i] { s.hi[i] = pos }
+        // A live-in first seen here must still interfere with other inputs.
+        let end = if pos == s.lo[i] { pos + 1 } else { pos }
+        if end > s.hi[i] { s.hi[i] = end }
     }
 }
 
@@ -1874,7 +1877,7 @@ priv fn fpr_def(mut s: RegScan, r: MFReg, pos: u32) {
             s.defs_f[i] += 1
             if pos < s.first_def_f[i] { s.first_def_f[i] = pos }
             if pos < s.lo_f[i] { s.lo_f[i] = pos }
-            if pos > s.hi_f[i] { s.hi_f[i] = pos }
+            if pos >= s.hi_f[i] { s.hi_f[i] = pos + 1 }
         }
     }
 }
@@ -1887,7 +1890,8 @@ priv fn fpr_use(mut s: RegScan, r: MFReg, pos: u32) {
             if i < s.weight_f.len() { s.weight_f[i] += s.cur_w }
             if pos < s.first_use_f[i] { s.first_use_f[i] = pos }
             if pos < s.lo_f[i] { s.lo_f[i] = pos }
-            if pos > s.hi_f[i] { s.hi_f[i] = pos }
+            let end = if pos == s.lo_f[i] { pos + 1 } else { pos }
+            if end > s.hi_f[i] { s.hi_f[i] = end }
         }
     }
 }
@@ -1943,7 +1947,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                     gpr_def(mut s, dst, at)
                     gpr_use(mut s, src, at)
                     if dst is MReg.Virt { id: d } {
-                        if src is MReg.Virt { id: sid } { s.movs.push((d, sid)) }
+                        if src is MReg.Virt { id: sid } { s.movs.push((d, sid, b, i)) }
                     }
                 }
                 MInst.AluRR { dst, lhs, rhs, .. } => {
@@ -2109,8 +2113,9 @@ priv fn scan_func(f: MirFunc) -> RegScan {
                 }
                 MInst.VFma { dst, mul_l, mul_r, add, .. } => {
                     vec_def(mut s, dst, at)
-                    vec_use(mut s, mul_l, at)
-                    vec_use(mut s, mul_r, at)
+                    // The emitter seeds dst with add before FMLA reads either multiplier.
+                    vec_use(mut s, mul_l, at + 1)
+                    vec_use(mut s, mul_r, at + 1)
                     vec_use(mut s, add, at)
                 }
                 MInst.VSwizzle { dst, src, table } => {
@@ -2237,6 +2242,24 @@ priv fn has_call_between(calls: Vec<u32>, lo: u32, hi: u32) -> bool {
     l < n && calls[l] < hi
 }
 
+// A loop-carried accumulator spans the back edge, so a normal copy hint cannot
+// reuse it. Retarget the adjacent update before extending loops. The accumulator
+// already covers both positions and the temporary has no other definition or use.
+priv fn coalesce_updates(mut f: MirFunc, mut s: RegScan) {
+    for mi in 0..s.movs.len() {
+        let (d, src, b, i) = s.movs[mi]
+        let k = src.to_u64()
+        if i == 0 || d == src || s.defs[k] != 1 || s.first_use[k] != s.hi[k] { continue }
+        let .AluRR { op, dst, lhs, rhs } = f.blocks[b].insts[i - 1] else { continue }
+        let acc = MReg.Virt { id: d }
+        let tmp = MReg.Virt { id: src }
+        if dst != tmp || (lhs != acc && rhs != acc) || lhs == tmp || rhs == tmp { continue }
+        f.blocks[b].insts[i - 1] = MInst.AluRR { op, dst: acc, lhs, rhs }
+        f.blocks[b].insts[i] = MInst.Nop
+        s.seen[k] = false
+    }
+}
+
 /// The GPR intervals of `s`, loop-extended, ordered by virtual id. Each `Mov` dst also
 /// carries a coalescing hint to its src, valid only when src is not used past the copy.
 priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
@@ -2250,7 +2273,7 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
         }
     }
     for mi in 0..s.movs.len() {
-        let (d, src) = s.movs[mi]
+        let (d, src, _, _) = s.movs[mi]
         let dk = d.to_u64()
         let sk = src.to_u64()
         if dk >= s.seen.len() || sk >= s.seen.len() || !s.seen[sk] { continue }
@@ -2393,7 +2416,7 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
         let w: u64 = 0
         for k in 0..active.len() {
             let a = active[k]
-            if ivs[a].end < start {
+            if ivs[a].end <= start {
                 free[ivs[a].phys.to_u64()] = true
             } else {
                 active[w] = a
@@ -2406,21 +2429,12 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
             let hv = ivs[i].hint_vreg.to_u64()
             if hv < by_vreg.len() && by_vreg[hv] > 0 {
                 let j = by_vreg[hv] - 1
-                if j != i && !ivs[j].spill && ivs[j].end <= ivs[i].start {
+                if j < i && !ivs[j].spill && ivs[j].end <= start {
                     let hp = ivs[j].phys
-                    let src_active = false
-                    for k in 0..active.len() {
-                        if active[k] == j { src_active = true }
-                    }
-                    if used[hp.to_u64()] && (src_active || free[hp.to_u64()]) && (!ivs[i].crosses || reg_in_pool(hp, callee)) {
-                        let w3: u64 = 0
-                        for k in 0..active.len() {
-                            if active[k] != j {
-                                active[w3] = active[k]
-                                w3 += 1
-                            }
-                        }
-                        active.truncate(w3)
+                    let allowed = if ivs[i].is_vec {
+                        if ivs[i].crosses { reg_in_pool(hp, VEC_CROSS_FPRS) } else { reg_in_pool(hp, VEC_ANY_FPRS) }
+                    } else { !ivs[i].crosses || reg_in_pool(hp, callee) }
+                    if free[hp.to_u64()] && allowed {
                         ivs[i].phys = hp
                         free[hp.to_u64()] = false
                         used[hp.to_u64()] = true
@@ -2982,10 +2996,22 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
                 vec_store(fm, dst, mut out)
             }
             MInst.VFma { lane, dst, mul_l, mul_r, add } => {
-                vec_load(fm, mul_l, 0, mut out)
-                vec_load(fm, mul_r, 1, mut out)
-                vec_load(fm, add, 2, mut out)
-                out.push(MInst.VFma { lane: lane, dst: fpr_of(fm, dst, 0), mul_l: fpr_of(fm, mul_l, 0), mul_r: fpr_of(fm, mul_r, 1), add: fpr_of(fm, add, 2) })
+                // A spilled result may share scratch zero only with the accumulator.
+                vec_load(fm, mul_l, 1, mut out)
+                vec_load(fm, mul_r, 2, mut out)
+                vec_load(fm, add, 0, mut out)
+                let d = fpr_of(fm, dst, 0)
+                let a = fpr_of(fm, add, 0)
+                let l = fpr_of(fm, mul_l, 1)
+                let r = fpr_of(fm, mul_r, 2)
+                // Explicit in-place MIR can name the same virtual on both sides.
+                if d != a && (d == l || d == r) {
+                    let tmp = MFReg.Phys { id: SCRATCH_FPR0 }
+                    out.push(MInst.VFma { lane, dst: tmp, mul_l: l, mul_r: r, add: a })
+                    out.push(MInst.VMov { dst: d, src: tmp })
+                } else {
+                    out.push(MInst.VFma { lane, dst: d, mul_l: l, mul_r: r, add: a })
+                }
                 vec_store(fm, dst, mut out)
             }
             MInst.VSwizzle { dst, src, table } => {
@@ -3039,6 +3065,7 @@ priv fn rewrite_block(mut f: MirFunc, b: u64, gm: RegMap, fm: RegMap) {
 /// callee-saved registers it took in `saved_gprs`, and lays the frame out over the final slots.
 pub fn mir_regalloc_linear(mut f: MirFunc) {
     let s = scan_func(f)
+    coalesce_updates(mut f, mut s)
     let givs = gpr_intervals(mut s, f.next_vreg.to_u64())
     // Dense independent namespaces: an integer-only function (next_vfreg == 0) skips
     // FPR interval construction, allocation, and spill mapping entirely.
