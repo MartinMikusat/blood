@@ -181,20 +181,23 @@ test "trace counts mutually exclusive switch arms once and sequential blocks in 
     }
     f.blocks[0].term = BirTerminator.Switch { discr: 0, discr_ty: BirScalar.U8, cases, default_bb: 100 }
     assert leaf_weight(f) >= TRACE_MIN_WEIGHT
-    assert trace_path_weight(f) == 9
+    let (w_switch, loop_switch) = trace_path_info(f)
+    assert w_switch == 9 && !loop_switch
     assert !trace_instrument_eligible(f, "@demo", .X86_64Linux)
 
     f.blocks[1].term = BirTerminator.Jump { target: 100 }
-    assert leaf_has_loop(f)
+    let (w_self, loop_self) = trace_path_info(f)
+    assert loop_self
     assert leaf_weight(f) >= TRACE_MIN_WEIGHT
-    assert trace_path_weight(f) == 9
+    assert w_self == 9
     assert !trace_instrument_eligible(f, "@demo", .X86_64Linux)
 
     for i in 0..40u64 {
         f.blocks[i].term = BirTerminator.Jump { target: (100u64 + i).to_u32() }
     }
-    assert trace_path_weight(f) == leaf_weight(f)
-    assert trace_path_weight(f) >= TRACE_MIN_WEIGHT
+    let (w_chain, loop_chain) = trace_path_info(f)
+    assert w_chain == leaf_weight(f) && !loop_chain
+    assert w_chain >= TRACE_MIN_WEIGHT
     assert trace_instrument_eligible(f, "@demo", .X86_64Linux)
 }
 
@@ -349,4 +352,48 @@ test "trace instrumentation and runtime hook symbols are reserved from user expo
     assert !blood.export_name_ok("__blood_trace_enter")
     assert !blood.export_name_ok("__blood_trace_exit")
     assert blood.is_internal_export_hook("blood_trace_generation")
+}
+
+test "trace ignores loop_origin on unreachable blocks" {
+    let unit = fixture_unit_input(three_fn_wire(7, false), 2, StepCount.Off, false)?
+    // 89 Const insts + block weight 1 = reachable weight 90: at the loop
+    // floor (80) but below the straight-line floor (160).
+    let f = test_leaf_ops(unit.function, 89)
+    f.inline_never = false
+    assert leaf_weight(f) == 90
+    f.blocks.push(BirBlock { id: 999, label: "", insts: [], term: BirTerminator.Return { value: 0, origin: Option.None }, loop_origin: .Some(0u32) })
+    assert leaf_weight(f) == 91
+    let (weight, has_loop) = trace_path_info(f)
+    assert weight == 90 && !has_loop
+    assert !trace_instrument_eligible(f, "@demo", .X86_64Linux)
+}
+
+test "trace runtime prelude IR is correct per cross-target" {
+    for (target, triple) in [
+        (LlvmTarget.Aarch64MacOs, "aarch64-apple-darwin"),
+        (LlvmTarget.Aarch64Linux, "aarch64-unknown-linux-gnu"),
+        (LlvmTarget.X86_64Linux, "x86_64-unknown-linux-gnu"),
+    ] {
+        let rt = RtInput { target: triple.clone(), arena_capacity_bytes: 0, unchecked_bounds: false }
+        rt.trace_instrument = true
+        let ir = unit_rt_ir(rt)?
+        let enter = extract_ir_fn(ir, "define hidden preserve_mostcc void @__blood_trace_enter(")
+        if target == LlvmTarget.Aarch64MacOs {
+            assert ir.contains("mrs $$0, cntvct_el0")
+            assert ir.contains("mrs $$0, cntfrq_el0")
+            assert ir.contains("@\"\\01section$$start$$__DATA$$__blood_trace\" = external global i8")
+            assert ir.contains("@\"\\01section$$end$$__DATA$$__blood_trace\" = external global i8")
+        } else if target == LlvmTarget.Aarch64Linux {
+            assert ir.contains("mrs $$0, cntvct_el0")
+            assert ir.contains("mrs $$0, cntfrq_el0")
+            assert ir.contains("@__start_blood_trace = extern_weak hidden global i8")
+            assert ir.contains("@__stop_blood_trace = extern_weak hidden global i8")
+        } else {
+            assert !ir.contains("cntvct_el0") && !ir.contains("cntfrq_el0")
+            assert enter.contains("call void @blood_rt_trace_auto_enter(i64 %addr, i64 0)")
+            assert enter.contains("call i32 @blood_rt_trace_register_catalog(i64 %start, i64 %end, i64 0)")
+            assert ir.contains("@__start_blood_trace = extern_weak hidden global i8")
+            assert ir.contains("@__stop_blood_trace = extern_weak hidden global i8")
+        }
+    }
 }
