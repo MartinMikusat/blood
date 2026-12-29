@@ -2035,6 +2035,7 @@ priv struct RegScan {
     priv seen: Vec<bool> = []
     priv defs: Vec<u32> = []
     priv remat_cand: Vec<bool> = []
+    priv remat_imm: Vec<u64> = []
     priv first_def: Vec<u32> = []
     priv first_use: Vec<u32> = []
     priv lo_f: Vec<u32> = []
@@ -2163,7 +2164,7 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         lo_f: Vec.filled(nf, std.u32.MAX), hi_f: Vec.filled(nf, 0u32), seen_f: Vec.filled(nf, false),
         defs_f: Vec.filled(nf, 0u32), first_def_f: Vec.filled(nf, std.u32.MAX), first_use_f: Vec.filled(nf, std.u32.MAX),
         weight: Vec.filled(nv, 0u64), weight_f: Vec.filled(nf, 0u64),
-        remat_cand: Vec.filled(nv, false),
+        remat_cand: Vec.filled(nv, false), remat_imm: Vec.filled(nv, 0u64),
         is_vec_f: Vec.filled(nf, false),
     }
     let depths = block_loop_depths(f)
@@ -2178,7 +2179,14 @@ priv fn scan_func(f: MirFunc) -> RegScan {
         for i in 0..n {
             let at = pos + i.to_u32() * 2
             match f.blocks[b].insts[i] {
-                .MovImm { dst, .. } | .AddrSlot { dst, .. } | .AddrSym { dst, .. } => {
+                .MovImm { dst, imm } => {
+                    gpr_def(mut s, dst, at)
+                    if dst is MReg.Virt { id } {
+                        s.remat_cand[id.to_u64()] = true
+                        s.remat_imm[id.to_u64()] = imm
+                    }
+                }
+                .AddrSlot { dst, .. } | .AddrSym { dst, .. } => {
                     gpr_def(mut s, dst, at)
                     if dst is MReg.Virt { id } { s.remat_cand[id.to_u64()] = true }
                 }
@@ -2967,6 +2975,26 @@ priv fn coalesce_fupdates(mut f: MirFunc, mut s: RegScan) {
     }
 }
 
+/// ARM64 instructions `a64_mov_u64` needs for `val`: 1 when a single MOVZ/MOVN chunk
+/// (or its complement) covers the value, else the cheaper of the nonzero / non-`0xFFFF`
+/// 16-bit chunk counts (2..4). Logical-immediate encodings the emitter prefers are not
+/// credited here, so this is an upper bound that errs toward keeping constants resident.
+priv fn mov_imm_cost(val: u64) -> u64 {
+    let zeros: u64 = 0
+    let full: u64 = 0
+    let shift: u64 = 0
+    while shift < 64 {
+        let part = (val >> shift).to_u16()
+        if part == 0 { zeros += 1 }
+        if part == 0xFFFF { full += 1 }
+        shift += 16
+    }
+    if zeros >= 3 || full >= 3 { return 1 }
+    let nz = 4 - zeros
+    let nf = 4 - full
+    if nz < nf { nz } else { nf }
+}
+
 /// The GPR intervals of `s`, loop-extended, ordered by virtual id. Each `Mov` dst also
 /// carries a coalescing hint to its src, valid only when src is not used past the copy.
 priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
@@ -2978,7 +3006,16 @@ priv fn gpr_intervals(mut s: RegScan, count: u64) -> Vec<MInterval> {
             let crosses = has_call_between(s.calls, s.lo[v], s.hi[v])
             let w = if v < s.weight.len() { s.weight[v] } else { 0u64 }
             if s.defs[v] == 1 && s.remat_cand[v] {
-                w = if w > 4 { w / 4 } else { 1u64 }
+                // `AddrSlot`/`AddrSym` (no recorded imm) and 1-instruction `MovImm`s are
+                // cheap to rebuild, so they stay eviction-prone. A multi-chunk `MovImm`
+                // used under loop weight instead scales up by its chunk cost: evicting it
+                // would re-emit 2-4 instructions at every loop use.
+                let cost = mov_imm_cost(if v < s.remat_imm.len() { s.remat_imm[v] } else { 0u64 })
+                if cost <= 1 {
+                    w = if w > 4 { w / 4 } else { 1u64 }
+                } else if w >= 4 {
+                    w = w * cost
+                }
             }
             vreg_to_out[v] = out.len()
             out.push(MInterval { vreg: v.to_u32(), start: s.lo[v], end: s.hi[v], crosses: crosses, weight: w })
@@ -3206,11 +3243,16 @@ priv fn alloc_intervals(move ivs: Vec<MInterval>, caller: [u32], callee: [u32], 
 priv fn const_remat_info(f: MirFunc, defs: Vec<u32>, ivs: Vec<MInterval>) -> RegMap {
     let n = f.next_vreg.to_u64()
     let spilled: Vec<bool> = []
+    let spill_w: Vec<u64> = []
     for iv in ivs {
         let k = iv.vreg.to_u64()
         if !iv.spill || k >= defs.len() || defs[k] != 1 { continue }
-        if spilled.is_empty() { spilled = Vec.filled(n, false) }
+        if spilled.is_empty() {
+            spilled = Vec.filled(n, false)
+            spill_w = Vec.filled(n, 0u64)
+        }
         spilled[k] = true
+        spill_w[k] = iv.weight
     }
     if spilled.is_empty() { return RegMap {} }
     let m = RegMap { remat_kind: Vec.filled(n, 0u8) }
@@ -3220,6 +3262,9 @@ priv fn const_remat_info(f: MirFunc, defs: Vec<u32>, ivs: Vec<MInterval>) -> Reg
                 .MovImm { dst: MReg.Virt { id }, imm } => {
                     let k = id.to_u64()
                     if k >= n || !spilled[k] { continue }
+                    // A multi-chunk constant spilled under loop weight takes a spill slot
+                    // instead: rebuilding it at every use costs 2-4 instructions per use.
+                    if mov_imm_cost(imm) >= 2 && spill_w[k] >= 4 { continue }
                     if m.remat_imm.is_empty() { m.remat_imm = Vec.filled(n, 0u64) }
                     m.remat_kind[k] = 1
                     m.remat_imm[k] = imm

@@ -9,6 +9,8 @@ pub struct MirOptStats {
     pub cbz_folded: u64 = 0,
     pub imm_folded: u64 = 0,
     pub store_load_forwarded: u64 = 0,
+    pub float_loads_forwarded: u64 = 0,
+    pub compares_scheduled: u64 = 0,
     pub cold_traps_sunk: u64 = 0,
     pub copies_propagated: u64 = 0,
     pub dead_insts_removed: u64 = 0,
@@ -2932,6 +2934,100 @@ priv fn cse_mov_imm(mut insts: Vec<MInst>, mut stats: MirOptStats) {
     }
 }
 
+priv fn mir_opt_address_scratch(reg: MReg) -> bool {
+    mir_opt_reg_is(reg, SCRATCH_GPR0) || mir_opt_reg_is(reg, SCRATCH_GPR1) || mir_opt_reg_is(reg, 30)
+}
+
+@derive(Copy, Eq)
+priv struct FloatLoadKey {
+    priv base: MReg,
+    priv idx: Option<MReg>,
+    priv offset: i64,
+    priv scaled: bool,
+    priv is_f32: bool,
+}
+
+// Keep at most one fact per physical FP register. Emission can also write
+// scratch registers implicitly when materializing addresses or lowering SIMD.
+priv fn forward_float_loads(mut insts: Vec<MInst>, mut stats: MirOptStats) {
+    let active: Vec<(FloatLoadKey, MFReg)> = []
+    for i in 0..insts.len() {
+        let current: Option<(FloatLoadKey, MFReg)> = match insts[i] {
+            .FLoad { dst, base, offset, is_f32 } => {
+                .Some((FloatLoadKey { base, idx: .None, offset, scaled: false, is_f32 }, dst))
+            }
+            .FLoadIdx { dst, base, idx, scaled, is_f32 } => {
+                .Some((FloatLoadKey { base, idx: .Some(idx), offset: 0, scaled, is_f32 }, dst))
+            }
+            .Store | .StoreIdx | .StoreSlot | .FStore | .FStoreIdx | .VStore | .VStoreIdx | .VStoreSlot
+            | .AtomicLoad | .AtomicStore | .AtomicAdd | .AtomicFence | .CallDirect | .CallIndirect | .TlvAddr => {
+                active.clear()
+                continue
+            }
+            _ => .None
+        }
+        let source: Option<MFReg> = .None
+        let kept = 0u64
+        for j in 0..active.len() {
+            let (key, reg) = active[j]
+            // Look up before killing the destination so a reload can disappear.
+            if current is .Some((wanted, dst)) {
+                if key == wanted && (source is .None || dst == reg) { source = .Some(reg) }
+            }
+            if fpr_writes_in_inst(insts[i], reg) || gpr_writes_in_inst(insts[i], key.base) { continue }
+            if key.idx is .Some(idx) && gpr_writes_in_inst(insts[i], idx) { continue }
+            if kept != j { active[kept] = (key, reg) }
+            kept += 1
+        }
+        if kept < active.len() { active.truncate(kept) }
+        let .Some((key, dst)) = current else { continue }
+        if source is .Some(src) {
+            if dst == src { insts[i] = MInst.Nop }
+            else { insts[i] = MInst.FUnary { op: .FMov, dst, src, is_f32: key.is_f32 } }
+            stats.float_loads_forwarded += 1
+        }
+        if mir_opt_address_scratch(key.base) { continue }
+        if key.idx is .Some(idx) && mir_opt_address_scratch(idx) { continue }
+        if dst is .Phys { id } && id >= SCRATCH_FPR2 { continue }
+        active.push((key, dst))
+    }
+}
+
+// Only cross edge copies. Any other instruction may observe or change NZCV.
+priv fn schedule_cmp_before_brcond(mut f: MirFunc, mut stats: MirOptStats) {
+    for b in 0..f.blocks.len() {
+        let .BrCond { .. } = f.blocks[b].term else { continue }
+        let n = f.blocks[b].insts.len()
+        let start = n
+        while start > 0 {
+            match f.blocks[b].insts[start - 1] {
+                .Mov | .VMov | .FUnary { op: .FMov, .. } | .Nop => start -= 1
+                _ => break
+            }
+        }
+        if start == 0 || start == n { continue }
+        let ci = start - 1
+        let cmp = f.blocks[b].insts[ci]
+        if !sets_compare_flags(cmp) { continue }
+        let blocked = false
+        for j in start..n {
+            blocked = match f.blocks[b].insts[j] {
+                .Mov { dst, src } => {
+                    // A large immediate compare may materialize its RHS in a scratch GPR.
+                    mir_opt_reads_reg(cmp, dst) ||
+                        (cmp is .CmpRI && (mir_opt_address_scratch(src) || mir_opt_address_scratch(dst)))
+                }
+                .FUnary { dst, .. } | .VMov { dst, .. } => fpr_reads_in_inst(cmp, dst)
+                _ => false
+            }
+            if blocked { break }
+        }
+        if blocked { continue }
+        for j in start..n { f.blocks[b].insts.swap(j - 1, j) }
+        stats.compares_scheduled += 1
+    }
+}
+
 /// Remove redundant moves, forward adjacent slot stores, thread empty jumps,
 /// merge identical empty traps and sink traps past the non-trap blocks.
 pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
@@ -2941,7 +3037,9 @@ pub fn mir_optimize_post_ra(mut f: MirFunc, mut stats: MirOptStats) {
         dedup_same_stores(mut f.blocks[b], mut stats)
         clean_allocated_block(mut f.blocks[b].insts, mut stats, term)
         cse_mov_imm(mut f.blocks[b].insts, mut stats)
+        forward_float_loads(mut f.blocks[b].insts, mut stats)
     }
+    schedule_cmp_before_brcond(mut f, mut stats)
     if n > 1 {
         thread_empty_jumps(mut f)
         let reachable = mir_opt_reachable(f, n)
