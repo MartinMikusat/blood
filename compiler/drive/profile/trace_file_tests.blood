@@ -223,6 +223,81 @@ test "profile trace-file: TTY, JSON schema_version 1, Perfetto fractional/flow, 
     assert folded.contains("111;hot_fn 7") && folded.contains("111;auto_fn 1234") && folded.contains("111;wait_fn 0")
 }
 
+test "profile trace-file: safe-ICF aliases keep the first lexical source in either catalog order" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.auto_catalog = [
+        TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "app.beta", file: "b.blood" },
+        TraceAutoFn { fn_rel: 4660u32, line: 17u32, name: "app.alpha", file: "a.blood" },
+    ]
+    for _i in 0..2u64 {
+        let catalog = trace_catalog_lookup(data)
+        let .Some(hit) = catalog.get_view(4660u32) else { assert false; return }
+        assert hit.name == "app.alpha / app.beta" && hit.file == "a.blood" && hit.line == 17u32
+        let stats = trace_aggregate(data, "app.beta")
+        assert stats.len() == 1u64 && stats[0u64].name == "app.alpha / app.beta" && stats[0u64].cat == "a.blood"
+        data.auto_catalog.swap(0u64, 1u64)
+    }
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 4660u32, line: 42u32, name: "app.beta", file: "b.blood" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 4660u32, line: 1u32, name: "app.zeta", file: "z.blood" })
+    data.auto_catalog.push(TraceAutoFn { fn_rel: 4660u32, line: 2u32, name: "app.gamma", file: "g.blood" })
+    let folded = trace_aggregate(data, "app.")
+    assert folded[0u64].name == "app.alpha / app.beta / app.gamma (+1)"
+}
+
+priv fn trace_t_span(site_id: u32, tid: u64, start_ns: u64, dur_ns: u64, auto: bool) -> TraceRecord {
+    TraceRecord {
+        seq: start_ns, start_ns, dur_ns, site_id, tid, auto, flags: 0u8,
+        kind: if auto { TRACE_REC_AUTO_SPAN } else { TRACE_REC_MANUAL_SPAN },
+        depth: 0u16, flow_id: 0u64, arg0: 0u64, arg1: 0u64, arg_meta: 0u64,
+    }
+}
+
+test "profile trace-file: floor percentiles for one, five and a hundred unsorted samples" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.manual_records.clear()
+    data.auto_records.clear()
+    for n in [1u64, 5u64, 100u64] {
+        data.manual_records.clear()
+        for i in 0..n {
+            let rank = n - i
+            let dur = if rank == 100u64 { 9999u64 } else if rank == 99u64 { 999u64 } else { rank }
+            data.manual_records.push(trace_t_span(7u32, 111u64, i * 10000u64, dur, false))
+        }
+        let stats = trace_aggregate(data, "")
+        assert stats.len() == 1u64 && stats[0u64].count == n
+        let p50 = if n == 1u64 { 1u64 } else if n == 5u64 { 3u64 } else { 50u64 }
+        let p95 = if n == 1u64 { 1u64 } else if n == 5u64 { 4u64 } else { 95u64 }
+        let p99 = if n == 100u64 { 999u64 } else { p95 }
+        assert stats[0u64].p50_ns == p50 && stats[0u64].p95_ns == p95 && stats[0u64].p99_ns == p99
+        let js = render_trace_json(data, "", 1u64)
+        assert js.contains("\"p50_ns\":$p50,\"p95_ns\":$p95,\"p99_ns\":$p99,")
+        let tty = render_trace_text(data, "", 1u64)
+        assert tty.contains("p50_ns=$p50 p95_ns=$p95 p99_ns=$p99 ")
+    }
+}
+
+test "profile trace-file: deadline culprits include only positive same-thread manual and auto overlaps" {
+    let .Ok(data) = decode_trace_file(trace_t_build(0u8)) else { assert false; return }
+    data.manual_sites.push(TraceSite { site_id: 11u32, name: "frame", cat: "ui" })
+    let frame = trace_t_span(11u32, 111u64, 10_000_000u64, 120_000_000u64, false)
+    frame.flags = TRACE_FLAG_DEADLINE | TRACE_FLAG_HITCH
+    data.manual_records = [
+        frame,
+        trace_t_span(9u32, 111u64, 95_000_000u64, 25_000_000u64, false),
+        trace_t_span(7u32, 111u64, 0u64, 10_000_000u64, false),
+        trace_t_span(7u32, 222u64, 10_000_000u64, 120_000_000u64, false),
+    ]
+    data.auto_records = [trace_t_span(4660u32, 111u64, 12_000_000u64, 80_000_000u64, true)]
+    let hitches = trace_hitches(data, "frame")
+    assert hitches.len() == 1u64 && hitches[0u64].culprits.len() == 2u64
+    assert hitches[0u64].culprits[0u64].name == "auto_fn" && hitches[0u64].culprits[0u64].overlap_ns == 80_000_000u64
+    assert hitches[0u64].culprits[1u64].name == "wait_fn" && hitches[0u64].culprits[1u64].overlap_ns == 25_000_000u64
+    let js = render_trace_json(data, "frame", 1u64)
+    assert js.contains("\"culprits\":[{\"name\":\"auto_fn\",\"overlap_ns\":80000000},{\"name\":\"wait_fn\",\"overlap_ns\":25000000}]")
+    let tty = render_trace_text(data, "frame", 1u64)
+    assert tty.contains("depth=0 culprits: auto_fn (80.0ms), wait_fn (25.0ms)\n")
+}
+
 test "profile trace-file: CLI parsing, exports, and inspect-only refusals" {
     let inv0 = parse_args(["profile", "--trace-file", "t.btr"], "st", blood.diag.RenderFormat.Tty)?
     match inv0.cmd {

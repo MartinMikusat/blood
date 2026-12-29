@@ -75,14 +75,14 @@ void blood_trace_interval(uint32_t site_id, uint64_t start_ns, uint64_t dur_ns, 
     (void)site_id; (void)start_ns; (void)dur_ns; (void)flow_id; (void)arg0; (void)arg1; (void)flags; (void)arg_meta;
 }
 
-// The environment is fixed at first render. Instruments can attach later.
+// The environment is fixed at first render. DYNAMIC_TRACING stays inactive until Instruments attaches.
 static os_log_t ui_signpost_log_if_enabled(void) {
     static dispatch_once_t once;
     static os_log_t log;
     dispatch_once(&once, ^{
         const char *v = getenv("BLOOD_TRACE_SIGNPOST");
         if (v != NULL && strcmp(v, "1") == 0) {
-            log = os_log_create("org.blood.ui", OS_LOG_CATEGORY_POINTS_OF_INTEREST);
+            log = os_log_create("org.blood.ui", OS_LOG_CATEGORY_DYNAMIC_TRACING);
         }
     });
     return log;
@@ -93,15 +93,22 @@ static inline os_log_t ui_signpost_active_log(void) {
     return log != NULL && os_signpost_enabled(log) ? log : NULL;
 }
 
+static inline int ui_signpost_id_reserved(os_signpost_id_t sid) {
+    return sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID || sid == OS_SIGNPOST_ID_EXCLUSIVE;
+}
+
 static inline os_signpost_id_t ui_signpost_id(os_log_t log, uint64_t flow_id) {
     os_signpost_id_t sid = (os_signpost_id_t)flow_id;
-    if (sid == OS_SIGNPOST_ID_NULL) {
+    if (ui_signpost_id_reserved(sid)) {
         sid = os_signpost_id_generate(log);
-    } else if (sid == OS_SIGNPOST_ID_INVALID) {
-        sid = os_signpost_id_make_with_pointer(log, (const void *)(uintptr_t)flow_id);
     }
-    // Instruments can detach between the enabled check and ID allocation.
-    return sid == OS_SIGNPOST_ID_NULL || sid == OS_SIGNPOST_ID_INVALID ? OS_SIGNPOST_ID_EXCLUSIVE : sid;
+    if (ui_signpost_id_reserved(sid)) {
+        // Fallback outside all three reserved constants so concurrent frames never alias EXCLUSIVE.
+        static _Atomic uint64_t g_signpost_seq = 0uLL;
+        uint64_t seq = atomic_fetch_add_explicit(&g_signpost_seq, 1uLL, memory_order_relaxed);
+        sid = (os_signpost_id_t)(1uLL + (seq & 0x0000FFFFFFFFFFFFuLL));
+    }
+    return sid;
 }
 
 static inline void ui_trace_frame_end(uint32_t site, uint64_t start, uint64_t flow, uint64_t frame,

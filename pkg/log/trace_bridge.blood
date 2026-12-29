@@ -5,6 +5,8 @@ namespace log;
 priv const TRACE_MAX_ACTIVE_SPANS: u64 = 1024u64;
 
 /// One active log span mirrored into `std.perf.trace`, keyed by `std.Log` span ID.
+/// Emitted span intervals use `flow_id = trace_id.lo()`, `arg0 = level.severity()`, and
+/// `arg1 = span_id` (matching `emit` instant records so events and spans join cleanly).
 priv struct TraceBridgeActive {
     priv span_id: std.log.SpanId,
     priv name: str,
@@ -18,24 +20,32 @@ priv struct TraceBridgeActive {
 /// Bounded active-span table owned by a `log.TraceBridge` layer instance.
 priv struct TraceBridgeState {
     priv active: Vec<TraceBridgeActive>,
+    priv evicted: u64,
+}
+
+@derive(Copy, Eq)
+priv enum TraceBridgePush {
+    Stored,
+    EvictedOldest,
 }
 
 priv fn trace_bridge_open() -> std.sync.Mutex<TraceBridgeState> {
-    std.sync.Mutex.new<TraceBridgeState>(TraceBridgeState { active: [] })
+    std.sync.Mutex.new<TraceBridgeState>(TraceBridgeState { active: [], evicted: 0u64 })
 }
 
 priv fn trace_bridge_close(move state: std.sync.Mutex<TraceBridgeState>) {
     let _ = std.sync.Mutex.into_inner<TraceBridgeState>(move state)
 }
 
-priv fn trace_bridge_push(mut st: TraceBridgeState, move entry: TraceBridgeActive) -> bool {
-    let evicted = false
+priv fn trace_bridge_push(mut st: TraceBridgeState, move entry: TraceBridgeActive) -> (TraceBridgePush, u64) {
+    let res = TraceBridgePush.Stored
     if st.active.len() >= TRACE_MAX_ACTIVE_SPANS {
         let _ = st.active.try_remove(0u64)
-        evicted = true
+        st.evicted += 1u64
+        res = TraceBridgePush.EvictedOldest
     }
     st.active.push(move entry)
-    !evicted
+    (res, st.evicted)
 }
 
 priv fn trace_bridge_take(mut st: TraceBridgeState, span_id: std.log.SpanId) -> Option<TraceBridgeActive> {
@@ -70,9 +80,12 @@ priv fn trace_bridge_begin(
         arg0,
         arg1,
     }
-    let _ = std.sync.Mutex.with<TraceBridgeState, bool>(state, |mut st: TraceBridgeState| -> bool {
+    let (res, evicted) = std.sync.Mutex.with<TraceBridgeState, (TraceBridgePush, u64)>(state, |mut st: TraceBridgeState| -> (TraceBridgePush, u64) {
         trace_bridge_push(mut st, move entry)
     })
+    if res is .EvictedOldest {
+        std.perf.trace.counter("log.trace_bridge.evicted", "log", evicted)
+    }
 }
 
 priv fn trace_bridge_end(state: std.sync.Mutex<TraceBridgeState>, ctx: std.log.SpanContext) {
@@ -98,8 +111,10 @@ priv fn trace_bridge_event(level: std.log.Level, target: str, msg: str, ctx: Opt
 
 /// Wrapping layer that forwards every event and span downstream and, while `std.perf.trace`
 /// capture is active, mirrors spans as trace intervals and events at or above `min_event_level`
-/// as instant markers (level severity in `arg0`). Tracks at most 1,024 concurrent active spans;
-/// entries are released on `end_span` and unmatched ends are ignored.
+/// as instant markers (`flow_id = trace_id.lo()`, `arg0 = level.severity()`, `arg1 = span_id`).
+/// Tracks at most 1,024 concurrent active spans; exceeding the cap evicts the oldest inserted
+/// entry and records a `log.trace_bridge.evicted` counter sample. Entries are released on
+/// `end_span` and unmatched ends are ignored.
 pub layer TraceBridge(min_event_level: std.log.Level): std.Log needs { std.Log } {
     let state: std.sync.Mutex<TraceBridgeState> = trace_bridge_open()
     defer trace_bridge_close(move state)

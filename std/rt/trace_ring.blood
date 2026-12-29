@@ -118,6 +118,47 @@ priv shareable extern service TraceSys {
     @c_symbol("blood_rt_trace_atfork_child") fn child() -> std.ffi.CFn<u64>
 }
 
+/// Little-endian `u32` at `base + off`, read as four `u8` loads so load-command
+/// boundaries never need a wider aligned load (there is no `rt_load_u32`).
+priv fn trace_read_u32_le(base: u64, off: u64) -> u64 {
+    rt_load_u8(base, off).to_u64()
+        | (rt_load_u8(base, off + 1).to_u64() << 8)
+        | (rt_load_u8(base, off + 2).to_u64() << 16)
+        | (rt_load_u8(base, off + 3).to_u64() << 24)
+}
+
+/// Extract the linked Mach-O `LC_UUID` build ID at `base` into `dst` (`lo` at
+/// `dst`, `hi` at `dst + 8`), returning `false` without touching `dst` when
+/// `base` is not a plausible `mach_header_64` or carries no non-zero `LC_UUID`.
+/// Pure and allocation-free: every read stays inside the `sizeofcmds` window.
+priv fn trace_read_macho_uuid(base: u64, dst: u64) -> bool {
+    if base < 4096 || (base & 3) != 0 || dst < 4096 { return false }
+    if trace_read_u32_le(base, 0) != 0xfeedfacf { return false }
+    let ncmds = trace_read_u32_le(base, 16)
+    let sizeofcmds = trace_read_u32_le(base, 20)
+    if ncmds == 0 || ncmds > 4096 || sizeofcmds < 24 || sizeofcmds > 1_048_576 { return false }
+    let limit = 32 + sizeofcmds
+    let off = 32u64
+    let i = 0u64
+    while i < ncmds {
+        if off + 8 > limit { return false }
+        let cmd = trace_read_u32_le(base, off)
+        let cmdsize = trace_read_u32_le(base, off + 4)
+        if cmdsize < 8 || cmdsize > limit - off { return false }
+        if cmd == 0x1b && cmdsize == 24 {
+            let lo = rt_load_u64(base + off, 8)
+            let hi = rt_load_u64(base + off, 16)
+            if lo == 0 && hi == 0 { return false }
+            rt_store_u64(dst, 0, lo)
+            rt_store_u64(dst, 8, hi)
+            return true
+        }
+        off = off + cmdsize
+        i = i + 1
+    }
+    false
+}
+
 priv fn trace_hooks(g: u64) -> bool {
     if false {
         blood_rt_trace_exit()
@@ -145,6 +186,10 @@ priv fn trace_hooks(g: u64) -> bool {
         let info = ProfDlInfo { words: [0u64; 4] }
         if provide { RtProfBacktrace } { RtProfBacktrace.call_dladdr(fp, cb, mut info) } != 0 {
             rt_store_u64(g, TG_BASE, info.words[1])
+            // `words[1]` is `dli_fbase`, the `mach_header_64` the linker loaded.
+            if std.os.target_os() == 1 {
+                let _ = trace_read_macho_uuid(info.words[1], g + TG_IMAGE)
+            }
         }
     }
     true
@@ -203,6 +248,13 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     if n == 0 || n >= 4096 || std.os.target_os() >= 2 { return 1 }
     let g = if prev >= 4096 { prev } else { trace_map(TG_BYTES) }
     if g == 0 { return 1 }
+    // Seed the `BTR1` fallback before `trace_hooks` so its Mach-O `LC_UUID`
+    // extraction (and the re-extraction below) layers on top instead of
+    // being overwritten back to the fallback.
+    if g != prev {
+        rt_store_u64(g, TG_IMAGE, 0x31525442)
+        rt_store_u64(g, TG_IMAGE + 8, 0)
+    }
     if g != prev && !trace_hooks(g) {
         let _ = provide { RtSys } { RtSys.munmap(g, TG_BYTES) }
         return 1
@@ -213,9 +265,13 @@ priv fn trace_configure(prev: u64, path: u64, n: u64, threshold: u64, hitch_dump
     let pid = raw_pid.to_u64()
     let mono = monotonic_ns()
     rt_store_u64(g, TG_PID, pid)
-    // Fixed BTR1 fallback until the linker supplies a build ID.
-    rt_store_u64(g, TG_IMAGE, 0x31525442)
-    rt_store_u64(g, TG_IMAGE + 8, 0)
+    // `BTR1` fallback was seeded before `trace_hooks` above; on macOS prefer
+    // the real linked `LC_UUID` whenever `TG_BASE` still points at a valid
+    // `mach_header_64` (also covers reconfigure, where hooks do not rerun).
+    // `rt_trace_set_image_id` can still override `TG_IMAGE` afterwards.
+    if std.os.target_os() == 1 {
+        let _ = trace_read_macho_uuid(rt_load_u64(g, TG_BASE), g + TG_IMAGE)
+    }
     rt_store_u64(g, TG_MONO, mono)
     rt_store_u64(g, TG_WALL, wall_ns().to_u64())
     rt_store_u64(g, TG_CLOCK, trace_clock().to_u64())
