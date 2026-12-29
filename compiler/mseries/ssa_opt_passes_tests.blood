@@ -692,7 +692,7 @@ priv fn optp_t_store_barrier(use_call: bool) -> SsaFunc {
     let entry = SsaBlock {
         id: SsaBlockId { id: 0 },
         params: [],
-        insts: insts,
+        insts: insts.clone(),
         term: SsaTerm.Return { val: Option.Some(SsaVal { id: 2 }) }
     }
     SsaFunc {
@@ -770,6 +770,133 @@ test "mseries local CSE does not forward store across call or store" {
     assert count2 == 0
     assert f2.blocks[0].insts[2].op is .Load { .. }
     verify_ssa_func(f2, true)?
+}
+
+/// One-block function for `optp_local_mem_forward` tests. Params: `p` (0)
+/// and `q` (1) pointers, `v0`/`v1`/`v2` (2/3/4) vectors, `n` (5) a `U64`.
+priv fn optp_t_mem_fwd(insts: Vec<SsaInst>, ret: SsaVal, ret_ty: SsaTy) -> SsaFunc {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let entry = SsaBlock {
+        id: SsaBlockId { id: 0 },
+        params: [],
+        insts: insts.clone(),
+        term: SsaTerm.Return { val: Option.Some(ret) }
+    }
+    SsaFunc {
+        name: "mem_forward",
+        abi: SsaAbi.Private,
+        exported: false,
+        is_pure: false,
+        params: [
+            SsaBlockParam { val: SsaVal { id: 0 }, ty: SsaTy.Ptr },
+            SsaBlockParam { val: SsaVal { id: 1 }, ty: SsaTy.Ptr },
+            SsaBlockParam { val: SsaVal { id: 2 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 3 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 4 }, ty: vty },
+            SsaBlockParam { val: SsaVal { id: 5 }, ty: SsaTy.U64 }
+        ],
+        ret_ty: ret_ty,
+        slots: [],
+        blocks: [entry],
+        next_val: 20
+    }
+}
+
+test "mseries mem forward forwards both vec loads past a may-alias vec load" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let q = SsaVal { id: 1 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 16, val: SsaVal { id: 3 } }),
+        optp_t_inst(6, vty, .VecLoad { ptr: q, offset: 0 }),
+        optp_t_inst(7, vty, .VecLoad { ptr: p, offset: 0 }),
+        optp_t_inst(8, vty, .VecLoad { ptr: p, offset: 16 })
+    ], SsaVal { id: 8 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 2
+    assert stats.copy_propagated == 2 && stats.dce_removed == 0
+    assert f.blocks[0].insts.len() == 5
+    assert f.blocks[0].insts[0].op is .VecStore { offset: 0, .. }
+    assert f.blocks[0].insts[1].op is .VecStore { offset: 16, .. }
+    assert f.blocks[0].insts[2].op is .VecLoad { .. }
+    assert f.blocks[0].insts[3].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[4].op is .Copy { src: src2 } && src2.id == 3
+}
+
+test "mseries mem forward forwards both vec loads and deletes the overwritten vec store" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_inst(6, vty, .VecLoad { ptr: p, offset: 0 }),
+        optp_t_inst(7, vty, .VecSwizzle { src: SsaVal { id: 6 }, table: SsaVal { id: 6 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 3 } }),
+        optp_t_inst(8, vty, .VecLoad { ptr: p, offset: 0 })
+    ], SsaVal { id: 8 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 3
+    assert stats.copy_propagated == 2 && stats.dce_removed == 1
+    assert f.blocks[0].insts.len() == 4
+    assert f.blocks[0].insts[0].op is .Copy { src } && src.id == 2
+    assert f.blocks[0].insts[1].op is .VecSwizzle { .. }
+    assert f.blocks[0].insts[2].op is .VecStore { .. }
+    assert f.blocks[0].insts[3].op is .Copy { src: src2 } && src2.id == 3
+}
+
+test "mseries mem forward is invalidated by a store through another pointer" {
+    let vty = SsaTy.Vec128 { lane: SsaLane.U8 }
+    let p = SsaVal { id: 0 }
+    let q = SsaVal { id: 1 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_void(.Unit, .VecStore { ptr: q, offset: 0, val: SsaVal { id: 4 } }),
+        optp_t_inst(6, vty, .VecLoad { ptr: p, offset: 0 })
+    ], SsaVal { id: 6 }, vty)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 0
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[2].op is .VecLoad { .. }
+}
+
+test "mseries mem forward rejects a different-size store at the same offset" {
+    let p = SsaVal { id: 0 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .Store { ptr: p, offset: 0, val: SsaVal { id: 5 } }),
+        optp_t_void(.Unit, .VecStore { ptr: p, offset: 0, val: SsaVal { id: 2 } }),
+        optp_t_inst(6, .U64, .Load { ptr: p, offset: 0 })
+    ], SsaVal { id: 6 }, SsaTy.U64)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 0
+    assert f.blocks[0].insts.len() == 3
+    assert f.blocks[0].insts[2].op is .Load { .. }
+}
+
+test "mseries mem forward forwards a scalar store to a same-type load" {
+    let p = SsaVal { id: 0 }
+    let f = optp_t_mem_fwd([
+        optp_t_void(.Unit, .Store { ptr: p, offset: 8, val: SsaVal { id: 5 } }),
+        optp_t_inst(6, .U64, .Load { ptr: p, offset: 8 })
+    ], SsaVal { id: 6 }, SsaTy.U64)
+    verify_ssa_func(f, true)?
+    let stats = SsaOptStats {}
+    let count = optp_local_mem_forward(mut f, mut stats)
+    verify_ssa_func(f, true)?
+    assert count == 1
+    assert f.blocks[0].insts.len() == 2
+    assert f.blocks[0].insts[1].op is .Copy { src } && src.id == 5
 }
 
 /// `for i in 0..n { sum += i }`; the exit reads `sum` through an edge argument.
