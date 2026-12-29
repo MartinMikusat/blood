@@ -132,8 +132,10 @@ typedef struct {
 static inline uint64_t ui_display_packed(uint64_t target_ns, bool occluded) {
     return (target_ns << 1) | (occluded ? 1uLL : 0uLL);
 }
+#if !TARGET_OS_SIMULATOR
 static inline uint64_t ui_display_target_ns(uint64_t packed) { return packed >> 1; }
 static inline bool ui_display_occluded(uint64_t packed) { return (packed & 1uLL) != 0uLL; }
+#endif
 // The ID when `slot` holds `trace_gen`, else 0. The acquire load of `id` keeps the re-check after
 // it, and pairs with the writer's release store: seeing a newer ID implies seeing `gen` change.
 static inline uint32_t ui_trace_site_load(UiTraceSiteSlot *slot, uint64_t trace_gen) {

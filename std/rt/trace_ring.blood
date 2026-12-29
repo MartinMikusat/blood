@@ -233,6 +233,7 @@ priv shareable extern service TraceSys {
     fn env(key: u64) -> u64 = "getenv"
     fn open_path(path: u64, flags: i32, ...mode: u32) -> i32 = "open"
     fn rename_path(src: u64, dst: u64) -> i32 = "rename"
+    fn link_path(src: u64, dst: u64) -> i32 = "link"
     fn unlink_path(path: u64) -> i32 = "unlink"
     fn close(fd: i32) -> i32 = "close"
     fn read_fd(fd: i32, ptr: u64, len: u64) -> i64 = "read"
@@ -501,13 +502,41 @@ priv fn trace_live_foreign(path: u64, our_pid: u64) -> bool {
     provide { TraceSys } { TraceSys.kill(pid.to_i32(), 0) } == 0 || rt_posix_errno(0) == std.os.EPERM
 }
 
+// Publish a complete header before another process can inspect the winner's PID.
+priv fn trace_live_install(g: u64, tmp_path: u64, n: u64) -> bool {
+    let dest = g + TG_PATH
+    let redirected = false
+    loop {
+        let rc = provide { TraceSys } { TraceSys.link_path(tmp_path, dest) }
+        if rc == 0 {
+            let _ = trace_unlink(tmp_path)
+            return true
+        }
+        let err = rt_posix_errno(0)
+        if err == std.os.EINTR { continue }
+        if err == std.os.EPERM {
+            if !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
+                return trace_rename(tmp_path, dest) == 0
+            }
+            if redirected || !trace_live_dest(g, n) { return false }
+            redirected = true
+            continue
+        }
+        if err != std.os.EEXIST { return false }
+        if !trace_live_foreign(dest, rt_load_u64(g, TG_PID)) {
+            return trace_rename(tmp_path, dest) == 0
+        }
+        if redirected || !trace_live_dest(g, n) { return false }
+        redirected = true
+    }
+}
+
 /// Rewrite the `n`-byte `<stem>.btrm` in `TG_PATH` to `<stem>.<pid>.btrm` when another live
 /// process owns it, such as a parent whose environment this process inherited. The new name
 /// is formatted in a stack scratch buffer first, so a path near 4096 bytes never leaves
 /// `TG_PATH` truncated or unterminated; it is copied back only when it fits whole.
 priv fn trace_live_dest(g: u64, n: u64) -> bool {
     let pid = rt_load_u64(g, TG_PID)
-    if !trace_live_foreign(g + TG_PATH, pid) { return true }
     let buf = ProfOutBuf { bytes: [0u8; 4096] }
     let base = prof_out_buf_addr(buf)
     rt_memcpy(base, 0, g + TG_PATH, 0, n - 5)
@@ -703,7 +732,10 @@ priv fn trace_live_sync(g: u64, live: u64) {
     let i = 0u64
     while i < count {
         let t = trace_load(g + TG_THREADS + i * 8)
-        if t != 0 { trace_live_publish(t, live + BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE) }
+        if t != 0 {
+            if trace_load(t + TT_ALIVE) == 2 { trace_retire(t) }
+            else { trace_live_publish(t, live + BTRM_THREADS_OFF + i * BTRM_THREAD_STRIDE) }
+        }
         i += 1
     }
 }
@@ -1002,7 +1034,7 @@ priv fn trace_configure_held(reused: u64, path: u64, n: u64, threshold: u64, hit
     let live = 0u64
     // Reserve the file before `trace_hooks`, whose process registrations cannot be undone.
     if trace_live_path(g + TG_PATH, n) {
-        if trace_live_dest(g, n) && trace_tmp_path(g, tmp_path) { live = trace_live_open(tmp_path) }
+        if trace_tmp_path(g, tmp_path) { live = trace_live_open(tmp_path) }
         if live == 0 { return trace_abandon(reused, g) }
     }
     if g != reused && !trace_hooks(g) {
@@ -1012,8 +1044,7 @@ priv fn trace_configure_held(reused: u64, path: u64, n: u64, threshold: u64, hit
     if live != 0 {
         // The header needs the image ID and base that `trace_hooks` found.
         trace_live_init(g, live)
-        // Only a complete capture replaces the previous one, whose writer keeps the old inode.
-        if trace_rename(tmp_path, g + TG_PATH) != 0 {
+        if !trace_live_install(g, tmp_path, n) {
             trace_live_discard(live, tmp_path)
             // The hooks are registered by now, so even a new state is kept for reuse.
             trace_store(g + TG_OFF, 1)
@@ -1600,7 +1631,9 @@ priv fn trace_next_flow_id_gen(expected_gen: u64) -> u64 {
     let g = trace_global()
     if g == 0 { return 0 }
     if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
-    trace_inc(g + TG_FLOW)
+    let id = trace_inc(g + TG_FLOW)
+    if expected_gen != 0 && std.rt.atomic_load_at<u64>(g + TG_GEN, .Acquire) != expected_gen { return 0 }
+    id
 }
 
 // === Section: Manual sites (trace_intern) ===
@@ -2014,7 +2047,8 @@ pub fn rt_trace_watchdog_heartbeat() {
     let g = trace_global()
     if g == 0 { return () }
     let t = trace_thread(g)
-    if t == 0 { return () }
+    if t == 0 || !trace_writer_enter(g, t) { return () }
+    defer trace_writer_leave(t)
     std.rt.atomic_store_at<u64>(g + TG_WD_THREAD, t, .Release)
     std.rt.atomic_store_at<u64>(g + TG_WD_HEARTBEAT_NS, monotonic_ns(), .Release)
     std.rt.atomic_store_at<u64>(g + TG_WD_AWAKE, 1, .Release)
@@ -2059,8 +2093,8 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
     // The main thread may have resumed during the debugger query or thread registration.
     if std.rt.atomic_load_at<u64>(g + TG_WD_AWAKE, .Acquire) == 0
         || std.rt.atomic_load_at<u64>(g + TG_WD_HEARTBEAT_NS, .Acquire) != hb { return false }
-    let (claimed, prev) = trace_claim_dump(g, now)
-    if !claimed { return false }
+    let wt_reg = trace_load(wt + TT_REG_GEN) >> 1
+    if wt_reg == 0 { return false }
     let active_site = 0u64
     let start = 0u64
     let attempt = 0u64
@@ -2099,6 +2133,12 @@ pub fn rt_trace_watchdog_poll(threshold_ns: u64, ignore_debugger: bool) -> bool 
             }
         }
     }
+    // A resumed or recycled registration invalidates both stack samples.
+    if trace_load(g + TG_WD_THREAD) != wt || trace_load(wt + TT_OWNER) != g
+        || trace_load(wt + TT_ALIVE) != 1 || (trace_load(wt + TT_REG_GEN) >> 1) != wt_reg
+        || trace_load(g + TG_WD_AWAKE) == 0 || trace_load(g + TG_WD_HEARTBEAT_NS) != hb { return false }
+    let (claimed, prev) = trace_claim_dump(g, now)
+    if !claimed { return false }
     let stall_ns = now - hb
     let dur = if start != 0 && now >= start { now - start } else { 0u64 }
     trace_publish(t, now, 0, site, TRACE_REC_INSTANT, TRACE_FLAG_HITCH, tls_get(TLS_TRACE_DEPTH),
@@ -2595,6 +2635,8 @@ priv fn trace_snapshot_ring(t: u64, hw: u64, src: u64, dst: u64, cap: u64, width
 }
 
 priv fn trace_snapshot(g: u64) -> u64 {
+    // Both flush paths hand off the registry here. Release it before file I/O.
+    defer trace_store(g + TG_REGISTRY, 0)
     let limit = trace_load(g + TG_COUNT)
     let i = 0u64
     let count = 0u64
@@ -2602,6 +2644,7 @@ priv fn trace_snapshot(g: u64) -> u64 {
         let t = trace_load(g + TG_THREADS + i * 8)
         i = i + 1
         if t == 0 { continue }
+        if trace_load(t + TT_ALIVE) == 2 { trace_retire(t) }
         rt_store_u64(g, TG_SNAPSHOT + count * 8, t)
         count = count + 1
         let stats = t + TT_STATS
@@ -2618,6 +2661,10 @@ priv fn trace_snapshot(g: u64) -> u64 {
         rt_store_u64(stats, 32, trace_load(t + TT_SUPPRESSED))
         rt_store_u64(stats, 56, trace_load(t + TT_OVERFLOW))
     }
+    rt_store_u64(g, TG_LOSS, trace_load(g + TG_RETIRED_SUPPRESSED))
+    rt_store_u64(g, TG_LOSS + 8, trace_load(g + TG_RETIRED_OVERWRITTEN))
+    rt_store_u64(g, TG_LOSS + 16, trace_load(g + TG_DROPPED_THREADS))
+    rt_store_u64(g, TG_LOSS + 24, trace_load(g + TG_RETIRED_OVERFLOW))
     count
 }
 
@@ -2835,11 +2882,6 @@ priv fn trace_emit(mut w: ProfWriter, g: u64, flags: u64, count: u64) {
 priv fn trace_write(g: u64, path: u64, flags: u64, crash: bool) -> bool {
     // Only the copy needs the registry. Reuse preserves TT_STATS and TT_COPY.
     let count = trace_snapshot(g)
-    rt_store_u64(g, TG_LOSS, trace_load(g + TG_RETIRED_SUPPRESSED))
-    rt_store_u64(g, TG_LOSS + 8, trace_load(g + TG_RETIRED_OVERWRITTEN))
-    rt_store_u64(g, TG_LOSS + 16, trace_load(g + TG_DROPPED_THREADS))
-    rt_store_u64(g, TG_LOSS + 24, trace_load(g + TG_RETIRED_OVERFLOW))
-    trace_store(g + TG_REGISTRY, 0)
     // `O_EXCL` on both paths: after the crash unlink, a recreated symlink or
     // hardlink at the temporary name fails `EEXIST` instead of truncating the
     // last good snapshot through the new link.
@@ -2954,7 +2996,7 @@ pub fn rt_trace_flush_crash() {
     }
     let tmp = ProfOutBuf { bytes: [0u8; 4096] }
     let base = prof_out_buf_addr(tmp)
-    if !trace_tmp_path(g, base) || !trace_claim(g + TG_REGISTRY, 0, 1) { return () }
+    if !trace_tmp_path(g, base) || !trace_lock_bounded(g + TG_REGISTRY) { return () }
     let _ = trace_write(g, base, TRACE_HEADER_FLAG_CRASH.to_u64(), true)
 }
 
